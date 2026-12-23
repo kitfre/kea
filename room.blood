@@ -35,6 +35,7 @@ struct Desk {
     draft: tui.TextInputState,
     status: str = "",
     online: bool = false,
+    cols: u16 = 0,
 }
 
 fn Desk.new(move room: Option<Room> = .None) -> Desk {
@@ -139,16 +140,17 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if key.mods != 0 { return .Stay }
     if c == 'a' {
-        d.ctx.open = true
+        d.ctx.dock = .Open
         d.ctx.notice = ""
         d.ctx.clamp(d.live, d.id())
         d.mode = .Context
         return .LoadActivities
     }
     if c == 'A' {
-        d.ctx.open = !d.ctx.open
+        let show = !d.ctx.shown(d.cols)
+        d.ctx.dock = if show { .Open } else { .Closed }
         d.ctx.notice = ""
-        if d.ctx.open {
+        if show {
             d.ctx.clamp(d.live, d.id())
             return .LoadActivities
         }

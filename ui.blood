@@ -498,12 +498,12 @@ enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCo
 fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.room.is_none() { return .Channels }
     if cols >= 132 {
-        if d.ctx.open { return .ThreeCol }
+        if d.ctx.shown(cols) { return .ThreeCol }
         return .SplitLeft
     }
     if cols >= 100 {
         if d.browsing() { return .SplitLeft }
-        if d.ctx.open { return .SplitRight }
+        if d.ctx.shown(cols) { return .SplitRight }
         return .SplitLeft
     }
     if d.browsing() { .Channels }
@@ -513,6 +513,7 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
 
 fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     let cols = v.cols
+    d.cols = cols
     let stage = d.stage(cols)
     if stage is .Channels {
         channels(mut v, mut d, cols, false)

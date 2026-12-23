@@ -1,12 +1,23 @@
 namespace blood_kea
 
+@derive(Copy, Eq)
+enum ContextDock { Auto, Open, Closed }
+
 struct Context {
-    open: bool = false,
+    dock: ContextDock = .Auto,
     agent_id: str = "",
     cursor: u64 = 0,
     expanded: str = "",
     model_cursor: u64 = 0,
     notice: str = "",
+}
+
+fn Context.shown(ctx: Context, cols: u16) -> bool {
+    match ctx.dock {
+        .Auto => cols >= 132,
+        .Open => cols >= 100,
+        .Closed => false,
+    }
 }
 
 fn resumable_status(status: str) -> bool {
@@ -176,7 +187,7 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if key.mods != 0 { return .Stay }
     if c == 'q' { return .Quit }
-    if c == 'a' { d.ctx.open = false; d.ctx.notice = ""; d.mode = .Read; return .Stay }
+    if c == 'a' { d.ctx.dock = .Closed; d.ctx.notice = ""; d.mode = .Read; return .Stay }
     if c == 'c' { d.mode = .Channels; d.nav.filter(rid); return .Reload }
     if c == 'i' { d.mode = .Write; return .Stay }
     if c == 'x' {

@@ -336,9 +336,12 @@ test "context panel shows agents, context bar, live tool activity with inline in
         assert c.live && d.live.agents[0].items.len() == 1
         assert d.live.agents[0].items[0].output == "3 matches"
 
-        // Press 'a' to open & focus Context; triggers lazy LoadActivities.
+        // Open by default on wide terminals (>=132); preserves Channels rail on medium (100-131).
+        assert d.stage(140) is .ThreeCol && d.stage(112) is .SplitLeft && d.stage(80) is .Conversation
+
+        // Press 'a' to open & focus Context at any width; triggers lazy LoadActivities.
         assert d.key(tui.KeyEvent { code: 'a' }) == .LoadActivities
-        assert d.ctx.open && d.inspecting()
+        assert d.ctx.dock == .Open && d.inspecting()
         assert d.stage(80) is .ContextOnly
         assert d.stage(112) is .SplitRight
         assert d.stage(140) is .ThreeCol
@@ -360,10 +363,10 @@ test "context panel shows agents, context bar, live tool activity with inline in
 
         // Esc returns focus to Conversation while keeping panel docked on wide terminals; 'a' in Context hides it.
         assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
-        assert d.mode is .Read && d.ctx.open && d.stage(140) is .ThreeCol && d.stage(80) is .Conversation
+        assert d.mode is .Read && d.ctx.dock == .Open && d.stage(140) is .ThreeCol && d.stage(80) is .Conversation
         let _ = d.key(tui.KeyEvent { code: 'a' })
         assert d.key(tui.KeyEvent { code: 'a' }) == .Stay
-        assert !d.ctx.open && d.mode is .Read
+        assert d.ctx.dock == .Closed && d.mode is .Read && d.stage(140) is .SplitLeft
     }
 }
 

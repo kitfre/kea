@@ -42,7 +42,7 @@ fn run(client: Client, mut desk: Desk)
                 if changes.resync || (changes.history && !desk.online) {
                     desk.reload(client)
                     desk.sync_sessions(client, host.now())
-                    if desk.ctx.open { desk.fetch_activities(client, false) }
+                    if desk.ctx.shown(screen.rt.cols) { desk.fetch_activities(client, false) }
                 }
                 if changes.history {
                     if desk.room is .Some(room) { desk.refresh(client.read(room.id)?) }
@@ -95,13 +95,13 @@ fn Desk.fetch_activities(mut d: Desk, client: Client, force: bool) needs { std.s
     } catch { Problem { reason } => d.ctx.notice = "Activity: $reason" }
 }
 
-fn Desk.switch(mut d: Desk, client: Client, index: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+fn Desk.switch(mut d: Desk, client: Client, index: u64, cols: u16) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let id = d.nav.channels[index].id.clone()
     try {
         let room = client.read(id)?
         if room.id != id { fail Problem { reason: "Unexpected channel" } }
         d.open(move room)
-        if d.ctx.open { d.fetch_activities(client, false) }
+        if d.ctx.shown(cols) { d.fetch_activities(client, false) }
     } catch {
         Problem { reason } => {
             if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
@@ -207,7 +207,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 .Quit => return false,
                 .Stay => {},
                 .Reload => d.reload(client),
-                .Open(index) => d.switch(client, index),
+                .Open(index) => d.switch(client, index, screen.rt.cols),
                 .LoadActivities => d.fetch_activities(client, false),
                 .RefreshActivities => {
                     d.fetch_activities(client, true)
