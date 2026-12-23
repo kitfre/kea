@@ -1,0 +1,154 @@
+namespace blood_kea
+
+struct Client { socket: str, handle: str, session: str }
+struct Problem { reason: str }
+
+// Model only the part of Cant's wire protocol this screen consumes. The tags
+// and request keys are snake_case; embedded channel messages are camelCase.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum Request {
+    ChannelRead { session_id: str, channel: str, limit: u64 },
+    ChannelSend { session_id: str, target: str, handle: str, body: str },
+    Subscribe { session_id: str, include_channels: bool, include_channel_updates: bool, include_output: bool },
+}
+
+@derive(std.Json)
+struct Message {
+    seq: u64,
+    @std.Json(rename: "from") sender: str,
+    @std.Json(rename: "fromHandle") author: str,
+    body: str,
+    @std.Json(rename: "timestampMs") ms: u64,
+}
+
+@derive(std.Json)
+struct Channel { id: str, name: Option<str>, visibility: str }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum Reply {
+    ChannelMessages { channel: Channel, messages: Vec<Message> },
+    ChannelSent { channel_id: str },
+    Error { message: str },
+}
+
+struct Room { id: str, name: str, visibility: str, messages: Vec<Message> }
+
+// Match Rust Kea's stable local human identity, not the invoking agent session.
+fn session_id(user: str) -> str {
+    let slug = ""
+    for c in user.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_') {
+            std.text.push_scalar(mut slug, std.text.ascii_lower(c.to_u8()).to_u32())
+        } else { slug.push("-") }
+    }
+    let id = std.text.trim_bytes(slug) { b => b == '-' }
+    if id.is_empty() { "kea-human" } else { "kea-$id" }
+}
+
+fn local_client() -> Client needs { std.sys.Env } {
+    let user = (std.sys.Env.var("USER") ?? std.sys.Env.var("LOGNAME") ?? "human").trim()
+    if user.is_empty() { user = "human" }
+    let path = std.sys.Env.var("CANT_SOCKET") ?? ""
+    if path.trim().is_empty() {
+        let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+        let uid = std.os.current_euid() ?? 0
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        path = if runtime.is_empty() { "$tmp/cant-$uid.sock" } else { "$runtime/cant.sock" }
+    }
+    let session = session_id(user)
+    Client { socket: path, handle: user, session }
+}
+
+fn write_request(fd: std.os.Fd, move request: Request) needs { std.sys.Net } fails { std.sys.IoError } {
+    let line = std.json.encode(request)
+    line.push("\n")
+    std.sys.Net.send(fd, line)?
+}
+
+fn Client.exchange(client: Client, move request: Request) -> Reply
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    try {
+        let fd = std.sys.Unix.connect(client.socket)?
+        defer std.os.close_quiet(move fd)
+        write_request(fd, move request)?
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.read_fd_within(fd.borrow().raw_fd(), client.socket, mut bytes, 2_000_000_000, false)?
+            if n == 0 { fail Problem { reason: "Cant disconnected" } }
+            if bytes.view_of()[bytes.len() - 1] == '\n' { break }
+        }
+        let reply = std.json.decode<Reply>(bytes.to_str()?)?
+        if reply is .Error { message } { fail Problem { reason: message.clone() } }
+        move reply
+    } catch {
+        std.sys.IoError { .. } => fail Problem { reason: "Cant unavailable at ${client.socket}" },
+        std.json.Bad { .. } | std.Malformed { .. } => fail Problem { reason: "Malformed Cant response" },
+        _ => ?,
+    }
+}
+
+fn Client.read(client: Client, target: str) -> Room
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: 80 })?
+    let .ChannelMessages { channel, messages } = move reply else { fail Problem { reason: "Expected room history" } }
+    let name = channel.name ?? channel.id.clone()
+    Room { id: channel.id, name, visibility: channel.visibility, messages }
+}
+
+fn Client.send(client: Client, id: str, move body: str)
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ChannelSend {
+        session_id: client.session.clone(), target: id.clone(), handle: client.handle.clone(), body,
+    })?
+    if reply is .ChannelSent { channel_id } && channel_id == id { return }
+    fail Problem { reason: "Delivery unconfirmed · check before retrying" }
+}
+
+fn Client.subscribe(client: Client) -> std.os.Fd
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(client.socket)?
+    errdefer std.os.close_quiet(move fd)
+    write_request(fd, .Subscribe {
+        session_id: client.session.clone(), include_channels: false,
+        include_channel_updates: true, include_output: false,
+    })?
+    move fd
+}
+
+// The subscription invalidates snapshots. Never append an echo and an event
+// independently: a full read is the only writer of the visible history.
+fn invalidates(frame: [u8], id: str) -> bool fails { std.json.Bad } {
+    let json = std.json.Cursor.new(frame)
+    let kind = json.field("type")?.as_str()?
+    // Cant acknowledges after registering the listener. Re-read to close the
+    // gap between our initial read and subscription, including on reconnect.
+    if kind == "ok" { return true }
+    if kind != "event" { return false }
+    if json.get_field("channel")? is .Some(channel) {
+        return channel.field("id")?.as_str()? == id
+    }
+    false
+}
+
+fn drain_frames(mut pending: std.bytes.Bytes, id: str) -> bool {
+    let changed = false
+    let start = 0u64
+    let bytes = pending.view_of()
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            if !changed { changed = invalidates(bytes[start..i], id) ?? false }
+            start = i + 1
+        }
+    }
+    if start > 0 { pending.consume(start) }
+    changed
+}
+
+fn changed(fd: std.os.Fd, mut pending: std.bytes.Bytes, id: str) -> bool
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = std.sys.Net.recv_upto(fd, mut pending, 262144)?
+    if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
+    drain_frames(mut pending, id)
+}

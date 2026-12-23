@@ -1,0 +1,65 @@
+namespace blood_kea
+
+// Anchor the first visible row to a stable message, not a mutable array index.
+@derive(Copy)
+struct Anchor { seq: u64, offset: u64 }
+enum Content { Byline(u64), Body(str) }
+struct Row { at: Anchor, content: Content }
+
+struct Stream {
+    rows: Vec<Row> = [],
+    width: u64 = 0,
+    height: u64 = 1,
+    reading: Option<Anchor> = .None,
+}
+
+fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64) {
+    stream.height = height
+    if stream.width == width { return }
+    stream.width = width
+    stream.rows.clear()
+    for index in 0..room.messages.len() {
+        let m = room.messages[index]
+        // A message starts with a byline at offset zero, then one-based UTF-8 offsets.
+        stream.rows.push(Row { at: Anchor { seq: m.seq, offset: 0 }, content: .Byline(index) })
+        let text = terminal.sanitize(m.body)
+        let pos = 0u64
+        for line in text.split("\n") {
+            let start = 0u64
+            loop {
+                let part = ui.tokens.wrap_break(line, start, line.len(), width)
+                let at = Anchor { seq: m.seq, offset: pos + start + 1 }
+                stream.rows.push(Row { at, content: .Body(line[start..part.end].clone()) })
+                if part.next >= line.len() { break }
+                start = part.next
+            }
+            pos += line.len() + 1
+        }
+    }
+}
+
+fn Stream.bottom(stream: Stream) -> u64 { stream.rows.len().saturating_sub(stream.height) }
+
+fn Stream.top(stream: Stream) -> u64 {
+    let .Some(anchor) = stream.reading else { return stream.bottom() }
+    let found = 0u64
+    for i in 0..stream.rows.len() {
+        let at = stream.rows[i].at
+        if at.seq == anchor.seq && at.offset <= anchor.offset { found = i }
+    }
+    std.num.min(found, stream.bottom())
+}
+
+fn Stream.seek(mut stream: Stream, index: u64) {
+    stream.reading = if index >= stream.bottom() { .None } else { .Some(stream.rows[index].at) }
+}
+
+fn Stream.jump(mut stream: Stream, forward: bool) {
+    let i = stream.top()
+    if forward { i += 1 } else { i = i.saturating_sub(1) }
+    while i > 0 && i < stream.rows.len() {
+        if stream.rows[i].content is .Byline(_) { break }
+        if forward { i += 1 } else { i -= 1 }
+    }
+    stream.seek(i)
+}

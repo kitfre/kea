@@ -1,0 +1,83 @@
+namespace blood_kea
+
+@derive(Copy)
+enum Mode { Read, Write }
+@derive(Copy, Eq)
+enum Intent { Stay, Send, Quit }
+
+struct Desk {
+    room: Room,
+    stream: Stream = Stream {},
+    mode: Mode = .Read,
+    draft: tui.TextInputState,
+    status: str = "",
+    online: bool = false,
+}
+
+fn Desk.new(move room: Room) -> Desk {
+    Desk { room, draft: tui.TextInputState.multiline() }
+}
+
+fn Desk.refresh(mut d: Desk, move snapshot: Room) {
+    if !d.online && !d.status.is_empty() { d.status = "Reconnected · check before resending" }
+    d.room = move snapshot
+    d.stream.width = 0
+    d.online = true
+}
+
+fn Desk.sent(mut d: Desk) {
+    d.draft.clear()
+    d.mode = .Read
+    d.stream.reading = .None
+    d.status = ""
+}
+
+fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind == terminal.KEY_RELEASE { return .Stay }
+    let c = key.code
+    if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
+    if d.mode is .Write {
+        match d.draft.handle_key(key) {
+            .Cancel => d.mode = .Read,
+            .Submit => {
+                if key.kind == terminal.KEY_PRESS && !d.draft.text().trim().is_empty() { return .Send }
+            },
+            .Changed => d.status = "",
+            .None => {},
+        }
+        return .Stay
+    }
+    if key.mods != 0 { return .Stay }
+    let top = d.stream.top()
+    let page = std.num.max(1u64, d.stream.height.saturating_sub(1))
+    if c == 'q' { return .Quit }
+    if c == 'i' { d.mode = .Write }
+    if c == 'k' || c == 'j' { d.stream.jump(c == 'j') }
+    if c == terminal.KEY_UP { d.stream.seek(top.saturating_sub(1)) }
+    if c == terminal.KEY_DOWN { d.stream.seek(top + 1) }
+    if c == terminal.KEY_PAGE_UP { d.stream.seek(top.saturating_sub(page)) }
+    if c == terminal.KEY_PAGE_DOWN { d.stream.seek(top + page) }
+    if c == 'g' || c == terminal.KEY_HOME { d.stream.seek(0) }
+    if c == 't' || c == terminal.KEY_END { d.stream.reading = .None }
+    .Stay
+}
+
+fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
+    match event {
+        .Key { code, mods, kind, .. } => d.key(tui.KeyEvent { code, mods, kind }),
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
+            d.mode = .Write
+            if d.draft.paste(text) { d.status = "" }
+            .Stay
+        },
+        .Mouse { kind, .. } => {
+            let top = d.stream.top()
+            if kind == terminal.MOUSE_SCROLL_UP { d.stream.seek(top.saturating_sub(3)) }
+            if kind == terminal.MOUSE_SCROLL_DOWN { d.stream.seek(top + 3) }
+            .Stay
+        },
+        _ => .Stay,
+    }
+}

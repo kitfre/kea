@@ -1,0 +1,59 @@
+namespace blood_kea
+
+fn fixture(first: u64) -> Room {
+    let messages = Vec.new<Message>()
+    for seq in first..first + 5 {
+        messages.push(Message { seq, author: "fern", sender: "kea-fern", body: "line $seq", ms: 0 })
+    }
+    Room { id: "ch-7", name: "garden", visibility: "private", messages }
+}
+
+test "a shifted history window and a narrower terminal keep the same reading position" {
+    let d = Desk.new(fixture(10))
+    d.stream.layout(d.room, 60, 4)
+    assert d.stream.top() == 6
+    d.stream.jump(false)
+    assert d.stream.rows[d.stream.top()].at.seq == 12
+    d.refresh(fixture(11))
+    d.stream.layout(d.room, 5, 4)
+    assert d.stream.rows[d.stream.top()].at.seq == 12
+    let _ = d.key(tui.KeyEvent { code: 't' })
+    assert d.stream.top() == d.stream.bottom()
+}
+
+test "paste, escape, and an unconfirmed send keep the draft; confirmation clears it" {
+    let d = Desk.new(fixture(1))
+    let pasted = terminal.Event.Paste { span: std.bytes.Span { off: 1, len: 7 } }
+    assert d.input(pasted, b"!one\ntwo!") == .Stay
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+    assert d.mode is .Read
+    d.refresh(fixture(2))
+    let _ = d.key(tui.KeyEvent { code: 'i' })
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Send
+    assert d.draft.text() == "one\ntwo"
+    d.sent()
+    assert d.mode is .Read && d.draft.is_empty()
+}
+
+test "a split update waits for its newline and other channels do not refresh this room" {
+    let pending = std.bytes.Bytes.new()
+    pending.push_str("{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\"}}\n{\"type\":\"event\",")
+    assert !drain_frames(mut pending, "ch-7")
+    pending.push_str("\"channel\":{\"id\":\"ch-7\"}}\n")
+    assert drain_frames(mut pending, "ch-7")
+    assert pending.is_empty()
+    pending.push_str("{\"type\":\"ok\"}\n")
+    assert drain_frames(mut pending, "ch-7")
+}
+
+test "a Cant send keeps Rust Kea's identity and encodes literal text as one frame" {
+    let request = Request.ChannelSend {
+        session_id: session_id("Fern.Field"), handle: "Fern.Field", target: "ch-7", body: "a\n\"b\"",
+    }
+    let wire = std.json.encode(request)
+    assert !wire.contains("\n")
+    let json = std.json.Cursor.new(wire)
+    assert json.field("type")?.as_str()? == "channel_send"
+    assert json.field("session_id")?.as_str()? == "kea-fern-field"
+    assert json.field("body")?.as_str()? == "a\n\"b\""
+}

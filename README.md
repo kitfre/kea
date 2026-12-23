@@ -1,0 +1,27 @@
+# Blood Kea
+
+A one-room terminal client for a running local Cant daemon. It's a Blood experiment, not a replacement for the Rust workbench. It uses the same local human identity as Kea. **Enter posts a real room message.**
+
+```sh
+blood build -o blood_kea
+./blood_kea attach blood-kea   # or substitute the room ID
+```
+
+Use `blood run -- attach blood-kea` to build and run in one step. This project pins Blood 0.0.19. On a fresh checkout run `blood pkg fetch` first. Tested on Linux. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
+
+| In the room | Action |
+| --- | --- |
+| `i` | Write or resume a draft |
+| `Enter` / `Alt+Enter` | Send / insert a newline while writing |
+| `Esc` | Return to reading, keeping the draft in memory |
+| `↑` `↓` / `k` `j` / `PgUp` `PgDn` | Move by wrapped line / message / page |
+| `g` / `t` | Oldest loaded row / follow latest |
+| `q` in read mode / `Ctrl+C` | Detach; unsent drafts are not saved to disk |
+
+Bracketed paste inserts text without submitting it. On a disconnect the client keeps your draft and retries the connection, never a send. If delivery was unconfirmed, check the stream before pressing Enter again.
+
+**Try it beside Rust Kea:** open `kea attach blood-kea` in another terminal. Send a short line from Blood, reply in Rust, then scroll up in Blood while another message arrives. `t` should bring you back to the conversation.
+
+Scope: the latest 80 posted messages, plain text, one existing room. No token-by-token previews, automatic steward startup, agent controls, REPL, or room management. Use Rust Kea for those.
+
+`blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.

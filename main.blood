@@ -1,13 +1,110 @@
 namespace blood_kea
 
-pub fn greet() -> str {
-    "hello from blood_kea\n"
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        if args.len() != 2 || args[0] != "attach" {
+            std.sys.Stdio.eprintln("usage: blood_kea attach <channel-name-or-id>")
+            return if args.len() == 1 && args[0] == "--help" { 0u8 } else { 2u8 }
+        }
+        let client = local_client()
+        try {
+            let desk = Desk.new(client.read(args[1])?)
+            run(client, mut desk)?
+            0u8
+        } catch {
+            Problem { reason } => { std.sys.Stdio.eprintln(terminal.sanitize(reason)); 1u8 },
+        }
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+fn run(client: Client, mut desk: Desk)
+    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+    let config = tui.RunConfig { title: "Blood Kea" }
+    let host = tui.open_host(config)
+    defer { let _ = terminal.Host.close(move host) }
+    if !host.is_tty() { fail Problem { reason: "Attach needs an interactive terminal" } }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let size = host.size()
+    let rt = tui.Runtime.new<Intent>(size.ws_col, size.ws_row, .Dark, terminal.caps_from_env(), config)
+    let screen = Screen { rt, events: [] }
+    loop {
+        // Only the subscription is scoped to a connection. Keep the same
+        // terminal, scroll anchor and draft through any number of disconnects.
+        try {
+            let feed = client.subscribe()?
+            defer std.os.close_quiet(move feed)
+            let pending = std.bytes.Bytes.new()
+            while screen.pump(mut host, wake, mut desk, client, .Feed(feed.borrow())) {
+                if changed(feed, mut pending, desk.room.id)? {
+                    desk.refresh(client.read(desk.room.id)?)
+                    screen.rt.mark_dirty()
+                }
+            }
+            return
+        } catch {
+            std.sys.IoError { .. } | Problem { .. } => {
+                desk.online = false
+                screen.rt.mark_dirty()
+            },
+        }
+        let retry = host.now() + 1_500_000_000
+        if !screen.pump(mut host, wake, mut desk, client, .Retry(retry)) { return }
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from blood_kea\n"
+struct Screen { rt: tui.Runtime<Intent>, events: Vec<terminal.Event> }
+
+@derive(Copy)
+enum Until { Feed(std.os.BorrowedFd), Retry(u64) }
+
+// Wait on the terminal and Cant in the same poll. A lone Escape has its own
+// shorter decoding deadline. No heartbeat or background reader is needed.
+fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
+               mut d: Desk, client: Client, until: Until) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let (extra, deadline) = match until {
+        .Feed(fd) => (fd.raw_fd(), 0u64),
+        .Retry(at) => (-1i32, at),
+    }
+    let scratch: [u8; 4096] = [0; 4096]
+    while host.is_tty() {
+        if screen.rt.is_dirty() {
+            let _ = screen.rt.render(host.now()) { mut v => draw(mut v, mut d, client.session) }
+            if !screen.rt.flush(mut host) { return false }
+        }
+        let now = host.now()
+        if deadline != 0 && now >= deadline { return true }
+        let due = screen.rt.keys.wait_deadline(deadline)
+        let ns = if due == 0 { -1i64 } else { due.saturating_sub(now).to_i64() }
+        host.sync_input_deadline(screen.rt.keys.deadline)
+        let ready = wake.wait_host(mut host, extra, ns)
+        if ready < 0 { return false }
+        if ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 {
+            let size = host.size()
+            screen.rt.resize(size.ws_col, size.ws_row)
+        }
+        let n = if ready & terminal.WAIT_INPUT != 0 { host.read(host.now(), mut scratch) } else { 0i64 }
+        if n < 0 { return false }
+        screen.events.clear()
+        screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), host.now(), mut screen.events)
+        for event in screen.events {
+            screen.rt.mark_dirty()
+            match d.input(event, screen.rt.rx.view_of()) {
+                .Quit => return false,
+                .Stay => {},
+                .Send => {
+                    try {
+                        client.send(d.room.id, d.draft.text())?
+                        d.sent()
+                    } catch { Problem { reason } => d.status = "Send unconfirmed: $reason" }
+                },
+            }
+        }
+        if ready & terminal.WAIT_EXTRA != 0 { return true }
+    }
+    false
 }

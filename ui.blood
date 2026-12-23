@@ -1,0 +1,101 @@
+namespace blood_kea
+
+// The original Kea Frappé palette.
+fn mint() -> tui.Color { tui.Color.hex(0x81c8be) }
+fn sky() -> tui.Color { tui.Color.hex(0x8caaee) }
+fn amber() -> tui.Color { tui.Color.hex(0xe5c890) }
+fn soft() -> tui.Color { tui.Color.hex(0xa5adce) }
+fn ink() -> tui.Color { tui.Color.hex(0xc6d0f5) }
+fn panel() -> tui.Color { tui.Color.hex(0x292c3c) }
+fn base() -> tui.Color { tui.Color.hex(0x303446) }
+
+fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn clock_label(ms: u64) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    let clock = (std.time.local(stamp) ?? std.time.utc(stamp)).time
+    "${two(clock.hour)}:${two(clock.minute)}"
+}
+
+fn header(mut v: tui.View<Intent>, d: Desk) {
+    let paused = d.stream.reading.is_some()
+    let tint = if !d.online || paused { amber() } else { mint() }
+    let label = if !d.online { "reconnecting" } else if paused { "↑ paused" } else { "● live" }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
+        v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true })
+        v.text_untrusted("#${d.room.name} · ${d.room.visibility}", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+        v.text(label, tui.TextOptions { foreground: tint })
+    }
+}
+
+fn byline(mut v: tui.View<Intent>, msg: Message, session: str) needs { std.sys.Clock } {
+    let mine = msg.sender == session
+    let tint = if mine { mint() } else { sky() }
+    let time = clock_label(msg.ms)
+    let who = if mine { "you" } else { terminal.sanitize(msg.author) }
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span("  @$who", tui.Style { foreground: tint, bold: true })
+        v.span(" · $time", tui.Style { foreground: soft() })
+    }
+}
+
+fn timeline(mut v: tui.View<Intent>, d: Desk, session: str) needs { std.sys.Clock } {
+    let start = d.stream.top()
+    let limit = std.num.min(d.stream.rows.len(), start + d.stream.height)
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if limit == 0 { v.text("  No messages yet. Press i to write.", tui.TextOptions { foreground: soft() }) }
+        for i in start..limit {
+            match d.stream.rows[i].content {
+                .Byline(index) => byline(mut v, d.room.messages[index], session),
+                .Body(text) => v.text("    $text", tui.TextOptions { height: .Fixed(1), width: .Fill, foreground: ink() }),
+            }
+        }
+    }
+}
+
+fn hints(d: Desk, narrow: bool) -> str {
+    if !d.status.is_empty() { return d.status.clone() }
+    if d.mode is .Write {
+        if narrow { "Enter send   Esc keep" } else { "Enter send    Alt+Enter newline    Esc keep draft" }
+    } else if narrow { "j/k jump   t latest   q quit" }
+    else { "j/k jump    ↑↓ scroll    PgUp/Dn page    t latest    q quit" }
+}
+
+fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64) {
+    let writing = d.mode is .Write
+    let tint = if writing { mint() } else { soft() }
+    let mode = if writing { "INSERT" } else if d.draft.is_empty() { "i Write" } else { "i Resume draft" }
+    let lead = " ── $mode → Room "
+    let rule = std.text.repeat("─", v.cols.to_u64().saturating_sub(lead.str_width() + 1))
+    v.text("$lead$rule", tui.TextOptions { height: .Fixed(1), foreground: tint })
+    if writing {
+        v.row(tui.Box { width: .Fill, height: .Fixed(input_h.to_u16()) }) { mut v =>
+            v.text(" › ", tui.TextOptions { foreground: mint(), bold: true })
+            tui.text_input(mut v, "draft", mut d.draft, "Write a message…", tui.TextInputOptions {
+                height: .Fill, foreground: ink(), placeholder_color: soft(),
+            })
+        }
+    }
+    let help = hints(d, v.cols < 63)
+    v.text_untrusted(" $help", tui.TextOptions {
+        width: .Fill, height: .Fixed(1), background: panel(),
+        foreground: if d.status.is_empty() { soft() } else { amber() },
+    })
+}
+
+fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
+    let cols = v.cols.to_u64()
+    let rows = v.rows.to_u64()
+    let input_h = if d.mode is .Write {
+        std.num.clamp(d.draft.line_count(), 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
+    } else { 0u64 }
+    let width = std.num.max(1u64, cols.saturating_sub(6))
+    let height = std.num.max(1u64, rows.saturating_sub(3 + input_h))
+    d.stream.layout(d.room, width, height)
+    if input_h > 0 { d.draft.sync_scroll(cols.saturating_sub(3).to_u16(), input_h.to_u16()) }
+    v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
+        header(mut v, d)
+        timeline(mut v, d, session)
+        composer(mut v, mut d, input_h)
+    }
+}

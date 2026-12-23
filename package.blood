@@ -1,6 +1,13 @@
 Package {
     name: "blood_kea"
     version: "0.1.0"
+    // Marker used by std.os.ExitCleanup for terminal restoration on Linux.
+    ffi: Ffi { symbols: ["getpid"] }
     entry: "blood_kea.main"
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
     toolchain: "0.0.19"
 }
