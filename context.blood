@@ -1,0 +1,213 @@
+namespace blood_kea
+
+struct Context {
+    open: bool = false,
+    agent_id: str = "",
+    cursor: u64 = 0,
+    expanded: str = "",
+    model_cursor: u64 = 0,
+    notice: str = "",
+}
+
+fn resumable_status(status: str) -> bool {
+    status == "stopped" || status == "hibernated" || status == "error" || status == "interrupted"
+}
+
+fn activity_key(item: ActivityItem, idx: u64) -> str {
+    if !item.call_id.is_empty() { return item.call_id.clone() }
+    "#$idx"
+}
+
+// Order a room's agents predictably: steward first, then busy agents, then handle.
+fn Context.room_agents(ctx: Context, live: Live, channel: str) -> Vec<u64> {
+    let _ = ctx
+    let out = Vec.new<u64>()
+    for i in 0..live.agents.len() {
+        if live.agents[i].session.channel is .Some(cid) && cid == channel {
+            out.push(i)
+        }
+    }
+    out.sort_by { a, b =>
+        let sa = live.agents[a].session
+        let sb = live.agents[b].session
+        let ra = if sa.role == "steward" { 0u64 } else { 1u64 }
+        let rb = if sb.role == "steward" { 0u64 } else { 1u64 }
+        if ra != rb { return if ra < rb { .Less } else { .Greater } }
+        let ba = if busy_status(sa.status) { 0u64 } else { 1u64 }
+        let bb = if busy_status(sb.status) { 0u64 } else { 1u64 }
+        if ba != bb { return if ba < bb { .Less } else { .Greater } }
+        let by_name = std.text.cmp(std.text.lower(agent_handle(sa)), std.text.lower(agent_handle(sb)))
+        if by_name is .Equal { std.text.cmp(sa.id, sb.id) } else { by_name }
+    }
+    move out
+}
+
+fn Context.selected_agent(ctx: Context, live: Live, channel: str) -> Option<u64> {
+    let agents = ctx.room_agents(live, channel)
+    if agents.is_empty() { return .None }
+    if !ctx.agent_id.is_empty() {
+        for idx in agents {
+            if live.agents[idx].session.id == ctx.agent_id { return .Some(idx) }
+        }
+    }
+    .Some(agents[0])
+}
+
+fn Context.total_rows(ctx: Context, live: Live, channel: str) -> u64 {
+    let agents = ctx.room_agents(live, channel)
+    let act_count = if ctx.selected_agent(live, channel) is .Some(idx) { live.agents[idx].items.len() } else { 0u64 }
+    agents.len() + act_count
+}
+
+fn Context.clamp(mut ctx: Context, live: Live, channel: str) {
+    let agents = ctx.room_agents(live, channel)
+    if agents.is_empty() {
+        ctx.agent_id = ""
+        ctx.cursor = 0
+        ctx.expanded = ""
+        return
+    }
+    let has = for idx in agents {
+        if live.agents[idx].session.id == ctx.agent_id { break true }
+    } else { false }
+    if !has {
+        ctx.agent_id = live.agents[agents[0]].session.id.clone()
+        ctx.cursor = 0
+        ctx.expanded = ""
+    }
+    let total = ctx.total_rows(live, channel)
+    if total == 0 { ctx.cursor = 0 }
+    else if ctx.cursor >= total { ctx.cursor = total - 1 }
+}
+
+fn Context.step(mut ctx: Context, live: Live, channel: str, down: bool) -> Intent {
+    ctx.notice = ""
+    ctx.clamp(live, channel)
+    let total = ctx.total_rows(live, channel)
+    if total == 0 { return .Stay }
+    let next = if down { std.num.min(ctx.cursor + 1, total - 1) } else { ctx.cursor.saturating_sub(1) }
+    ctx.cursor = next
+    let agents = ctx.room_agents(live, channel)
+    if next < agents.len() {
+        let target = agents[next]
+        let sid = live.agents[target].session.id.clone()
+        if sid != ctx.agent_id {
+            ctx.agent_id = move sid
+            ctx.expanded = ""
+            if !live.agents[target].activities_loaded { return .LoadActivities }
+        }
+    }
+    .Stay
+}
+
+fn Context.cycle_agent(mut ctx: Context, live: Live, channel: str) -> Intent {
+    ctx.notice = ""
+    let agents = ctx.room_agents(live, channel)
+    if agents.len() <= 1 { return .Stay }
+    let pos = 0u64
+    for i in 0..agents.len() {
+        if live.agents[agents[i]].session.id == ctx.agent_id { pos = i; break }
+    }
+    let next = (pos + 1) % agents.len()
+    let target = agents[next]
+    ctx.agent_id = live.agents[target].session.id.clone()
+    ctx.cursor = next
+    ctx.expanded = ""
+    if !live.agents[target].activities_loaded { return .LoadActivities }
+    .Stay
+}
+
+fn Desk.inspecting(d: Desk) -> bool { d.mode is .Context | .PickModel }
+
+fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let rid = d.id()
+    d.ctx.clamp(d.live, rid)
+    if d.mode is .PickModel {
+        let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { d.mode = .Context; return .Stay }
+        let count = d.live.agents[aidx].session.available_models.len()
+        if c == terminal.KEY_ESCAPE { d.mode = .Context; d.ctx.notice = ""; return .Stay }
+        if count == 0 { d.mode = .Context; return .Stay }
+        if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') {
+            d.ctx.model_cursor = d.ctx.model_cursor.saturating_sub(1)
+            return .Stay
+        }
+        if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') {
+            d.ctx.model_cursor = std.num.min(d.ctx.model_cursor + 1, count - 1)
+            return .Stay
+        }
+        if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+            d.mode = .Context
+            return .SetModel(d.ctx.model_cursor)
+        }
+        return .Stay
+    }
+    if key.mods & terminal.MOD_CTRL != 0 && (c == 'x' || c == 'X') {
+        if key.kind == terminal.KEY_PRESS { return .CancelAgent }
+        return .Stay
+    }
+    if c == terminal.KEY_ESCAPE {
+        d.ctx.notice = ""
+        d.mode = .Read
+        return .Stay
+    }
+    if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') { return d.ctx.step(d.live, rid, false) }
+    if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') { return d.ctx.step(d.live, rid, true) }
+    if c == terminal.KEY_TAB { return d.ctx.cycle_agent(d.live, rid) }
+    if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+        let agents = d.ctx.room_agents(d.live, rid)
+        let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .Stay }
+        let n_items = d.live.agents[aidx].items.len()
+        if d.ctx.cursor < agents.len() {
+            if n_items > 0 {
+                d.ctx.cursor = agents.len()
+                let newest = n_items - 1
+                d.ctx.expanded = activity_key(d.live.agents[aidx].items[newest], newest)
+            }
+            return .Stay
+        }
+        let rel = d.ctx.cursor - agents.len()
+        if rel < n_items {
+            let item_idx = n_items - 1 - rel
+            let key_id = activity_key(d.live.agents[aidx].items[item_idx], item_idx)
+            d.ctx.expanded = if d.ctx.expanded == key_id { "" } else { move key_id }
+        }
+        return .Stay
+    }
+    if key.mods != 0 { return .Stay }
+    if c == 'q' { return .Quit }
+    if c == 'a' { d.ctx.open = false; d.ctx.notice = ""; d.mode = .Read; return .Stay }
+    if c == 'c' { d.mode = .Channels; d.nav.filter(rid); return .Reload }
+    if c == 'i' { d.mode = .Write; return .Stay }
+    if c == 'x' {
+        if key.kind == terminal.KEY_PRESS { return .CancelAgent }
+        return .Stay
+    }
+    if c == 'r' {
+        let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .Stay }
+        if resumable_status(d.live.agents[aidx].session.status) { return .ResumeAgent }
+        return .RefreshActivities
+    }
+    if c == 'm' {
+        let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .Stay }
+        let sess = d.live.agents[aidx].session
+        if busy_status(sess.status) {
+            d.ctx.notice = "@${agent_handle(sess)} is busy · interrupt first (x)"
+            return .Stay
+        }
+        if sess.available_models.is_empty() {
+            d.ctx.notice = "No models listed for @${agent_handle(sess)}"
+            return .Stay
+        }
+        d.ctx.model_cursor = 0
+        if sess.model is .Some(cur) {
+            for i in 0..sess.available_models.len() {
+                if sess.available_models[i].id == cur { d.ctx.model_cursor = i; break }
+            }
+        }
+        d.ctx.notice = ""
+        d.mode = .PickModel
+        return .Stay
+    }
+    .Stay
+}

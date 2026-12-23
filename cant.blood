@@ -13,6 +13,9 @@ enum Request {
     ChannelRead { session_id: str, channel: str, limit: u64 },
     ChannelSend { session_id: str, target: str, handle: str, body: str },
     SessionCancel { session_id: str },
+    SessionResume { session_id: str, retry_interrupted: bool },
+    SessionSetModel { session_id: str, model: str },
+    SessionActivities { session_id: str, limit: Option<u64> },
     Subscribe { include_channels: bool, include_channel_updates: bool, include_output: bool },
 }
 
@@ -40,13 +43,43 @@ struct Channel {
 }
 
 @derive(std.Json)
+struct ModelOption {
+    id: str,
+    label: str,
+}
+
+@derive(std.Json, Copy)
+struct ContextUsage {
+    @std.Json(rename: "usedTokens") used_tokens: u64 = 0,
+    @std.Json(rename: "contextWindow") context_window: u64 = 0,
+    @std.Json(rename: "compactionCeiling") compaction_ceiling: Option<u64> = .None,
+}
+
+@derive(std.Json)
 struct Session {
     id: str,
     status: str,
+    driver: str = "",
+    model: Option<str> = .None,
+    @std.Json(rename: "availableModels") available_models: Vec<ModelOption> = [],
     @std.Json(rename: "channelId") channel: Option<str> = .None,
     handle: Option<str> = .None,
     role: str = "",
+    @std.Json(rename: "lastError") last_error: Option<str> = .None,
     @std.Json(rename: "interruptedTurnSeq") interrupted_turn_seq: Option<u64> = .None,
+    @std.Json(rename: "contextUsage") context_usage: Option<ContextUsage> = .None,
+}
+
+@derive(std.Json)
+struct ActivityRecord {
+    id: i64 = 0,
+    @std.Json(rename: "callId") call_id: Option<str> = .None,
+    kind: str = "",
+    summary: str = "",
+    code: Option<str> = .None,
+    language: Option<str> = .None,
+    output: Option<str> = .None,
+    @std.Json(rename: "isError") is_error: bool = false,
 }
 
 @derive(std.Json)
@@ -73,6 +106,9 @@ enum Reply {
         message: Option<Message> = .None,
         deliveries: Vec<DeliveryReport> = [],
     },
+    SessionStarted { session: Session },
+    SessionModelSet { session: Session },
+    SessionActivities { session_id: str, activities: Vec<ActivityRecord> },
     Error { message: str },
 }
 
@@ -172,6 +208,27 @@ fn Client.cancel(client: Client, session_id: str)
     fail Problem { reason: "Unexpected cancel response" }
 }
 
+fn Client.resume(client: Client, session_id: str, retry_interrupted: bool) -> Session
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.SessionResume { session_id: session_id.clone(), retry_interrupted })?
+    let .SessionStarted { session } = move reply else { fail Problem { reason: "Unexpected resume response" } }
+    move session
+}
+
+fn Client.set_model(client: Client, session_id: str, model: str) -> Session
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.SessionSetModel { session_id: session_id.clone(), model: model.clone() })?
+    let .SessionModelSet { session } = move reply else { fail Problem { reason: "Unexpected model response" } }
+    move session
+}
+
+fn Client.activities(client: Client, session_id: str, limit: u64 = 20) -> Vec<ActivityRecord>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.SessionActivities { session_id: session_id.clone(), limit: .Some(limit) })?
+    let .SessionActivities { activities, .. } = move reply else { fail Problem { reason: "Expected activities" } }
+    move activities
+}
+
 // Open Cant's unscoped workbench subscription so room updates, agent lifecycle,
 // tool activity, and streaming room replies arrive on a single event-driven fd.
 fn Client.subscribe(client: Client) -> std.os.Fd
@@ -254,8 +311,13 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let sid = json.field("session_id")?.as_str()?
         let summary = if json.get_field("summary")? is .Some(s) { s.as_str()? } else { "" }
         let is_active = if json.get_field("active")? is .Some(a) { a.as_bool()? } else { false }
-        let tool_name: Option<str> = if json.get_field("tool_name")? is .Some(t) { .Some(t.as_str()?) } else { .None }
-        if d.live.push_activity(sid, summary, is_active, tool_name, now_ns) is .Some(ch) && ch == active {
+        let call_id = if json.get_field("call_id")? is .Some(c) { c.as_str()? } else { "" }
+        let tool_name = if json.get_field("tool_name")? is .Some(t) { t.as_str()? } else { "" }
+        let code = if json.get_field("code")? is .Some(c) { c.as_str()? } else { "" }
+        let language = if json.get_field("language")? is .Some(l) { l.as_str()? } else { "" }
+        let output = if json.get_field("output")? is .Some(o) { o.as_str()? } else { "" }
+        let item = ActivityItem { call_id, tool_name, summary, code, language, output, active: is_active }
+        if d.live.push_activity(sid, move item, now_ns) is .Some(ch) && ch == active {
             changes.live = true
         }
     } else if event == "session_turn_completed" {

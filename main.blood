@@ -42,6 +42,7 @@ fn run(client: Client, mut desk: Desk)
                 if changes.resync || (changes.history && !desk.online) {
                     desk.reload(client)
                     desk.sync_sessions(client, host.now())
+                    if desk.ctx.open { desk.fetch_activities(client, false) }
                 }
                 if changes.history {
                     if desk.room is .Some(room) { desk.refresh(client.read(room.id)?) }
@@ -81,12 +82,26 @@ fn Desk.sync_sessions(mut d: Desk, client: Client, now_ns: u64) needs { std.sys.
     d.stream.live_dirty = true
 }
 
+fn Desk.fetch_activities(mut d: Desk, client: Client, force: bool) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let rid = d.id()
+    if rid.is_empty() { return }
+    d.ctx.clamp(d.live, rid)
+    let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return }
+    if !force && d.live.agents[aidx].activities_loaded { return }
+    let sid = d.live.agents[aidx].session.id.clone()
+    try {
+        let records = client.activities(sid, 20)?
+        d.live.load_activities(sid, records)
+    } catch { Problem { reason } => d.ctx.notice = "Activity: $reason" }
+}
+
 fn Desk.switch(mut d: Desk, client: Client, index: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     let id = d.nav.channels[index].id.clone()
     try {
         let room = client.read(id)?
         if room.id != id { fail Problem { reason: "Unexpected channel" } }
         d.open(move room)
+        if d.ctx.open { d.fetch_activities(client, false) }
     } catch {
         Problem { reason } => {
             if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
@@ -144,7 +159,7 @@ const PULSE_NS: u64 = 160_000_000
 fn Screen.pulse(mut screen: Screen, d: Desk, host: terminal.Host) -> u64 {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
-    let rail_anim = !(stage is .Conversation) && !d.nav.working.is_empty()
+    let rail_anim = (stage is .Channels | .SplitLeft | .ThreeCol) && !d.nav.working.is_empty()
     let room_anim = !(stage is .Channels) && d.room is .Some(room) && d.live.has_busy(room.id)
     if !rail_anim && !room_anim { return 0 }
     let now = host.now()
@@ -193,6 +208,51 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 .Stay => {},
                 .Reload => d.reload(client),
                 .Open(index) => d.switch(client, index),
+                .LoadActivities => d.fetch_activities(client, false),
+                .RefreshActivities => {
+                    d.fetch_activities(client, true)
+                    d.ctx.notice = "Activity refreshed"
+                },
+                .ResumeAgent => {
+                    let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { continue }
+                    let sid = d.live.agents[aidx].session.id.clone()
+                    let handle = agent_handle(d.live.agents[aidx].session)
+                    let retry_int = d.live.agents[aidx].session.status == "interrupted"
+                    try {
+                        let updated = client.resume(sid, retry_int)?
+                        let _ = d.live.upsert_session(move updated, host.now())
+                        let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+                        d.ctx.notice = if retry_int { "Resuming @$handle & retrying turn…" } else { "Waking @$handle…" }
+                    } catch { Problem { reason } => d.ctx.notice = "Wake @$handle failed: $reason" }
+                },
+                .CancelAgent => {
+                    let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { continue }
+                    let sess = d.live.agents[aidx].session
+                    let handle = agent_handle(sess)
+                    if !interruptible_status(sess.status) {
+                        d.ctx.notice = "@$handle is not running"
+                        continue
+                    }
+                    try {
+                        client.cancel(sess.id)?
+                        d.ctx.notice = "Interrupting @$handle…"
+                    } catch { Problem { reason } => d.ctx.notice = "Interrupt @$handle failed: $reason" }
+                },
+                .SetModel(idx) => {
+                    let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { continue }
+                    let sess = d.live.agents[aidx].session
+                    if idx >= sess.available_models.len() { continue }
+                    let choice = sess.available_models[idx]
+                    let handle = agent_handle(sess)
+                    let sid = sess.id.clone()
+                    let model_id = choice.id.clone()
+                    let label = choice.label.clone()
+                    try {
+                        let updated = client.set_model(sid, model_id)?
+                        let _ = d.live.upsert_session(move updated, host.now())
+                        d.ctx.notice = "@$handle → $label"
+                    } catch { Problem { reason } => d.ctx.notice = "Model switch failed: $reason" }
+                },
                 .Send => {
                     let .Some(room) = d.room else { continue }
                     let body = d.draft.text()

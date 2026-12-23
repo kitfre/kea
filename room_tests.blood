@@ -322,3 +322,80 @@ test "SessionCancel encodes cleanly on the wire" {
     assert json.field("type")?.as_str()? == "session_cancel"
     assert json.field("session_id")?.as_str()? == "sess-1"
 }
+
+test "context panel shows agents, context bar, live tool activity with inline inspect, and responsive stages" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        let pending = std.bytes.Bytes.new()
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"s-1\",\"status\":\"idle\",\"driver\":\"agy\",\"model\":\"gemini-4-neon\",\"role\":\"steward\",\"channelId\":\"ch-7\",\"handle\":\"steward\",\"contextUsage\":{\"usedTokens\":220000,\"contextWindow\":1000000},\"availableModels\":[{\"id\":\"gemini-4-neon\",\"label\":\"Gemini Neon\"},{\"id\":\"claude-opus-5-5\",\"label\":\"Claude Opus\"}]}}\n")
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"s-1\",\"call_id\":\"c1\",\"tool_name\":\"repl\",\"summary\":\"Check protocol\",\"code\":\"(files/grep \\\"foo\\\")\",\"language\":\"janet\",\"active\":true}\n")
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"s-1\",\"call_id\":\"c1\",\"tool_name\":\"repl\",\"summary\":\"Check protocol\",\"output\":\"3 matches\",\"active\":false}\n")
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"s-1\",\"call_id\":\"t1\",\"tool_name\":\"thought\",\"summary\":\"secret thought\",\"active\":true}\n")
+        let c = drain_frames(mut pending, mut d, "kea-you", 1_000_000_000)
+        assert c.live && d.live.agents[0].items.len() == 1
+        assert d.live.agents[0].items[0].output == "3 matches"
+
+        // Press 'a' to open & focus Context; triggers lazy LoadActivities.
+        assert d.key(tui.KeyEvent { code: 'a' }) == .LoadActivities
+        assert d.ctx.open && d.inspecting()
+        assert d.stage(80) is .ContextOnly
+        assert d.stage(112) is .SplitRight
+        assert d.stage(140) is .ThreeCol
+
+        // Render wide 3-column layout: shows agent card, 22% context bar, and tool call.
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(140, 18, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
+        let f1 = screen.rt.out.to_str()?
+        assert f1.contains("AGENTS (1)") && f1.contains("22%") && f1.contains("220k/1.0M")
+        assert f1.contains("Check protocol") && !f1.contains("secret thought")
+
+        // Press Enter on agent row -> jumps to latest activity and expands code + output inline!
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+        assert d.ctx.expanded == "c1"
+        let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
+        let f2 = screen.rt.out.to_str()?
+        assert f2.contains("janet") && f2.contains("3 matches")
+
+        // Esc returns focus to Conversation while keeping panel docked on wide terminals; 'a' in Context hides it.
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+        assert d.mode is .Read && d.ctx.open && d.stage(140) is .ThreeCol && d.stage(80) is .Conversation
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        assert d.key(tui.KeyEvent { code: 'a' }) == .Stay
+        assert !d.ctx.open && d.mode is .Read
+    }
+}
+
+test "context panel guards model switch when busy, picks models when idle, and routes wake vs refresh" {
+    let d = Desk.new(.Some(fixture(1)))
+    let s1 = Session {
+        id: "s-1", status: "running", driver: "agy", model: .Some("gemini-4-neon"),
+        channel: .Some("ch-7"), handle: .Some("steward"), role: "steward",
+        available_models: [
+            ModelOption { id: "gemini-4-neon", label: "Gemini Neon" },
+            ModelOption { id: "claude-opus-5-5", label: "Claude Opus" },
+        ],
+    }
+    let _ = d.live.upsert_session(move s1, 1)
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+
+    // While running: 'm' refuses and explains; 'x' cancels; 'r' refreshes activities.
+    assert d.key(tui.KeyEvent { code: 'm' }) == .Stay
+    assert d.ctx.notice.contains("busy")
+    assert d.key(tui.KeyEvent { code: 'x' }) == .CancelAgent
+    assert d.key(tui.KeyEvent { code: 'r' }) == .RefreshActivities
+
+    // When idle: 'm' opens inline PickModel positioned on current model (0), j -> 1, Enter -> SetModel(1).
+    d.live.agents[0].session.status = "idle"
+    assert d.key(tui.KeyEvent { code: 'm' }) == .Stay
+    assert d.mode is .PickModel && d.ctx.model_cursor == 0
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.ctx.model_cursor == 1
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .SetModel(1)
+    assert d.mode is .Context
+
+    // When hibernated/interrupted: 'r' routes to ResumeAgent.
+    d.live.agents[0].session.status = "hibernated"
+    assert d.key(tui.KeyEvent { code: 'r' }) == .ResumeAgent
+}

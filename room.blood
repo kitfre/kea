@@ -1,9 +1,22 @@
 namespace blood_kea
 
 @derive(Copy)
-enum Mode { Read, Write, Channels, Filter }
+enum Mode { Read, Write, Channels, Filter, Context, PickModel }
 @derive(Copy, Eq)
-enum Intent { Stay, Send, Interrupt, InterruptAndSend, Quit, Reload, Open(u64) }
+enum Intent {
+    Stay,
+    Send,
+    Interrupt,
+    InterruptAndSend,
+    Quit,
+    Reload,
+    Open(u64),
+    LoadActivities,
+    RefreshActivities,
+    ResumeAgent,
+    CancelAgent,
+    SetModel(u64),
+}
 
 struct Place {
     draft: tui.TextInputState,
@@ -15,6 +28,7 @@ struct Desk {
     room: Option<Room>,
     nav: Navigator,
     live: Live = Live {},
+    ctx: Context = Context {},
     saved: Map<str, Place>,
     stream: Stream = Stream {},
     mode: Mode,
@@ -60,6 +74,10 @@ fn Desk.open(mut d: Desk, move room: Room) {
         d.draft = move next.draft
         d.status = move next.status
         d.stream = Stream { reading: next.reading }
+        d.ctx.agent_id = ""
+        d.ctx.cursor = 0
+        d.ctx.expanded = ""
+        d.ctx.notice = ""
     }
     let max_seq = 0u64
     for m in room.messages { if m.seq > max_seq { max_seq = m.seq } }
@@ -99,6 +117,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
     if d.browsing() { return d.channel_key(key) }
+    if d.inspecting() { return d.context_key(key) }
     // Unified interrupt shortcut: works in both Write and Read modes.
     // With a non-empty draft in Write mode it interrupts and sends; otherwise
     // it interrupts the active turn (running any queued message immediately).
@@ -119,6 +138,22 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if key.mods != 0 { return .Stay }
+    if c == 'a' {
+        d.ctx.open = true
+        d.ctx.notice = ""
+        d.ctx.clamp(d.live, d.id())
+        d.mode = .Context
+        return .LoadActivities
+    }
+    if c == 'A' {
+        d.ctx.open = !d.ctx.open
+        d.ctx.notice = ""
+        if d.ctx.open {
+            d.ctx.clamp(d.live, d.id())
+            return .LoadActivities
+        }
+        return .Stay
+    }
     if c == 'x' {
         if key.kind == terminal.KEY_PRESS { return .Interrupt }
         return .Stay
@@ -159,6 +194,12 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             if d.browsing() {
                 if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     d.nav.step(kind == terminal.MOUSE_SCROLL_DOWN)
+                }
+                return .Stay
+            }
+            if d.inspecting() {
+                if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                    return d.ctx.step(d.live, d.id(), kind == terminal.MOUSE_SCROLL_DOWN)
                 }
                 return .Stay
             }
