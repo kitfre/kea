@@ -1,3 +1,20 @@
+# Blood Kea
+
+We're here to work as architects and craftspeople. This is an experiment in
+what Kea could feel like if we designed it in Blood from scratch. Rust Kea is
+our reference for the experience, not a blueprint for the internals.
+
+- **Paint broadly first.** Sketch the idea, build the smallest end-to-end slice
+  that lets us feel it, then use it in a real terminal. Change direction freely.
+- **Put the craft where it counts.** Spend time on names, types, who owns what,
+  and how the UI feels under your fingers. Prefer a clear data flow over layers
+  we might need someday. Delete experiments that don't earn their keep.
+- **Keep review light.** Ask what would change the design or block the demo.
+  Test those things. Defer exhaustive edge cases, speculative bugs, and production
+  security reviews. Flag concrete risks to real data or other people before
+  trying something consequential.
+
+## Blood tooling
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
