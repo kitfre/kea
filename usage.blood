@@ -1,0 +1,64 @@
+namespace blood_kea
+
+struct UsageState {
+    cursor: u64 = 0,
+    notice: str = "",
+}
+
+fn session_usage_pct(sess: Session) -> u64 {
+    let .Some(u) = sess.context_usage else { return 0 }
+    if u.context_window == 0 { return 0 }
+    std.num.min(100u64, (u.used_tokens * 100) / u.context_window)
+}
+
+// Sort sessions across all rooms: highest context occupancy first, then busy, then handle.
+fn usage_session_order(live: Live) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..live.agents.len() { out.push(i) }
+    out.sort_by { a, b =>
+        let sa = live.agents[a].session
+        let sb = live.agents[b].session
+        let pa = session_usage_pct(sa)
+        let pb = session_usage_pct(sb)
+        if pa != pb { return if pa > pb { .Less } else { .Greater } }
+        let ba = if busy_status(sa.status) { 0u64 } else { 1u64 }
+        let bb = if busy_status(sb.status) { 0u64 } else { 1u64 }
+        if ba != bb { return if ba < bb { .Less } else { .Greater } }
+        let by_name = std.text.cmp(std.text.lower(agent_handle(sa)), std.text.lower(agent_handle(sb)))
+        if by_name is .Equal { std.text.cmp(sa.id, sb.id) } else { by_name }
+    }
+    move out
+}
+
+fn Desk.usage_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    if c == terminal.KEY_ESCAPE || (key.mods == 0 && c == 'u') {
+        d.usage.notice = ""
+        d.mode = .Read
+        return .Stay
+    }
+    if key.mods != 0 { return .Stay }
+    if c == 'q' { return .Quit }
+    let order = usage_session_order(d.live)
+    let count = order.len()
+    if c == terminal.KEY_UP || c == 'k' { d.usage.cursor = d.usage.cursor.saturating_sub(1) }
+    if c == terminal.KEY_DOWN || c == 'j' {
+        if count > 0 { d.usage.cursor = std.num.min(d.usage.cursor + 1, count - 1) }
+    }
+    if c == 'r' {
+        d.usage.notice = "Refreshing…"
+        return .RefreshUsage
+    }
+    if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS && count > 0 {
+        let idx = order[std.num.min(d.usage.cursor, count - 1)]
+        if d.live.agents[idx].session.channel is .Some(cid) {
+            for i in 0..d.nav.channels.len() {
+                if d.nav.channels[i].id == cid {
+                    d.mode = .Read
+                    return .Open(i)
+                }
+            }
+        }
+    }
+    .Stay
+}

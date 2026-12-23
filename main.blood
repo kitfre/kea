@@ -61,8 +61,8 @@ fn run(client: Client, mut desk: Desk)
     defer std.sync.Channel.release(move out_ch)
 
     // Run 3 background RPC workers inside a structured scope so slow Cant calls
-    // (waking/spawning agents, switching models, searching) never block typing
-    // or spinners, and every worker joins cleanly on exit.
+    // (waking/spawning agents, switching models, searching, skills) never block
+    // typing or spinners, and every worker joins cleanly on exit.
     scope {
         let t1 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
         let t2 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
@@ -220,6 +220,90 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
                 label: choice.label.clone(),
             })
         },
+        .LoadStatus => .Some(.LoadStatus),
+        .RefreshUsage => .Some(.RefreshUsage),
+        .ToggleVisibility => {
+            let .Some(room) = d.room else { return .None }
+            let next = if room.visibility == "private" { "public" } else { "private" }
+            d.cfg.notice = "Setting visibility → $next…"
+            .Some(.UpdateRoom { room_id: room.id.clone(), topic: .None, visibility: .Some(next) })
+        },
+        .SaveTopic => {
+            let .Some(room) = d.room else { return .None }
+            let topic = d.cfg.editor.text().trim()
+            d.cfg.edit = .None
+            d.cfg.notice = "Saving topic…"
+            .Some(.UpdateRoom { room_id: room.id.clone(), topic: .Some(topic), visibility: .None })
+        },
+        .AddWorkspace => {
+            let .Some(room) = d.room else { return .None }
+            let path = d.cfg.editor.text().trim()
+            d.cfg.edit = .None
+            if path.is_empty() { return .None }
+            d.cfg.notice = "Adding workspace…"
+            .Some(.AddWorkspace { room_id: room.id.clone(), path })
+        },
+        .RemoveWorkspace(idx) => {
+            let .Some(room) = d.room else { return .None }
+            if idx >= room.workspaces.len() { return .None }
+            let path = room.workspaces[idx].path.clone()
+            d.cfg.notice = "Removing workspace…"
+            .Some(.RemoveWorkspace { room_id: room.id.clone(), path })
+        },
+        .SavePrompt => {
+            let .Some(room) = d.room else { return .None }
+            let next = set_prompt_slot(move room.prompts.clone(), d.cfg.prompt_cursor, d.cfg.editor.text())
+            d.cfg.edit = .None
+            d.cfg.notice = "Saving ${prompt_slot_label(d.cfg.prompt_cursor)} prompt…"
+            .Some(.SavePrompts {
+                room_id: room.id.clone(),
+                prompts: if prompts_all_empty(next) { .None } else { .Some(move next) },
+            })
+        },
+        .ClearPrompt => {
+            let .Some(room) = d.room else { return .None }
+            let next = set_prompt_slot(move room.prompts.clone(), d.cfg.prompt_cursor, "")
+            d.cfg.notice = "Clearing ${prompt_slot_label(d.cfg.prompt_cursor)} prompt…"
+            .Some(.SavePrompts {
+                room_id: room.id.clone(),
+                prompts: if prompts_all_empty(next) { .None } else { .Some(move next) },
+            })
+        },
+        .LoadSkills => {
+            let .Some(scope) = d.cfg.active_scope(d) else {
+                d.cfg.notice = "Open a room or mount a workspace to list skills"
+                return .None
+            }
+            d.cfg.notice = "Loading skills…"
+            .Some(.LoadSkills { room_id: d.id(), scope: move scope, cwd: d.cfg.active_cwd(d) })
+        },
+        .ToggleSkill(idx) => {
+            if idx >= d.cfg.skills.len() { return .None }
+            let .Some(scope) = d.cfg.active_scope(d) else { return .None }
+            let entry = d.cfg.skills[idx]
+            let next_enabled = !entry.effective_enabled
+            let verb = if next_enabled { "Enabling" } else { "Disabling" }
+            d.cfg.notice = "$verb ${entry.name}…"
+            .Some(.ToggleSkill {
+                room_id: d.id(),
+                scope: move scope,
+                cwd: d.cfg.active_cwd(d),
+                name: entry.name.clone(),
+                enabled: .Some(next_enabled),
+            })
+        },
+        .ReadSkill(idx) => {
+            if idx >= d.cfg.skills.len() { return .None }
+            let .Some(scope) = d.cfg.active_scope(d) else { return .None }
+            let entry = d.cfg.skills[idx]
+            d.cfg.notice = "Opening ${entry.name}…"
+            .Some(.ReadSkill {
+                scope: move scope,
+                cwd: d.cfg.active_cwd(d),
+                name: entry.name.clone(),
+                digest: entry.digest.clone(),
+            })
+        },
         .Send => {
             if d.sending { return .None }
             let .Some(room) = d.room else { return .None }
@@ -290,9 +374,11 @@ const PULSE_NS: u64 = 160_000_000
 fn Screen.pulse(mut screen: Screen, d: Desk, host: terminal.Host) -> u64 {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
+    if stage is .ConfigPage { return 0 }
     let rail_anim = (stage is .Channels | .SplitLeft | .ThreeCol) && !d.nav.working.is_empty()
     let room_anim = !(stage is .Channels) && d.room is .Some(room) && d.live.has_busy(room.id)
-    if !rail_anim && !room_anim { return 0 }
+    let usage_anim = stage is .UsagePage && !d.nav.working.is_empty()
+    if !rail_anim && !room_anim && !usage_anim { return 0 }
     let now = host.now()
     if now >= screen.frame_due {
         screen.rt.mark_dirty()

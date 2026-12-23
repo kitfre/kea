@@ -1,0 +1,142 @@
+namespace blood_kea
+
+struct ModelRollup {
+    name: str,
+    sessions: u64 = 0,
+    tokens: u64 = 0,
+}
+
+priv fn channel_name_for(d: Desk, cid: str) -> str {
+    for ch in d.nav.channels {
+        if ch.id == cid { return ch.label().to_owned() }
+    }
+    cid.clone()
+}
+
+priv fn build_model_rollups(live: Live) -> Vec<ModelRollup> {
+    let out = Vec.new<ModelRollup>()
+    for a in live.agents {
+        let m = if a.session.model is .Some(s) { s.clone() } else { a.session.driver.clone() }
+        let key = if m.is_empty() { "default" } else { move m }
+        let toks = if a.session.context_usage is .Some(u) { u.used_tokens } else { 0u64 }
+        let found = for i in 0..out.len() {
+            if out[i].name == key {
+                out[i].sessions += 1
+                out[i].tokens += toks
+                break true
+            }
+        } else { false }
+        if !found { out.push(ModelRollup { name: move key, sessions: 1, tokens: toks }) }
+    }
+    out.sort_by { a, b =>
+        if a.tokens != b.tokens { return if a.tokens > b.tokens { .Less } else { .Greater } }
+        std.text.cmp(a.name, b.name)
+    }
+    move out
+}
+
+fn draw_usage(mut v: tui.View<Intent>, d: Desk) {
+    let cols = v.cols.to_u64()
+    let rows = v.rows.to_u64()
+    let order = usage_session_order(d.live)
+    let running = 0u64
+    let idle = 0u64
+    let sleeping = 0u64
+    let total_tokens = 0u64
+    for a in d.live.agents {
+        let st = a.session.status
+        if busy_status(st) { running += 1 }
+        else if st == "idle" { idle += 1 }
+        else { sleeping += 1 }
+        if a.session.context_usage is .Some(u) { total_tokens += u.used_tokens }
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
+            v.text("kea / usage ", tui.TextOptions { foreground: mint(), bold: true })
+            v.text("· ${order.len()} sessions · ${token_label(total_tokens)} active context", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+            v.text("Esc back", tui.TextOptions { foreground: soft() })
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            v.text("", tui.TextOptions { height: .Fixed(1) })
+            let daemon_info = if d.daemon is .Some(st) {
+                let rot = if st.auto_rotate_percent is .Some(p) { "auto-rotate ${p}%" } else { "auto-rotate off" }
+                "Cant v${st.version} · $rot · ${st.workspaces.len()} REPLs · ${st.repl_restarts.total} restarts"
+            } else { "Daemon status loading…" }
+            v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+                v.span("  SUMMARY  ", tui.Style { foreground: soft(), bold: true })
+                v.span("$running running", tui.Style { foreground: if running > 0 { lavender() } else { soft() } })
+                v.span(" · $idle idle · $sleeping other  ·  ", tui.Style { foreground: soft() })
+                v.span(daemon_info, tui.Style { foreground: sky() })
+            }
+            v.text("", tui.TextOptions { height: .Fixed(1) })
+            v.text("  SESSIONS BY CONTEXT OCCUPANCY", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+            if order.is_empty() {
+                v.text("    No sessions reported by Cant.", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+            } else {
+                let rollups = build_model_rollups(d.live)
+                let rollup_h = if rollups.is_empty() { 0u64 } else { std.num.min(4u64, rollups.len()) + 2 }
+                let list_h = std.num.max(4u64, rows.saturating_sub(7 + rollup_h))
+                let cur = std.num.min(d.usage.cursor, order.len() - 1)
+                let start = std.num.min(cur.saturating_sub(list_h / 2), order.len().saturating_sub(list_h))
+                let limit = std.num.min(order.len(), start + list_h)
+                for pos in start..limit {
+                    let ag = d.live.agents[order[pos]]
+                    let sess = ag.session
+                    let sel = pos == cur
+                    let bg = if sel { highlight() } else { base() }
+                    let lead = if sel { "  › " } else { "    " }
+                    let icon = if busy_status(sess.status) { pulse_glyph(v.now()) }
+                               else if sess.status == "idle" { "●" }
+                               else if sess.status == "error" { "✗" }
+                               else { "◌" }
+                    let ic_col = if busy_status(sess.status) { lavender() }
+                                 else if sess.status == "idle" { mint() }
+                                 else if sess.status == "error" { rose() }
+                                 else { soft() }
+                    let who = "@${agent_handle(sess)}"
+                    let room_lbl = if sess.channel is .Some(cid) { "#${channel_name_for(d, cid)}" } else { "(unbound)" }
+                    let model_lbl = sess.model ?? sess.driver.clone()
+                    let pct = session_usage_pct(sess)
+                    let fill = std.num.min(10u64, (pct + 5) / 10)
+                    let bar = "${std.text.repeat("█", fill)}${std.text.repeat("░", 10 - fill)}"
+                    let bar_col = if pct >= 85 { rose() } else if pct >= 60 { amber() } else { mint() }
+                    let tok_lbl = if sess.context_usage is .Some(u) && u.context_window > 0 {
+                        "${pct}% ${token_label(u.used_tokens)}/${token_label(u.context_window)}"
+                    } else { "—         " }
+                    let turn_lbl = if cols >= 105 && sess.last_turn_metrics is .Some(tm) {
+                        let ttft = if tm.ttft_ms is .Some(t) { "ttft ${duration_ms_label(t)} · " } else { "" }
+                        "  ${ttft}${duration_ms_label(tm.turn_total_ms)} · ${tm.tool_calls} tools"
+                    } else { "" }
+                    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                        v.text("$lead$icon ", tui.TextOptions { foreground: ic_col })
+                        v.text_untrusted(make_preview("$room_lbl  $who", 28), tui.TextOptions { width: .Fixed(30), foreground: if sel { ink() } else { soft() }, bold: sel })
+                        if cols >= 82 {
+                            v.text_untrusted(make_preview(model_lbl, 20), tui.TextOptions { width: .Fixed(22), foreground: soft() })
+                        }
+                        v.text("$bar ", tui.TextOptions { foreground: bar_col })
+                        v.text_untrusted(tok_lbl, tui.TextOptions { width: .Fixed(18), foreground: ink() })
+                        v.text_untrusted(turn_lbl, tui.TextOptions { width: .Fill, foreground: soft() })
+                    }
+                }
+                if !rollups.is_empty() {
+                    v.text("", tui.TextOptions { height: .Fixed(1) })
+                    v.text("  BY MODEL", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+                    let r_lim = std.num.min(4u64, rollups.len())
+                    for i in 0..r_lim {
+                        let r = rollups[i]
+                        let s_word = if r.sessions == 1 { "1 session" } else { "${r.sessions} sessions" }
+                        v.text_untrusted("    ${make_preview(r.name, 30)}   $s_word · ${token_label(r.tokens)} tokens", tui.TextOptions {
+                            height: .Fixed(1), foreground: soft(),
+                        })
+                    }
+                }
+            }
+        }
+        let help = if !d.usage.notice.is_empty() { d.usage.notice.clone() }
+                   else { "j/k select   Enter open room   r refresh   u / Esc back   q quit" }
+        v.text_untrusted(" $help", tui.TextOptions {
+            width: .Fill, height: .Fixed(1), background: panel(),
+            foreground: if !d.usage.notice.is_empty() { amber() } else { soft() },
+        })
+    }
+}

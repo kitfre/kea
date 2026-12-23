@@ -551,3 +551,117 @@ test "async command planning and outcome reconciliation protect drafts and ignor
     assert d.id() == "ch-7"
     assert follow is .Some(.LoadActivities { session_id, announce: false }) && session_id == "s-garden"
 }
+
+test "composer soft-wraps long paragraphs at word boundaries and grows height automatically" {
+    let lines = wrap_editor_lines("alpha beta gamma delta", 11)
+    assert lines.len() == 2
+    assert "alpha beta gamma delta"[lines[0].start..lines[0].end] == "alpha beta "
+    assert "alpha beta gamma delta"[lines[1].start..lines[1].end] == "gamma delta"
+    assert caret_visual_row(lines, 22, 11) == 1
+    assert wrapped_line_count("alpha beta gamma delta", 11) == 2
+
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = d.draft.paste("typing a long sentence that wraps cleanly inside a narrow terminal")
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(36, 14, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
+        let frame = screen.rt.out.to_str()?
+        assert frame.contains("typing a long") && frame.contains("wraps cleanly") && frame.contains("terminal")
+    }
+}
+
+test "config menu manages room settings, multiline prompts, skills toggle/read, and wire parity" {
+    provide { std.sys.Clock.Fixed } {
+        let client = Client { socket: "/tmp/unused.sock", handle: "you", session: "kea-you", cwd: "/repo" }
+        let d = Desk.new(.Some(fixture(1)), "/repo")
+        d.online = true
+
+        // Open Config with ','; Room tab toggles visibility.
+        assert d.key(tui.KeyEvent { code: ',' }) == .LoadStatus
+        assert d.mode is .Config && d.cfg.tab is .Room
+        assert d.key(tui.KeyEvent { code: 'v' }) == .ToggleVisibility
+        assert d.plan(.ToggleVisibility, client, 120) is .Some(.UpdateRoom { visibility: .Some("public"), .. })
+
+        // Switch to Prompts tab ('2'), edit Steward prompt, insert newline, save with Ctrl+S.
+        let _ = d.key(tui.KeyEvent { code: '2' })
+        assert d.cfg.tab is .Prompts
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert d.cfg.edit is .Prompt
+        let _ = d.cfg.editor.paste("Be concise.")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = d.cfg.editor.paste("Ship lean slices.")
+        assert d.key(tui.KeyEvent { code: 's', mods: terminal.MOD_CTRL }) == .SavePrompt
+        let cmd = d.plan(.SavePrompt, client, 120)
+        assert cmd is .Some(.SavePrompts { prompts: .Some(p), .. }) && p.steward == .Some("Be concise.\nShip lean slices.")
+
+        // Switch to Skills tab ('3'), load catalog, toggle with Space, inspect doc with Enter.
+        assert d.key(tui.KeyEvent { code: '3' }) == .LoadSkills
+        let _ = d.apply(.SkillsLoaded {
+            room_id: "ch-7",
+            entries: [
+                SkillEntry { name: "kea-apps", description: .Some("UI prototypes"), origin: .Workbench, effective_enabled: true },
+                SkillEntry { name: "local-tool", description: .Some("Harness skill"), origin: .HarnessLocal { driver: "agy" }, effective_enabled: false },
+            ],
+            notice: "",
+        }, 1)
+        assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleSkill(0)
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .ReadSkill(0)
+        let _ = d.apply(.SkillDocLoaded { doc: SkillDoc { name: "kea-apps", origin_label: "workbench", markdown: "# Kea Apps\n\nHello **world**." } }, 2)
+
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(100, 18, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
+        let frame = screen.rt.out.to_str()?
+        assert frame.contains("SKILL · kea-apps") && frame.contains("Hello ")
+
+        // Wire check for Cant SkillRequest::List scope JSON shape: {"room":"ch-7"}.
+        let wire = std.json.encode(SkillsWire {
+            session_id: "kea-you",
+            request: SkillReq.List { scope: ScopeRoom { room: "ch-7" }, cwd: "/repo" },
+        })
+        let j = std.json.Cursor.new(wire)
+        assert j.field("type")?.as_str()? == "skills"
+        assert j.field("request")?.field("action")?.as_str()? == "list"
+        assert j.field("request")?.field("scope")?.field("room")?.as_str()? == "ch-7"
+    }
+}
+
+test "usage screen orders sessions by context occupancy, renders metrics, and jumps on Enter" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
+        let _ = d.apply(.SessionsLoaded {
+            sessions: [
+                Session {
+                    id: "s-low", status: "idle", driver: "agy", model: .Some("gemini-4-neon"),
+                    channel: .Some("ch-7"), handle: .Some("steward"),
+                    context_usage: .Some(ContextUsage { used_tokens: 100_000, context_window: 1_000_000 }),
+                },
+                Session {
+                    id: "s-hot", status: "running", driver: "pi", model: .Some("claude-opus-5-5"),
+                    channel: .Some("ch-8"), handle: .Some("builder"),
+                    context_usage: .Some(ContextUsage { used_tokens: 850_000, context_window: 1_000_000 }),
+                    last_turn_metrics: .Some(TurnMetrics { turn_seq: 4, ttft_ms: .Some(1200), tool_calls: 6, turn_total_ms: 8400 }),
+                },
+            ],
+        }, 1)
+        let _ = d.apply(.StatusLoaded { status: DaemonStatus { version: "0.9.0", pid: 42, auto_rotate_percent: .Some(80) } }, 2)
+
+        assert d.key(tui.KeyEvent { code: 'u' }) == .RefreshUsage
+        assert d.mode is .Usage
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(120, 18, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
+        let frame = screen.rt.out.to_str()?
+        assert frame.contains("85% 850k/1.0M") && frame.contains("auto-rotate 80%") && frame.contains("6 tools")
+
+        // Hottest session (ch-8, index 1 in nav) is first; pressing Enter jumps directly to it!
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Open(1)
+        assert d.mode is .Read
+    }
+}

@@ -9,6 +9,115 @@ struct ChannelWorkspace {
 }
 
 @derive(std.Json)
+struct RoomPrompts {
+    common: Option<str> = .None,
+    steward: Option<str> = .None,
+    peer: Option<str> = .None,
+}
+
+enum SkillScope {
+    Room(str),
+    Workspace(str),
+}
+
+@derive(std.Json)
+struct ScopeRoom { room: str }
+
+@derive(std.Json)
+struct ScopeWorkspace { workspace: str }
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum SkillOrigin {
+    Room,
+    Workspace,
+    Workbench,
+    SharedGlobal,
+    SharedRepo,
+    HarnessLocal { driver: str },
+}
+
+fn SkillOrigin.label(o: SkillOrigin) -> str {
+    match o {
+        .Room => "room",
+        .Workspace => "workspace",
+        .Workbench => "workbench",
+        .SharedGlobal => "shared",
+        .SharedRepo => "repo",
+        .HarnessLocal { driver } => "harness:$driver",
+    }
+}
+
+fn SkillOrigin.is_harness(o: SkillOrigin) -> bool {
+    o is .HarnessLocal { .. }
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case")
+enum SkillReq<S: std.Json> {
+    List { scope: S, cwd: str },
+    Read { scope: S, name: str, cwd: Option<str>, digest: Option<str> },
+    SetEnabled { scope: S, name: str, enabled: Option<bool> },
+}
+
+@derive(std.Json)
+struct SkillsWire<S: std.Json> {
+    @std.Json(rename: "type") kind: str = "skills",
+    session_id: str,
+    request: SkillReq<S>,
+}
+
+@derive(std.Json)
+struct SkillEntry {
+    name: str,
+    description: Option<str> = .None,
+    digest: str = "",
+    origin: SkillOrigin,
+    path: Option<str> = .None,
+    conflict: bool = false,
+    default_enabled: bool = true,
+    room_override: Option<bool> = .None,
+    workspace_override: Option<bool> = .None,
+    effective_enabled: bool = true,
+}
+
+struct SkillDoc {
+    name: str,
+    origin_label: str,
+    path: str = "",
+    markdown: str,
+}
+
+@derive(std.Json, Copy)
+struct TurnMetrics {
+    @std.Json(rename: "turnSeq") turn_seq: u64 = 0,
+    @std.Json(rename: "ttftMs") ttft_ms: Option<u64> = .None,
+    @std.Json(rename: "toolCalls") tool_calls: u64 = 0,
+    @std.Json(rename: "toolExecMs") tool_exec_ms: u64 = 0,
+    @std.Json(rename: "turnTotalMs") turn_total_ms: u64 = 0,
+}
+
+@derive(std.Json, Copy)
+struct ReplRestarts {
+    total: u64 = 0,
+}
+
+@derive(std.Json)
+struct DaemonWorkspace {
+    id: str = "",
+    cwd: str = "",
+}
+
+@derive(std.Json)
+struct DaemonStatus {
+    version: str = "",
+    pid: u64 = 0,
+    workspaces: Vec<DaemonWorkspace> = [],
+    @std.Json(rename: "replRestarts") repl_restarts: ReplRestarts = ReplRestarts {},
+    @std.Json(rename: "autoRotatePercent") auto_rotate_percent: Option<u64> = .None,
+}
+
+@derive(std.Json)
 @std.Json(tag: "op", rename_all: "snake_case")
 enum ConversationReq {
     HistoryPage { channel_id: str, before_seq: Option<u64>, limit: u64 },
@@ -33,6 +142,7 @@ struct HistoryPage {
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Request {
+    Status,
     ListSessions,
     ListChannels { session_id: str, include_closed: bool },
     ChannelRead { session_id: str, channel: str, limit: u64 },
@@ -43,6 +153,27 @@ enum Request {
         session_id: str,
         handle: str,
         cwd: str,
+    },
+    ChannelUpdate {
+        channel: str,
+        session_id: str,
+        topic: Option<str> = .None,
+        visibility: Option<str> = .None,
+    },
+    ChannelSetPrompts {
+        channel: str,
+        prompts: Option<RoomPrompts>,
+        session_id: str,
+    },
+    ChannelAddWorkspace {
+        channel: str,
+        path: str,
+        session_id: str,
+    },
+    ChannelRemoveWorkspace {
+        channel: str,
+        path: str,
+        session_id: str,
     },
     SessionStart {
         driver: str,
@@ -79,9 +210,11 @@ struct Message {
 @derive(std.Json)
 struct Channel {
     id: str, name: Option<str>, visibility: str,
+    topic: Option<str> = .None,
     unread: u64 = 0,
     @std.Json(rename: "memberIds") members: Vec<str> = [],
     workspaces: Vec<ChannelWorkspace> = [],
+    prompts: Option<RoomPrompts> = .None,
 }
 
 @derive(std.Json)
@@ -110,6 +243,7 @@ struct Session {
     @std.Json(rename: "lastError") last_error: Option<str> = .None,
     @std.Json(rename: "interruptedTurnSeq") interrupted_turn_seq: Option<u64> = .None,
     @std.Json(rename: "contextUsage") context_usage: Option<ContextUsage> = .None,
+    @std.Json(rename: "lastTurnMetrics") last_turn_metrics: Option<TurnMetrics> = .None,
 }
 
 @derive(std.Json)
@@ -150,14 +284,25 @@ struct Sent {
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
     Ok,
+    Status { status: DaemonStatus },
     Sessions { sessions: Vec<Session> },
     Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
     ChannelOpened { channel: Channel },
+    ChannelUpdatedResp { channel: Channel },
     ChannelSent {
         channel_id: str,
         message: Option<Message> = .None,
         deliveries: Vec<DeliveryReport> = [],
+    },
+    SkillCatalog { entries: Vec<SkillEntry> },
+    SkillDocument {
+        name: str,
+        origin: SkillOrigin,
+        digest: str = "",
+        path: Option<str> = .None,
+        markdown: str,
+        editable: bool = false,
     },
     SessionStarted { session: Session },
     SessionModelSet { session: Session },
@@ -171,9 +316,11 @@ struct Room {
     id: str,
     name: str,
     visibility: str,
+    topic: str = "",
     messages: Vec<Message>,
     unread: u64 = 0,
     workspaces: Vec<ChannelWorkspace> = [],
+    prompts: RoomPrompts = RoomPrompts {},
     older_cursor: Option<u64> = .None,
 }
 
@@ -205,8 +352,8 @@ fn local_client() -> Client needs { std.sys.Env } {
     Client { socket: path, handle: user, session, cwd }
 }
 
-fn write_request(fd: std.os.Fd, move request: Request) needs { std.sys.Net } fails { std.sys.IoError } {
-    let line = std.json.encode(request)
+fn write_json<T: std.Json>(fd: std.os.Fd, move payload: T) needs { std.sys.Net } fails { std.sys.IoError } {
+    let line = std.json.encode(payload)
     line.push("\n")
     std.sys.Net.send(fd, line)?
 }
@@ -214,12 +361,12 @@ fn write_request(fd: std.os.Fd, move request: Request) needs { std.sys.Net } fai
 const FAST_RPC_NS: u64 = 5_000_000_000
 const SLOW_RPC_NS: u64 = 30_000_000_000
 
-fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST_RPC_NS) -> Reply
+fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns: u64 = FAST_RPC_NS) -> Reply
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
     try {
         let fd = std.sys.Unix.connect(client.socket)?
         defer std.os.close_quiet(move fd)
-        write_request(fd, move request)?
+        write_json(fd, move payload)?
         let bytes = std.bytes.Bytes.new()
         loop {
             let n = std.sys.read_fd_within(fd.borrow().raw_fd(), client.socket, mut bytes, timeout_ns, false)?
@@ -234,6 +381,18 @@ fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST
         std.json.Bad { .. } | std.Malformed { .. } => fail Problem { reason: "Malformed Cant response" },
         _ => ?,
     }
+}
+
+fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST_RPC_NS) -> Reply
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    client.exchange_json(move request, timeout_ns)?
+}
+
+fn Client.status(client: Client) -> DaemonStatus
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.Status)?
+    let .Status { status } = move reply else { fail Problem { reason: "Expected status" } }
+    move status
 }
 
 fn Client.sessions(client: Client) -> Vec<Session>
@@ -257,13 +416,86 @@ fn Client.read(client: Client, target: str) -> Room
     let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: READ_LIMIT })?
     let .ChannelMessages { channel, messages } = move reply else { fail Problem { reason: "Expected room history" } }
     let name = channel.name ?? channel.id.clone()
+    let topic = channel.topic ?? ""
+    let prompts = channel.prompts ?? RoomPrompts {}
     let older: Option<u64> = if messages.len() >= READ_LIMIT && !messages.is_empty() && messages[0].seq > 1 {
         .Some(messages[0].seq)
     } else { .None }
     Room {
-        id: channel.id, name, visibility: channel.visibility, messages, unread: channel.unread,
-        workspaces: channel.workspaces, older_cursor: older,
+        id: channel.id, name, visibility: channel.visibility, topic, messages, unread: channel.unread,
+        workspaces: channel.workspaces, prompts, older_cursor: older,
     }
+}
+
+fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, move visibility: Option<str>) -> Channel
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ChannelUpdate {
+        channel: channel.clone(), session_id: client.session.clone(), topic, visibility,
+    })?
+    let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
+    move ch
+}
+
+fn Client.set_prompts(client: Client, channel: str, move prompts: Option<RoomPrompts>) -> Channel
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ChannelSetPrompts {
+        channel: channel.clone(), prompts, session_id: client.session.clone(),
+    })?
+    let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
+    move ch
+}
+
+fn Client.add_workspace(client: Client, channel: str, path: str) -> Channel
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ChannelAddWorkspace {
+        channel: channel.clone(), path: path.clone(), session_id: client.session.clone(),
+    })?
+    let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
+    move ch
+}
+
+fn Client.remove_workspace(client: Client, channel: str, path: str) -> Channel
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ChannelRemoveWorkspace {
+        channel: channel.clone(), path: path.clone(), session_id: client.session.clone(),
+    })?
+    let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
+    move ch
+}
+
+fn Client.list_skills(client: Client, move scope: SkillScope, cwd: str) -> Vec<SkillEntry>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let dir = if cwd.trim().is_empty() { client.cwd.clone() } else { cwd.clone() }
+    let reply = match scope {
+        .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.List { scope: ScopeRoom { room: id }, cwd: dir } })?,
+        .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.List { scope: ScopeWorkspace { workspace: path }, cwd: dir } })?,
+    }
+    let .SkillCatalog { entries } = move reply else { fail Problem { reason: "Expected skill catalog" } }
+    move entries
+}
+
+fn Client.read_skill(client: Client, move scope: SkillScope, name: str, cwd: str, digest: str) -> SkillDoc
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let dir: Option<str> = if cwd.trim().is_empty() { .Some(client.cwd.clone()) } else { .Some(cwd.clone()) }
+    let dig: Option<str> = if digest.is_empty() { .None } else { .Some(digest.clone()) }
+    let reply = match scope {
+        .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.Read { scope: ScopeRoom { room: id }, name: name.clone(), cwd: dir, digest: dig } })?,
+        .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.Read { scope: ScopeWorkspace { workspace: path }, name: name.clone(), cwd: dir, digest: dig } })?,
+    }
+    let .SkillDocument { name: n, origin, path, markdown, .. } = move reply else {
+        fail Problem { reason: "Expected skill document" }
+    }
+    SkillDoc { name: n, origin_label: origin.label(), path: path ?? "", markdown }
+}
+
+fn Client.set_skill_enabled(client: Client, move scope: SkillScope, name: str, enabled: Option<bool>)
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = match scope {
+        .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.SetEnabled { scope: ScopeRoom { room: id }, name: name.clone(), enabled } })?,
+        .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.SetEnabled { scope: ScopeWorkspace { workspace: path }, name: name.clone(), enabled } })?,
+    }
+    if reply is .Ok { return }
+    fail Problem { reason: "Unexpected skill toggle response" }
 }
 
 fn Client.history_page(client: Client, channel_id: str, before_seq: Option<u64>, limit: u64 = 80) -> HistoryPage
@@ -365,7 +597,7 @@ fn Client.subscribe(client: Client) -> std.os.Fd
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect(client.socket)?
     errdefer std.os.close_quiet(move fd)
-    write_request(fd, .Subscribe {
+    write_json(fd, Request.Subscribe {
         include_channels: false,
         include_channel_updates: true,
         include_output: false,

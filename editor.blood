@@ -1,0 +1,124 @@
+namespace blood_kea
+
+// Soft-wrapped multiline visual line slice (byte offsets into the source text).
+@derive(Copy)
+struct WrapLine {
+    start: u64,
+    end: u64,
+    cols: u64,
+    para_end: bool,
+}
+
+fn wrap_editor_lines(text: str, width: u64) -> Vec<WrapLine> {
+    let w = std.num.max(1u64, width)
+    let out = Vec.new<WrapLine>()
+    let len = text.len()
+    let p_start = 0u64
+    loop {
+        let p_end = p_start
+        while p_end < len && text.byte(p_end) != '\n' { p_end += 1 }
+        if p_start == p_end {
+            out.push(WrapLine { start: p_start, end: p_end, cols: 0, para_end: true })
+        } else {
+            let line_start = p_start
+            let cursor = p_start
+            let cols = 0u64
+            let break_at = 0u64
+            let break_cols = 0u64
+            while cursor < p_end {
+                let next = std.text.cluster_bounded(text, cursor, p_end).end
+                let cw = ui.tokens.cluster_width_with(text, cursor, next, .Unicode)
+                if cols + cw > w && cursor > line_start {
+                    if break_at > line_start {
+                        out.push(WrapLine { start: line_start, end: break_at, cols: break_cols, para_end: false })
+                        line_start = break_at
+                        cursor = break_at
+                    } else {
+                        out.push(WrapLine { start: line_start, end: cursor, cols, para_end: false })
+                        line_start = cursor
+                    }
+                    cols = 0
+                    break_at = 0
+                    break_cols = 0
+                    continue
+                }
+                cols += cw
+                if next - cursor == 1 && text.byte(cursor) == ' ' {
+                    break_at = next
+                    break_cols = cols
+                }
+                cursor = next
+            }
+            out.push(WrapLine { start: line_start, end: p_end, cols, para_end: true })
+        }
+        if p_end >= len { break }
+        p_start = p_end + 1
+    }
+    move out
+}
+
+fn wrapped_line_count(text: str, width: u64) -> u64 {
+    if text.is_empty() { return 1 }
+    wrap_editor_lines(text, width).len()
+}
+
+// Find which visual line holds the byte caret offset.
+fn caret_visual_row(lines: Vec<WrapLine>, caret: u64, width: u64) -> u64 {
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if caret < ln.end { return i }
+        if caret == ln.end {
+            if ln.para_end || ln.cols < width || i + 1 >= lines.len() { return i }
+            return i + 1
+        }
+    }
+    lines.len().saturating_sub(1)
+}
+
+// Render a soft-wrapped multiline editor with visible caret and vertical scroll.
+fn draw_wrapped_editor(mut v: tui.View<Intent>, state: tui.TextInputState, placeholder: str,
+                       width: u64, height: u64, focused: bool) {
+    let w = std.num.max(1u64, width)
+    let h = std.num.max(1u64, height)
+    let text = state.text()
+    v.col(tui.Box { width: .Fill, height: .Fixed(h.to_u16()), clip: true }) { mut v =>
+        if text.is_empty() {
+            v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+                if focused {
+                    v.span(" ", tui.Style { foreground: base(), background: mint() })
+                    v.span(placeholder, tui.Style { foreground: soft() })
+                } else {
+                    v.span(placeholder, tui.Style { foreground: soft() })
+                }
+            }
+            for _ in 1..h { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+            return
+        }
+        let lines = wrap_editor_lines(text, w)
+        let caret = std.num.min(state.caret(), text.len())
+        let c_row = caret_visual_row(lines, caret, w)
+        let start = if c_row >= h { c_row + 1 - h } else { 0u64 }
+        let end_row = std.num.min(lines.len(), start + h)
+        for row in start..end_row {
+            let ln = lines[row]
+            if focused && row == c_row {
+                let c_pos = std.num.clamp(caret, ln.start, ln.end)
+                let before = if c_pos > ln.start { terminal.sanitize(text[ln.start..c_pos].clone()) } else { "" }
+                let has_ch = c_pos < ln.end
+                let next = if has_ch { std.text.cluster_bounded(text, c_pos, ln.end).end } else { c_pos }
+                let cur_ch = if has_ch { terminal.sanitize(text[c_pos..next].clone()) } else { " " }
+                let after = if next < ln.end { terminal.sanitize(text[next..ln.end].clone()) } else { "" }
+                v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+                    if !before.is_empty() { v.span(before, tui.Style { foreground: ink() }) }
+                    v.span(cur_ch, tui.Style { foreground: base(), background: mint() })
+                    if !after.is_empty() { v.span(after, tui.Style { foreground: ink() }) }
+                }
+            } else {
+                v.text_untrusted(text[ln.start..ln.end].clone(), tui.TextOptions {
+                    width: .Fill, height: .Fixed(1), foreground: ink(),
+                })
+            }
+        }
+        for _ in end_row..start + h { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    }
+}

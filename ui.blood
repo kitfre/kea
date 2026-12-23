@@ -28,6 +28,17 @@ fn elapsed_label(now_ns: u64, started_ns: u64) -> str {
     " · ${mins}m ${rem}s"
 }
 
+fn duration_ms_label(ms: u64) -> str {
+    if ms < 1_000 { return "${ms}ms" }
+    let tenths = ms / 100
+    let secs = tenths / 10
+    let frac = tenths % 10
+    if secs < 60 { return "${secs}.${frac}s" }
+    let mins = secs / 60
+    let rem = secs % 60
+    "${mins}m${rem}s"
+}
+
 fn token_label(tokens: u64) -> str {
     if tokens >= 1_000_000 {
         let tenths = tokens / 100_000
@@ -234,13 +245,13 @@ fn hints(d: Desk, narrow: bool) -> str {
         } else if narrow { "Enter send   Esc keep" }
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
     } else if queued {
-        if narrow { "x run queued   a context   q quit" }
-        else { "x / Ctrl+X interrupt & run queued   a context   i write   / search   q quit" }
+        if narrow { "x run queued   a context   , cfg" }
+        else { "x / Ctrl+X run queued   a context   , config   u usage   / search   q quit" }
     } else if busy {
-        if narrow { "x interrupt   a context   q quit" }
-        else { "x interrupt   a context   i write   / search   c channels   q quit" }
-    } else if narrow { "c channels   a context   / search   q quit" }
-    else { "c channels   a context   / search   j/k jump   t latest   q quit" }
+        if narrow { "x interrupt   a context   , cfg" }
+        else { "x interrupt   a context   , config   u usage   / search   i write   q quit" }
+    } else if narrow { "c ch   a ctx   , cfg   u usage   q" }
+    else { "c channels   a context   , config   u usage   / search   q quit" }
 }
 
 fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
@@ -264,11 +275,10 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     let rule = std.text.repeat("─", cols.saturating_sub(lead.str_width() + 1))
     v.text_untrusted("$lead$rule", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tint })
     if writing {
+        let editor_w = std.num.max(8u64, cols.saturating_sub(4))
         v.row(tui.Box { width: .Fill, height: .Fixed(input_h.to_u16()) }) { mut v =>
             v.text(" › ", tui.TextOptions { foreground: mint(), bold: true })
-            tui.text_input(mut v, "draft", mut d.draft, "Write a message…", tui.TextInputOptions {
-                height: .Fill, foreground: ink(), placeholder_color: soft(),
-            })
+            draw_wrapped_editor(mut v, d.draft, "Write a message…", editor_w, input_h, true)
         }
     }
     let help = hints(d, cols < 60)
@@ -282,8 +292,10 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
 
 fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, docked: bool) needs { std.sys.Clock } {
     let rows = v.rows.to_u64()
+    let editor_w = std.num.max(8u64, cols.saturating_sub(4))
     let input_h = if d.mode is .Write {
-        std.num.clamp(d.draft.line_count(), 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
+        let lines = wrapped_line_count(d.draft.text(), editor_w)
+        std.num.clamp(lines, 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
     } else { 0u64 }
     let rid = d.id()
     let show_activity = !rid.is_empty() && d.live.has_busy(rid)
@@ -297,7 +309,6 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
     let width = std.num.max(1u64, cols.saturating_sub(6))
     let height = std.num.max(1u64, rows.saturating_sub(3 + input_h + extra_h))
     d.layout(width, height)
-    if input_h > 0 { d.draft.sync_scroll(cols.saturating_sub(3).to_u16(), input_h.to_u16()) }
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
         if d.room is .Some(room) {
             header(mut v, d, room, docked)
@@ -314,9 +325,11 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
 }
 
 @derive(Copy)
-enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol }
+enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage }
 
 fn Desk.stage(d: Desk, cols: u16) -> Stage {
+    if d.mode is .Config { return .ConfigPage }
+    if d.mode is .Usage { return .UsagePage }
     if d.room.is_none() { return .Channels }
     if cols >= 132 {
         if d.ctx.shown(cols) { return .ThreeCol }
@@ -336,6 +349,14 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
     let cols = v.cols
     d.cols = cols
     let stage = d.stage(cols)
+    if stage is .ConfigPage {
+        draw_config(mut v, mut d)
+        return
+    }
+    if stage is .UsagePage {
+        draw_usage(mut v, d)
+        return
+    }
     if stage is .Channels {
         channels(mut v, mut d, cols, false)
         return

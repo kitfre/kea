@@ -1,0 +1,249 @@
+namespace blood_kea
+
+priv fn config_tab_row(mut v: tui.View<Intent>, label: str, active: bool) {
+    let lead = if active { "›" } else { " " }
+    let bg = if active { highlight() } else { panel() }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+        v.text("$lead $label", tui.TextOptions {
+            width: .Fill, foreground: if active { mint() } else { soft() }, bold: active,
+        })
+    }
+}
+
+priv fn draw_config_room(mut v: tui.View<Intent>, mut d: Desk, width: u64) {
+    let .Some(room) = d.room else {
+        v.text("  No room open.", tui.TextOptions { foreground: soft() })
+        return
+    }
+    v.text("  ROOM SETTINGS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    v.text("", tui.TextOptions { height: .Fixed(1) })
+    let s0 = d.cfg.room_cursor == 0
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if s0 { highlight() } else { base() } }) { mut v =>
+        v.text(if s0 { "  › Visibility   " } else { "    Visibility   " }, tui.TextOptions { foreground: if s0 { mint() } else { soft() } })
+        let vis_col = if room.visibility == "private" { amber() } else { mint() }
+        v.text_untrusted(room.visibility, tui.TextOptions { foreground: vis_col, bold: true })
+        v.text("  (v / Enter toggle)", tui.TextOptions { width: .Fill, foreground: soft() })
+    }
+    let s1 = d.cfg.room_cursor == 1
+    if d.cfg.edit is .Topic {
+        let ew = std.num.max(12u64, width.saturating_sub(18))
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
+            v.text("  › Topic        ", tui.TextOptions { foreground: mint(), bold: true })
+            draw_wrapped_editor(mut v, d.cfg.editor, "Room topic…", ew, 1, true)
+        }
+    } else {
+        let topic_shown = if room.topic.trim().is_empty() { "(none · press Enter to set)" } else { room.topic.clone() }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if s1 { highlight() } else { base() } }) { mut v =>
+            v.text(if s1 { "  › Topic        " } else { "    Topic        " }, tui.TextOptions { foreground: if s1 { mint() } else { soft() } })
+            v.text_untrusted(make_preview(topic_shown, width.saturating_sub(20)), tui.TextOptions {
+                width: .Fill, foreground: if room.topic.trim().is_empty() { soft() } else { ink() },
+            })
+        }
+    }
+    v.text("", tui.TextOptions { height: .Fixed(1) })
+    v.text("  MOUNTED WORKSPACES (${room.workspaces.len()})   (+ add · d remove)", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    if room.workspaces.is_empty() && !(d.cfg.edit is .AddWorkspace) {
+        v.text("    (none · press + to mount a workspace)", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+    }
+    for i in 0..room.workspaces.len() {
+        let sel = d.cfg.room_cursor == 2 + i
+        let lead = if sel { "  › " } else { "    " }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if sel { highlight() } else { base() } }) { mut v =>
+            v.text_untrusted("$lead${make_preview(room.workspaces[i].path, width.saturating_sub(8))}", tui.TextOptions {
+                width: .Fill, foreground: if sel { ink() } else { soft() }, bold: sel,
+            })
+        }
+    }
+    if d.cfg.edit is .AddWorkspace {
+        let ew = std.num.max(12u64, width.saturating_sub(14))
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
+            v.text("  + path  ", tui.TextOptions { foreground: mint(), bold: true })
+            draw_wrapped_editor(mut v, d.cfg.editor, "/path/to/repo", ew, 1, true)
+        }
+    }
+    v.text("", tui.TextOptions { height: .Fixed(1) })
+    v.text("  DAEMON", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    if d.daemon is .Some(st) {
+        let rot = if st.auto_rotate_percent is .Some(p) { "${p}%" } else { "off" }
+        v.text_untrusted("    Cant v${st.version} · pid ${st.pid} · auto-rotate: $rot · ${st.workspaces.len()} REPL workspaces", tui.TextOptions {
+            height: .Fixed(1), foreground: soft(),
+        })
+    } else {
+        v.text("    Press r to fetch daemon status", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+    }
+}
+
+priv fn draw_config_prompts(mut v: tui.View<Intent>, mut d: Desk, width: u64, rows: u64) {
+    let .Some(room) = d.room else {
+        v.text("  No room open.", tui.TextOptions { foreground: soft() })
+        return
+    }
+    v.text("  ROOM PROMPTS · #${room.name}", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    v.text("", tui.TextOptions { height: .Fixed(1) })
+    for i in 0..3u64 {
+        let sel = d.cfg.prompt_cursor == i
+        let text = prompt_slot_text(room.prompts, i)
+        let status = if text.trim().is_empty() { "default" } else { "${text.len()} B" }
+        let lead = if sel { "  › " } else { "    " }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if sel { highlight() } else { base() } }) { mut v =>
+            v.text("$lead${prompt_slot_label(i)}", tui.TextOptions { width: .Fill, foreground: if sel { ink() } else { soft() }, bold: sel })
+            v.text("$status  ", tui.TextOptions { foreground: if text.trim().is_empty() { soft() } else { mint() } })
+        }
+    }
+    v.text("", tui.TextOptions { height: .Fixed(1) })
+    let slot_name = prompt_slot_label(d.cfg.prompt_cursor)
+    let body_h = std.num.max(4u64, rows.saturating_sub(11))
+    let body_w = std.num.max(16u64, width.saturating_sub(6))
+    if d.cfg.edit is .Prompt {
+        v.text("  EDITING $slot_name   (Ctrl+S save · Esc cancel)", tui.TextOptions { height: .Fixed(1), foreground: mint(), bold: true })
+        v.row(tui.Box { width: .Fill, height: .Fixed(body_h.to_u16()) }) { mut v =>
+            v.text("  │ ", tui.TextOptions { foreground: mint() })
+            draw_wrapped_editor(mut v, d.cfg.editor, "Write system instructions for this room…", body_w, body_h, true)
+        }
+    } else {
+        v.text("  CURRENT · $slot_name   (Enter edit · c clear)", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+        let current = prompt_slot_text(room.prompts, d.cfg.prompt_cursor)
+        if current.trim().is_empty() {
+            v.text("    (not set — agents use Cant's default room prompt)", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+        } else {
+            let lines = wrap_editor_lines(current, body_w)
+            let limit = std.num.min(lines.len(), body_h)
+            for i in 0..limit {
+                let ln = lines[i]
+                v.text_untrusted("    ${current[ln.start..ln.end]}", tui.TextOptions {
+                    width: .Fill, height: .Fixed(1), foreground: ink(),
+                })
+            }
+            if lines.len() > body_h {
+                v.text("    … (${lines.len() - body_h} more lines · Enter to edit)", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+            }
+        }
+    }
+}
+
+priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, rows: u64) {
+    if d.cfg.skill_doc is .Some(doc) {
+        let meta = if doc.path.is_empty() { doc.origin_label.clone() } else { "${doc.origin_label} · ${doc.path}" }
+        v.text_untrusted("  SKILL · ${doc.name}  (${make_preview(meta, width.saturating_sub(24))})", tui.TextOptions {
+            height: .Fixed(1), foreground: mint(), bold: true,
+        })
+        v.text("", tui.TextOptions { height: .Fixed(1) })
+        let md_rows = Vec.new<Row>()
+        markdown_body(mut md_rows, 0, doc.markdown, std.num.max(16u64, width.saturating_sub(6)))
+        let view_h = std.num.max(4u64, rows.saturating_sub(6))
+        let start = std.num.min(d.cfg.doc_scroll, md_rows.len().saturating_sub(view_h))
+        let limit = std.num.min(md_rows.len(), start + view_h)
+        for i in start..limit {
+            if md_rows[i].content is .Body(line) {
+                v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
+                    v.span("    ")
+                    for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
+                }
+            }
+        }
+        return
+    }
+    let scope_lbl = if d.cfg.skill_workspace_scope { "Workspace" } else { "Room" }
+    v.text("  SKILLS · Scope: [$scope_lbl]   (s switch scope · Space toggle · Enter inspect)", tui.TextOptions {
+        height: .Fixed(1), foreground: soft(), bold: true,
+    })
+    v.text("", tui.TextOptions { height: .Fixed(1) })
+    let order = d.cfg.skill_order()
+    if order.is_empty() {
+        let msg = if !d.cfg.skills_loaded { "    Loading skills…" } else { "    No skills found in this scope." }
+        v.text(msg, tui.TextOptions { height: .Fixed(1), foreground: soft() })
+        return
+    }
+    let list_h = std.num.max(4u64, rows.saturating_sub(7))
+    let start = std.num.min(d.cfg.skill_cursor.saturating_sub(list_h / 2), order.len().saturating_sub(list_h))
+    let limit = std.num.min(order.len(), start + list_h)
+    let shown_harness_hdr = false
+    for pos in start..limit {
+        let entry = d.cfg.skills[order[pos]]
+        if pos == start && !entry.origin.is_harness() {
+            v.text("  SHARED & ROOM", tui.TextOptions { height: .Fixed(1), foreground: sky(), bold: true })
+        }
+        if entry.origin.is_harness() && !shown_harness_hdr {
+            shown_harness_hdr = true
+            v.text("  HARNESS LIBRARIES", tui.TextOptions { height: .Fixed(1), foreground: lavender(), bold: true })
+        }
+        let sel = pos == d.cfg.skill_cursor
+        let lead = if sel { "  › " } else { "    " }
+        let bg = if sel { highlight() } else { base() }
+        let check = if entry.conflict { "⚠" } else if entry.effective_enabled { "✓" } else { "·" }
+        let check_col = if entry.conflict { amber() } else if entry.effective_enabled { mint() } else { soft() }
+        let orig = entry.origin.label()
+        let desc = entry.description ?? ""
+        let budget = width.saturating_sub(entry.name.str_width() + orig.str_width() + 18)
+        let desc_bit = if budget >= 10 && !desc.is_empty() { " — ${make_preview(desc, budget)}" } else { "" }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+            v.text("$lead[$check] ", tui.TextOptions { foreground: check_col, bold: sel })
+            v.text_untrusted("${entry.name}$desc_bit", tui.TextOptions { width: .Fill, foreground: if sel { ink() } else if entry.effective_enabled { ink() } else { soft() }, bold: sel })
+            v.text_untrusted(" $orig  ", tui.TextOptions { foreground: soft() })
+        }
+    }
+}
+
+priv fn config_footer(d: Desk) -> str {
+    if !d.cfg.notice.is_empty() { return d.cfg.notice.clone() }
+    if d.cfg.edit is .Prompt { return "Ctrl+S save   Enter newline   Esc cancel" }
+    if !(d.cfg.edit is .None) { return "Enter save   Esc cancel" }
+    if d.cfg.skill_doc.is_some() { return "j/k scroll   PgUp/PgDn page   Esc back to skills" }
+    match d.cfg.tab {
+        .Room => "1/2/3 or Tab section   j/k select   v visibility   t topic   + add dir   d remove   Esc back",
+        .Prompts => "1/2/3 or Tab section   j/k select   Enter edit   c clear   Esc back",
+        .Skills => "1/2/3 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
+    }
+}
+
+fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
+    let cols = v.cols.to_u64()
+    let rows = v.rows.to_u64()
+    let room_label = if d.room is .Some(r) { "#${r.name}" } else { "global" }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
+            v.text("kea / config ", tui.TextOptions { foreground: mint(), bold: true })
+            v.text_untrusted("· $room_label", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+            v.text("Esc back", tui.TextOptions { foreground: soft() })
+        }
+        if cols >= 78 {
+            let rail = 20u16
+            let body_w = cols.saturating_sub(rail.to_u64())
+            v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                v.col(tui.Box { width: .Fixed(rail), height: .Fill, background: panel() }) { mut v =>
+                    v.text("", tui.TextOptions { height: .Fixed(1) })
+                    config_tab_row(mut v, "1  Room", d.cfg.tab is .Room)
+                    config_tab_row(mut v, "2  Prompts", d.cfg.tab is .Prompts)
+                    config_tab_row(mut v, "3  Skills", d.cfg.tab is .Skills)
+                }
+                v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+                    v.text("", tui.TextOptions { height: .Fixed(1) })
+                    match d.cfg.tab {
+                        .Room => draw_config_room(mut v, mut d, body_w),
+                        .Prompts => draw_config_prompts(mut v, mut d, body_w, rows),
+                        .Skills => draw_config_skills(mut v, d, body_w, rows),
+                    }
+                }
+            }
+        } else {
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+                v.text(if d.cfg.tab is .Room { " [1 Room] " } else { "  1 Room  " }, tui.TextOptions { foreground: if d.cfg.tab is .Room { mint() } else { soft() }, bold: d.cfg.tab is .Room })
+                v.text(if d.cfg.tab is .Prompts { " [2 Prompts] " } else { "  2 Prompts  " }, tui.TextOptions { foreground: if d.cfg.tab is .Prompts { mint() } else { soft() }, bold: d.cfg.tab is .Prompts })
+                v.text(if d.cfg.tab is .Skills { " [3 Skills] " } else { "  3 Skills  " }, tui.TextOptions { foreground: if d.cfg.tab is .Skills { mint() } else { soft() }, bold: d.cfg.tab is .Skills })
+            }
+            v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+                v.text("", tui.TextOptions { height: .Fixed(1) })
+                match d.cfg.tab {
+                    .Room => draw_config_room(mut v, mut d, cols),
+                    .Prompts => draw_config_prompts(mut v, mut d, cols, rows),
+                    .Skills => draw_config_skills(mut v, d, cols, rows),
+                }
+            }
+        }
+        let help = config_footer(d)
+        v.text_untrusted(" $help", tui.TextOptions {
+            width: .Fill, height: .Fixed(1), background: panel(),
+            foreground: if !d.cfg.notice.is_empty() { amber() } else { soft() },
+        })
+    }
+}

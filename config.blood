@@ -1,0 +1,231 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+enum ConfigTab { Room, Prompts, Skills }
+
+@derive(Copy, Eq)
+enum ConfigEdit { None, Topic, AddWorkspace, Prompt }
+
+struct ConfigState {
+    tab: ConfigTab = .Room,
+    edit: ConfigEdit = .None,
+    room_cursor: u64 = 0,
+    prompt_cursor: u64 = 0,
+    skill_cursor: u64 = 0,
+    skill_workspace_scope: bool = false,
+    skills: Vec<SkillEntry> = [],
+    skills_loaded: bool = false,
+    skill_doc: Option<SkillDoc> = .None,
+    doc_scroll: u64 = 0,
+    editor: tui.TextInputState,
+    notice: str = "",
+}
+
+fn prompt_slot_label(idx: u64) -> str {
+    match idx % 3 { 0 => "Common (all agents)", 1 => "Steward", _ => "Peer" }
+}
+
+fn prompt_slot_text(prompts: RoomPrompts, idx: u64) -> str {
+    match idx % 3 {
+        0 => if prompts.common is .Some(s) { s.clone() } else { "" },
+        1 => if prompts.steward is .Some(s) { s.clone() } else { "" },
+        _ => if prompts.peer is .Some(s) { s.clone() } else { "" },
+    }
+}
+
+fn set_prompt_slot(move prompts: RoomPrompts, idx: u64, value: str) -> RoomPrompts {
+    let trimmed = value.trim()
+    let opt: Option<str> = if trimmed.is_empty() { .None } else { .Some(value.clone()) }
+    match idx % 3 {
+        0 => RoomPrompts { common: move opt, steward: prompts.steward, peer: prompts.peer },
+        1 => RoomPrompts { common: prompts.common, steward: move opt, peer: prompts.peer },
+        _ => RoomPrompts { common: prompts.common, steward: prompts.steward, peer: move opt },
+    }
+}
+
+fn prompts_all_empty(p: RoomPrompts) -> bool {
+    p.common.is_none() && p.steward.is_none() && p.peer.is_none()
+}
+
+// Room settings rows: 0 = Visibility, 1 = Topic, 2..2+workspaces.len() = Workspaces.
+fn ConfigState.room_row_count(cfg: ConfigState, d: Desk) -> u64 {
+    let _ = cfg
+    let ws = if d.room is .Some(r) { r.workspaces.len() } else { 0u64 }
+    2 + ws
+}
+
+fn ConfigState.skill_order(cfg: ConfigState) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..cfg.skills.len() {
+        if !cfg.skills[i].origin.is_harness() { out.push(i) }
+    }
+    for i in 0..cfg.skills.len() {
+        if cfg.skills[i].origin.is_harness() { out.push(i) }
+    }
+    move out
+}
+
+fn ConfigState.selected_skill(cfg: ConfigState) -> Option<u64> {
+    let order = cfg.skill_order()
+    if order.is_empty() { return .None }
+    let idx = std.num.min(cfg.skill_cursor, order.len() - 1)
+    .Some(order[idx])
+}
+
+fn ConfigState.active_scope(cfg: ConfigState, d: Desk) -> Option<SkillScope> {
+    if cfg.skill_workspace_scope {
+        let dir = if d.room is .Some(r) && !r.workspaces.is_empty() { r.workspaces[0].path.clone() } else { d.default_cwd.clone() }
+        if dir.is_empty() { return .None }
+        return .Some(.Workspace(dir))
+    }
+    let rid = d.id()
+    if rid.is_empty() { return .None }
+    .Some(.Room(rid))
+}
+
+fn ConfigState.active_cwd(cfg: ConfigState, d: Desk) -> str {
+    let _ = cfg
+    if d.room is .Some(r) && !r.workspaces.is_empty() { return r.workspaces[0].path.clone() }
+    d.default_cwd.clone()
+}
+
+fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    // Editing topic, workspace path, or multiline prompt.
+    if !(d.cfg.edit is .None) {
+        if c == terminal.KEY_ESCAPE {
+            d.cfg.edit = .None
+            d.cfg.notice = ""
+            return .Stay
+        }
+        if d.cfg.edit is .Prompt {
+            if key.mods & terminal.MOD_CTRL != 0 && (c == 's' || c == 'S') {
+                if key.kind == terminal.KEY_PRESS { return .SavePrompt }
+                return .Stay
+            }
+            // In multiline prompt editor, plain Enter inserts a newline.
+            if c == terminal.KEY_ENTER && key.mods == 0 {
+                if key.kind == terminal.KEY_PRESS { let _ = d.cfg.editor.insert("\n") }
+                return .Stay
+            }
+            let _ = d.cfg.editor.handle_key(key)
+            return .Stay
+        }
+        if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+            if d.cfg.edit is .Topic { return .SaveTopic }
+            if d.cfg.edit is .AddWorkspace { return .AddWorkspace }
+        }
+        let _ = d.cfg.editor.handle_key(key)
+        return .Stay
+    }
+    // Viewing a skill's SKILL.md document.
+    if d.cfg.skill_doc.is_some() {
+        if c == terminal.KEY_ESCAPE || (key.mods == 0 && (c == 'q' || c == 'h')) {
+            d.cfg.skill_doc = .None
+            d.cfg.doc_scroll = 0
+            return .Stay
+        }
+        if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') {
+            d.cfg.doc_scroll = d.cfg.doc_scroll.saturating_sub(1)
+        }
+        if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') {
+            d.cfg.doc_scroll += 1
+        }
+        if c == terminal.KEY_PAGE_UP { d.cfg.doc_scroll = d.cfg.doc_scroll.saturating_sub(10) }
+        if c == terminal.KEY_PAGE_DOWN { d.cfg.doc_scroll += 10 }
+        return .Stay
+    }
+    if c == terminal.KEY_ESCAPE || (key.mods == 0 && c == ',') {
+        d.cfg.notice = ""
+        d.mode = .Read
+        return .Stay
+    }
+    if key.mods != 0 { return .Stay }
+    if c == 'q' { return .Quit }
+    if c == '1' { d.cfg.tab = .Room; d.cfg.notice = ""; return .Stay }
+    if c == '2' { d.cfg.tab = .Prompts; d.cfg.notice = ""; return .Stay }
+    if c == '3' {
+        d.cfg.tab = .Skills
+        d.cfg.notice = ""
+        return if !d.cfg.skills_loaded { .LoadSkills } else { .Stay }
+    }
+    if c == terminal.KEY_TAB || c == 'l' || c == terminal.KEY_RIGHT {
+        d.cfg.tab = match d.cfg.tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Room }
+        d.cfg.notice = ""
+        return if d.cfg.tab is .Skills && !d.cfg.skills_loaded { .LoadSkills } else { .Stay }
+    }
+    if c == 'h' || c == terminal.KEY_LEFT {
+        d.cfg.tab = match d.cfg.tab { .Room => .Skills, .Prompts => .Room, .Skills => .Prompts }
+        d.cfg.notice = ""
+        return if d.cfg.tab is .Skills && !d.cfg.skills_loaded { .LoadSkills } else { .Stay }
+    }
+    match d.cfg.tab {
+        .Room => {
+            let count = d.cfg.room_row_count(d)
+            if c == terminal.KEY_UP || c == 'k' { d.cfg.room_cursor = d.cfg.room_cursor.saturating_sub(1) }
+            if c == terminal.KEY_DOWN || c == 'j' {
+                if count > 0 { d.cfg.room_cursor = std.num.min(d.cfg.room_cursor + 1, count - 1) }
+            }
+            if c == 'v' || ((c == terminal.KEY_ENTER || c == ' ') && d.cfg.room_cursor == 0) {
+                return .ToggleVisibility
+            }
+            if c == 't' || (c == terminal.KEY_ENTER && d.cfg.room_cursor == 1) {
+                let cur = if d.room is .Some(r) { r.topic.clone() } else { "" }
+                d.cfg.editor = tui.TextInputState.single_line()
+                d.cfg.editor.set_text(move cur)
+                d.cfg.edit = .Topic
+                d.cfg.notice = ""
+                return .Stay
+            }
+            if c == '+' || c == 'n' {
+                d.cfg.editor = tui.TextInputState.single_line()
+                if !d.default_cwd.is_empty() { d.cfg.editor.set_text(d.default_cwd.clone()) }
+                d.cfg.edit = .AddWorkspace
+                d.cfg.notice = ""
+                return .Stay
+            }
+            if (c == 'd' || c == 'x') && d.cfg.room_cursor >= 2 {
+                return .RemoveWorkspace(d.cfg.room_cursor - 2)
+            }
+            if c == 'r' { return .LoadStatus }
+        },
+        .Prompts => {
+            if c == terminal.KEY_UP || c == 'k' { d.cfg.prompt_cursor = d.cfg.prompt_cursor.saturating_sub(1) }
+            if c == terminal.KEY_DOWN || c == 'j' { d.cfg.prompt_cursor = std.num.min(d.cfg.prompt_cursor + 1, 2) }
+            if c == 'e' || (c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS) {
+                let cur = if d.room is .Some(r) { prompt_slot_text(r.prompts, d.cfg.prompt_cursor) } else { "" }
+                d.cfg.editor = tui.TextInputState.multiline()
+                d.cfg.editor.set_text(move cur)
+                d.cfg.edit = .Prompt
+                d.cfg.notice = ""
+                return .Stay
+            }
+            if c == 'c' || c == 'd' { return .ClearPrompt }
+        },
+        .Skills => {
+            let count = d.cfg.skills.len()
+            if c == terminal.KEY_UP || c == 'k' { d.cfg.skill_cursor = d.cfg.skill_cursor.saturating_sub(1) }
+            if c == terminal.KEY_DOWN || c == 'j' {
+                if count > 0 { d.cfg.skill_cursor = std.num.min(d.cfg.skill_cursor + 1, count - 1) }
+            }
+            if c == 's' {
+                d.cfg.skill_workspace_scope = !d.cfg.skill_workspace_scope
+                d.cfg.skill_cursor = 0
+                d.cfg.skills_loaded = false
+                d.cfg.notice = ""
+                return .LoadSkills
+            }
+            if c == 'r' {
+                d.cfg.skills_loaded = false
+                return .LoadSkills
+            }
+            if c == ' ' && key.kind == terminal.KEY_PRESS {
+                if d.cfg.selected_skill() is .Some(idx) { return .ToggleSkill(idx) }
+            }
+            if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+                if d.cfg.selected_skill() is .Some(idx) { return .ReadSkill(idx) }
+            }
+        },
+    }
+    .Stay
+}
