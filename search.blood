@@ -1,0 +1,78 @@
+namespace blood_kea
+
+struct Search {
+    query: tui.TextInputState,
+    last_query: str = "",
+    room_only: bool = true,
+    hits: Vec<SearchHit> = [],
+    visible: Vec<u64> = [],
+    cursor: u64 = 0,
+    notice: str = "",
+}
+
+fn Search.filter(mut s: Search, active_room: str) {
+    s.visible.clear()
+    // Put hits from the active room first; when room_only is true, keep only them.
+    for i in 0..s.hits.len() {
+        if s.hits[i].channel_id == active_room { s.visible.push(i) }
+    }
+    if !s.room_only {
+        for i in 0..s.hits.len() {
+            if s.hits[i].channel_id != active_room { s.visible.push(i) }
+        }
+    }
+    if s.visible.is_empty() { s.cursor = 0 }
+    else if s.cursor >= s.visible.len() { s.cursor = s.visible.len() - 1 }
+}
+
+fn Search.apply(mut s: Search, query: str, move hits: Vec<SearchHit>, active_room: str) {
+    s.last_query = query.clone()
+    s.hits = move hits
+    s.cursor = 0
+    s.notice = ""
+    s.filter(active_room)
+}
+
+fn Search.step(mut s: Search, down: bool) {
+    if s.visible.is_empty() { return }
+    s.cursor = if down { std.num.min(s.cursor + 1, s.visible.len() - 1) } else { s.cursor.saturating_sub(1) }
+}
+
+fn Search.selected(s: Search) -> Option<u64> {
+    if s.visible.is_empty() { return .None }
+    .Some(s.visible[s.cursor])
+}
+
+fn Desk.search_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    if c == terminal.KEY_ESCAPE {
+        d.mode = .Read
+        d.search.notice = ""
+        return .Stay
+    }
+    if c == terminal.KEY_TAB {
+        d.search.room_only = !d.search.room_only
+        d.search.cursor = 0
+        d.search.filter(d.id())
+        return .Stay
+    }
+    if c == terminal.KEY_UP || (key.mods & terminal.MOD_CTRL != 0 && c == 'p') {
+        d.search.step(false)
+        return .Stay
+    }
+    if c == terminal.KEY_DOWN || (key.mods & terminal.MOD_CTRL != 0 && c == 'n') {
+        d.search.step(true)
+        return .Stay
+    }
+    if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+        let q = d.search.query.text().trim()
+        if q.is_empty() { return .Stay }
+        if q != d.search.last_query { return .RunSearch }
+        if d.search.selected() is .Some(idx) { return .JumpHit(idx) }
+        return .RunSearch
+    }
+    if d.search.query.handle_key(key) is .Changed {
+        d.search.notice = ""
+    }
+    .Stay
+}

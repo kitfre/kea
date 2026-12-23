@@ -1,7 +1,32 @@
 namespace blood_kea
 
-struct Client { socket: str, handle: str, session: str }
+struct Client { socket: str, handle: str, session: str, cwd: str = "." }
 struct Problem { reason: str }
+
+@derive(std.Json)
+struct ChannelWorkspace {
+    path: str,
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "snake_case")
+enum ConversationReq {
+    HistoryPage { channel_id: str, before_seq: Option<u64>, limit: u64 },
+}
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "snake_case")
+enum ConversationResp {
+    HistoryPage {
+        messages: Vec<Message>,
+        next_before_seq: Option<u64> = .None,
+    },
+}
+
+struct HistoryPage {
+    messages: Vec<Message>,
+    next_before: Option<u64> = .None,
+}
 
 // Model only the part of Cant's wire protocol this screen consumes. The tags
 // and request keys are snake_case; embedded channel messages are camelCase.
@@ -12,10 +37,26 @@ enum Request {
     ListChannels { session_id: str, include_closed: bool },
     ChannelRead { session_id: str, channel: str, limit: u64 },
     ChannelSend { session_id: str, target: str, handle: str, body: str },
+    ChannelOpen {
+        name: Option<str>,
+        workspaces: Vec<ChannelWorkspace>,
+        session_id: str,
+        handle: str,
+        cwd: str,
+    },
+    SessionStart {
+        driver: str,
+        cwd: str,
+        channel: Option<str>,
+        handle: Option<str>,
+        role: str,
+    },
     SessionCancel { session_id: str },
     SessionResume { session_id: str, retry_interrupted: bool },
     SessionSetModel { session_id: str, model: str },
     SessionActivities { session_id: str, limit: Option<u64> },
+    Conversation { session_id: str, handle: str, request: ConversationReq },
+    SearchMessages { query: str, limit: Option<u64> },
     Subscribe { include_channels: bool, include_channel_updates: bool, include_output: bool },
 }
 
@@ -40,6 +81,7 @@ struct Channel {
     id: str, name: Option<str>, visibility: str,
     unread: u64 = 0,
     @std.Json(rename: "memberIds") members: Vec<str> = [],
+    workspaces: Vec<ChannelWorkspace> = [],
 }
 
 @derive(std.Json)
@@ -83,6 +125,16 @@ struct ActivityRecord {
 }
 
 @derive(std.Json)
+struct SearchHit {
+    @std.Json(rename: "channelId") channel_id: str,
+    @std.Json(rename: "channelName") channel_name: Option<str> = .None,
+    seq: u64,
+    @std.Json(rename: "fromHandle") author: str,
+    snippet: str,
+    @std.Json(rename: "timestampMs") ms: u64 = 0,
+}
+
+@derive(std.Json)
 struct DeliveryReport {
     peer: str,
     handle: str = "",
@@ -101,6 +153,7 @@ enum Reply {
     Sessions { sessions: Vec<Session> },
     Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
+    ChannelOpened { channel: Channel },
     ChannelSent {
         channel_id: str,
         message: Option<Message> = .None,
@@ -109,10 +162,20 @@ enum Reply {
     SessionStarted { session: Session },
     SessionModelSet { session: Session },
     SessionActivities { session_id: str, activities: Vec<ActivityRecord> },
+    Conversation { response: ConversationResp },
+    SearchResults { hits: Vec<SearchHit> },
     Error { message: str },
 }
 
-struct Room { id: str, name: str, visibility: str, messages: Vec<Message>, unread: u64 = 0 }
+struct Room {
+    id: str,
+    name: str,
+    visibility: str,
+    messages: Vec<Message>,
+    unread: u64 = 0,
+    workspaces: Vec<ChannelWorkspace> = [],
+    older_cursor: Option<u64> = .None,
+}
 
 // Match Rust Kea's stable local human identity, not the invoking agent session.
 fn session_id(user: str) -> str {
@@ -136,8 +199,10 @@ fn local_client() -> Client needs { std.sys.Env } {
         let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
         path = if runtime.is_empty() { "$tmp/cant-$uid.sock" } else { "$runtime/cant.sock" }
     }
+    let cwd = (std.sys.Env.var("PWD") ?? std.sys.Env.var("HOME") ?? ".").trim()
+    if cwd.is_empty() { cwd = "." }
     let session = session_id(user)
-    Client { socket: path, handle: user, session }
+    Client { socket: path, handle: user, session, cwd }
 }
 
 fn write_request(fd: std.os.Fd, move request: Request) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -182,12 +247,74 @@ fn Client.channels(client: Client) -> Vec<Channel>
     move channels
 }
 
+const READ_LIMIT: u64 = 80
+
 fn Client.read(client: Client, target: str) -> Room
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
-    let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: 80 })?
+    let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: READ_LIMIT })?
     let .ChannelMessages { channel, messages } = move reply else { fail Problem { reason: "Expected room history" } }
     let name = channel.name ?? channel.id.clone()
-    Room { id: channel.id, name, visibility: channel.visibility, messages, unread: channel.unread }
+    let older: Option<u64> = if messages.len() >= READ_LIMIT && !messages.is_empty() && messages[0].seq > 1 {
+        .Some(messages[0].seq)
+    } else { .None }
+    Room {
+        id: channel.id, name, visibility: channel.visibility, messages, unread: channel.unread,
+        workspaces: channel.workspaces, older_cursor: older,
+    }
+}
+
+fn Client.history_page(client: Client, channel_id: str, before_seq: Option<u64>, limit: u64 = 80) -> HistoryPage
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.Conversation {
+        session_id: client.session.clone(),
+        handle: client.handle.clone(),
+        request: .HistoryPage { channel_id: channel_id.clone(), before_seq, limit },
+    })?
+    let .Conversation { response } = move reply else { fail Problem { reason: "Expected history page" } }
+    let .HistoryPage { messages, next_before_seq } = move response
+    HistoryPage { messages, next_before: next_before_seq }
+}
+
+fn Client.search(client: Client, query: str, limit: u64 = 40) -> Vec<SearchHit>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.SearchMessages { query: query.clone(), limit: .Some(limit) })?
+    let .SearchResults { hits } = move reply else { fail Problem { reason: "Expected search results" } }
+    move hits
+}
+
+fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let ws = Vec.new<ChannelWorkspace>()
+    let trimmed_ws = workspace.trim()
+    if !trimmed_ws.is_empty() { ws.push(ChannelWorkspace { path: trimmed_ws.clone() }) }
+    let trimmed_name = name.trim()
+    let name_opt: Option<str> = if trimmed_name.is_empty() { .None } else { .Some(trimmed_name) }
+    let reply = client.exchange(.ChannelOpen {
+        name: move name_opt,
+        workspaces: move ws,
+        session_id: client.session.clone(),
+        handle: client.handle.clone(),
+        cwd: if !trimmed_ws.is_empty() { trimmed_ws } else { client.cwd.clone() },
+    })?
+    let .ChannelOpened { channel } = move reply else { fail Problem { reason: "Expected opened channel" } }
+    move channel
+}
+
+struct SpawnSpec { driver: str, cwd: str, channel: str, handle: str, role: str }
+
+fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let trimmed_h = spec.handle.trim()
+    let handle_opt: Option<str> = if trimmed_h.is_empty() { .None } else { .Some(trimmed_h) }
+    let reply = client.exchange(.SessionStart {
+        driver: spec.driver.clone(),
+        cwd: if spec.cwd.trim().is_empty() { client.cwd.clone() } else { spec.cwd.clone() },
+        channel: .Some(spec.channel.clone()),
+        handle: move handle_opt,
+        role: spec.role.clone(),
+    })?
+    let .SessionStarted { session } = move reply else { fail Problem { reason: "Expected started session" } }
+    move session
 }
 
 fn Client.send(client: Client, id: str, move body: str) -> Sent

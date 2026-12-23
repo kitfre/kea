@@ -402,3 +402,112 @@ test "context panel guards model switch when busy, picks models when idle, and r
     d.live.agents[0].session.status = "hibernated"
     assert d.key(tui.KeyEvent { code: 'r' }) == .ResumeAgent
 }
+
+test "new room and spawn agent forms pre-fill defaults and encode Cant RPCs cleanly" {
+    let d = Desk.new(.Some(fixture(1)), "/repo/demo")
+    d.nav.update([choice("ch-7", "garden")], "ch-7")
+
+    // Channels -> 'n' opens NewRoom pre-filled with default_cwd; rejects blank name; Enter creates.
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    assert d.mode is .NewRoom && d.nav.new_ws.text() == "/repo/demo"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.nav.notice.contains("name")
+    let _ = d.nav.new_name.paste("feature-x")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .CreateRoom
+
+    // Context -> 'n' defaults to steward when room has no active steward, peer when one exists.
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    assert d.mode is .SpawnAgent && spawn_driver_name(d.ctx.spawn_driver) == "agy"
+    assert spawn_role_name(d.ctx.spawn_role) == "steward"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_RIGHT })
+    assert spawn_driver_name(d.ctx.spawn_driver) == "pi"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .SpawnAgent
+
+    // With an active steward present, 'n' defaults role to peer.
+    let s1 = Session { id: "s1", status: "idle", channel: .Some("ch-7"), handle: .Some("steward"), role: "steward" }
+    let _ = d.live.upsert_session(move s1, 1)
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    assert spawn_role_name(d.ctx.spawn_role) == "peer"
+
+    // Wire encoding parity for ChannelOpen, SessionStart, Conversation.HistoryPage, SearchMessages.
+    let w_open = std.json.encode(Request.ChannelOpen {
+        name: .Some("feature-x"), workspaces: [ChannelWorkspace { path: "/repo/demo" }],
+        session_id: "kea-you", handle: "you", cwd: "/repo/demo",
+    })
+    assert std.json.Cursor.new(w_open).field("type")?.as_str()? == "channel_open"
+    let w_start = std.json.encode(Request.SessionStart {
+        driver: "agy", cwd: "/repo/demo", channel: .Some("ch-7"), handle: .None, role: "steward",
+    })
+    assert std.json.Cursor.new(w_start).field("type")?.as_str()? == "session_start"
+    let w_hist = std.json.encode(Request.Conversation {
+        session_id: "kea-you", handle: "you",
+        request: .HistoryPage { channel_id: "ch-7", before_seq: .Some(10), limit: 80 },
+    })
+    let jh = std.json.Cursor.new(w_hist)
+    assert jh.field("type")?.as_str()? == "conversation"
+    assert jh.field("request")?.field("op")?.as_str()? == "history_page"
+}
+
+test "older history loads at the top without moving the reader and survives live refreshes" {
+    let room = fixture(10)
+    room.older_cursor = .Some(10)
+    let d = Desk.new(.Some(move room))
+    d.layout(60, 4)
+    let _ = d.key(tui.KeyEvent { code: 'g' })
+    assert d.stream.top() == 0 && d.stream.row(0).at.seq == 10
+    assert d.key(tui.KeyEvent { code: terminal.KEY_UP }) == .LoadOlder
+
+    let older = fixture(5)
+    let added = d.prepend_older(HistoryPage { messages: older.messages, next_before: .None })
+    assert added == 5 && !d.has_older()
+    d.layout(60, 4)
+    // Reader stays anchored on seq 10 after prepending seq 5..9!
+    assert d.stream.row(d.stream.top()).at.seq == 10
+
+    // Live refresh (latest window 11..15) preserves already-loaded older messages 5..10!
+    d.refresh(fixture(11))
+    assert d.has_seq(5) && d.has_seq(15) && !d.has_older()
+    d.layout(60, 4)
+    assert d.stream.row(d.stream.top()).at.seq == 10
+}
+
+test "search toggles room vs all-room scope, selects hits, and seeks straight to the target seq" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(10)))
+        d.online = true
+        let _ = d.key(tui.KeyEvent { code: '/' })
+        assert d.mode is .Search
+        let _ = d.search.query.paste("line")
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .RunSearch
+
+        d.search.apply("line", [
+            SearchHit { channel_id: "ch-8", channel_name: .Some("woods"), seq: 3, author: "steward", snippet: "other line" },
+            SearchHit { channel_id: "ch-7", channel_name: .Some("garden"), seq: 11, author: "fern", snippet: "line 11" },
+        ], "ch-7")
+        // Room-only by default: only the ch-7 hit is visible.
+        assert d.search.visible.len() == 1
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .JumpHit(1)
+
+        // Tab toggles to all rooms: ch-7 hit still ranked first, then ch-8.
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        assert !d.search.room_only && d.search.visible.len() == 2
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .JumpHit(0)
+
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(80, 14, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
+        let frame = screen.rt.out.to_str()?
+        assert frame.contains("[all rooms]") && frame.contains("#woods")
+
+        // Jumping sets anchor on seq 11.
+        d.mode = .Read
+        d.seek_seq(11)
+        d.layout(60, 4)
+        assert d.stream.row(d.stream.top()).at.seq == 11
+    }
+}

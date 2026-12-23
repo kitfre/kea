@@ -1,7 +1,7 @@
 namespace blood_kea
 
 @derive(Copy)
-enum Mode { Read, Write, Channels, Filter, Context, PickModel }
+enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search }
 @derive(Copy, Eq)
 enum Intent {
     Stay,
@@ -11,6 +11,11 @@ enum Intent {
     Quit,
     Reload,
     Open(u64),
+    CreateRoom,
+    SpawnAgent,
+    LoadOlder,
+    RunSearch,
+    JumpHit(u64),
     LoadActivities,
     RefreshActivities,
     ResumeAgent,
@@ -28,7 +33,8 @@ struct Desk {
     room: Option<Room>,
     nav: Navigator,
     live: Live = Live {},
-    ctx: Context = Context {},
+    ctx: Context,
+    search: Search,
     saved: Map<str, Place>,
     stream: Stream = Stream {},
     mode: Mode,
@@ -36,21 +42,29 @@ struct Desk {
     status: str = "",
     online: bool = false,
     cols: u16 = 0,
+    default_cwd: str = "",
 }
 
-fn Desk.new(move room: Option<Room> = .None) -> Desk {
+fn Desk.new(move room: Option<Room> = .None, default_cwd: str = "") -> Desk {
     let mode = if room.is_some() { Mode.Read } else { Mode.Channels }
     let nav = Navigator {
         query: tui.TextInputState.single_line(),
+        new_name: tui.TextInputState.single_line(),
+        new_ws: tui.TextInputState.single_line(),
         seen: Map.new<str, u64>(),
         last_seq: Map.new<str, u64>(),
     }
+    let ctx = Context { spawn_handle: tui.TextInputState.single_line() }
+    let search = Search { query: tui.TextInputState.single_line() }
     if room is .Some(r) {
         let max_seq = 0u64
         for m in r.messages { if m.seq > max_seq { max_seq = m.seq } }
         nav.record_seq(r.id, max_seq)
     }
-    Desk { room, mode, nav, saved: Map.new<str, Place>(), draft: tui.TextInputState.multiline() }
+    Desk {
+        room, mode, nav, ctx, search, saved: Map.new<str, Place>(),
+        draft: tui.TextInputState.multiline(), default_cwd: default_cwd.clone(),
+    }
 }
 
 fn Desk.id(d: Desk) -> str {
@@ -58,8 +72,50 @@ fn Desk.id(d: Desk) -> str {
     ""
 }
 
+fn Desk.has_older(d: Desk) -> bool {
+    d.room is .Some(room) && room.older_cursor.is_some()
+}
+
+fn Desk.has_seq(d: Desk, seq: u64) -> bool {
+    let .Some(room) = d.room else { return false }
+    for m in room.messages { if m.seq == seq { return true } }
+    false
+}
+
+fn Desk.seek_seq(mut d: Desk, seq: u64) {
+    d.stream.reading = .Some(Anchor { seq, block: 0, offset: 0 })
+}
+
 fn Desk.layout(mut d: Desk, width: u64, height: u64) {
     if d.room is .Some(room) { d.stream.layout(room, width, height, d.live.replies) }
+}
+
+// Prepend an older history page without disturbing the reader's current line.
+fn Desk.prepend_older(mut d: Desk, move page: HistoryPage) -> u64 {
+    let .Some(room) = std.mem.replace(mut d.room, .None) else { return 0 }
+    if d.stream.reading.is_none() && d.stream.len() > 0 {
+        d.stream.reading = .Some(d.stream.row(d.stream.top()).at)
+    }
+    let first_seq = if room.messages.is_empty() { MAX_U64 } else { room.messages[0].seq }
+    let merged = Vec.new<Message>()
+    let added = 0u64
+    for m in page.messages {
+        if m.seq < first_seq {
+            merged.push(m.clone())
+            added += 1
+        }
+    }
+    for m in room.messages { merged.push(m.clone()) }
+    let next_room = Room {
+        id: room.id, name: room.name, visibility: room.visibility,
+        messages: move merged, unread: room.unread, workspaces: room.workspaces,
+        older_cursor: page.next_before,
+    }
+    let _ = d.live.reconcile_room(next_room)
+    d.room = .Some(move next_room)
+    d.stream.width = 0
+    d.stream.live_dirty = true
+    added
 }
 
 // Commit only after a successful read. Keep the editor (including its caret
@@ -93,14 +149,33 @@ fn Desk.open(mut d: Desk, move room: Room) {
     d.nav.filter(d.id())
 }
 
+// Live ChannelRead snapshots only fetch the latest 80 messages. Preserve any
+// older history pages the reader has already loaded for the same room.
 fn Desk.refresh(mut d: Desk, move snapshot: Room) {
     if !d.online && !d.status.is_empty() { d.status = "Reconnected · check before resending" }
+    let kept_older: Option<u64> = snapshot.older_cursor
+    let merged = snapshot.messages
+    if d.room is .Some(old) && old.id == snapshot.id && !old.messages.is_empty() && !merged.is_empty() {
+        let snap_first = merged[0].seq
+        if old.messages[0].seq < snap_first {
+            let combined = Vec.new<Message>()
+            for m in old.messages { if m.seq < snap_first { combined.push(m.clone()) } }
+            for m in merged { combined.push(m.clone()) }
+            merged = move combined
+            kept_older = old.older_cursor
+        }
+    }
+    let next = Room {
+        id: snapshot.id, name: snapshot.name, visibility: snapshot.visibility,
+        messages: move merged, unread: snapshot.unread, workspaces: snapshot.workspaces,
+        older_cursor: kept_older,
+    }
     let max_seq = 0u64
-    for m in snapshot.messages { if m.seq > max_seq { max_seq = m.seq } }
-    d.nav.record_seq(snapshot.id, max_seq)
-    let _ = d.nav.observe(snapshot.id, snapshot.unread)
-    let _ = d.live.reconcile_room(snapshot)
-    d.room = .Some(move snapshot)
+    for m in next.messages { if m.seq > max_seq { max_seq = m.seq } }
+    d.nav.record_seq(next.id, max_seq)
+    let _ = d.nav.observe(next.id, next.unread)
+    let _ = d.live.reconcile_room(next)
+    d.room = .Some(move next)
     d.stream.width = 0
     d.stream.live_dirty = true
     d.online = true
@@ -119,6 +194,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
     if d.browsing() { return d.channel_key(key) }
     if d.inspecting() { return d.context_key(key) }
+    if d.mode is .Search { return d.search_key(key) }
     // Unified interrupt shortcut: works in both Write and Read modes.
     // With a non-empty draft in Write mode it interrupts and sends; otherwise
     // it interrupts the active turn (running any queued message immediately).
@@ -139,6 +215,13 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if key.mods != 0 { return .Stay }
+    if c == '/' {
+        d.search.notice = ""
+        d.search.filter(d.id())
+        d.mode = .Search
+        return .Stay
+    }
+    if c == 'p' && d.has_older() { return .LoadOlder }
     if c == 'a' {
         d.ctx.dock = .Open
         d.ctx.notice = ""
@@ -167,12 +250,25 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let page = std.num.max(1u64, d.stream.height.saturating_sub(1))
     if c == 'q' { return .Quit }
     if c == 'i' { d.mode = .Write }
-    if c == 'k' || c == 'j' { d.stream.jump(c == 'j') }
-    if c == terminal.KEY_UP { d.stream.seek(top.saturating_sub(1)) }
+    if c == 'k' {
+        if top == 0 && d.has_older() { return .LoadOlder }
+        d.stream.jump(false)
+    }
+    if c == 'j' { d.stream.jump(true) }
+    if c == terminal.KEY_UP {
+        if top == 0 && d.has_older() { return .LoadOlder }
+        d.stream.seek(top.saturating_sub(1))
+    }
     if c == terminal.KEY_DOWN { d.stream.seek(top + 1) }
-    if c == terminal.KEY_PAGE_UP { d.stream.seek(top.saturating_sub(page)) }
+    if c == terminal.KEY_PAGE_UP {
+        if top == 0 && d.has_older() { return .LoadOlder }
+        d.stream.seek(top.saturating_sub(page))
+    }
     if c == terminal.KEY_PAGE_DOWN { d.stream.seek(top + page) }
-    if c == 'g' || c == terminal.KEY_HOME { d.stream.seek(0) }
+    if c == 'g' || c == terminal.KEY_HOME {
+        if top == 0 && d.has_older() { return .LoadOlder }
+        d.stream.seek(0)
+    }
     if c == 't' || c == terminal.KEY_END { d.stream.reading = .None }
     .Stay
 }
@@ -183,7 +279,15 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
         .Paste { span } => {
             let start = span.off.to_u64()
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
-            if d.browsing() {
+            if d.mode is .NewRoom {
+                if d.nav.new_field == 0 { let _ = d.nav.new_name.paste(text) }
+                else { let _ = d.nav.new_ws.paste(text) }
+            } else if d.mode is .SpawnAgent {
+                d.ctx.spawn_field = 2
+                let _ = d.ctx.spawn_handle.paste(text)
+            } else if d.mode is .Search {
+                let _ = d.search.query.paste(text)
+            } else if d.browsing() {
                 d.mode = .Filter
                 if d.nav.query.paste(text) { d.nav.filter("") }
             } else {
@@ -205,8 +309,17 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 }
                 return .Stay
             }
+            if d.mode is .Search {
+                if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                    d.search.step(kind == terminal.MOUSE_SCROLL_DOWN)
+                }
+                return .Stay
+            }
             let top = d.stream.top()
-            if kind == terminal.MOUSE_SCROLL_UP { d.stream.seek(top.saturating_sub(3)) }
+            if kind == terminal.MOUSE_SCROLL_UP {
+                if top == 0 && d.has_older() { return .LoadOlder }
+                d.stream.seek(top.saturating_sub(3))
+            }
             if kind == terminal.MOUSE_SCROLL_DOWN { d.stream.seek(top + 3) }
             .Stay
         },

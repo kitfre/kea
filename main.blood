@@ -4,13 +4,13 @@ fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         let args = std.os.args()
         if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
-            std.sys.Stdio.eprintln("usage: blood_kea [attach [channel-name-or-id]]")
+            std.sys.Stdio.eprintln("usage: blood-kea [attach [channel-name-or-id]]")
             return if args.len() == 1 && args[0] == "--help" { 0u8 } else { 2u8 }
         }
         let client = local_client()
         try {
             let room: Option<Room> = if args.len() == 2 { .Some(client.read(args[1])?) } else { .None }
-            let desk = Desk.new(move room)
+            let desk = Desk.new(move room, client.cwd)
             run(client, mut desk)?
             0u8
         } catch {
@@ -107,6 +107,40 @@ fn Desk.switch(mut d: Desk, client: Client, index: u64, cols: u16) needs { std.s
             if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
             d.nav.notice = "Could not open: $reason"
         },
+    }
+}
+
+fn Desk.spawn_agent(mut d: Desk, client: Client, now_ns: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let .Some(room) = d.room else { return }
+    let driver = spawn_driver_name(d.ctx.spawn_driver)
+    let role = spawn_role_name(d.ctx.spawn_role)
+    let handle = d.ctx.spawn_handle.text().trim()
+    let cwd = if !room.workspaces.is_empty() { room.workspaces[0].path.clone() } else { client.cwd.clone() }
+    try {
+        let sess = client.start_session(SpawnSpec { driver: driver.clone(), cwd, channel: room.id.clone(), handle, role })?
+        let sid = sess.id.clone()
+        let who = agent_handle(sess)
+        let _ = d.live.upsert_session(move sess, now_ns)
+        d.ctx.agent_id = move sid
+        d.ctx.cursor = 0
+        d.ctx.expanded = ""
+        d.reload(client)
+        d.ctx.notice = "Started @$who ($driver)"
+    } catch { Problem { reason } => d.ctx.notice = "Start failed: $reason" }
+}
+
+fn Desk.load_older(mut d: Desk, client: Client) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let .Some(room) = d.room else { return false }
+    let .Some(cursor) = room.older_cursor else { return false }
+    let rid = room.id.clone()
+    try {
+        let page = client.history_page(rid, .Some(cursor), 80)?
+        let added = d.prepend_older(move page)
+        if added > 0 { d.status = "Loaded $added older messages" }
+        else { d.status = "Beginning of history" }
+        added > 0
+    } catch {
+        Problem { reason } => { d.status = "History: $reason"; false },
     }
 }
 
@@ -208,6 +242,49 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 .Stay => {},
                 .Reload => d.reload(client),
                 .Open(index) => d.switch(client, index, screen.rt.cols),
+                .CreateRoom => {
+                    let name = d.nav.new_name.text().trim()
+                    let ws = d.nav.new_ws.text().trim()
+                    try {
+                        let ch = client.open_channel(name, ws)?
+                        let room = client.read(ch.id)?
+                        d.open(move room)
+                        d.reload(client)
+                        d.status = "Created #${ch.label()}"
+                    } catch { Problem { reason } => d.nav.notice = "Create failed: $reason" }
+                },
+                .SpawnAgent => d.spawn_agent(client, host.now()),
+                .LoadOlder => { let _ = d.load_older(client) },
+                .RunSearch => {
+                    let q = d.search.query.text().trim()
+                    if q.is_empty() { continue }
+                    try {
+                        let hits = client.search(q, 40)?
+                        d.search.apply(q, move hits, d.id())
+                    } catch { Problem { reason } => d.search.notice = "Search: $reason" }
+                },
+                .JumpHit(idx) => {
+                    if idx >= d.search.hits.len() { continue }
+                    let target_ch = d.search.hits[idx].channel_id.clone()
+                    let target_seq = d.search.hits[idx].seq
+                    d.mode = .Read
+                    if target_ch != d.id() {
+                        try {
+                            let room = client.read(target_ch)?
+                            d.open(move room)
+                            if d.ctx.shown(screen.rt.cols) { d.fetch_activities(client, false) }
+                        } catch {
+                            Problem { reason } => { d.status = "Open hit failed: $reason"; continue },
+                        }
+                    }
+                    // Load older pages if the target message precedes our loaded window.
+                    for _ in 0..5u64 {
+                        if d.has_seq(target_seq) || !d.has_older() { break }
+                        if !d.load_older(client) { break }
+                    }
+                    d.seek_seq(target_seq)
+                    d.status = "Jumped to #$target_seq"
+                },
                 .LoadActivities => d.fetch_activities(client, false),
                 .RefreshActivities => {
                     d.fetch_activities(client, true)

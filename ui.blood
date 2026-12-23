@@ -85,7 +85,9 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str) needs { 
     let start = d.stream.top()
     let limit = std.num.min(d.stream.len(), start + d.stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-        if limit == 0 { v.text("  No messages yet. Press i to write.", tui.TextOptions { foreground: soft() }) }
+        if limit == 0 {
+            v.text("  No messages yet. Press i to write, or a → n to start an agent.", tui.TextOptions { foreground: soft() })
+        }
         for i in start..limit {
             match d.stream.row(i).content {
                 .Byline(index) => byline(mut v, room.messages[index], session),
@@ -161,8 +163,62 @@ fn queued_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) {
     }
 }
 
+fn search_panel_height(d: Desk) -> u64 {
+    if !(d.mode is .Search) { return 0 }
+    let rows = if d.search.visible.is_empty() { 1u64 } else { std.num.min(6u64, d.search.visible.len()) }
+    rows + 1
+}
+
+fn search_panel(mut v: tui.View<Intent>, mut d: Desk, cols: u64) {
+    let scope = if d.search.room_only { "this room" } else { "all rooms" }
+    let count = d.search.visible.len()
+    let badge = if d.search.last_query.is_empty() { "[$scope]" } else { "$count · [$scope]" }
+    let input_w = std.num.max(8u64, cols.saturating_sub(badge.str_width() + 6)).to_u16()
+    d.search.query.sync_scroll(input_w, 1)
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+        v.text(" / ", tui.TextOptions { foreground: mint(), bold: true })
+        tui.text_input(mut v, "search", mut d.search.query, "Search messages (Enter)…", tui.TextInputOptions {
+            height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+        })
+        v.text_untrusted(" $badge ", tui.TextOptions { foreground: sky() })
+    }
+    if count == 0 {
+        let msg = if !d.search.notice.is_empty() { d.search.notice.clone() }
+                  else if d.search.last_query.is_empty() { "  Type a query and press Enter to search history" }
+                  else { "  No matches for \"${d.search.last_query}\" ($scope · Tab to switch)" }
+        v.text_untrusted(msg, tui.TextOptions {
+            width: .Fill, height: .Fixed(1), background: panel(),
+            foreground: if !d.search.notice.is_empty() { amber() } else { soft() },
+        })
+        return
+    }
+    let visible_h = std.num.min(6u64, count)
+    let start = std.num.min(d.search.cursor.saturating_sub(visible_h / 2), count.saturating_sub(visible_h))
+    for i in start..std.num.min(start + visible_h, count) {
+        let hit = d.search.hits[d.search.visible[i]]
+        let is_sel = i == d.search.cursor
+        let lead = if is_sel { "›" } else { " " }
+        let bg = if is_sel { highlight() } else { panel() }
+        let room_tag = if d.search.room_only { "" } else {
+            let rn = hit.channel_name ?? hit.channel_id.clone()
+            "#${terminal.sanitize(rn)} · "
+        }
+        let who = "@${terminal.sanitize(hit.author)}"
+        let prefix = "$lead $room_tag$who · "
+        let snippet = make_preview(hit.snippet, std.num.max(10u64, cols.saturating_sub(prefix.str_width() + 4)))
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+            v.text_untrusted(prefix, tui.TextOptions { foreground: if is_sel { mint() } else { sky() }, bold: is_sel })
+            v.text_untrusted(snippet, tui.TextOptions { width: .Fill, foreground: if is_sel { ink() } else { soft() } })
+        }
+    }
+}
+
 fn hints(d: Desk, narrow: bool) -> str {
     if d.browsing() { return channel_help(d, narrow) }
+    if d.mode is .Search {
+        return if narrow { "Enter search/jump  Tab scope  Esc" }
+               else { "Enter search / jump    ↑↓ select    Tab this/all rooms    Esc close" }
+    }
     if !d.status.is_empty() { return d.status.clone() }
     let rid = d.id()
     let busy = !rid.is_empty() && d.live.has_interruptible(rid)
@@ -179,23 +235,27 @@ fn hints(d: Desk, narrow: bool) -> str {
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
     } else if queued {
         if narrow { "x run queued   a context   q quit" }
-        else { "x / Ctrl+X interrupt & run queued   a context   i write   c channels   q quit" }
+        else { "x / Ctrl+X interrupt & run queued   a context   i write   / search   q quit" }
     } else if busy {
         if narrow { "x interrupt   a context   q quit" }
-        else { "x interrupt   a context   i write   c channels   t latest   q quit" }
-    } else if narrow { "c channels   a context   t latest   q quit" }
-    else { "c channels   a context   j/k jump   ↑↓ scroll   t latest   q quit" }
+        else { "x interrupt   a context   i write   / search   c channels   q quit" }
+    } else if narrow { "c channels   a context   / search   q quit" }
+    else { "c channels   a context   / search   j/k jump   t latest   q quit" }
 }
 
 fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     let writing = d.mode is .Write
-    let tint = if writing || d.browsing() { mint() } else { soft() }
+    let tint = if writing || d.browsing() || d.mode is .Search { mint() } else { soft() }
     let lead = if d.browsing() {
-        if d.nav.visible.is_empty() { " ── Channels " }
+        if d.mode is .NewRoom { " ── New Room " }
+        else if d.nav.visible.is_empty() { " ── Channels " }
         else {
             let ch = d.nav.channels[d.nav.visible[d.nav.cursor]]
             " ── Open #${ch.label()} · ${ch.visibility} "
         }
+    } else if d.mode is .Search {
+        let destination = if d.room is .Some(room) { "#${room.name}" } else { "Rooms" }
+        " ── Search · $destination "
     } else {
         let mode = if writing { "INSERT" } else if d.draft.is_empty() { "i Write" } else { "i Resume draft" }
         let destination = if d.room is .Some(room) { "#${room.name}" } else { "Room" }
@@ -215,16 +275,18 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     v.text_untrusted(" $help", tui.TextOptions {
         width: .Fill, height: .Fixed(1), background: panel(),
         foreground: if d.browsing() { if d.nav.notice.is_empty() { mint() } else { amber() } }
+                    else if d.mode is .Search { mint() }
                     else if d.status.is_empty() { soft() } else { amber() },
     })
 }
 
 fn channel_help(d: Desk, narrow: bool) -> str {
     if !d.nav.notice.is_empty() { return d.nav.notice.clone() }
+    if d.mode is .NewRoom { return "Tab field   Enter create   Esc cancel" }
     if d.mode is .Filter { return "↑↓ select   Enter open   Esc clear" }
     let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
-    if narrow { "↑↓  Enter open  / filter  $leave" }
-    else { "j/k select   Enter open   / filter   r refresh   $leave" }
+    if narrow { "↑↓  Enter  / filter  n new  $leave" }
+    else { "j/k select   Enter open   / filter   n new   r refresh   $leave" }
 }
 
 priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: bool, wide: bool) {
@@ -254,14 +316,42 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
 fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
     let focused = d.browsing()
     let count = d.nav.visible.len()
-    let height = v.rows.to_u64().saturating_sub(3)
+    let form_h = if d.mode is .NewRoom { 3u64 } else { 0u64 }
+    let height = v.rows.to_u64().saturating_sub(3 + form_h)
     let start = std.num.min(d.nav.cursor.saturating_sub(height / 2), count.saturating_sub(height))
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
             v.text(" kea / channels", tui.TextOptions { width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true })
             v.text("$count ", tui.TextOptions { foreground: soft() })
         }
-        if d.mode is .Filter {
+        if d.mode is .NewRoom {
+            let iw = width.to_u64().saturating_sub(7).to_u16()
+            d.nav.new_name.sync_scroll(iw, 1)
+            d.nav.new_ws.sync_scroll(iw, 1)
+            v.text(" NEW ROOM", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+            let n_act = d.nav.new_field == 0
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if n_act { highlight() } else { panel() } }) { mut v =>
+                v.text(if n_act { "› name " } else { "  name " }, tui.TextOptions { foreground: if n_act { mint() } else { soft() } })
+                if n_act {
+                    tui.text_input(mut v, "new-name", mut d.nav.new_name, "room-name", tui.TextInputOptions {
+                        height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                    })
+                } else {
+                    v.text_untrusted(d.nav.new_name.text(), tui.TextOptions { width: .Fill, foreground: soft() })
+                }
+            }
+            let w_act = d.nav.new_field == 1
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if w_act { highlight() } else { panel() } }) { mut v =>
+                v.text(if w_act { "› dir  " } else { "  dir  " }, tui.TextOptions { foreground: if w_act { mint() } else { soft() } })
+                if w_act {
+                    tui.text_input(mut v, "new-ws", mut d.nav.new_ws, "optional path", tui.TextInputOptions {
+                        height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                    })
+                } else {
+                    v.text_untrusted(make_preview(d.nav.new_ws.text(), iw.to_u64()), tui.TextOptions { width: .Fill, foreground: soft() })
+                }
+            }
+        } else if d.mode is .Filter {
             d.nav.query.sync_scroll(width.to_u64().saturating_sub(3).to_u16(), 1)
             v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
                 v.text(" / ", tui.TextOptions { foreground: mint() })
@@ -270,7 +360,7 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
                 })
             }
         } else {
-            v.text(if focused { " / Filter" } else { " c Browse" }, tui.TextOptions { height: .Fixed(1), foreground: soft() })
+            v.text(if focused { " / Filter  n New" } else { " c Browse" }, tui.TextOptions { height: .Fixed(1), foreground: soft() })
         }
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
             if count == 0 {
@@ -278,13 +368,15 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
                 v.text(empty, tui.TextOptions { foreground: soft() })
             }
             for i in start..std.num.min(start + height, count) {
-                channel_row(mut v, d, d.nav.channels[d.nav.visible[i]], focused && i == d.nav.cursor, !docked && width >= 46)
+                channel_row(mut v, d, d.nav.channels[d.nav.visible[i]], focused && !(d.mode is .NewRoom) && i == d.nav.cursor, !docked && width >= 46)
             }
         }
-        let help = if !docked { channel_help(d, width < 60) } else if !focused { "[] cycle  Tab last room" }
-                   else if count == 0 { "" } else { d.nav.selected() }
+        let help = if !docked { channel_help(d, width < 60) }
+                   else if d.mode is .NewRoom { if !d.nav.notice.is_empty() { d.nav.notice.clone() } else { "Tab field  Enter create" } }
+                   else if !focused { "[] cycle  Tab last room" }
+                   else if count == 0 { "n new" } else { "${d.nav.selected()} · n new" }
         v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),
-            foreground: if !docked && !d.nav.notice.is_empty() { amber() } else { soft() },
+            foreground: if !d.nav.notice.is_empty() { amber() } else if d.mode is .NewRoom { mint() } else { soft() },
         })
     }
 }
@@ -312,14 +404,15 @@ priv fn status_color(status: str) -> tui.Color {
 priv fn context_help(d: Desk, rid: str, docked: bool) -> str {
     if !d.ctx.notice.is_empty() { return d.ctx.notice.clone() }
     if d.mode is .PickModel { return "j/k pick  Enter apply  Esc back" }
+    if d.mode is .SpawnAgent { return "←→ pick  Tab next  Enter start" }
     if !d.inspecting() { return "a focus  A hide" }
     let base_hint = if d.ctx.selected_agent(d.live, rid) is .Some(aidx) {
         let st = d.live.agents[aidx].session.status
-        if resumable_status(st) { "r wake  m model  a hide" }
-        else if interruptible_status(st) { "x stop  Enter view  a hide" }
-        else { "m model  r refresh  Enter view" }
+        if resumable_status(st) { "r wake  m model  n add  a hide" }
+        else if interruptible_status(st) { "x stop  n add  Enter view" }
+        else { "m model  n add  r refresh" }
     } else {
-        if docked { "Esc back  a hide" } else { "Esc back" }
+        if docked { "n add agent  Esc back  a hide" } else { "n add agent  Esc back" }
     }
     if docked { move base_hint } else { "$base_hint  Esc" }
 }
@@ -391,21 +484,53 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
             v.text_untrusted(" context · $room_name", tui.TextOptions {
                 width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true,
             })
-            v.text(if focused { "a hide " } else { "a " }, tui.TextOptions { foreground: soft() })
+            v.text(if focused { "n add " } else { "a " }, tui.TextOptions { foreground: soft() })
         }
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
             v.text(" AGENTS (${agents.len()})", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), bold: true })
             if agents.is_empty() {
-                v.text("  No agents in this room", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
+                v.text("  No agents yet · press n to add", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
             }
             for i in 0..agents.len() {
                 let aidx = agents[i]
-                let is_sel = focused && !(d.mode is .PickModel) && d.ctx.cursor == i
+                let is_sel = focused && d.mode is .Context && d.ctx.cursor == i
                 let is_active = selected_agent is .Some(cur) && cur == aidx
                 agent_card(mut v, d.live.agents[aidx], is_sel, is_active, w)
             }
             v.text("", tui.TextOptions { height: .Fixed(1) })
-            if d.mode is .PickModel && selected_agent is .Some(aidx) {
+            if d.mode is .SpawnAgent {
+                v.text(" ADD AGENT", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+                let f0 = d.ctx.spawn_field == 0
+                let f1 = d.ctx.spawn_field == 1
+                let f2 = d.ctx.spawn_field == 2
+                let drv = spawn_driver_name(d.ctx.spawn_driver)
+                let rol = spawn_role_name(d.ctx.spawn_role)
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f0 { highlight() } else { panel() } }) { mut v =>
+                    v.text(if f0 { "› driver  " } else { "  driver  " }, tui.TextOptions { foreground: if f0 { mint() } else { soft() } })
+                    v.text("‹ $drv ›", tui.TextOptions { foreground: ink(), bold: f0 })
+                }
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f1 { highlight() } else { panel() } }) { mut v =>
+                    v.text(if f1 { "› role    " } else { "  role    " }, tui.TextOptions { foreground: if f1 { mint() } else { soft() } })
+                    v.text("‹ $rol ›", tui.TextOptions { foreground: ink(), bold: f1 })
+                }
+                let hw = std.num.max(8u64, w.saturating_sub(11)).to_u16()
+                d.ctx.spawn_handle.sync_scroll(hw, 1)
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f2 { highlight() } else { panel() } }) { mut v =>
+                    v.text(if f2 { "› handle  " } else { "  handle  " }, tui.TextOptions { foreground: if f2 { mint() } else { soft() } })
+                    if f2 {
+                        tui.text_input(mut v, "spawn-handle", mut d.ctx.spawn_handle, "optional", tui.TextInputOptions {
+                            height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                        })
+                    } else {
+                        let shown = if d.ctx.spawn_handle.is_empty() { "(default)" } else { d.ctx.spawn_handle.text() }
+                        v.text_untrusted(shown, tui.TextOptions { width: .Fill, foreground: soft() })
+                    }
+                }
+                let ws_dir = if d.room is .Some(r) && !r.workspaces.is_empty() { r.workspaces[0].path.clone() } else { d.default_cwd.clone() }
+                if !ws_dir.is_empty() {
+                    v.text_untrusted("  dir     ${make_preview(ws_dir, w.saturating_sub(11))}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
+                }
+            } else if d.mode is .PickModel && selected_agent is .Some(aidx) {
                 let sess = d.live.agents[aidx].session
                 v.text_untrusted(" MODEL · @${agent_handle(sess)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
                 for i in 0..sess.available_models.len() {
@@ -476,7 +601,12 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
     let rid = d.id()
     let show_activity = !rid.is_empty() && d.live.has_busy(rid)
     let show_queued = !rid.is_empty() && d.live.has_queued(rid)
-    let extra_h = (if show_activity { 1u64 } else { 0u64 }) + (if show_queued { 1u64 } else { 0u64 })
+    let search_h = search_panel_height(d)
+    let show_older = d.has_older() && d.stream.reading.is_some() && d.stream.top() == 0
+    let extra_h = (if show_activity { 1u64 } else { 0u64 })
+        + (if show_queued { 1u64 } else { 0u64 })
+        + (if show_older { 1u64 } else { 0u64 })
+        + search_h
     let width = std.num.max(1u64, cols.saturating_sub(6))
     let height = std.num.max(1u64, rows.saturating_sub(3 + input_h + extra_h))
     d.layout(width, height)
@@ -484,7 +614,11 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
         if d.room is .Some(room) {
             header(mut v, d, room, docked)
+            if show_older {
+                v.text("  ↑ Older messages above · press ↑ or p to load", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: sky() })
+            }
             timeline(mut v, d, room, session)
+            if search_h > 0 { search_panel(mut v, mut d, cols) }
             if show_queued { queued_line(mut v, d, room.id, cols) }
             if show_activity { activity_line(mut v, d, room.id, cols) }
         }
