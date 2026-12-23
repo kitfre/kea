@@ -8,6 +8,7 @@ struct Problem { reason: str }
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Request {
+    ListChannels { session_id: str, include_closed: bool },
     ChannelRead { session_id: str, channel: str, limit: u64 },
     ChannelSend { session_id: str, target: str, handle: str, body: str },
     Subscribe { session_id: str, include_channels: bool, include_channel_updates: bool, include_output: bool },
@@ -28,6 +29,7 @@ struct Channel { id: str, name: Option<str>, visibility: str }
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
+    Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
     ChannelSent { channel_id: str },
     Error { message: str },
@@ -87,6 +89,13 @@ fn Client.exchange(client: Client, move request: Request) -> Reply
         std.json.Bad { .. } | std.Malformed { .. } => fail Problem { reason: "Malformed Cant response" },
         _ => ?,
     }
+}
+
+fn Client.channels(client: Client) -> Vec<Channel>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ListChannels { session_id: client.session.clone(), include_closed: false })?
+    let .Channels { channels } = move reply else { fail Problem { reason: "Expected channel list" } }
+    move channels
 }
 
 fn Client.read(client: Client, target: str) -> Room

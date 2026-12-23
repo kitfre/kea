@@ -1,26 +1,66 @@
 namespace blood_kea
 
 @derive(Copy)
-enum Mode { Read, Write }
+enum Mode { Read, Write, Channels, Filter }
 @derive(Copy, Eq)
-enum Intent { Stay, Send, Quit }
+enum Intent { Stay, Send, Quit, Reload, Open(u64) }
+
+struct Place {
+    draft: tui.TextInputState,
+    reading: Option<Anchor> = .None,
+    status: str = "",
+}
 
 struct Desk {
-    room: Room,
+    room: Option<Room>,
+    nav: Navigator,
+    saved: Map<str, Place>,
     stream: Stream = Stream {},
-    mode: Mode = .Read,
+    mode: Mode,
     draft: tui.TextInputState,
     status: str = "",
     online: bool = false,
 }
 
-fn Desk.new(move room: Room) -> Desk {
-    Desk { room, draft: tui.TextInputState.multiline() }
+fn Desk.new(move room: Option<Room> = .None) -> Desk {
+    let mode = if room.is_some() { Mode.Read } else { Mode.Channels }
+    let nav = Navigator { query: tui.TextInputState.single_line() }
+    Desk { room, mode, nav, saved: Map.new<str, Place>(), draft: tui.TextInputState.multiline() }
+}
+
+fn Desk.id(d: Desk) -> str {
+    if d.room is .Some(room) { return room.id.clone() }
+    ""
+}
+
+fn Desk.layout(mut d: Desk, width: u64, height: u64) {
+    if d.room is .Some(room) { d.stream.layout(room, width, height) }
+}
+
+// Commit only after a successful read. Keep the editor (including its caret
+// and undo history) and anchor, but never cache another room's rendered rows.
+fn Desk.open(mut d: Desk, move room: Room) {
+    if d.id() != room.id {
+        let next = d.saved.remove(room.id) ?? Place { draft: tui.TextInputState.multiline() }
+        if d.room is .Some(old) {
+            let place = Place { draft: move d.draft, reading: d.stream.reading, status: move d.status }
+            d.saved.insert(old.id.clone(), move place)
+            d.nav.previous = .Some(old.id.clone())
+        }
+        d.draft = move next.draft
+        d.status = move next.status
+        d.stream = Stream { reading: next.reading }
+    }
+    d.room = .Some(move room)
+    d.stream.width = 0
+    d.mode = .Read
+    d.nav.query.clear()
+    d.nav.filter(d.id())
 }
 
 fn Desk.refresh(mut d: Desk, move snapshot: Room) {
     if !d.online && !d.status.is_empty() { d.status = "Reconnected · check before resending" }
-    d.room = move snapshot
+    d.room = .Some(move snapshot)
     d.stream.width = 0
     d.online = true
 }
@@ -36,6 +76,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind == terminal.KEY_RELEASE { return .Stay }
     let c = key.code
     if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
+    if d.browsing() { return d.channel_key(key) }
     if d.mode is .Write {
         match d.draft.handle_key(key) {
             .Cancel => d.mode = .Read,
@@ -48,6 +89,9 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if key.mods != 0 { return .Stay }
+    if c == 'c' { d.mode = .Channels; d.nav.filter(d.id()); return .Reload }
+    if c == terminal.KEY_TAB { return d.nav.back() }
+    if c == '[' || c == ']' { return d.nav.adjacent(d.id(), c == ']') }
     let top = d.stream.top()
     let page = std.num.max(1u64, d.stream.height.saturating_sub(1))
     if c == 'q' { return .Quit }
@@ -68,11 +112,22 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
         .Paste { span } => {
             let start = span.off.to_u64()
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
-            d.mode = .Write
-            if d.draft.paste(text) { d.status = "" }
+            if d.browsing() {
+                d.mode = .Filter
+                if d.nav.query.paste(text) { d.nav.filter("") }
+            } else {
+                d.mode = .Write
+                if d.draft.paste(text) { d.status = "" }
+            }
             .Stay
         },
         .Mouse { kind, .. } => {
+            if d.browsing() {
+                if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                    d.nav.step(kind == terminal.MOUSE_SCROLL_DOWN)
+                }
+                return .Stay
+            }
             let top = d.stream.top()
             if kind == terminal.MOUSE_SCROLL_UP { d.stream.seek(top.saturating_sub(3)) }
             if kind == terminal.MOUSE_SCROLL_DOWN { d.stream.seek(top + 3) }

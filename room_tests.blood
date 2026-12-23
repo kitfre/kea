@@ -9,20 +9,20 @@ fn fixture(first: u64) -> Room {
 }
 
 test "a shifted history window and a narrower terminal keep the same reading position" {
-    let d = Desk.new(fixture(10))
-    d.stream.layout(d.room, 60, 4)
+    let d = Desk.new(.Some(fixture(10)))
+    d.layout(60, 4)
     assert d.stream.top() == 6
     d.stream.jump(false)
     assert d.stream.rows[d.stream.top()].at.seq == 12
     d.refresh(fixture(11))
-    d.stream.layout(d.room, 5, 4)
+    d.layout(5, 4)
     assert d.stream.rows[d.stream.top()].at.seq == 12
     let _ = d.key(tui.KeyEvent { code: 't' })
     assert d.stream.top() == d.stream.bottom()
 }
 
 test "paste, escape, and an unconfirmed send keep the draft; confirmation clears it" {
-    let d = Desk.new(fixture(1))
+    let d = Desk.new(.Some(fixture(1)))
     let pasted = terminal.Event.Paste { span: std.bytes.Span { off: 1, len: 7 } }
     assert d.input(pasted, b"!one\ntwo!") == .Stay
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
@@ -33,6 +33,51 @@ test "paste, escape, and an unconfirmed send keep the draft; confirmation clears
     assert d.draft.text() == "one\ntwo"
     d.sent()
     assert d.mode is .Read && d.draft.is_empty()
+}
+
+fn choice(id: str, name: str) -> Channel {
+    Channel { id: id.clone(), name: .Some(name.clone()), visibility: "private" }
+}
+
+test "filter prefers exact matches; refresh tracks selection by ID without opening a room" {
+    let d = Desk.new()
+    d.nav.update([choice("ch-7", "kea"), choice("ch-2", "blood-kea")], "")
+    assert d.nav.selected() == "ch-2"
+    let _ = d.key(tui.KeyEvent { code: '/' })
+    for c in "KeA".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+    assert d.nav.selected() == "ch-7"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+    d.nav.update([choice("ch-1", "a-kea"), choice("ch-7", "kea"), choice("ch-2", "blood-kea")], "")
+    assert d.nav.selected() == "ch-2"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Open(1)
+    assert d.room.is_none()
+    let _ = d.key(tui.KeyEvent { code: 'z' })
+    assert d.nav.visible.is_empty() && d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+}
+
+test "channel browsing leaves the destination alone; switching restores only that room's draft and anchor" {
+    let d = Desk.new(.Some(fixture(10)))
+    d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], d.id())
+    d.layout(60, 4)
+    d.stream.jump(false)
+    let _ = d.draft.paste("garden draft")
+    assert d.key(tui.KeyEvent { code: 'c' }) == .Reload
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.nav.selected() == "ch-8" && d.id() == "ch-7"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+    assert d.nav.selected() == "ch-7" && d.draft.text() == "garden draft"
+    assert d.key(tui.KeyEvent { code: ']' }) == .Open(1)
+    let woods = fixture(30)
+    woods.id = "ch-8"
+    woods.name = "woods"
+    d.open(move woods)
+    assert d.draft.is_empty() && d.stream.reading.is_none()
+    let _ = d.draft.paste("woods draft")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Open(0)
+    d.open(fixture(11))
+    d.layout(5, 4)
+    assert d.draft.text() == "garden draft" && d.stream.rows[d.stream.top()].at.seq == 12
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Open(1)
 }
 
 test "a split update waits for its newline and other channels do not refresh this room" {
@@ -60,7 +105,7 @@ test "a Cant send keeps Rust Kea's identity and encodes literal text as one fram
 
 test "up arrow scrolls row by row without DECSTBM hardware scroll bands" {
     provide { std.sys.Clock.Fixed } {
-        let d = Desk.new(fixture(1))
+        let d = Desk.new(.Some(fixture(1)))
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(60, 8, caps, tui.RunConfig { title: "Blood Kea" })
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-other") }

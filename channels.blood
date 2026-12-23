@@ -1,0 +1,100 @@
+namespace blood_kea
+
+// The cursor belongs to the filtered list, never to the send destination.
+struct Navigator {
+    channels: Vec<Channel> = [],
+    visible: Vec<u64> = [],
+    cursor: u64 = 0,
+    query: tui.TextInputState,
+    previous: Option<str> = .None,
+    notice: str = "",
+}
+
+fn Channel.label(ch: Channel) -> view str {
+    if ch.name is .Some(name) { return name }
+    ch.id
+}
+
+fn Navigator.selected(n: Navigator) -> str {
+    if n.visible.is_empty() { return "" }
+    n.channels[n.visible[n.cursor]].id.clone()
+}
+
+fn Navigator.filter(mut n: Navigator, prefer: str) {
+    let needle = std.text.lower(n.query.text().trim())
+    if needle.starts_with("#") { needle = needle[1..needle.len()].clone() }
+    n.visible.clear()
+    n.cursor = 0
+    for i in 0..n.channels.len() {
+        let ch = n.channels[i]
+        let name = std.text.lower(ch.label())
+        if !needle.is_empty() && !name.contains(needle) && !ch.id.contains(needle) { continue }
+        // A typed “kea” should beat “blood-kea”; a list refresh keeps the chosen ID.
+        let exact = !needle.is_empty() && (name == needle || ch.id == needle)
+        if ch.id == prefer || (prefer.is_empty() && exact) { n.cursor = n.visible.len() }
+        n.visible.push(i)
+    }
+    n.notice = ""
+}
+
+fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) {
+    let selected = n.selected()
+    channels.sort_by { a, b =>
+        let order = std.text.cmp(std.text.lower(a.label()), std.text.lower(b.label()))
+        if order is .Equal { std.text.cmp(a.id, b.id) } else { order }
+    }
+    n.channels = move channels
+    n.filter(if selected.is_empty() { active } else { selected })
+}
+
+fn Navigator.step(mut n: Navigator, down: bool) {
+    if n.visible.is_empty() { return }
+    n.cursor = if down { std.num.min(n.cursor + 1, n.visible.len() - 1) } else { n.cursor.saturating_sub(1) }
+    n.notice = ""
+}
+
+fn Navigator.adjacent(n: Navigator, active: str, forward: bool) -> Intent {
+    let count = n.channels.len()
+    if count == 0 { return .Stay }
+    for i in 0..count {
+        if n.channels[i].id == active {
+            return .Open(if forward { (i + 1) % count } else { (i + count - 1) % count })
+        }
+    }
+    .Open(0)
+}
+
+fn Navigator.back(n: Navigator) -> Intent {
+    if n.previous is .Some(id) {
+        for i in 0..n.channels.len() {
+            if n.channels[i].id == id { return .Open(i) }
+        }
+    }
+    .Stay
+}
+
+fn Desk.browsing(d: Desk) -> bool { d.mode is .Channels | .Filter }
+
+fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let typing = d.mode is .Filter
+    if c == terminal.KEY_ESCAPE {
+        if typing { d.mode = .Channels; d.nav.query.clear(); d.nav.filter(d.nav.selected()) }
+        else if d.room.is_some() { d.mode = .Read; d.nav.filter(d.id()) }
+        return .Stay
+    }
+    if c == terminal.KEY_ENTER {
+        if key.kind == terminal.KEY_PRESS && !d.nav.visible.is_empty() { return .Open(d.nav.visible[d.nav.cursor]) }
+        return .Stay
+    }
+    if c == terminal.KEY_UP || c == terminal.KEY_DOWN { d.nav.step(c == terminal.KEY_DOWN); return .Stay }
+    if typing {
+        if d.nav.query.handle_key(key) is .Changed { d.nav.filter("") }
+    } else if key.mods == 0 {
+        if c == 'q' { return .Quit }
+        if c == 'r' { return .Reload }
+        if c == 'j' || c == 'k' { d.nav.step(c == 'j') }
+        if c == '/' { d.mode = .Filter }
+    }
+    .Stay
+}

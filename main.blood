@@ -3,13 +3,14 @@ namespace blood_kea
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         let args = std.os.args()
-        if args.len() != 2 || args[0] != "attach" {
-            std.sys.Stdio.eprintln("usage: blood_kea attach <channel-name-or-id>")
+        if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
+            std.sys.Stdio.eprintln("usage: blood_kea [attach [channel-name-or-id]]")
             return if args.len() == 1 && args[0] == "--help" { 0u8 } else { 2u8 }
         }
         let client = local_client()
         try {
-            let desk = Desk.new(client.read(args[1])?)
+            let room: Option<Room> = if args.len() == 2 { .Some(client.read(args[1])?) } else { .None }
+            let desk = Desk.new(move room)
             run(client, mut desk)?
             0u8
         } catch {
@@ -37,8 +38,10 @@ fn run(client: Client, mut desk: Desk)
             defer std.os.close_quiet(move feed)
             let pending = std.bytes.Bytes.new()
             while screen.pump(mut host, wake, mut desk, client, .Feed(feed.borrow())) {
-                if changed(feed, mut pending, desk.room.id)? {
-                    desk.refresh(client.read(desk.room.id)?)
+                if changed(feed, mut pending, desk.id())? {
+                    if !desk.online { desk.reload(client) }
+                    if desk.room is .Some(room) { desk.refresh(client.read(room.id)?) }
+                    else { desk.online = true }
                     screen.rt.mark_dirty()
                 }
             }
@@ -51,6 +54,26 @@ fn run(client: Client, mut desk: Desk)
         }
         let retry = host.now() + 1_500_000_000
         if !screen.pump(mut host, wake, mut desk, client, .Retry(retry)) { return }
+    }
+}
+
+fn Desk.reload(mut d: Desk, client: Client) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    try {
+        d.nav.update(client.channels()?, d.id())
+    } catch { Problem { reason } => d.nav.notice = "Channels: $reason" }
+}
+
+fn Desk.switch(mut d: Desk, client: Client, index: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let id = d.nav.channels[index].id.clone()
+    try {
+        let room = client.read(id)?
+        if room.id != id { fail Problem { reason: "Unexpected channel" } }
+        d.open(move room)
+    } catch {
+        Problem { reason } => {
+            if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
+            d.nav.notice = "Could not open: $reason"
+        },
     }
 }
 
@@ -104,9 +127,12 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             match d.input(event, screen.rt.rx.view_of()) {
                 .Quit => return false,
                 .Stay => {},
+                .Reload => d.reload(client),
+                .Open(index) => d.switch(client, index),
                 .Send => {
+                    let .Some(room) = d.room else { continue }
                     try {
-                        client.send(d.room.id, d.draft.text())?
+                        client.send(room.id, d.draft.text())?
                         d.sent()
                     } catch { Problem { reason } => d.status = "Send unconfirmed: $reason" }
                 },

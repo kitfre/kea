@@ -1,16 +1,22 @@
 # Blood Kea
 
-A one-room terminal client for a running local Cant daemon. It's a Blood experiment, not a replacement for the Rust workbench. It uses the same local human identity as Kea. **Enter posts a real room message.**
+A terminal chat client for a running local Cant daemon. It's a Blood experiment, not a replacement for the Rust workbench. It uses the same local human identity as Kea. **Enter in the composer posts a real room message.**
 
 ```sh
 blood build -o blood_kea
-./blood_kea attach blood-kea   # or substitute the room ID
+./blood_kea                    # browse channels (also: ./blood_kea attach)
+./blood_kea attach blood-kea   # open by name or ID
 ```
 
 Use `blood run -- attach blood-kea` to build and run in one step. This project pins Blood 0.0.19. On a fresh checkout run `blood pkg fetch` first. Tested on Linux. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
 
+The channel list docks at 100 columns and opens full-screen in narrower panes. `c` focuses it and refreshes the list. Move with `j`/`k` or ↑/↓, `/` filters by name or ID, `r` refreshes, and `Enter` opens the selection. `Esc` clears the filter, then returns to the conversation. The highlight is only a selection: `●` marks the open room, `✎` marks an unsent draft. Each room keeps its own draft and reading position for this session.
+
 | In the room | Action |
 | --- | --- |
+| `c` | Browse channels |
+| `Tab` | Switch back to the last room |
+| `[` / `]` | Previous / next channel alphabetically |
 | `i` | Write or resume a draft |
 | `Enter` / `Alt+Enter` | Send / insert a newline while writing |
 | `Esc` | Return to reading, keeping the draft in memory |
@@ -24,6 +30,6 @@ Bracketed paste inserts text without submitting it. On a disconnect the client k
 
 Posted messages render as Markdown. Headings, emphasis, task lists, quotes and alerts use Kea's Frappé palette. Named links get numbered destinations at the end of each message. Tables switch to labeled records on narrow terminals. Fenced code keeps its indentation and language label, without syntax highlighting or folding. The editor and the text sent to Cant stay literal.
 
-Scope: the latest 80 posted messages in one existing room. No token-by-token previews, automatic steward startup, agent controls, REPL, or room management. Use Rust Kea for those.
+Scope: the latest 80 posted messages in the active room, fetched afresh on switch. No token-by-token previews, automatic steward startup, agent controls, REPL, or room management. Use Rust Kea for those.
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.

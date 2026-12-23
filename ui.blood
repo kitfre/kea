@@ -19,13 +19,13 @@ fn clock_label(ms: u64) -> str needs { std.sys.Clock } {
     "${two(clock.hour)}:${two(clock.minute)}"
 }
 
-fn header(mut v: tui.View<Intent>, d: Desk) {
+fn header(mut v: tui.View<Intent>, d: Desk, room: Room, docked: bool) {
     let paused = d.stream.reading.is_some()
     let tint = if !d.online || paused { amber() } else { mint() }
     let label = if !d.online { "reconnecting" } else if paused { "↑ paused" } else { "● live" }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
-        v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true })
-        v.text_untrusted("#${d.room.name} · ${d.room.visibility}", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+        if !docked { v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true }) }
+        v.text_untrusted("#${room.name} · ${room.visibility}", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
         v.text(label, tui.TextOptions { foreground: tint })
     }
 }
@@ -41,14 +41,14 @@ fn byline(mut v: tui.View<Intent>, msg: Message, session: str) needs { std.sys.C
     }
 }
 
-fn timeline(mut v: tui.View<Intent>, d: Desk, session: str) needs { std.sys.Clock } {
+fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str) needs { std.sys.Clock } {
     let start = d.stream.top()
     let limit = std.num.min(d.stream.rows.len(), start + d.stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if limit == 0 { v.text("  No messages yet. Press i to write.", tui.TextOptions { foreground: soft() }) }
         for i in start..limit {
             match d.stream.rows[i].content {
-                .Byline(index) => byline(mut v, d.room.messages[index], session),
+                .Byline(index) => byline(mut v, room.messages[index], session),
                 .Body(line) => v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
                     v.span("    ")
                     for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
@@ -59,20 +59,30 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, session: str) needs { std.sys.Cloc
 }
 
 fn hints(d: Desk, narrow: bool) -> str {
+    if d.browsing() { return channel_help(d, narrow) }
     if !d.status.is_empty() { return d.status.clone() }
     if d.mode is .Write {
         if narrow { "Enter send   Esc keep" } else { "Enter send    Alt+Enter newline    Esc keep draft" }
-    } else if narrow { "j/k jump   t latest   q quit" }
-    else { "j/k jump    ↑↓ scroll    PgUp/Dn page    t latest    q quit" }
+    } else if narrow { "c channels   t latest   q quit" }
+    else { "c channels   j/k jump   ↑↓ scroll   t latest   q quit" }
 }
 
-fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64) {
+fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     let writing = d.mode is .Write
-    let tint = if writing { mint() } else { soft() }
-    let mode = if writing { "INSERT" } else if d.draft.is_empty() { "i Write" } else { "i Resume draft" }
-    let lead = " ── $mode → Room "
-    let rule = std.text.repeat("─", v.cols.to_u64().saturating_sub(lead.str_width() + 1))
-    v.text("$lead$rule", tui.TextOptions { height: .Fixed(1), foreground: tint })
+    let tint = if writing || d.browsing() { mint() } else { soft() }
+    let lead = if d.browsing() {
+        if d.nav.visible.is_empty() { " ── Channels " }
+        else {
+            let ch = d.nav.channels[d.nav.visible[d.nav.cursor]]
+            " ── Open #${ch.label()} · ${ch.visibility} "
+        }
+    } else {
+        let mode = if writing { "INSERT" } else if d.draft.is_empty() { "i Write" } else { "i Resume draft" }
+        let destination = if d.room is .Some(room) { "#${room.name}" } else { "Room" }
+        " ── $mode → $destination "
+    }
+    let rule = std.text.repeat("─", cols.saturating_sub(lead.str_width() + 1))
+    v.text_untrusted("$lead$rule", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tint })
     if writing {
         v.row(tui.Box { width: .Fill, height: .Fixed(input_h.to_u16()) }) { mut v =>
             v.text(" › ", tui.TextOptions { foreground: mint(), bold: true })
@@ -81,26 +91,108 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64) {
             })
         }
     }
-    let help = hints(d, v.cols < 63)
+    let help = hints(d, cols < 60)
     v.text_untrusted(" $help", tui.TextOptions {
         width: .Fill, height: .Fixed(1), background: panel(),
-        foreground: if d.status.is_empty() { soft() } else { amber() },
+        foreground: if d.browsing() { if d.nav.notice.is_empty() { mint() } else { amber() } }
+                    else if d.status.is_empty() { soft() } else { amber() },
     })
 }
 
-fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
-    let cols = v.cols.to_u64()
+fn channel_help(d: Desk, narrow: bool) -> str {
+    if !d.nav.notice.is_empty() { return d.nav.notice.clone() }
+    if d.mode is .Filter { return "↑↓ select   Enter open   Esc clear" }
+    let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
+    if narrow { "↑↓  Enter open  / filter  $leave" }
+    else { "j/k select   Enter open   / filter   r refresh   $leave" }
+}
+
+priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: bool, wide: bool) {
+    let active = d.room is .Some(room) && room.id == ch.id
+    let draft = if active { !d.draft.is_empty() }
+                else { d.saved.get_view(ch.id) is .Some(place) && !place.draft.is_empty() }
+    let marker = if active { "●" } else { "#" }
+    let lead = if selected { "›" } else { " " }
+    let color = if active { mint() } else if selected { ink() } else { soft() }
+    let bg = if selected { tui.Color.hex(0x414559) } else { panel() }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+        v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
+        if draft { v.text(" ✎ ", tui.TextOptions { foreground: amber() }) }
+        if wide {
+            v.text_untrusted(" ${ch.id}  ", tui.TextOptions { foreground: soft() })
+            v.text_untrusted(ch.visibility, tui.TextOptions { width: .Fixed(9), foreground: soft() })
+        }
+    }
+}
+
+fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
+    let focused = d.browsing()
+    let count = d.nav.visible.len()
+    let height = v.rows.to_u64().saturating_sub(3)
+    let start = std.num.min(d.nav.cursor.saturating_sub(height / 2), count.saturating_sub(height))
+    v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text(" kea / channels", tui.TextOptions { width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true })
+            v.text("$count ", tui.TextOptions { foreground: soft() })
+        }
+        if d.mode is .Filter {
+            d.nav.query.sync_scroll(width.to_u64().saturating_sub(3).to_u16(), 1)
+            v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+                v.text(" / ", tui.TextOptions { foreground: mint() })
+                tui.text_input(mut v, "filter", mut d.nav.query, "Name or ID…", tui.TextInputOptions {
+                    height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                })
+            }
+        } else {
+            v.text(if focused { " / Filter" } else { " c Browse" }, tui.TextOptions { height: .Fixed(1), foreground: soft() })
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if count == 0 {
+                let empty = if !d.online { " Connecting…" } else if d.nav.channels.is_empty() { " No channels" } else { " No matches" }
+                v.text(empty, tui.TextOptions { foreground: soft() })
+            }
+            for i in start..std.num.min(start + height, count) {
+                channel_row(mut v, d, d.nav.channels[d.nav.visible[i]], focused && i == d.nav.cursor, !docked && width >= 46)
+            }
+        }
+        let help = if !docked { channel_help(d, width < 60) } else if !focused { "[ ] switch   Tab back" }
+                   else if count == 0 { "" } else { d.nav.selected() }
+        v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),
+            foreground: if !docked && !d.nav.notice.is_empty() { amber() } else { soft() },
+        })
+    }
+}
+
+fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, docked: bool) needs { std.sys.Clock } {
     let rows = v.rows.to_u64()
     let input_h = if d.mode is .Write {
         std.num.clamp(d.draft.line_count(), 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
     } else { 0u64 }
     let width = std.num.max(1u64, cols.saturating_sub(6))
     let height = std.num.max(1u64, rows.saturating_sub(3 + input_h))
-    d.stream.layout(d.room, width, height)
+    d.layout(width, height)
     if input_h > 0 { d.draft.sync_scroll(cols.saturating_sub(3).to_u16(), input_h.to_u16()) }
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
-        header(mut v, d)
-        timeline(mut v, d, session)
-        composer(mut v, mut d, input_h)
+        if d.room is .Some(room) {
+            header(mut v, d, room, docked)
+            timeline(mut v, d, room, session)
+        }
+        composer(mut v, mut d, input_h, cols)
     }
 }
+
+fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
+    let cols = v.cols
+    if d.room.is_none() || (cols < 100 && d.browsing()) {
+        channels(mut v, mut d, cols, false)
+    } else if cols >= 100 {
+        let rail = 24u16
+        v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            channels(mut v, mut d, rail, true)
+            conversation(mut v, mut d, session, (cols - rail).to_u64(), true)
+        }
+    } else {
+        conversation(mut v, mut d, session, cols.to_u64(), false)
+    }
+}
+
