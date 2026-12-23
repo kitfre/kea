@@ -3,7 +3,7 @@ namespace blood_kea
 @derive(Copy)
 enum Mode { Read, Write, Channels, Filter }
 @derive(Copy, Eq)
-enum Intent { Stay, Send, Quit, Reload, Open(u64) }
+enum Intent { Stay, Send, Interrupt, InterruptAndSend, Quit, Reload, Open(u64) }
 
 struct Place {
     draft: tui.TextInputState,
@@ -14,6 +14,7 @@ struct Place {
 struct Desk {
     room: Option<Room>,
     nav: Navigator,
+    live: Live = Live {},
     saved: Map<str, Place>,
     stream: Stream = Stream {},
     mode: Mode,
@@ -24,7 +25,16 @@ struct Desk {
 
 fn Desk.new(move room: Option<Room> = .None) -> Desk {
     let mode = if room.is_some() { Mode.Read } else { Mode.Channels }
-    let nav = Navigator { query: tui.TextInputState.single_line(), seen: Map.new<str, u64>() }
+    let nav = Navigator {
+        query: tui.TextInputState.single_line(),
+        seen: Map.new<str, u64>(),
+        last_seq: Map.new<str, u64>(),
+    }
+    if room is .Some(r) {
+        let max_seq = 0u64
+        for m in r.messages { if m.seq > max_seq { max_seq = m.seq } }
+        nav.record_seq(r.id, max_seq)
+    }
     Desk { room, mode, nav, saved: Map.new<str, Place>(), draft: tui.TextInputState.multiline() }
 }
 
@@ -34,7 +44,7 @@ fn Desk.id(d: Desk) -> str {
 }
 
 fn Desk.layout(mut d: Desk, width: u64, height: u64) {
-    if d.room is .Some(room) { d.stream.layout(room, width, height) }
+    if d.room is .Some(room) { d.stream.layout(room, width, height, d.live.replies) }
 }
 
 // Commit only after a successful read. Keep the editor (including its caret
@@ -51,9 +61,14 @@ fn Desk.open(mut d: Desk, move room: Room) {
         d.status = move next.status
         d.stream = Stream { reading: next.reading }
     }
+    let max_seq = 0u64
+    for m in room.messages { if m.seq > max_seq { max_seq = m.seq } }
+    d.nav.record_seq(room.id, max_seq)
     let _ = d.nav.observe(room.id, room.unread)
+    let _ = d.live.reconcile_room(room)
     d.room = .Some(move room)
     d.stream.width = 0
+    d.stream.live_dirty = true
     d.mode = .Read
     d.nav.query.clear()
     d.nav.filter(d.id())
@@ -61,9 +76,14 @@ fn Desk.open(mut d: Desk, move room: Room) {
 
 fn Desk.refresh(mut d: Desk, move snapshot: Room) {
     if !d.online && !d.status.is_empty() { d.status = "Reconnected · check before resending" }
+    let max_seq = 0u64
+    for m in snapshot.messages { if m.seq > max_seq { max_seq = m.seq } }
+    d.nav.record_seq(snapshot.id, max_seq)
     let _ = d.nav.observe(snapshot.id, snapshot.unread)
+    let _ = d.live.reconcile_room(snapshot)
     d.room = .Some(move snapshot)
     d.stream.width = 0
+    d.stream.live_dirty = true
     d.online = true
 }
 
@@ -79,6 +99,14 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
     if d.browsing() { return d.channel_key(key) }
+    // Unified interrupt shortcut: works in both Write and Read modes.
+    // With a non-empty draft in Write mode it interrupts and sends; otherwise
+    // it interrupts the active turn (running any queued message immediately).
+    if key.mods & terminal.MOD_CTRL != 0 && (c == 'x' || c == 'X') {
+        if key.kind != terminal.KEY_PRESS { return .Stay }
+        if d.mode is .Write && !d.draft.text().trim().is_empty() { return .InterruptAndSend }
+        return .Interrupt
+    }
     if d.mode is .Write {
         match d.draft.handle_key(key) {
             .Cancel => d.mode = .Read,
@@ -91,6 +119,10 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if key.mods != 0 { return .Stay }
+    if c == 'x' {
+        if key.kind == terminal.KEY_PRESS { return .Interrupt }
+        return .Stay
+    }
     if c == 'c' { d.mode = .Channels; d.nav.filter(d.id()); return .Reload }
     if c == terminal.KEY_TAB { return d.nav.back() }
     if c == '[' || c == ']' { return d.nav.adjacent(d.id(), c == ']') }

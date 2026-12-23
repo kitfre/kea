@@ -12,7 +12,14 @@ enum Request {
     ListChannels { session_id: str, include_closed: bool },
     ChannelRead { session_id: str, channel: str, limit: u64 },
     ChannelSend { session_id: str, target: str, handle: str, body: str },
-    Subscribe { session_id: str, include_channels: bool, include_channel_updates: bool, include_output: bool },
+    SessionCancel { session_id: str },
+    Subscribe { include_channels: bool, include_channel_updates: bool, include_output: bool },
+}
+
+@derive(std.Json, Copy, Eq)
+struct ReplyPosition {
+    @std.Json(rename: "afterSeq") after_seq: u64,
+    ordinal: u64,
 }
 
 @derive(std.Json)
@@ -22,6 +29,7 @@ struct Message {
     @std.Json(rename: "fromHandle") author: str,
     body: str,
     @std.Json(rename: "timestampMs") ms: u64,
+    @std.Json(rename: "replyPosition") reply_position: Option<ReplyPosition> = .None,
 }
 
 @derive(std.Json)
@@ -33,17 +41,38 @@ struct Channel {
 
 @derive(std.Json)
 struct Session {
-    id: str, status: str,
-    @std.Json(rename: "channelId") channel: Option<str>,
+    id: str,
+    status: str,
+    @std.Json(rename: "channelId") channel: Option<str> = .None,
+    handle: Option<str> = .None,
+    role: str = "",
+    @std.Json(rename: "interruptedTurnSeq") interrupted_turn_seq: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct DeliveryReport {
+    peer: str,
+    handle: str = "",
+    status: str = "",
+}
+
+struct Sent {
+    message: Option<Message> = .None,
+    deliveries: Vec<DeliveryReport> = [],
 }
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
+    Ok,
     Sessions { sessions: Vec<Session> },
     Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
-    ChannelSent { channel_id: str },
+    ChannelSent {
+        channel_id: str,
+        message: Option<Message> = .None,
+        deliveries: Vec<DeliveryReport> = [],
+    },
     Error { message: str },
 }
 
@@ -125,62 +154,126 @@ fn Client.read(client: Client, target: str) -> Room
     Room { id: channel.id, name, visibility: channel.visibility, messages, unread: channel.unread }
 }
 
-fn Client.send(client: Client, id: str, move body: str)
+fn Client.send(client: Client, id: str, move body: str) -> Sent
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
     let reply = client.exchange(.ChannelSend {
         session_id: client.session.clone(), target: id.clone(), handle: client.handle.clone(), body,
     })?
-    if reply is .ChannelSent { channel_id } && channel_id == id { return }
+    if reply is .ChannelSent { channel_id, message, deliveries } && channel_id == id {
+        return Sent { message, deliveries }
+    }
     fail Problem { reason: "Delivery unconfirmed · check before retrying" }
 }
 
+fn Client.cancel(client: Client, session_id: str)
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.SessionCancel { session_id: session_id.clone() })?
+    if reply is .Ok { return }
+    fail Problem { reason: "Unexpected cancel response" }
+}
+
+// Open Cant's unscoped workbench subscription so room updates, agent lifecycle,
+// tool activity, and streaming room replies arrive on a single event-driven fd.
 fn Client.subscribe(client: Client) -> std.os.Fd
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect(client.socket)?
     errdefer std.os.close_quiet(move fd)
     write_request(fd, .Subscribe {
-        session_id: client.session.clone(), include_channels: false,
-        include_channel_updates: true, include_output: false,
+        include_channels: false,
+        include_channel_updates: true,
+        include_output: false,
     })?
     move fd
 }
 
-// Apply every rail update in a batch, but read active history at most once.
-// An acknowledgement closes the initial read/subscribe gap on every connection.
+// Apply every live and rail update in a batch, but read active history at most
+// once. An acknowledgement closes the initial read/subscribe gap on reconnect.
 @derive(Copy)
-struct Changes { history: bool = false, rail: bool = false }
+struct Changes { history: bool = false, rail: bool = false, live: bool = false, resync: bool = false }
 
-fn Changes.frame(mut changes: Changes, frame: [u8], active: str, mut nav: Navigator) fails { std.json.Bad } {
+fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: str, now_ns: u64)
+    fails { std.json.Bad } {
     let json = std.json.Cursor.new(frame)
     let kind = json.field("type")?.as_str()?
-    if kind == "ok" { changes.history = true; return }
+    if kind == "ok" { changes.history = true; changes.resync = true; return }
     if kind != "event" { return }
-    let .Some(channel) = json.get_field("channel")? else { return }
-    let id = channel.field("id")?.as_str()?
-    // A newly joined agent should appear on the next status sample, without
-    // waiting for the user to reopen the navigator.
-    if channel.get_field("memberIds")? is .Some(members) {
-        for i in 0..nav.channels.len() {
-            if nav.channels[i].id == id {
-                nav.channels[i].members = members.decode<Vec<str>>()?
-                break
+    let event = if json.get_field("event")? is .Some(ev) { ev.as_str()? } else { "channel_updated" }
+    let active = d.id()
+    if event == "channel_updated" {
+        let .Some(channel) = json.get_field("channel")? else { return }
+        let id = channel.field("id")?.as_str()?
+        if channel.get_field("memberIds")? is .Some(members) {
+            for i in 0..d.nav.channels.len() {
+                if d.nav.channels[i].id == id {
+                    d.nav.channels[i].members = members.decode<Vec<str>>()?
+                    if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
+                    break
+                }
             }
         }
-    }
-    if id == active {
-        changes.history = true
-    } else if channel.opt_u64("unread")? is .Some(total) {
-        if nav.observe(id, total) { changes.rail = true }
+        let has_last = false
+        if json.get_field("last_message")? is .Some(lm) {
+            let msg = lm.decode<Message>()?
+            has_last = true
+            if d.live.reconcile_message(id, msg) && id == active { changes.live = true }
+            if d.nav.note_message(id, msg.seq, id != active && msg.sender != self_session) { changes.rail = true }
+        }
+        if id == active {
+            changes.history = true
+        } else if !has_last {
+            if channel.opt_u64("unread")? is .Some(total) && total > 0 {
+                if d.nav.observe(id, total) { changes.rail = true }
+            }
+        }
+    } else if event == "channel_reset" {
+        let .Some(channel) = json.get_field("channel")? else { return }
+        let id = channel.field("id")?.as_str()?
+        d.live.clear_channel(id)
+        if id == active { changes.history = true; changes.live = true }
+    } else if event == "session_updated" || event == "session_reset" {
+        let sess = json.field("session")?.decode<Session>()?
+        let in_active = sess.channel is .Some(ch) && ch == active
+        let changed = d.live.upsert_session(move sess, now_ns)
+        if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
+        if in_active && changed && d.status.starts_with("Interrupt") { d.status = "" }
+        if in_active || changed { changes.live = true }
+    } else if event == "session_removed" {
+        let sid = json.field("session_id")?.as_str()?
+        if d.live.remove_session(sid) {
+            if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
+            changes.live = true
+        }
+    } else if event == "session_delta" {
+        let sid = json.field("session_id")?.as_str()?
+        let text = json.field("text")?.as_str()?
+        let pos: Option<ReplyPosition> = if json.get_field("reply_position")? is .Some(rp) {
+            .Some(rp.decode<ReplyPosition>()?)
+        } else { .None }
+        if d.live.push_delta(sid, text, pos, d.room, now_ns) { changes.live = true }
+    } else if event == "session_activity" {
+        let sid = json.field("session_id")?.as_str()?
+        let summary = if json.get_field("summary")? is .Some(s) { s.as_str()? } else { "" }
+        let is_active = if json.get_field("active")? is .Some(a) { a.as_bool()? } else { false }
+        let tool_name: Option<str> = if json.get_field("tool_name")? is .Some(t) { .Some(t.as_str()?) } else { .None }
+        if d.live.push_activity(sid, summary, is_active, tool_name, now_ns) is .Some(ch) && ch == active {
+            changes.live = true
+        }
+    } else if event == "session_turn_completed" {
+        let sid = json.field("session_id")?.as_str()?
+        if d.live.find_agent(sid) is .Some(i) {
+            d.live.agents[i].activity = ""
+            if d.live.agents[i].session.channel is .Some(ch) && ch == active { changes.live = true }
+        }
     }
 }
 
-fn drain_frames(mut pending: std.bytes.Bytes, active: str, mut nav: Navigator) -> Changes {
+fn drain_frames(mut pending: std.bytes.Bytes, mut d: Desk, self_session: str, now_ns: u64) -> Changes {
     let changes = Changes {}
     let start = 0u64
     let bytes = pending.view_of()
     for i in 0..bytes.len() {
         if bytes[i] == '\n' {
-            changes.frame(bytes[start..i], active, mut nav) ?? ()
+            changes.frame(bytes[start..i], mut d, self_session, now_ns) ?? ()
             start = i + 1
         }
     }
@@ -188,9 +281,9 @@ fn drain_frames(mut pending: std.bytes.Bytes, active: str, mut nav: Navigator) -
     changes
 }
 
-fn changed(fd: std.os.Fd, mut pending: std.bytes.Bytes, active: str, mut nav: Navigator) -> Changes
+fn changed(fd: std.os.Fd, mut pending: std.bytes.Bytes, mut d: Desk, self_session: str, now_ns: u64) -> Changes
     needs { std.sys.Net } fails { std.sys.IoError } {
     let n = std.sys.Net.recv_upto(fd, mut pending, 262144)?
     if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
-    drain_frames(mut pending, active, mut nav)
+    drain_frames(mut pending, mut d, self_session, now_ns)
 }

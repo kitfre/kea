@@ -13,10 +13,10 @@ test "a shifted history window and a narrower terminal keep the same reading pos
     d.layout(60, 4)
     assert d.stream.top() == 6
     d.stream.jump(false)
-    assert d.stream.rows[d.stream.top()].at.seq == 12
+    assert d.stream.row(d.stream.top()).at.seq == 12
     d.refresh(fixture(11))
     d.layout(5, 4)
-    assert d.stream.rows[d.stream.top()].at.seq == 12
+    assert d.stream.row(d.stream.top()).at.seq == 12
     let _ = d.key(tui.KeyEvent { code: 't' })
     assert d.stream.top() == d.stream.bottom()
 }
@@ -76,26 +76,26 @@ test "channel browsing leaves the destination alone; switching restores only tha
     assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Open(0)
     d.open(fixture(11))
     d.layout(5, 4)
-    assert d.draft.text() == "garden draft" && d.stream.rows[d.stream.top()].at.seq == 12
+    assert d.draft.text() == "garden draft" && d.stream.row(d.stream.top()).at.seq == 12
     assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Open(1)
 }
 
 test "split and coalesced updates keep every room's counts without counting a replay twice" {
-    let d = Desk.new()
-    d.nav.update([choice("ch-8", "woods")], "")
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.update([choice("ch-8", "woods")], "ch-7")
     let pending = std.bytes.Bytes.new()
     pending.push_str("{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"unread\":3}}\n{\"type\":\"event\",")
-    let first = drain_frames(mut pending, "ch-7", mut d.nav)
+    let first = drain_frames(mut pending, mut d, "kea-other", 0)
     assert first.rail && !first.history
     pending.push_str("\"channel\":{\"id\":\"ch-7\"}}\n")
     let post = "{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"unread\":4}}\n"
     pending.push_str(post)
     pending.push_str(post)
-    let both = drain_frames(mut pending, "ch-7", mut d.nav)
+    let both = drain_frames(mut pending, mut d, "kea-other", 0)
     assert both.history && both.rail && d.nav.channels[0].unread == 4
     assert pending.is_empty()
     pending.push_str("{\"type\":\"ok\"}\n")
-    assert drain_frames(mut pending, "ch-7", mut d.nav).history
+    assert drain_frames(mut pending, mut d, "kea-other", 0).history
 }
 
 test "only a visible following timeline clears new messages; a paused room stays paused across switches" {
@@ -131,14 +131,13 @@ test "only a visible following timeline clears new messages; a paused room stays
 test "activity requires a working member and never moves the selection" {
     let d = Desk.new()
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
-    let sessions: Vec<Session> = [Session { id: "agent", channel: .Some("ch-8"), status: "running" }]
-    assert !d.nav.activity(sessions)
     let changes = Changes {}
-    changes.frame(b"{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"memberIds\":[\"agent\"]}}", "ch-7", mut d.nav)?
-    assert d.nav.activity(sessions) && d.nav.working.contains("ch-8")
-    assert d.nav.selected() == "ch-7"
-    sessions[0].status = "idle"
-    assert d.nav.activity(sessions) && d.nav.working.is_empty()
+    changes.frame(b"{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"agent\",\"channelId\":\"ch-8\",\"status\":\"running\"}}", mut d, "kea-other", 1)?
+    assert d.nav.working.is_empty()
+    changes.frame(b"{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"memberIds\":[\"agent\"]}}", mut d, "kea-other", 2)?
+    assert d.nav.working.contains("ch-8") && d.nav.selected() == "ch-7"
+    changes.frame(b"{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"agent\",\"channelId\":\"ch-8\",\"status\":\"idle\"}}", mut d, "kea-other", 3)?
+    assert d.nav.working.is_empty()
 }
 
 test "a Cant send keeps Rust Kea's identity and encodes literal text as one frame" {
@@ -168,4 +167,158 @@ test "up arrow scrolls row by row without DECSTBM hardware scroll bands" {
         assert screen.rt.enc.stats.scrolls == 0
         assert frame.contains("line 3") && frame.contains("line 4")
     }
+}
+
+test "streaming replies render markdown inline, keep a paused reader anchored, and reconcile without jumping" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(10)
+        // Messages 10..14; user sends a follow-up at seq 15 while steward streams a reply after seq 14.
+        room.messages.push(Message { seq: 15, author: "you", sender: "kea-you", body: "follow up", ms: 0 })
+        let d = Desk.new(.Some(move room))
+        d.online = true
+        d.nav.update([choice("ch-7", "garden")], "ch-7")
+        d.nav.channels[0].members = ["sess-1"]
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(70, 12, caps, tui.RunConfig { title: "Blood Kea" })
+
+        // Agent starts running and reports a tool activity, then streams markdown tokens anchored after seq 14.
+        let pending = std.bytes.Bytes.new()
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"sess-1\",\"status\":\"running\",\"channelId\":\"ch-7\",\"handle\":\"steward\"}}\n")
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"sess-1\",\"summary\":\"Reading cant.blood\",\"active\":true,\"tool_name\":\"repl\"}\n")
+        let c1 = drain_frames(mut pending, mut d, "kea-you", 1_000_000_000)
+        assert c1.live && c1.rail && d.nav.working.contains("ch-7")
+        let _ = screen.rt.render(5_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
+        let f1 = screen.rt.out.to_str()?
+        assert f1.contains("@steward · Reading cant.blood · 4s")
+
+        // Pause the reader at message 11 before streaming starts.
+        let _ = d.key(tui.KeyEvent { code: 'g' })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        assert d.stream.row(d.stream.top()).at.seq == 11
+
+        // Stream two deltas with ReplyPosition { afterSeq: 14, ordinal: 1 }; unread must stay 0.
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_delta\",\"session_id\":\"sess-1\",\"reply_position\":{\"afterSeq\":14,\"ordinal\":1},\"text\":\"Hello **\"}\n")
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_delta\",\"session_id\":\"sess-1\",\"reply_position\":{\"afterSeq\":14,\"ordinal\":1},\"text\":\"world**\"}\n")
+        let c2 = drain_frames(mut pending, mut d, "kea-you", 6_000_000_000)
+        assert c2.live && !c2.history
+        d.stream.live_dirty = true
+        assert d.nav.unread("ch-7", d.nav.channels[0].unread) == 0
+
+        // Re-render while paused: anchor stays on seq 11!
+        let _ = screen.rt.render(6_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
+        assert d.stream.row(d.stream.top()).at.seq == 11
+        let f2 = screen.rt.out.to_str()?
+        assert f2.contains("is replying · 5s")
+
+        // Jump to latest: live reply appears BEFORE seq 15 ("follow up") with cursor.
+        let _ = d.key(tui.KeyEvent { code: 't' })
+        let _ = screen.rt.render(6_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
+        let f3 = screen.rt.out.to_str()?
+        assert f3.contains("Hello ") && f3.contains("world") && f3.contains("▏") && f3.contains("follow up")
+
+        // Verify live reply sits right after seq 14 and before seq 15 in row order.
+        let live_idx = 0u64
+        let follow_idx = 0u64
+        for i in 0..d.stream.len() {
+            if d.stream.row(i).content is .LiveByline(_) { live_idx = i }
+            if d.stream.row(i).at.seq == 15 && d.stream.row(i).content is .Byline(_) { follow_idx = i }
+        }
+        assert live_idx > 0 && live_idx < follow_idx
+
+        // Commit final message with same reply_position: provisional reply disappears, no duplicate, same position!
+        let committed = fixture(10)
+        committed.messages.push(Message { seq: 15, author: "you", sender: "kea-you", body: "follow up", ms: 0 })
+        committed.messages.push(Message {
+            seq: 16, author: "steward", sender: "sess-1", body: "Hello **world**", ms: 0,
+            reply_position: .Some(ReplyPosition { after_seq: 14, ordinal: 1 }),
+        })
+        d.refresh(move committed)
+        assert d.live.replies.is_empty()
+        d.layout(64, 10)
+        let msg16_idx = 0u64
+        let msg15_idx = 0u64
+        for i in 0..d.stream.len() {
+            let r = d.stream.row(i)
+            assert !(r.content is .LiveByline(_))
+            if r.at.seq == 16 && r.content is .Byline(_) { msg16_idx = i }
+            if r.at.seq == 15 && r.content is .Byline(_) { msg15_idx = i }
+        }
+        assert msg16_idx > 0 && msg16_idx < msg15_idx
+    }
+}
+
+test "unified Ctrl+X and x interrupt drafts, queued messages, and active turns without modal switching" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        let s1 = Session { id: "s1", status: "running", channel: .Some("ch-7"), handle: .Some("steward") }
+        let s2 = Session { id: "s2", status: "running", channel: .Some("ch-7"), handle: .Some("builder") }
+        let _ = d.live.upsert_session(move s1, 1_000_000_000)
+        let _ = d.live.upsert_session(move s2, 1_000_000_000)
+
+        // With an explicit @mention, Ctrl+X targets only the mentioned busy agent; without one, both.
+        let mentioned = d.live.room_busy_targets("ch-7", "hey @builder stop")
+        assert mentioned.len() == 1 && mentioned[0].session == "s2"
+        let all_busy = d.live.room_busy_targets("ch-7", "stop everything")
+        assert all_busy.len() == 2
+
+        // In Write mode with a draft, Ctrl+X emits InterruptAndSend.
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = d.draft.paste("urgent fix")
+        assert d.key(tui.KeyEvent { code: 'x', mods: terminal.MOD_CTRL }) == .InterruptAndSend
+
+        // Normal send while busy queues the message and shows the queued strip.
+        let sent = Sent {
+            message: .Some(Message { seq: 10, author: "you", sender: "kea-you", body: "urgent fix", ms: 0 }),
+            deliveries: [DeliveryReport { peer: "s1", handle: "steward", status: "enqueued" }],
+        }
+        assert d.live.record_sent("ch-7", "urgent fix", sent)
+        d.sent()
+        assert d.mode is .Read && d.live.has_queued("ch-7")
+
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(80, 12, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
+        let frame = screen.rt.out.to_str()?
+        assert frame.contains("queued for @steward") && frame.contains("run now")
+
+        // From Read mode OR Write mode (empty draft), x and Ctrl+X immediately return .Interrupt
+        // targeting the queued message's busy agent (s1) with zero extra mode steps.
+        assert d.key(tui.KeyEvent { code: 'x' }) == .Interrupt
+        assert d.key(tui.KeyEvent { code: 'x', mods: terminal.MOD_CTRL }) == .Interrupt
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        assert d.key(tui.KeyEvent { code: 'x', mods: terminal.MOD_CTRL }) == .Interrupt
+        let qt = d.live.queued_interrupt_targets("ch-7")
+        assert qt.len() == 1 && qt[0].session == "s1"
+
+        // Once s1 finishes the cancelled turn and claims the queued turn (idle -> running), queue clears!
+        d.status = "Interrupting @steward to run queued…"
+        let pending = std.bytes.Bytes.new()
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"s1\",\"status\":\"idle\",\"channelId\":\"ch-7\",\"handle\":\"steward\"}}\n")
+        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"s1\",\"status\":\"running\",\"channelId\":\"ch-7\",\"handle\":\"steward\"}}\n")
+        let _ = drain_frames(mut pending, mut d, "kea-you", 3_000_000_000)
+        assert !d.live.has_queued("ch-7")
+        assert d.status.is_empty()
+    }
+}
+
+test "unscoped channel_updated counts distinct foreign messages once and ignores self-posts" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
+    let pending = std.bytes.Bytes.new()
+    let foreign = "{\"type\":\"event\",\"event\":\"channel_updated\",\"channel\":{\"id\":\"ch-8\",\"unread\":0},\"last_message\":{\"seq\":42,\"from\":\"sess-1\",\"fromHandle\":\"steward\",\"body\":\"hi\",\"timestampMs\":100}}\n"
+    let mine = "{\"type\":\"event\",\"event\":\"channel_updated\",\"channel\":{\"id\":\"ch-8\",\"unread\":0},\"last_message\":{\"seq\":43,\"from\":\"kea-you\",\"fromHandle\":\"you\",\"body\":\"ok\",\"timestampMs\":101}}\n"
+    pending.push_str(foreign)
+    pending.push_str(foreign)
+    pending.push_str(mine)
+    let c = drain_frames(mut pending, mut d, "kea-you", 0)
+    assert c.rail && !c.history
+    assert d.nav.channels[1].id == "ch-8" && d.nav.channels[1].unread == 1
+}
+
+test "SessionCancel encodes cleanly on the wire" {
+    let wire = std.json.encode(Request.SessionCancel { session_id: "sess-1" })
+    let json = std.json.Cursor.new(wire)
+    assert json.field("type")?.as_str()? == "session_cancel"
+    assert json.field("session_id")?.as_str()? == "sess-1"
 }

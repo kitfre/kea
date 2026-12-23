@@ -9,6 +9,7 @@ struct Navigator {
     previous: Option<str> = .None,
     notice: str = "",
     seen: Map<str, u64>,
+    last_seq: Map<str, u64>,
     working: Vec<str> = [],
 }
 
@@ -35,17 +36,28 @@ fn Navigator.observe(mut n: Navigator, id: str, total: u64) -> bool {
     false
 }
 
-fn Navigator.activity(mut n: Navigator, sessions: Vec<Session>) -> bool {
-    let rooms = Vec.new<str>()
-    for ch in n.channels {
-        for agent in sessions {
-            if agent.channel is .Some(id) && id == ch.id && (agent.status == "running" || agent.status == "starting")
-                && ch.members.contains(agent.id) {
-                rooms.push(ch.id.clone())
-                break
-            }
+fn Navigator.record_seq(mut n: Navigator, id: str, seq: u64) {
+    let prev = n.last_seq.lookup(id) ?? 0
+    if seq > prev { n.last_seq.insert(id.clone(), seq) }
+}
+
+// Unscoped workbench subscriptions omit per-viewer unread counts on
+// ChannelUpdated, but carry last_message. Count each distinct new seq once.
+fn Navigator.note_message(mut n: Navigator, id: str, seq: u64, count_unread: bool) -> bool {
+    let prev = n.last_seq.lookup(id) ?? 0
+    if seq <= prev { return false }
+    n.last_seq.insert(id.clone(), seq)
+    if !count_unread { return false }
+    for i in 0..n.channels.len() {
+        if n.channels[i].id == id {
+            n.channels[i].unread += 1
+            return true
         }
     }
+    false
+}
+
+fn Navigator.sync_working(mut n: Navigator, move rooms: Vec<str>) -> bool {
     if rooms == n.working { return false }
     n.working = move rooms
     true

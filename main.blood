@@ -1,6 +1,6 @@
 namespace blood_kea
 
-pub fn main() -> u8 {
+fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         let args = std.os.args()
         if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
@@ -38,20 +38,27 @@ fn run(client: Client, mut desk: Desk)
             defer std.os.close_quiet(move feed)
             let pending = std.bytes.Bytes.new()
             while screen.pump(mut host, wake, mut desk, client, .Feed(feed.borrow())) {
-                let changes = changed(feed, mut pending, desk.id(), mut desk.nav)?
+                let changes = changed(feed, mut pending, mut desk, client.session, host.now())?
+                if changes.resync || (changes.history && !desk.online) {
+                    desk.reload(client)
+                    desk.sync_sessions(client, host.now())
+                }
                 if changes.history {
-                    if !desk.online { desk.reload(client) }
                     if desk.room is .Some(room) { desk.refresh(client.read(room.id)?) }
                     else { desk.online = true }
                 }
-                if changes.history || changes.rail { screen.rt.mark_dirty() }
+                if changes.live { desk.stream.live_dirty = true }
+                if changes.history || changes.rail || changes.live || changes.resync {
+                    screen.rt.mark_dirty()
+                }
             }
             return
         } catch {
             std.sys.IoError { .. } | Problem { .. } => {
                 desk.online = false
+                desk.live.clear_all()
                 desk.nav.working.clear()
-                screen.session_due = 0
+                desk.stream.live_dirty = true
                 screen.rt.mark_dirty()
             },
         }
@@ -63,7 +70,15 @@ fn run(client: Client, mut desk: Desk)
 fn Desk.reload(mut d: Desk, client: Client) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     try {
         d.nav.update(client.channels()?, d.id())
+        let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
     } catch { Problem { reason } => d.nav.notice = "Channels: $reason" }
+}
+
+fn Desk.sync_sessions(mut d: Desk, client: Client, now_ns: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let sessions = client.sessions() ?? []
+    d.live.seed(move sessions, now_ns)
+    let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+    d.stream.live_dirty = true
 }
 
 fn Desk.switch(mut d: Desk, client: Client, index: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
@@ -80,10 +95,33 @@ fn Desk.switch(mut d: Desk, client: Client, index: u64) needs { std.sys.Unix, st
     }
 }
 
+fn format_handles(targets: Vec<QueuedTarget>) -> str {
+    let out = ""
+    for i in 0..targets.len() {
+        if i > 0 { out.push(", ") }
+        out.push("@${targets[i].handle}")
+    }
+    move out
+}
+
+fn cancel_targets(client: Client, targets: Vec<QueuedTarget>, mut status: str) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    for t in targets {
+        try {
+            client.cancel(t.session)?
+        } catch {
+            Problem { reason } => {
+                status = "Interrupt @${t.handle} failed: $reason"
+                return false
+            },
+        }
+    }
+    true
+}
+
 struct Screen {
     rt: tui.Runtime<Intent>,
     events: Vec<terminal.Event>,
-    session_due: u64 = 0,
     frame_due: u64 = 0,
 }
 
@@ -101,23 +139,20 @@ enum Until { Feed(std.os.BorrowedFd), Retry(u64) }
 
 const PULSE_NS: u64 = 160_000_000
 
-// Cant's identity-scoped channel feed does not include other agents' session
-// transitions. Sample their status only while the navigator is visible. The
-// animation has a separate, local clock: it never causes network requests.
-fn Screen.activity(mut screen: Screen, mut d: Desk, client: Client, host: terminal.Host) -> u64
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    if !d.online || d.stage(screen.rt.cols) is .Conversation || d.nav.channels.is_empty() { return 0 }
-    if host.now() >= screen.session_due {
-        if d.nav.activity(client.sessions() ?? []) { screen.rt.mark_dirty() }
-        screen.session_due = host.now() + 2_000_000_000
-    }
-    if d.nav.working.is_empty() { return screen.session_due }
+// Pure local animation clock: only ticks while a spinner or elapsed timer is
+// actually visible on screen. Agent state arrives event-driven on the feed fd.
+fn Screen.pulse(mut screen: Screen, d: Desk, host: terminal.Host) -> u64 {
+    if !d.online { return 0 }
+    let stage = d.stage(screen.rt.cols)
+    let rail_anim = !(stage is .Conversation) && !d.nav.working.is_empty()
+    let room_anim = !(stage is .Channels) && d.room is .Some(room) && d.live.has_busy(room.id)
+    if !rail_anim && !room_anim { return 0 }
     let now = host.now()
     if now >= screen.frame_due {
         screen.rt.mark_dirty()
         screen.frame_due = now + PULSE_NS
     }
-    std.num.min(screen.session_due, screen.frame_due)
+    screen.frame_due
 }
 
 // Wait on the terminal and Cant together. Escape decoding can wake us earlier.
@@ -131,7 +166,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     }
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
-        let wake_at = if until is .Feed(_) { screen.activity(mut d, client, host) } else { deadline }
+        let wake_at = if until is .Feed(_) { screen.pulse(d, host) } else { deadline }
         if screen.rt.is_dirty() {
             let _ = screen.rt.render(host.now()) { mut v => draw(mut v, mut d, client.session) }
             if !screen.rt.flush(mut host) { return false }
@@ -160,10 +195,43 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 .Open(index) => d.switch(client, index),
                 .Send => {
                     let .Some(room) = d.room else { continue }
+                    let body = d.draft.text()
                     try {
-                        client.send(room.id, d.draft.text())?
+                        let sent = client.send(room.id, body.clone())?
+                        let _ = d.live.record_sent(room.id, body, sent)
                         d.sent()
                     } catch { Problem { reason } => d.status = "Send unconfirmed: $reason" }
+                },
+                .InterruptAndSend => {
+                    let .Some(room) = d.room else { continue }
+                    let body = d.draft.text()
+                    let targets = d.live.room_busy_targets(room.id, body)
+                    let interrupted = !targets.is_empty()
+                    if !cancel_targets(client, targets, mut d.status) { continue }
+                    try {
+                        let sent = client.send(room.id, body.clone())?
+                        let queued = d.live.record_sent(room.id, body, sent)
+                        d.sent()
+                        if interrupted && !queued { d.status = "Interrupted & sent" }
+                    } catch { Problem { reason } => d.status = "Send unconfirmed: $reason" }
+                },
+                .Interrupt => {
+                    let .Some(room) = d.room else { continue }
+                    let queued_targets = d.live.queued_interrupt_targets(room.id)
+                    if !queued_targets.is_empty() {
+                        if cancel_targets(client, queued_targets, mut d.status) {
+                            d.status = "Interrupting ${format_handles(queued_targets)} to run queued…"
+                        }
+                    } else {
+                        let busy_targets = d.live.room_interrupt_targets(room.id)
+                        if !busy_targets.is_empty() {
+                            if cancel_targets(client, busy_targets, mut d.status) {
+                                d.status = "Interrupting ${format_handles(busy_targets)}…"
+                            }
+                        } else if d.live.has_queued(room.id) {
+                            d.status = "Target is already idle"
+                        }
+                    }
                 },
             }
         }

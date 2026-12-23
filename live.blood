@@ -1,0 +1,454 @@
+namespace blood_kea
+
+struct LiveReply {
+    session: str,
+    channel: str,
+    author: str,
+    text: str,
+    position: Option<ReplyPosition> = .None,
+}
+
+struct AgentState {
+    session: Session,
+    started_ns: u64 = 0,
+    activity: str = "",
+    replying: bool = false,
+}
+
+struct QueuedTarget {
+    session: str,
+    handle: str,
+}
+
+struct QueuedMessage {
+    seq: u64,
+    channel: str,
+    preview: str,
+    targets: Vec<QueuedTarget>,
+}
+
+struct Live {
+    agents: Vec<AgentState> = [],
+    replies: Vec<LiveReply> = [],
+    queued: Vec<QueuedMessage> = [],
+}
+
+fn busy_status(status: str) -> bool {
+    status == "running" || status == "starting" || status == "waiting_permission"
+}
+
+fn interruptible_status(status: str) -> bool {
+    status == "running" || status == "waiting_permission"
+}
+
+fn agent_handle(sess: Session) -> str {
+    if sess.handle is .Some(h) && !h.trim().is_empty() { return terminal.sanitize(h.trim()) }
+    terminal.sanitize(sess.id)
+}
+
+fn clean_one_line(text: str) -> str {
+    let safe = terminal.sanitize(text)
+    let out = ""
+    let space = false
+    for c in safe.chars() {
+        if c == '\n' || c == '\r' || c == '\t' || c == ' ' {
+            if !out.is_empty() { space = true }
+        } else {
+            if space { out.push(" "); space = false }
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    move out
+}
+
+fn make_preview(body: str, max_cols: u64 = 38) -> str {
+    let flat = clean_one_line(body)
+    if flat.str_width() <= max_cols { return move flat }
+    let out = ""
+    let cols = 0u64
+    let limit = max_cols.saturating_sub(1)
+    let cursor = 0u64
+    while cursor < flat.len() {
+        let end = std.text.cluster_bounded(flat, cursor, flat.len()).end
+        let w = ui.tokens.cluster_width_with(flat, cursor, end, .Unicode)
+        if cols + w > limit { break }
+        out.push(flat[cursor..end])
+        cols += w
+        cursor = end
+    }
+    out.push("…")
+    move out
+}
+
+fn is_handle_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+fn mentions_handle(body: str, handle: str) -> bool {
+    let needle = std.text.lower(handle.trim())
+    if needle.is_empty() { return false }
+    let hay = std.text.lower(body)
+    let hlen = hay.len()
+    let nlen = needle.len()
+    let i = 0u64
+    while i < hlen {
+        if hay.byte(i) == '@' {
+            let before_ok = i == 0 || !is_handle_char(hay.byte(i - 1))
+            let start = i + 1
+            let end = start + nlen
+            if before_ok && end <= hlen && hay[start..end] == needle {
+                let after_ok = end == hlen || !is_handle_char(hay.byte(end))
+                if after_ok { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn Live.find_agent(live: Live, session_id: str) -> Option<u64> {
+    for i in 0..live.agents.len() {
+        if live.agents[i].session.id == session_id { return .Some(i) }
+    }
+    .None
+}
+
+fn Live.seed(mut live: Live, move sessions: Vec<Session>, now_ns: u64) {
+    let next = Vec.new<AgentState>()
+    for sess in sessions {
+        let now_busy = busy_status(sess.status)
+        let started_ns = if now_busy { now_ns } else { 0u64 }
+        let activity = ""
+        let replying = false
+        if live.find_agent(sess.id) is .Some(i) {
+            let prev = live.agents[i]
+            if now_busy && busy_status(prev.session.status) {
+                started_ns = if prev.started_ns != 0 { prev.started_ns } else { now_ns }
+                activity = prev.activity.clone()
+                replying = prev.replying
+            }
+        }
+        next.push(AgentState { session: sess.clone(), started_ns, activity, replying })
+    }
+    live.agents = move next
+    // Drop replies whose session is no longer busy.
+    let kept = Vec.new<LiveReply>()
+    for reply in live.replies {
+        let keep = live.find_agent(reply.session) is .Some(i) && busy_status(live.agents[i].session.status)
+        if keep { kept.push(reply.clone()) }
+    }
+    live.replies = move kept
+}
+
+fn Live.clear_reply(mut live: Live, session_id: str) -> bool {
+    let before = live.replies.len()
+    let kept = Vec.new<LiveReply>()
+    for reply in live.replies {
+        if reply.session != session_id { kept.push(reply.clone()) }
+    }
+    live.replies = move kept
+    live.replies.len() != before
+}
+
+fn Live.pop_queued_for(mut live: Live, session_id: str) -> bool {
+    for i in 0..live.queued.len() {
+        let matched = false
+        let rest = Vec.new<QueuedTarget>()
+        for t in live.queued[i].targets {
+            if !matched && t.session == session_id { matched = true }
+            else { rest.push(t.clone()) }
+        }
+        if matched {
+            live.queued[i].targets = move rest
+            live.prune_empty_queued()
+            return true
+        }
+    }
+    false
+}
+
+fn Live.clear_queued_for(mut live: Live, session_id: str) {
+    let kept = Vec.new<QueuedMessage>()
+    for q in live.queued {
+        let rest = Vec.new<QueuedTarget>()
+        for t in q.targets {
+            if t.session != session_id { rest.push(t.clone()) }
+        }
+        if !rest.is_empty() {
+            kept.push(QueuedMessage { seq: q.seq, channel: q.channel.clone(), preview: q.preview.clone(), targets: move rest })
+        }
+    }
+    live.queued = move kept
+}
+
+fn Live.prune_empty_queued(mut live: Live) {
+    let kept = Vec.new<QueuedMessage>()
+    for q in live.queued {
+        if !q.targets.is_empty() { kept.push(q.clone()) }
+    }
+    live.queued = move kept
+}
+
+fn Live.upsert_session(mut live: Live, move sess: Session, now_ns: u64) -> bool {
+    let prev_status = ""
+    let existing = live.find_agent(sess.id)
+    if existing is .Some(i) { prev_status = live.agents[i].session.status.clone() }
+    let prev_busy = busy_status(prev_status)
+    let now_busy = busy_status(sess.status)
+    let claimed_turn = sess.status == "running" && sess.interrupted_turn_seq.is_none()
+        && (prev_status == "" || prev_status == "idle" || prev_status == "starting" || prev_status == "hibernated")
+    if claimed_turn {
+        let _ = live.pop_queued_for(sess.id)
+    } else if sess.status == "stopped" || sess.status == "error" || sess.status == "interrupted" {
+        live.clear_queued_for(sess.id)
+    }
+    let reply_cleared = if !now_busy { live.clear_reply(sess.id) } else { false }
+    if existing is .Some(i) {
+        if now_busy && !prev_busy {
+            live.agents[i].started_ns = now_ns
+            live.agents[i].activity = ""
+            live.agents[i].replying = false
+        } else if !now_busy {
+            live.agents[i].started_ns = 0
+            live.agents[i].activity = ""
+            live.agents[i].replying = false
+        } else if live.agents[i].started_ns == 0 {
+            live.agents[i].started_ns = now_ns
+        }
+        live.agents[i].session = move sess
+    } else {
+        let started_ns = if now_busy { now_ns } else { 0u64 }
+        live.agents.push(AgentState { session: move sess, started_ns })
+    }
+    reply_cleared || prev_busy != now_busy || claimed_turn
+}
+
+fn Live.remove_session(mut live: Live, session_id: str) -> bool {
+    let removed = false
+    let kept = Vec.new<AgentState>()
+    for a in live.agents {
+        if a.session.id == session_id { removed = true }
+        else { kept.push(a.clone()) }
+    }
+    live.agents = move kept
+    let _ = live.clear_reply(session_id)
+    live.clear_queued_for(session_id)
+    removed
+}
+
+fn Live.push_delta(mut live: Live, session_id: str, text: str, pos: Option<ReplyPosition>,
+                   active_room: Option<Room>, now_ns: u64) -> bool {
+    let .Some(idx) = live.find_agent(session_id) else { return false }
+    let .Some(cid) = live.agents[idx].session.channel else { return false }
+    let channel = cid.clone()
+    let author = agent_handle(live.agents[idx].session)
+    if pos is .Some(p) && active_room is .Some(room) && room.id == channel {
+        for m in room.messages {
+            if m.reply_position == .Some(p) { return false }
+        }
+    }
+    live.agents[idx].replying = true
+    if live.agents[idx].started_ns == 0 { live.agents[idx].started_ns = now_ns }
+    for i in 0..live.replies.len() {
+        if live.replies[i].session == session_id {
+            if live.replies[i].channel != channel || live.replies[i].position != pos {
+                live.replies[i].channel = channel.clone()
+                live.replies[i].author = author
+                live.replies[i].position = pos
+                live.replies[i].text = text.clone()
+            } else {
+                live.replies[i].text.push(text)
+            }
+            return active_room is .Some(r) && r.id == channel
+        }
+    }
+    if text.is_empty() { return false }
+    live.replies.push(LiveReply { session: session_id.clone(), channel: channel.clone(), author, text: text.clone(), position: pos })
+    active_room is .Some(r) && r.id == channel
+}
+
+fn Live.push_activity(mut live: Live, session_id: str, summary: str, active: bool,
+                      tool_name: Option<str>, now_ns: u64) -> Option<str> {
+    let .Some(idx) = live.find_agent(session_id) else { return .None }
+    let is_thought = tool_name is .Some(t) && t == "thought"
+    if is_thought {
+        if active && live.agents[idx].started_ns == 0 { live.agents[idx].started_ns = now_ns }
+        return live.agents[idx].session.channel.clone()
+    }
+    if active {
+        let flat = clean_one_line(summary)
+        if !flat.is_empty() { live.agents[idx].activity = move flat }
+        if live.agents[idx].started_ns == 0 { live.agents[idx].started_ns = now_ns }
+    } else {
+        live.agents[idx].activity = ""
+    }
+    live.agents[idx].session.channel.clone()
+}
+
+fn Live.reconcile_message(mut live: Live, channel: str, msg: Message) -> bool {
+    let changed = false
+    let kept = Vec.new<LiveReply>()
+    for reply in live.replies {
+        let same_pos = reply.position.is_some() && reply.position == msg.reply_position
+        let same_unpos = reply.position.is_none() && reply.session == msg.sender
+        if reply.channel == channel && (same_pos || same_unpos) {
+            changed = true
+        } else {
+            kept.push(reply.clone())
+        }
+    }
+    live.replies = move kept
+    // Clear any queued item in this channel whose target already posted after it.
+    for i in 0..live.queued.len() {
+        if live.queued[i].channel == channel && msg.seq > live.queued[i].seq {
+            let rest = Vec.new<QueuedTarget>()
+            for t in live.queued[i].targets {
+                if t.session == msg.sender { changed = true }
+                else { rest.push(t.clone()) }
+            }
+            live.queued[i].targets = move rest
+        }
+    }
+    live.prune_empty_queued()
+    changed
+}
+
+fn Live.reconcile_room(mut live: Live, room: Room) -> bool {
+    let changed = false
+    for msg in room.messages {
+        if live.reconcile_message(room.id, msg) { changed = true }
+    }
+    changed
+}
+
+fn Live.clear_channel(mut live: Live, channel: str) {
+    let kept_r = Vec.new<LiveReply>()
+    for r in live.replies {
+        if r.channel != channel { kept_r.push(r.clone()) }
+    }
+    live.replies = move kept_r
+    let kept_q = Vec.new<QueuedMessage>()
+    for q in live.queued {
+        if q.channel != channel { kept_q.push(q.clone()) }
+    }
+    live.queued = move kept_q
+}
+
+fn Live.clear_all(mut live: Live) {
+    live.agents.clear()
+    live.replies.clear()
+    live.queued.clear()
+}
+
+fn Live.record_sent(mut live: Live, channel: str, body: str, sent: Sent) -> bool {
+    let seq = if sent.message is .Some(m) { m.seq } else { 0u64 }
+    let targets = Vec.new<QueuedTarget>()
+    for rep in sent.deliveries {
+        let agent_status = if live.find_agent(rep.peer) is .Some(i) {
+            live.agents[i].session.status.clone()
+        } else { "" }
+        let is_queued = rep.status == "enqueued" || rep.status == "queued" || rep.status == "deferred"
+            || (rep.status == "persisted" && (busy_status(agent_status) || agent_status == "hibernated"))
+        if is_queued {
+            let handle = if !rep.handle.trim().is_empty() {
+                terminal.sanitize(rep.handle.trim())
+            } else if live.find_agent(rep.peer) is .Some(i) {
+                agent_handle(live.agents[i].session)
+            } else {
+                terminal.sanitize(rep.peer)
+            }
+            targets.push(QueuedTarget { session: rep.peer.clone(), handle })
+        }
+    }
+    if targets.is_empty() { return false }
+    live.queued.push(QueuedMessage { seq, channel: channel.clone(), preview: make_preview(body), targets })
+    if live.queued.len() > 8 {
+        let kept = Vec.new<QueuedMessage>()
+        for i in live.queued.len() - 8..live.queued.len() { kept.push(live.queued[i].clone()) }
+        live.queued = move kept
+    }
+    true
+}
+
+fn Live.room_interrupt_targets(live: Live, channel: str) -> Vec<QueuedTarget> {
+    let out = Vec.new<QueuedTarget>()
+    for a in live.agents {
+        if a.session.channel is .Some(cid) && cid == channel && interruptible_status(a.session.status) {
+            out.push(QueuedTarget { session: a.session.id.clone(), handle: agent_handle(a.session) })
+        }
+    }
+    move out
+}
+
+fn Live.room_busy_targets(live: Live, channel: str, body: str) -> Vec<QueuedTarget> {
+    let all = live.room_interrupt_targets(channel)
+    if all.is_empty() { return move all }
+    let mentioned = Vec.new<QueuedTarget>()
+    for t in all {
+        if mentions_handle(body, t.handle) { mentioned.push(t.clone()) }
+    }
+    if !mentioned.is_empty() { return move mentioned }
+    live.room_interrupt_targets(channel)
+}
+
+fn Live.queued_interrupt_targets(live: Live, channel: str) -> Vec<QueuedTarget> {
+    let out = Vec.new<QueuedTarget>()
+    let seen = Vec.new<str>()
+    for q in live.queued {
+        if q.channel != channel { continue }
+        for t in q.targets {
+            if seen.contains(t.session) { continue }
+            if live.find_agent(t.session) is .Some(i) && interruptible_status(live.agents[i].session.status) {
+                seen.push(t.session.clone())
+                out.push(QueuedTarget { session: t.session.clone(), handle: t.handle.clone() })
+            }
+        }
+    }
+    move out
+}
+
+fn Live.has_busy(live: Live, channel: str) -> bool {
+    for a in live.agents {
+        if a.session.channel is .Some(cid) && cid == channel && busy_status(a.session.status) {
+            return true
+        }
+    }
+    false
+}
+
+fn Live.has_interruptible(live: Live, channel: str) -> bool {
+    for a in live.agents {
+        if a.session.channel is .Some(cid) && cid == channel && interruptible_status(a.session.status) {
+            return true
+        }
+    }
+    false
+}
+
+fn Live.has_queued(live: Live, channel: str) -> bool {
+    for q in live.queued {
+        if q.channel == channel { return true }
+    }
+    false
+}
+
+fn Live.has_replies(live: Live, channel: str) -> bool {
+    for r in live.replies {
+        if r.channel == channel { return true }
+    }
+    false
+}
+
+fn Live.working_channels(live: Live, channels: Vec<Channel>) -> Vec<str> {
+    let rooms = Vec.new<str>()
+    for ch in channels {
+        for a in live.agents {
+            if a.session.channel is .Some(cid) && cid == ch.id && busy_status(a.session.status)
+                && ch.members.contains(a.session.id) {
+                rooms.push(ch.id.clone())
+                break
+            }
+        }
+    }
+    move rooms
+}

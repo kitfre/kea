@@ -37,16 +37,16 @@ test "table cards keep their record on resize and share link notes with prose" {
     let stream = Stream {}
     stream.layout(room, 12, 3)
     let notes = 0u64
-    for i in 0..stream.rows.len() {
-        if stream.rows[i].content is .Body(line) {
+    for i in 0..stream.len() {
+        if stream.row(i).content is .Body(line) {
             if line.text == "[1] /docs" { notes += 1 }
             if line.text == "Name: Kea" { stream.seek(i) }
         }
     }
     assert notes == 1 && stream.reading.is_some()
     stream.layout(room, 40, 3)
-    assert stream.rows[stream.top()].content is .Body(line) && line.text == "Kea   alpine parrot"
+    assert stream.row(stream.top()).content is .Body(line) && line.text == "Kea   alpine parrot"
     stream.seek(stream.top())
     stream.layout(room, 12, 3)
-    assert stream.rows[stream.top()].content is .Body(card) && card.text == "Name: Kea"
+    assert stream.row(stream.top()).content is .Body(card) && card.text == "Name: Kea"
 }

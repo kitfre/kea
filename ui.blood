@@ -13,6 +13,20 @@ fn base() -> tui.Color { tui.Color.hex(0x303446) }
 
 fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
 
+fn pulse_glyph(now: u64) -> str {
+    match (now / PULSE_NS) % 4 { 0 => "◐", 1 => "◓", 2 => "◑", _ => "◒" }
+}
+
+fn elapsed_label(now_ns: u64, started_ns: u64) -> str {
+    if started_ns == 0 || now_ns <= started_ns { return "" }
+    let secs = (now_ns - started_ns) / 1_000_000_000
+    if secs == 0 { return "" }
+    if secs < 60 { return " · ${secs}s" }
+    let mins = secs / 60
+    let rem = secs % 60
+    " · ${mins}m ${rem}s"
+}
+
 fn clock_label(ms: u64) -> str needs { std.sys.Clock } {
     let stamp = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
     let clock = (std.time.local(stamp) ?? std.time.utc(stamp)).time
@@ -46,14 +60,24 @@ fn byline(mut v: tui.View<Intent>, msg: Message, session: str) needs { std.sys.C
     }
 }
 
+fn live_byline(mut v: tui.View<Intent>, reply: LiveReply) {
+    let pulse = pulse_glyph(v.now())
+    let who = terminal.sanitize(reply.author)
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span("  @$who", tui.Style { foreground: sky(), bold: true })
+        v.span(" · replying $pulse", tui.Style { foreground: lavender() })
+    }
+}
+
 fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str) needs { std.sys.Clock } {
     let start = d.stream.top()
-    let limit = std.num.min(d.stream.rows.len(), start + d.stream.height)
+    let limit = std.num.min(d.stream.len(), start + d.stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if limit == 0 { v.text("  No messages yet. Press i to write.", tui.TextOptions { foreground: soft() }) }
         for i in start..limit {
-            match d.stream.rows[i].content {
+            match d.stream.row(i).content {
                 .Byline(index) => byline(mut v, room.messages[index], session),
+                .LiveByline(index) => live_byline(mut v, d.live.replies[index]),
                 .Body(line) => v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
                     v.span("    ")
                     for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
@@ -63,11 +87,90 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str) needs { 
     }
 }
 
+fn activity_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) {
+    let now = v.now()
+    let pulse = pulse_glyph(now)
+    let parts = Vec.new<str>()
+    let waiting = false
+    for a in d.live.agents {
+        if a.session.channel is .Some(cid) && cid == room_id && busy_status(a.session.status) {
+            let who = agent_handle(a.session)
+            let dur = elapsed_label(now, a.started_ns)
+            if a.session.status == "waiting_permission" {
+                waiting = true
+                parts.push("@$who waiting for permission")
+            } else if a.replying {
+                parts.push("@$who is replying$dur")
+            } else if !a.activity.is_empty() {
+                let op = make_preview(a.activity, std.num.max(12u64, cols.saturating_sub(who.str_width() + dur.str_width() + 10)))
+                parts.push("@$who · $op$dur")
+            } else {
+                parts.push("@$who is thinking$dur")
+            }
+        }
+    }
+    if parts.is_empty() { return }
+    let text = ""
+    for i in 0..parts.len() {
+        if i > 0 { text.push("  ·  ") }
+        text.push(parts[i])
+    }
+    let icon = if waiting { "⚠" } else { pulse }
+    let color = if waiting { amber() } else { lavender() }
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span("  $icon ", tui.Style { foreground: color })
+        v.span(text, tui.Style { foreground: if waiting { amber() } else { soft() } })
+    }
+}
+
+fn queued_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) {
+    let count = 0u64
+    let latest_idx = 0u64
+    for i in 0..d.live.queued.len() {
+        if d.live.queued[i].channel == room_id {
+            count += 1
+            latest_idx = i
+        }
+    }
+    if count == 0 { return }
+    let q = d.live.queued[latest_idx]
+    let handles = format_handles(q.targets)
+    let interruptible = !d.live.queued_interrupt_targets(room_id).is_empty()
+    let prefix = if count == 1 { "queued for $handles" } else { "$count queued for $handles" }
+    let action = if !interruptible { "" }
+                 else if d.mode is .Write { "  Ctrl+X run now" }
+                 else { "  x / Ctrl+X run now" }
+    let budget = cols.saturating_sub(prefix.str_width() + action.str_width() + 10)
+    let snippet = if budget >= 8 && !q.preview.is_empty() { " · \"${make_preview(q.preview, budget)}\"" } else { "" }
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span("  ◷ ", tui.Style { foreground: amber(), bold: true })
+        v.span("$prefix$snippet", tui.Style { foreground: soft() })
+        if !action.is_empty() { v.span(action, tui.Style { foreground: mint() }) }
+    }
+}
+
 fn hints(d: Desk, narrow: bool) -> str {
     if d.browsing() { return channel_help(d, narrow) }
     if !d.status.is_empty() { return d.status.clone() }
+    let rid = d.id()
+    let busy = !rid.is_empty() && d.live.has_interruptible(rid)
+    let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()
     if d.mode is .Write {
-        if narrow { "Enter send   Esc keep" } else { "Enter send    Alt+Enter newline    Esc keep draft" }
+        let has_draft = !d.draft.text().trim().is_empty()
+        if busy && has_draft {
+            if narrow { "Enter queue  Ctrl+X interrupt  Esc" }
+            else { "Enter queue    Ctrl+X interrupt & send    Alt+Enter newline    Esc keep" }
+        } else if queued && !has_draft {
+            if narrow { "Ctrl+X run queued   Esc back" }
+            else { "Ctrl+X interrupt & run queued    Esc back" }
+        } else if narrow { "Enter send   Esc keep" }
+        else { "Enter send    Alt+Enter newline    Esc keep draft" }
+    } else if queued {
+        if narrow { "x run queued   i write   q quit" }
+        else { "x / Ctrl+X interrupt & run queued   i write   c channels   t latest   q quit" }
+    } else if busy {
+        if narrow { "x interrupt   i write   q quit" }
+        else { "x interrupt   i write   c channels   j/k jump   t latest   q quit" }
     } else if narrow { "c channels   t latest   q quit" }
     else { "c channels   j/k jump   ↑↓ scroll   t latest   q quit" }
 }
@@ -125,7 +228,7 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
         v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
         if draft { v.text(" ✎ ", tui.TextOptions { foreground: amber() }) }
         if d.nav.working.contains(ch.id) {
-            let pulse = match (v.now() / PULSE_NS) % 4 { 0 => "◐", 1 => "◓", 2 => "◑", _ => "◒" }
+            let pulse = pulse_glyph(v.now())
             v.text(" $pulse ", tui.TextOptions { foreground: lavender() })
         }
         if unread > 0 { v.text(" $unread ", tui.TextOptions { foreground: sky(), bold: true }) }
@@ -179,14 +282,20 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
     let input_h = if d.mode is .Write {
         std.num.clamp(d.draft.line_count(), 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
     } else { 0u64 }
+    let rid = d.id()
+    let show_activity = !rid.is_empty() && d.live.has_busy(rid)
+    let show_queued = !rid.is_empty() && d.live.has_queued(rid)
+    let extra_h = (if show_activity { 1u64 } else { 0u64 }) + (if show_queued { 1u64 } else { 0u64 })
     let width = std.num.max(1u64, cols.saturating_sub(6))
-    let height = std.num.max(1u64, rows.saturating_sub(3 + input_h))
+    let height = std.num.max(1u64, rows.saturating_sub(3 + input_h + extra_h))
     d.layout(width, height)
     if input_h > 0 { d.draft.sync_scroll(cols.saturating_sub(3).to_u16(), input_h.to_u16()) }
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
         if d.room is .Some(room) {
             header(mut v, d, room, docked)
             timeline(mut v, d, room, session)
+            if show_queued { queued_line(mut v, d, room.id, cols) }
+            if show_activity { activity_line(mut v, d, room.id, cols) }
         }
         composer(mut v, mut d, input_h, cols)
     }
@@ -224,4 +333,3 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
         conversation(mut v, mut d, session, cols.to_u64(), false)
     }
 }
-

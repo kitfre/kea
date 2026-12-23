@@ -197,8 +197,12 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
 }
 
 fn markdown(mut rows: Vec<Row>, msg: Message, width: u64) {
-    let m = Markdown { width, at: Anchor { seq: msg.seq } }
-    md.parse_events(msg.body, .Gfm) { batch, mut parser =>
+    markdown_body(mut rows, msg.seq, msg.body, width)
+}
+
+fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64) {
+    let m = Markdown { width, at: Anchor { seq } }
+    md.parse_events(body, .Gfm) { batch, mut parser =>
         for i in 0..batch.events.len { m.block(mut rows, batch, i, mut parser) }
     }
     if !m.notes.is_empty() { m.emit(mut rows, RichLine {}) }

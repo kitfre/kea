@@ -1,38 +1,146 @@
 namespace blood_kea
 
+const LIVE_SEQ_BASE: u64 = 1_000_000_000_000
+const MAX_U64: u64 = 18_446_744_073_709_551_615
+
 // Anchor the first visible row to a stable message, not a mutable array index.
 @derive(Copy)
 struct Anchor { seq: u64, block: u64 = 0, offset: u64 = 0 }
-enum Content { Byline(u64), Body(RichLine) }
+enum Content { Byline(u64), LiveByline(u64), Body(RichLine) }
 struct Row { at: Anchor, content: Content }
 
+// Order committed messages and provisional replies by first-visible position so
+// a streaming reply and its later committed message occupy the exact same spot.
+@derive(Copy)
+struct DisplayKey { primary: u64, is_reply: u64, ordinal: u64, tie: u64 }
+
+fn display_cmp(a: DisplayKey, b: DisplayKey) -> std.Ordering {
+    if a.primary != b.primary { return if a.primary < b.primary { .Less } else { .Greater } }
+    if a.is_reply != b.is_reply { return if a.is_reply < b.is_reply { .Less } else { .Greater } }
+    if a.ordinal != b.ordinal { return if a.ordinal < b.ordinal { .Less } else { .Greater } }
+    if a.tie != b.tie { return if a.tie < b.tie { .Less } else { .Greater } }
+    .Equal
+}
+
+@derive(Copy)
+struct HistItem { index: u64, key: DisplayKey }
+
+@derive(Copy)
+struct Block { key: DisplayKey, start: u64, end: u64 }
+
+@derive(Copy)
+enum RowRef { Hist(u64), Live(u64) }
+
 struct Stream {
-    rows: Vec<Row> = [],
+    history: Vec<Row> = [],
+    history_blocks: Vec<Block> = [],
+    live_rows: Vec<Row> = [],
+    order: Vec<RowRef> = [],
     width: u64 = 0,
     height: u64 = 1,
     reading: Option<Anchor> = .None,
+    live_dirty: bool = true,
 }
 
-fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64) {
-    stream.height = height
-    if stream.width == width { return }
-    stream.width = width
-    stream.rows.clear()
-    for index in 0..room.messages.len() {
-        let m = room.messages[index]
-        // Block zero is the byline. Body offsets are in visible UTF-8, before wrapping.
-        stream.rows.push(Row { at: Anchor { seq: m.seq }, content: .Byline(index) })
-        markdown(mut stream.rows, m, width)
+fn Stream.len(stream: Stream) -> u64 { stream.order.len() }
+
+fn Stream.row(stream: Stream, index: u64) -> view Row {
+    match stream.order[index] {
+        .Hist(k) => stream.history[k],
+        .Live(k) => stream.live_rows[k],
     }
 }
 
-fn Stream.bottom(stream: Stream) -> u64 { stream.rows.len().saturating_sub(stream.height) }
+fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply> = []) {
+    stream.height = height
+    if stream.width != width {
+        stream.width = width
+        stream.history.clear()
+        stream.history_blocks.clear()
+        let items = Vec.new<HistItem>()
+        for index in 0..room.messages.len() {
+            let m = room.messages[index]
+            let key = if m.reply_position is .Some(pos) {
+                DisplayKey { primary: pos.after_seq, is_reply: 1, ordinal: pos.ordinal, tie: m.seq }
+            } else {
+                DisplayKey { primary: m.seq, is_reply: 0, ordinal: 0, tie: m.seq }
+            }
+            items.push(HistItem { index, key })
+        }
+        items.sort_by { a, b => display_cmp(a.key, b.key) }
+        for item in items {
+            let start = stream.history.len()
+            let m = room.messages[item.index]
+            // Block zero is the byline. Body offsets are in visible UTF-8, before wrapping.
+            stream.history.push(Row { at: Anchor { seq: m.seq }, content: .Byline(item.index) })
+            markdown(mut stream.history, m, width)
+            stream.history_blocks.push(Block { key: item.key, start, end: stream.history.len() })
+        }
+        stream.live_dirty = true
+    }
+    if !stream.live_dirty { return }
+    stream.live_dirty = false
+    stream.live_rows.clear()
+    stream.order.clear()
+    let live_items = Vec.new<HistItem>()
+    for idx in 0..replies.len() {
+        let r = replies[idx]
+        if r.channel != room.id { continue }
+        let key = if r.position is .Some(pos) {
+            DisplayKey { primary: pos.after_seq, is_reply: 1, ordinal: pos.ordinal, tie: MAX_U64 }
+        } else {
+            DisplayKey { primary: MAX_U64, is_reply: 1, ordinal: idx, tie: MAX_U64 }
+        }
+        live_items.push(HistItem { index: idx, key })
+    }
+    if live_items.is_empty() {
+        for i in 0..stream.history.len() { stream.order.push(.Hist(i)) }
+        return
+    }
+    live_items.sort_by { a, b => display_cmp(a.key, b.key) }
+    let live_blocks = Vec.new<Block>()
+    for slot in 0..live_items.len() {
+        let item = live_items[slot]
+        let start = stream.live_rows.len()
+        let seq = LIVE_SEQ_BASE + slot
+        stream.live_rows.push(Row { at: Anchor { seq }, content: .LiveByline(item.index) })
+        markdown_body(mut stream.live_rows, seq, replies[item.index].text, width)
+        // Mark the growing edge with a subtle cursor on the final body row.
+        if stream.live_rows.len() > start + 1 {
+            let last = stream.live_rows.len() - 1
+            if stream.live_rows[last].content is .Body(line) {
+                let next = line.clone()
+                next.add("▏", tinted(lavender()))
+                stream.live_rows[last].content = .Body(move next)
+            }
+        }
+        live_blocks.push(Block { key: item.key, start, end: stream.live_rows.len() })
+    }
+    let hi = 0u64
+    let li = 0u64
+    while hi < stream.history_blocks.len() || li < live_blocks.len() {
+        let take_hist = if li >= live_blocks.len() { true }
+            else if hi >= stream.history_blocks.len() { false }
+            else { !(display_cmp(live_blocks[li].key, stream.history_blocks[hi].key) is .Less) }
+        if take_hist {
+            let b = stream.history_blocks[hi]
+            for k in b.start..b.end { stream.order.push(.Hist(k)) }
+            hi += 1
+        } else {
+            let b = live_blocks[li]
+            for k in b.start..b.end { stream.order.push(.Live(k)) }
+            li += 1
+        }
+    }
+}
+
+fn Stream.bottom(stream: Stream) -> u64 { stream.len().saturating_sub(stream.height) }
 
 fn Stream.top(stream: Stream) -> u64 {
     let .Some(anchor) = stream.reading else { return stream.bottom() }
     let found = 0u64
-    for i in 0..stream.rows.len() {
-        let at = stream.rows[i].at
+    for i in 0..stream.len() {
+        let at = stream.row(i).at
         if at.seq == anchor.seq && (at.block < anchor.block || (at.block == anchor.block && at.offset <= anchor.offset)) {
             found = i
         }
@@ -41,14 +149,14 @@ fn Stream.top(stream: Stream) -> u64 {
 }
 
 fn Stream.seek(mut stream: Stream, index: u64) {
-    stream.reading = if index >= stream.bottom() { .None } else { .Some(stream.rows[index].at) }
+    stream.reading = if index >= stream.bottom() { .None } else { .Some(stream.row(index).at) }
 }
 
 fn Stream.jump(mut stream: Stream, forward: bool) {
     let i = stream.top()
     if forward { i += 1 } else { i = i.saturating_sub(1) }
-    while i > 0 && i < stream.rows.len() {
-        if stream.rows[i].content is .Byline(_) { break }
+    while i > 0 && i < stream.len() {
+        if stream.row(i).content is .Byline(_) | .LiveByline(_) { break }
         if forward { i += 1 } else { i -= 1 }
     }
     stream.seek(i)
