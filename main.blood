@@ -28,8 +28,7 @@ fn run(client: Client, mut desk: Desk)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let size = host.size()
-    let rt = tui.Runtime.new<Intent>(size.ws_col, size.ws_row, .Dark, terminal.caps_from_env(), config)
-    let screen = Screen { rt, events: [] }
+    let screen = Screen.new(size.ws_col, size.ws_row, terminal.caps_from_env(), config)
     loop {
         // Only the subscription is scoped to a connection. Keep the same
         // terminal, scroll anchor and draft through any number of disconnects.
@@ -56,6 +55,15 @@ fn run(client: Client, mut desk: Desk)
 }
 
 struct Screen { rt: tui.Runtime<Intent>, events: Vec<terminal.Event> }
+
+fn Screen.new(cols: u16, rows: u16, caps: terminal.Caps, config: tui.RunConfig) -> Screen {
+    let rt = tui.Runtime.new<Intent>(cols, rows, .Dark, caps, config)
+    // Disable DECSTBM + CSI T/S hardware scroll bands: DECSTBM homes the cursor
+    // to row 1 (outside a 2..bottom timeline band), and Zellij drops CSI T (SD)
+    // when the cursor is outside the scroll region, freezing upward arrow scrolls.
+    rt.enc.hard_scroll = false
+    Screen { rt, events: [] }
+}
 
 @derive(Copy)
 enum Until { Feed(std.os.BorrowedFd), Retry(u64) }

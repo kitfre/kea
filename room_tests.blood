@@ -57,3 +57,20 @@ test "a Cant send keeps Rust Kea's identity and encodes literal text as one fram
     assert json.field("session_id")?.as_str()? == "kea-fern-field"
     assert json.field("body")?.as_str()? == "a\n\"b\""
 }
+
+test "up arrow scrolls row by row without DECSTBM hardware scroll bands" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(fixture(1))
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(60, 8, caps, tui.RunConfig { title: "Blood Kea" })
+        let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-other") }
+        let bottom = d.stream.top()
+        assert bottom == 5
+        assert d.key(tui.KeyEvent { code: terminal.KEY_UP }) == .Stay
+        assert d.stream.top() == 4
+        let _ = screen.rt.render(1) { mut v => draw(mut v, mut d, "kea-other") }
+        let frame = screen.rt.out.to_str()?
+        assert screen.rt.enc.stats.scrolls == 0
+        assert frame.contains("line 3") && frame.contains("line 4")
+    }
+}
