@@ -1,0 +1,105 @@
+namespace blood_kea
+
+// Wrap the visible text as a whole, even when a word crosses a style boundary.
+@derive(Copy)
+struct Run { start: u64, end: u64, style: tui.Style }
+struct RichLine { text: str = "", runs: Vec<Run> = [] }
+
+fn RichLine.add(mut line: RichLine, text: str, style: tui.Style) {
+    if text.is_empty() { return }
+    let start = line.text.len()
+    line.text.push(text)
+    line.runs.push(Run { start, end: line.text.len(), style })
+}
+
+fn tinted(color: tui.Color) -> tui.Style { tui.Style { foreground: color } }
+
+// Sanitize *after* Markdown decodes escapes and entities. Only block layout
+// and explicit break events should be able to introduce a new display row.
+fn clean(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    if !terminal.has_term_hazard(text) { return move text }
+    terminal.sanitize(text.replace("\t", "    ")).replace("\n", " ")
+}
+
+struct InlineText {
+    line: RichLine = RichLine {},
+    style: tui.Style,
+    stack: Vec<tui.Style> = [],
+    url: str = "",
+    label: u64 = 0,
+    image_depth: u64 = 0,
+    alt: str = "",
+}
+
+fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) {
+    if t.image_depth > 0 {
+        match ev {
+            .Image { .. } => t.image_depth += 1,
+            .EndImage => {
+                t.image_depth -= 1
+                if t.image_depth == 0 {
+                    t.line.add(if t.alt.is_empty() { "[image]" } else { "[image: ${t.alt}]" }, tinted(soft()))
+                    t.alt = ""
+                }
+            },
+            .Text { text } | .Code { text } | .Autolink { text, .. } => t.alt.push(clean(text)),
+            .Break { .. } => t.alt.push(" "),
+            _ => {},
+        }
+        return
+    }
+    match ev {
+        .Text { text } | .Html { text } => t.line.add(clean(text), t.style),
+        .Break { .. } => t.line.add("\n", t.style),
+        .Code { text } => {
+            let code = t.style
+            code.foreground = amber()
+            t.line.add(clean(text), code)
+        },
+        .Open { tag } => {
+            t.stack.push(t.style)
+            match tag {
+                .Strong => t.style.bold = true,
+                .Em => t.style.italic = true,
+                .Del => t.style.strike = true,
+            }
+        },
+        .Close { .. } => t.style = t.stack.pop() ?? t.style,
+        .Image { .. } => t.image_depth = 1,
+        .EndImage => {},
+        .Autolink { text, .. } => {
+            let link = t.style
+            link.foreground = sky()
+            link.underline = true
+            t.line.add(clean(text), link)
+        },
+        .Link { dest, .. } => {
+            t.stack.push(t.style)
+            t.style.foreground = sky()
+            t.style.underline = true
+            t.url = clean(dest).trim()
+            t.label = t.line.text.len()
+        },
+        .EndLink => {
+            if t.label == t.line.text.len() { t.line.add(t.url, t.style) }
+            t.style = t.stack.pop() ?? t.style
+            let label = t.line.text[t.label..t.line.text.len()]
+            if t.url.is_empty() || label == t.url || "mailto:$label" == t.url { return }
+            let i = 0u64
+            while i < notes.len() && notes[i] != t.url { i += 1 }
+            if i == notes.len() { notes.push(t.url.clone()) }
+            t.line.add("[${i + 1}]", tinted(soft()))
+        },
+    }
+}
+
+fn inline_text(mut parser: md.Inlines, bytes: [u8], style: tui.Style, mut notes: Vec<str>, cell: bool = false) -> RichLine {
+    let t = InlineText { style }
+    if cell {
+        parser.parse_cell(bytes) { ev => t.event(ev, mut notes) }
+    } else {
+        parser.parse(bytes) { ev => t.event(ev, mut notes) }
+    }
+    move t.line
+}

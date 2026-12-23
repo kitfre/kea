@@ -3,6 +3,8 @@ namespace blood_kea
 // The original Kea Frappé palette.
 fn mint() -> tui.Color { tui.Color.hex(0x81c8be) }
 fn sky() -> tui.Color { tui.Color.hex(0x8caaee) }
+fn rose() -> tui.Color { tui.Color.hex(0xe78284) }
+fn lavender() -> tui.Color { tui.Color.hex(0xbabbf1) }
 fn amber() -> tui.Color { tui.Color.hex(0xe5c890) }
 fn soft() -> tui.Color { tui.Color.hex(0xa5adce) }
 fn ink() -> tui.Color { tui.Color.hex(0xc6d0f5) }
@@ -47,7 +49,10 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, session: str) needs { std.sys.Cloc
         for i in start..limit {
             match d.stream.rows[i].content {
                 .Byline(index) => byline(mut v, d.room.messages[index], session),
-                .Body(text) => v.text("    $text", tui.TextOptions { height: .Fixed(1), width: .Fill, foreground: ink() }),
+                .Body(line) => v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
+                    v.span("    ")
+                    for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
+                },
             }
         }
     }

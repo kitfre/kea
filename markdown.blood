@@ -1,0 +1,215 @@
+namespace blood_kea
+
+@derive(Copy)
+enum PrefixKind { Item, Quote, Alert }
+
+struct Prefix {
+    marker: str,
+    color: tui.Color,
+    kind: PrefixKind = .Item,
+    start: u64,
+}
+
+struct Markdown {
+    width: u64,
+    at: Anchor,
+    prefixes: Vec<Prefix> = [],
+    notes: Vec<str> = [],
+    gap: bool = false,
+}
+
+// Leave room for content even inside deeply nested lists on a tiny terminal.
+fn Markdown.available(m: Markdown) -> u64 {
+    let left = m.width
+    for p in m.prefixes {
+        let n = p.marker.str_width()
+        if n + 1 >= left { break }
+        left -= n
+    }
+    left
+}
+
+fn Markdown.prefix(m: Markdown, index: u64) -> RichLine {
+    let line = RichLine {}
+    let left = m.width
+    for p in m.prefixes {
+        let n = p.marker.str_width()
+        if n + 1 >= left { break }
+        if !(p.kind is .Item) || index == p.start { line.add(p.marker, tinted(p.color)) }
+        else { line.add(std.text.repeat(" ", n), tinted(p.color)) }
+
+        left -= n
+    }
+    move line
+}
+
+// Unlike prose, a code line must retain every space across wraps.
+fn code_wrap(text: str, width: u64, mut cursor: u64) -> ui.tokens.TextLine {
+    let start = cursor
+    let cols = 0u64
+    while cursor < text.len() {
+        let end = std.text.cluster_bounded(text, cursor, text.len()).end
+        let n = ui.tokens.cluster_width_with(text, cursor, end, .Unicode)
+        if cols + n > width && cursor > start { break }
+        cols += n
+        cursor = end
+    }
+    let end = cursor
+    if cursor == text.len() { cursor += 1 }
+    ui.tokens.TextLine { start, end, cols }
+}
+
+fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: bool = false) {
+    let width = m.available()
+    let cursor = 0u64
+    let i = 0u64
+    while cursor <= line.text.len() {
+        let part = if literal { code_wrap(line.text, width, mut cursor) }
+                   else { ui.tokens.next_wrapped_line(line.text, width, mut cursor) }
+        let row = m.prefix(rows.len())
+        // A two-cell cluster can be the only thing on a one-cell line.
+        if part.cols > width { row.add("…", tinted(soft())) }
+        while i < line.runs.len() {
+            let run = line.runs[i]
+            if run.start >= part.end { break }
+            let a = std.num.max(run.start, part.start)
+            let b = std.num.min(run.end, part.end)
+            if a < b && part.cols <= width { row.add(line.text[a..b], run.style) }
+            if run.end > part.end { break }
+            i += 1
+        }
+        let at = m.at
+        at.offset += part.start
+        rows.push(Row { at, content: .Body(move row) })
+    }
+    m.at.offset += line.text.len() + 1
+}
+
+fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: tui.Color) {
+    let line = RichLine {}
+    line.add(text, tinted(color))
+    m.emit(mut rows, line)
+}
+
+fn Markdown.close(mut m: Markdown, mut rows: Vec<Row>, count: u64) {
+    for _ in 0..count {
+        let last = m.prefixes.len() - 1
+        if m.prefixes[last].start == rows.len() && m.prefixes[last].kind is .Item { m.emit(mut rows, RichLine {}) }
+        m.prefixes.truncate(last)
+    }
+    m.gap = true
+}
+
+fn item_marker(kind: md.ListKind, task: md.TaskState, index: u64) -> Prefix {
+    if task is .Checked { return Prefix { marker: "☑ ", color: sky(), start: index } }
+    if task is .Unchecked { return Prefix { marker: "☐ ", color: sky(), start: index } }
+    let marker = match kind { .Bullet => "• ", .Ordered { start } => "$start. " }
+    Prefix { marker, color: mint(), start: index }
+}
+
+fn alert(tag: str) -> Option<(str, tui.Color)> {
+    match tag {
+        "[!NOTE]" => .Some(("i Note", sky())),
+        "[!TIP]" => .Some(("★ Tip", mint())),
+        "[!IMPORTANT]" => .Some(("! Important", lavender())),
+        "[!WARNING]" => .Some(("! Warning", amber())),
+        "[!CAUTION]" => .Some(("✗ Caution", rose())),
+        _ => .None,
+    }
+}
+
+fn Markdown.paragraph(mut m: Markdown, mut rows: Vec<Row>, text: [u8], mut parser: md.Inlines) {
+    let start = 0u64
+    if !m.prefixes.is_empty() {
+        let last = m.prefixes.len() - 1
+        if m.prefixes[last].kind is .Quote && m.prefixes[last].start == rows.len() {
+            let end = std.bytes.find_byte(text, 0, text.len, '\n')
+            if alert(clean(text[0..end]).trim()) is .Some((label, color)) {
+                m.prefixes[last].kind = .Alert
+                m.prefixes[last].color = color
+                let title = RichLine {}
+                title.add(label, tui.Style { foreground: color, bold: true })
+                m.emit(mut rows, title)
+                if end == text.len { return }
+                start = end + 1
+            }
+        }
+    }
+    let style = tinted(ink())
+    for p in m.prefixes {
+        if p.kind is .Quote { style = tui.Style { foreground: soft(), italic: true } }
+        if p.kind is .Alert { style = tinted(ink()) }
+    }
+    let line = inline_text(mut parser, text[start..text.len], style, mut m.notes)
+    m.emit(mut rows, line)
+}
+
+fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, mut parser: md.Inlines) {
+    let event = batch.events[i]
+    m.at.block += 1
+    m.at.offset = 0
+    match event {
+        .EndItem => { m.close(mut rows, 1); return },
+        .EndQuote { count } | .EndList { count, .. } => { m.close(mut rows, count); return },
+        .Item { position: .Next, .. } => m.gap = false,
+        _ => {},
+    }
+    if m.gap && !md.is_tight_para(batch.events, i) && !(event is .Item { .. } && !m.prefixes.is_empty()) {
+        m.emit(mut rows, RichLine {})
+    }
+    m.gap = true
+    match event {
+        .Quote { count } => {
+            for _ in 0..count { m.prefixes.push(Prefix { marker: "│ ", color: soft(), kind: .Quote, start: rows.len() }) }
+            m.gap = false
+        },
+        .Item { kind, task, .. } => {
+            m.prefixes.push(item_marker(kind, task, rows.len()))
+            m.gap = false
+        },
+        .Heading { level, text } => {
+            let style = tui.Style { foreground: if level <= 2 { sky() } else { lavender() }, bold: true }
+            let title = inline_text(mut parser, text.slice(batch.text), style, mut m.notes)
+            m.emit(mut rows, title)
+            if level == 1 { m.plain(mut rows, std.text.repeat("─", std.num.min(m.available(), title.text.str_width())), soft()) }
+        },
+        .Para { text, .. } => m.paragraph(mut rows, text.slice(batch.text), mut parser),
+        .Rule => m.plain(mut rows, std.text.repeat("─", m.available()), soft()),
+        .Code { info, text } => {
+            let lang = clean(info.slice(batch.text)).trim()
+            m.plain(mut rows, if lang.is_empty() { "▾ code" } else { "▾ $lang" }, soft())
+            let body = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
+            for line in body.lines() {
+                let code = RichLine {}
+                code.add(clean(line), tinted(mint()))
+                m.emit(mut rows, code, true)
+            }
+        },
+        .Table { text, layout } => {
+            m.table(mut rows, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut parser)
+        },
+        .Raw { text } => {
+            let body = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
+            for line in body.lines() { m.plain(mut rows, clean(line), ink()) }
+        },
+        .EndQuote { .. } | .EndItem | .EndList { .. } => {},
+    }
+}
+
+fn markdown(mut rows: Vec<Row>, msg: Message, width: u64) {
+    let m = Markdown { width, at: Anchor { seq: msg.seq } }
+    md.parse_events(msg.body, .Gfm) { batch, mut parser =>
+        for i in 0..batch.events.len { m.block(mut rows, batch, i, mut parser) }
+    }
+    if !m.notes.is_empty() { m.emit(mut rows, RichLine {}) }
+    for i in 0..m.notes.len() {
+        m.at.block += 1
+        m.at.offset = 0
+        let marker = "[${i + 1}] "
+        if marker.str_width() + 1 < width {
+            m.prefixes.push(Prefix { marker, color: soft(), start: rows.len() })
+            m.plain(mut rows, m.notes[i], soft())
+            m.prefixes.clear()
+        } else { m.plain(mut rows, "$marker${m.notes[i]}", soft()) }
+    }
+}

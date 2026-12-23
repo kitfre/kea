@@ -1,0 +1,52 @@
+namespace blood_kea
+
+fn formatted(body: str, width: u64) -> Vec<RichLine> {
+    let rows = Vec.new<Row>()
+    let msg = Message { seq: 1, author: "fern", sender: "kea-fern", body: body.clone(), ms: 0 }
+    markdown(mut rows, msg, width)
+    let lines = Vec.new<RichLine>()
+    for row in rows {
+        if row.content is .Body(line) {
+            assert line.text.str_width() <= width
+            assert !terminal.has_term_hazard(line.text)
+            lines.push(line.clone())
+        }
+    }
+    move lines
+}
+
+test "wrap visible text across inline styles and sanitize decoded entities" {
+    let lines = formatted("a**bcdef** `x`\n&#x202e;ok", 4)
+    assert lines[0].text == "abcd" && lines[1].text == "ef x"
+    assert !lines[0].runs[0].style.bold && lines[0].runs[1].style.bold
+    assert lines[1].runs[0].style.bold && lines[1].runs[2].style.foreground == amber()
+    assert lines[2].text == "ok"
+}
+
+test "a quoted task hangs under its text and code keeps literal spaces" {
+    let lines = formatted("> [!TIP]\n> - [x] hello world\n\n```blood\n  **abc**   x\n```", 10)
+    assert lines[0].text == "│ ★ Tip"
+    assert lines[1].text == "│ ☑ hello" && lines[2].text == "│   world"
+    assert lines[4].text == "▾ blood"
+    assert lines[5].text == "  **abc** " && lines[6].text == "  x"
+}
+
+test "table cards keep their record on resize and share link notes with prose" {
+    let room = fixture(1)
+    room.messages[0].body = "Name | Details\n---|---\nFern | [guide](/docs)\nKea | alpine parrot\n\nSee [more](/docs)"
+    let stream = Stream {}
+    stream.layout(room, 12, 3)
+    let notes = 0u64
+    for i in 0..stream.rows.len() {
+        if stream.rows[i].content is .Body(line) {
+            if line.text == "[1] /docs" { notes += 1 }
+            if line.text == "Name: Kea" { stream.seek(i) }
+        }
+    }
+    assert notes == 1 && stream.reading.is_some()
+    stream.layout(room, 40, 3)
+    assert stream.rows[stream.top()].content is .Body(line) && line.text == "Kea   alpine parrot"
+    stream.seek(stream.top())
+    stream.layout(room, 12, 3)
+    assert stream.rows[stream.top()].content is .Body(card) && card.text == "Name: Kea"
+}

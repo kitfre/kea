@@ -1,0 +1,76 @@
+namespace blood_kea
+
+fn RichLine.append(mut line: RichLine, cell: RichLine) {
+    for run in cell.runs { line.add(cell.text[run.start..run.end], run.style) }
+}
+
+// Measure formatted cells, not their Markdown source. A table that would
+// break a column switches to labeled records instead of clipping values.
+fn Markdown.table(mut m: Markdown, mut rows: Vec<Row>, text: [u8], columns: [md.TableColumn],
+                  body: u64, mut parser: md.Inlines) {
+    let header = Vec.new<RichLine>()
+    let widths = Vec.new<u64>()
+    let heading = tui.Style { foreground: sky(), bold: true }
+    for col in columns {
+        let cell = inline_text(mut parser, col.cell.slice(text), heading, mut m.notes, true)
+        widths.push(cell.text.str_width())
+        header.push(move cell)
+    }
+    let records = Vec.new<Vec<RichLine>>()
+    let spans = Vec.new<md.Span>()
+    let start = body
+    while start < text.len {
+        let end = std.bytes.find_byte(text, start, text.len, '\n')
+        let row = text[start..end]
+        md.split_table_row(row, mut spans)
+        let record = Vec.new<RichLine>()
+        for i in 0..std.num.min(columns.len, spans.len()) {
+            let cell = inline_text(mut parser, spans[i].slice(row), tinted(ink()), mut m.notes, true)
+            widths[i] = std.num.max(widths[i], cell.text.str_width())
+            record.push(move cell)
+        }
+        records.push(move record)
+        start = end + 1
+    }
+    let total = 2 * columns.len.saturating_sub(1)
+    for w in widths { total += w }
+    let grid = total <= m.available()
+    if grid || records.is_empty() {
+        m.emit(mut rows, table_row(header, widths, columns))
+        m.plain(mut rows, std.text.repeat("─", std.num.min(total, m.available())), soft())
+    }
+    for r in 0..records.len() {
+        // Keep the same record under the cursor when the layout switches.
+        m.at.block += 1
+        m.at.offset = 0
+        if !grid && r > 0 { m.emit(mut rows, RichLine {}) }
+        // Reserve zero for the optional gap in either layout.
+        m.at.offset = 1
+        let record = records[r]
+        if grid {
+            m.emit(mut rows, table_row(record, widths, columns))
+        } else {
+
+            for i in 0..record.len() {
+                let line = RichLine {}
+                if header[i].text.is_empty() { line.add("Column ${i + 1}", heading) }
+                else { line.append(header[i]) }
+                line.add(": ", tinted(soft()))
+                line.append(record[i])
+                m.emit(mut rows, line)
+            }
+        }
+    }
+}
+
+fn table_row(cells: Vec<RichLine>, widths: Vec<u64>, columns: [md.TableColumn]) -> RichLine {
+    let line = RichLine {}
+    for i in 0..cells.len() {
+        let pad = widths[i] - cells[i].text.str_width()
+        let left = match columns[i].align { .Right => pad, .Center => pad / 2, _ => 0u64 }
+        line.add(std.text.repeat(" ", left), tinted(soft()))
+        line.append(cells[i])
+        if i + 1 < cells.len() { line.add(std.text.repeat(" ", pad - left + 2), tinted(soft())) }
+    }
+    move line
+}

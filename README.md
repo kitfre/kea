@@ -22,6 +22,8 @@ Bracketed paste inserts text without submitting it. On a disconnect the client k
 
 **Try it beside Rust Kea:** open `kea attach blood-kea` in another terminal. Send a short line from Blood, reply in Rust, then scroll up in Blood while another message arrives. `t` should bring you back to the conversation.
 
-Scope: the latest 80 posted messages, plain text, one existing room. No token-by-token previews, automatic steward startup, agent controls, REPL, or room management. Use Rust Kea for those.
+Posted messages render as Markdown. Headings, emphasis, task lists, quotes and alerts use Kea's Frappé palette. Named links get numbered destinations at the end of each message. Tables switch to labeled records on narrow terminals. Fenced code keeps its indentation and language label, without syntax highlighting or folding. The editor and the text sent to Cant stay literal.
+
+Scope: the latest 80 posted messages in one existing room. No token-by-token previews, automatic steward startup, agent controls, REPL, or room management. Use Rust Kea for those.
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
