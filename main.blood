@@ -1,7 +1,15 @@
 namespace blood_kea
 
 fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.PoolTasks,
+    } {
         let args = std.os.args()
         if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
             std.sys.Stdio.eprintln("usage: blood-kea [attach [channel-name-or-id]]")
@@ -19,34 +27,78 @@ fn main() -> u8 {
     }
 }
 
+priv fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
+    needs { std.sys.Net, std.os.Libc, terminal.TermWakeSys } {
+    provide { std.sys.Unix.Live } {
+        loop {
+            let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed => break }
+            execute_command(client, move cmd, out_ch, waker)
+        }
+    }
+}
+
+fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
+    let _ = cmd_ch.try_send(move cmd)
+}
+
 fn run(client: Client, mut desk: Desk)
     needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
-            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } fails { Problem } {
+            terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+            std.tasks.Tasks } fails { Problem } {
     let config = tui.RunConfig { title: "Blood Kea" }
     let host = tui.open_host(config)
     defer { let _ = terminal.Host.close(move host) }
     if !host.is_tty() { fail Problem { reason: "Attach needs an interactive terminal" } }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
+    let waker = wake.waker()
     let size = host.size()
     let screen = Screen.new(size.ws_col, size.ws_row, terminal.caps_from_env(), config)
+
+    let cmd_ch = std.sync.Channel.unbounded<Command>()
+    defer std.sync.Channel.release(move cmd_ch)
+    let out_ch = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move out_ch)
+
+    // Run 3 background RPC workers inside a structured scope so slow Cant calls
+    // (waking/spawning agents, switching models, searching) never block typing
+    // or spinners, and every worker joins cleanly on exit.
+    scope {
+        let t1 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
+        let t2 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
+        let t3 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
+        run_loop(mut screen, mut host, wake, mut desk, client, cmd_ch, out_ch)
+        std.sync.Channel.close(cmd_ch)
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
+    }
+}
+
+priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
+                 mut desk: Desk, client: Client,
+                 cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>)
+    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     loop {
         // Only the subscription is scoped to a connection. Keep the same
-        // terminal, scroll anchor and draft through any number of disconnects.
+        // terminal, scroll anchor, and draft through any number of disconnects.
         try {
             let feed = client.subscribe()?
             defer std.os.close_quiet(move feed)
             let pending = std.bytes.Bytes.new()
-            while screen.pump(mut host, wake, mut desk, client, .Feed(feed.borrow())) {
+            while screen.pump(mut host, wake, mut desk, client, cmd_ch, out_ch, .Feed(feed.borrow())) {
                 let changes = changed(feed, mut pending, mut desk, client.session, host.now())?
                 if changes.resync || (changes.history && !desk.online) {
-                    desk.reload(client)
-                    desk.sync_sessions(client, host.now())
-                    if desk.ctx.shown(screen.rt.cols) { desk.fetch_activities(client, false) }
-                }
-                if changes.history {
-                    if desk.room is .Some(room) { desk.refresh(client.read(room.id)?) }
-                    else { desk.online = true }
+                    desk.online = true
+                    dispatch(cmd_ch, .Sync {
+                        active_room: desk.id(),
+                        load_activities: desk.ctx.shown(screen.rt.cols),
+                    })
+                } else if changes.history {
+                    if desk.room is .Some(room) {
+                        dispatch(cmd_ch, .ReadRoom { id: room.id.clone(), open: false, load_activities: false })
+                    }
                 }
                 if changes.live { desk.stream.live_dirty = true }
                 if changes.history || changes.rail || changes.live || changes.resync {
@@ -55,7 +107,7 @@ fn run(client: Client, mut desk: Desk)
             }
             return
         } catch {
-            std.sys.IoError { .. } | Problem { .. } => {
+            std.sys.IoError { .. } => {
                 desk.online = false
                 desk.live.clear_all()
                 desk.nav.working.clear()
@@ -64,108 +116,153 @@ fn run(client: Client, mut desk: Desk)
             },
         }
         let retry = host.now() + 1_500_000_000
-        if !screen.pump(mut host, wake, mut desk, client, .Retry(retry)) { return }
+        if !screen.pump(mut host, wake, mut desk, client, cmd_ch, out_ch, .Retry(retry)) { return }
     }
 }
 
-fn Desk.reload(mut d: Desk, client: Client) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    try {
-        d.nav.update(client.channels()?, d.id())
-        let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
-    } catch { Problem { reason } => d.nav.notice = "Channels: $reason" }
-}
-
-fn Desk.sync_sessions(mut d: Desk, client: Client, now_ns: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let sessions = client.sessions() ?? []
-    d.live.seed(move sessions, now_ns)
-    let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
-    d.stream.live_dirty = true
-}
-
-fn Desk.fetch_activities(mut d: Desk, client: Client, force: bool) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let rid = d.id()
-    if rid.is_empty() { return }
-    d.ctx.clamp(d.live, rid)
-    let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return }
-    if !force && d.live.agents[aidx].activities_loaded { return }
-    let sid = d.live.agents[aidx].session.id.clone()
-    try {
-        let records = client.activities(sid, 20)?
-        d.live.load_activities(sid, records)
-    } catch { Problem { reason } => d.ctx.notice = "Activity: $reason" }
-}
-
-fn Desk.switch(mut d: Desk, client: Client, index: u64, cols: u16) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let id = d.nav.channels[index].id.clone()
-    try {
-        let room = client.read(id)?
-        if room.id != id { fail Problem { reason: "Unexpected channel" } }
-        d.open(move room)
-        if d.ctx.shown(cols) { d.fetch_activities(client, false) }
-    } catch {
-        Problem { reason } => {
-            if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
-            d.nav.notice = "Could not open: $reason"
+// Convert a user Intent into an optional background Command plus immediate
+// non-blocking UI feedback (status line, in-flight guard, local jumps).
+fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<Command> {
+    match intent {
+        .Quit | .Stay => .None,
+        .Reload => .Some(.ReloadChannels),
+        .Open(index) => {
+            if index >= d.nav.channels.len() { return .None }
+            let id = d.nav.channels[index].id.clone()
+            .Some(.ReadRoom { id, open: true, load_activities: d.ctx.shown(cols) })
+        },
+        .CreateRoom => {
+            let name = d.nav.new_name.text().trim()
+            let ws = d.nav.new_ws.text().trim()
+            d.nav.notice = "Creating #$name…"
+            .Some(.CreateRoom { name, workspace: ws })
+        },
+        .SpawnAgent => {
+            let .Some(room) = d.room else { return .None }
+            let driver = spawn_driver_name(d.ctx.spawn_driver)
+            let role = spawn_role_name(d.ctx.spawn_role)
+            let handle = d.ctx.spawn_handle.text().trim()
+            let cwd = if !room.workspaces.is_empty() { room.workspaces[0].path.clone() } else { client.cwd.clone() }
+            d.ctx.notice = "Starting $role ($driver)…"
+            .Some(.SpawnAgent { room_id: room.id.clone(), spec: SpawnSpec { driver, cwd, channel: room.id.clone(), handle, role } })
+        },
+        .LoadOlder => {
+            let .Some(room) = d.room else { return .None }
+            let .Some(before_seq) = room.older_cursor else { return .None }
+            d.status = "Loading older messages…"
+            .Some(.LoadOlder { room_id: room.id.clone(), before_seq })
+        },
+        .RunSearch => {
+            let q = d.search.query.text().trim()
+            if q.is_empty() { return .None }
+            d.search.notice = "Searching…"
+            .Some(.RunSearch { room_id: d.id(), query: q })
+        },
+        .JumpHit(idx) => {
+            if idx >= d.search.hits.len() { return .None }
+            let target_channel = d.search.hits[idx].channel_id.clone()
+            let target_seq = d.search.hits[idx].seq
+            d.mode = .Read
+            if target_channel == d.id() && d.has_seq(target_seq) {
+                d.seek_seq(target_seq)
+                d.status = "Jumped to #$target_seq"
+                return .None
+            }
+            d.status = "Jumping to #$target_seq…"
+            .Some(.JumpHit {
+                target_channel,
+                current_channel: d.id(),
+                target_seq,
+                load_activities: d.ctx.shown(cols),
+            })
+        },
+        .LoadActivities => d.want_activities_cmd(false),
+        .RefreshActivities => {
+            d.ctx.notice = "Refreshing activity…"
+            d.want_activities_cmd(true)
+        },
+        .ResumeAgent => {
+            let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
+            let sess = d.live.agents[aidx].session
+            let handle = agent_handle(sess)
+            let retry_interrupted = sess.status == "interrupted"
+            d.ctx.notice = if retry_interrupted { "Resuming @$handle…" } else { "Waking @$handle…" }
+            .Some(.ResumeAgent { room_id: d.id(), session_id: sess.id.clone(), handle, retry_interrupted })
+        },
+        .CancelAgent => {
+            let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
+            let sess = d.live.agents[aidx].session
+            let handle = agent_handle(sess)
+            if !interruptible_status(sess.status) {
+                d.ctx.notice = "@$handle is not running"
+                return .None
+            }
+            d.ctx.notice = "Interrupting @$handle…"
+            .Some(.CancelTargets {
+                room_id: d.id(),
+                targets: [QueuedTarget { session: sess.id.clone(), handle }],
+                for_queued: false,
+                in_context: true,
+            })
+        },
+        .SetModel(idx) => {
+            let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
+            let sess = d.live.agents[aidx].session
+            if idx >= sess.available_models.len() { return .None }
+            let choice = sess.available_models[idx]
+            let handle = agent_handle(sess)
+            d.ctx.notice = "Switching @$handle → ${choice.label}…"
+            .Some(.SetModel {
+                room_id: d.id(),
+                session_id: sess.id.clone(),
+                handle,
+                model_id: choice.id.clone(),
+                label: choice.label.clone(),
+            })
+        },
+        .Send => {
+            if d.sending { return .None }
+            let .Some(room) = d.room else { return .None }
+            let body = d.draft.text()
+            d.sending = true
+            d.status = "Sending…"
+            .Some(.Send { room_id: room.id.clone(), body })
+        },
+        .InterruptAndSend => {
+            if d.sending { return .None }
+            let .Some(room) = d.room else { return .None }
+            let body = d.draft.text()
+            let targets = d.live.room_busy_targets(room.id, body)
+            d.sending = true
+            d.status = if targets.is_empty() { "Sending…" } else { "Interrupting & sending…" }
+            .Some(.InterruptAndSend { room_id: room.id.clone(), body, targets: move targets })
+        },
+        .Interrupt => {
+            let .Some(room) = d.room else { return .None }
+            let queued_targets = d.live.queued_interrupt_targets(room.id)
+            if !queued_targets.is_empty() {
+                d.status = "Interrupting ${format_handles(queued_targets)} to run queued…"
+                return .Some(.CancelTargets {
+                    room_id: room.id.clone(),
+                    targets: move queued_targets,
+                    for_queued: true,
+                    in_context: false,
+                })
+            }
+            let busy_targets = d.live.room_interrupt_targets(room.id)
+            if !busy_targets.is_empty() {
+                d.status = "Interrupting ${format_handles(busy_targets)}…"
+                return .Some(.CancelTargets {
+                    room_id: room.id.clone(),
+                    targets: move busy_targets,
+                    for_queued: false,
+                    in_context: false,
+                })
+            }
+            if d.live.has_queued(room.id) { d.status = "Target is already idle" }
+            .None
         },
     }
-}
-
-fn Desk.spawn_agent(mut d: Desk, client: Client, now_ns: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let .Some(room) = d.room else { return }
-    let driver = spawn_driver_name(d.ctx.spawn_driver)
-    let role = spawn_role_name(d.ctx.spawn_role)
-    let handle = d.ctx.spawn_handle.text().trim()
-    let cwd = if !room.workspaces.is_empty() { room.workspaces[0].path.clone() } else { client.cwd.clone() }
-    try {
-        let sess = client.start_session(SpawnSpec { driver: driver.clone(), cwd, channel: room.id.clone(), handle, role })?
-        let sid = sess.id.clone()
-        let who = agent_handle(sess)
-        let _ = d.live.upsert_session(move sess, now_ns)
-        d.ctx.agent_id = move sid
-        d.ctx.cursor = 0
-        d.ctx.expanded = ""
-        d.reload(client)
-        d.ctx.notice = "Started @$who ($driver)"
-    } catch { Problem { reason } => d.ctx.notice = "Start failed: $reason" }
-}
-
-fn Desk.load_older(mut d: Desk, client: Client) -> bool needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    let .Some(room) = d.room else { return false }
-    let .Some(cursor) = room.older_cursor else { return false }
-    let rid = room.id.clone()
-    try {
-        let page = client.history_page(rid, .Some(cursor), 80)?
-        let added = d.prepend_older(move page)
-        if added > 0 { d.status = "Loaded $added older messages" }
-        else { d.status = "Beginning of history" }
-        added > 0
-    } catch {
-        Problem { reason } => { d.status = "History: $reason"; false },
-    }
-}
-
-fn format_handles(targets: Vec<QueuedTarget>) -> str {
-    let out = ""
-    for i in 0..targets.len() {
-        if i > 0 { out.push(", ") }
-        out.push("@${targets[i].handle}")
-    }
-    move out
-}
-
-fn cancel_targets(client: Client, targets: Vec<QueuedTarget>, mut status: str) -> bool
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
-    for t in targets {
-        try {
-            client.cancel(t.session)?
-        } catch {
-            Problem { reason } => {
-                status = "Interrupt @${t.handle} failed: $reason"
-                return false
-            },
-        }
-    }
-    true
 }
 
 struct Screen {
@@ -204,17 +301,34 @@ fn Screen.pulse(mut screen: Screen, d: Desk, host: terminal.Host) -> u64 {
     screen.frame_due
 }
 
-// Wait on the terminal and Cant together. Escape decoding can wake us earlier.
+priv fn drain_outcomes(mut screen: Screen, mut d: Desk, host: terminal.Host,
+                       cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>) {
+    loop {
+        match out_ch.try_recv() {
+            .Ok(outcome) => {
+                screen.rt.mark_dirty()
+                if d.apply(move outcome, host.now()) is .Some(follow) {
+                    dispatch(cmd_ch, move follow)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+// Wait on the terminal, background workers (WAIT_WAKE), and Cant feed together.
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
-               mut d: Desk, client: Client, until: Until) -> bool
-    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
-            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+               mut d: Desk, client: Client,
+               cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
+               until: Until) -> bool
+    needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let (extra, deadline) = match until {
         .Feed(fd) => (fd.raw_fd(), 0u64),
         .Retry(at) => (-1i32, at),
     }
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
+        drain_outcomes(mut screen, mut d, host, cmd_ch, out_ch)
         let wake_at = if until is .Feed(_) { screen.pulse(d, host) } else { deadline }
         if screen.rt.is_dirty() {
             let _ = screen.rt.render(host.now()) { mut v => draw(mut v, mut d, client.session) }
@@ -237,141 +351,13 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), host.now(), mut screen.events)
         for event in screen.events {
             screen.rt.mark_dirty()
-            match d.input(event, screen.rt.rx.view_of()) {
-                .Quit => return false,
-                .Stay => {},
-                .Reload => d.reload(client),
-                .Open(index) => d.switch(client, index, screen.rt.cols),
-                .CreateRoom => {
-                    let name = d.nav.new_name.text().trim()
-                    let ws = d.nav.new_ws.text().trim()
-                    try {
-                        let ch = client.open_channel(name, ws)?
-                        let room = client.read(ch.id)?
-                        d.open(move room)
-                        d.reload(client)
-                        d.status = "Created #${ch.label()}"
-                    } catch { Problem { reason } => d.nav.notice = "Create failed: $reason" }
-                },
-                .SpawnAgent => d.spawn_agent(client, host.now()),
-                .LoadOlder => { let _ = d.load_older(client) },
-                .RunSearch => {
-                    let q = d.search.query.text().trim()
-                    if q.is_empty() { continue }
-                    try {
-                        let hits = client.search(q, 40)?
-                        d.search.apply(q, move hits, d.id())
-                    } catch { Problem { reason } => d.search.notice = "Search: $reason" }
-                },
-                .JumpHit(idx) => {
-                    if idx >= d.search.hits.len() { continue }
-                    let target_ch = d.search.hits[idx].channel_id.clone()
-                    let target_seq = d.search.hits[idx].seq
-                    d.mode = .Read
-                    if target_ch != d.id() {
-                        try {
-                            let room = client.read(target_ch)?
-                            d.open(move room)
-                            if d.ctx.shown(screen.rt.cols) { d.fetch_activities(client, false) }
-                        } catch {
-                            Problem { reason } => { d.status = "Open hit failed: $reason"; continue },
-                        }
-                    }
-                    // Load older pages if the target message precedes our loaded window.
-                    for _ in 0..5u64 {
-                        if d.has_seq(target_seq) || !d.has_older() { break }
-                        if !d.load_older(client) { break }
-                    }
-                    d.seek_seq(target_seq)
-                    d.status = "Jumped to #$target_seq"
-                },
-                .LoadActivities => d.fetch_activities(client, false),
-                .RefreshActivities => {
-                    d.fetch_activities(client, true)
-                    d.ctx.notice = "Activity refreshed"
-                },
-                .ResumeAgent => {
-                    let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { continue }
-                    let sid = d.live.agents[aidx].session.id.clone()
-                    let handle = agent_handle(d.live.agents[aidx].session)
-                    let retry_int = d.live.agents[aidx].session.status == "interrupted"
-                    try {
-                        let updated = client.resume(sid, retry_int)?
-                        let _ = d.live.upsert_session(move updated, host.now())
-                        let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
-                        d.ctx.notice = if retry_int { "Resuming @$handle & retrying turn…" } else { "Waking @$handle…" }
-                    } catch { Problem { reason } => d.ctx.notice = "Wake @$handle failed: $reason" }
-                },
-                .CancelAgent => {
-                    let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { continue }
-                    let sess = d.live.agents[aidx].session
-                    let handle = agent_handle(sess)
-                    if !interruptible_status(sess.status) {
-                        d.ctx.notice = "@$handle is not running"
-                        continue
-                    }
-                    try {
-                        client.cancel(sess.id)?
-                        d.ctx.notice = "Interrupting @$handle…"
-                    } catch { Problem { reason } => d.ctx.notice = "Interrupt @$handle failed: $reason" }
-                },
-                .SetModel(idx) => {
-                    let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { continue }
-                    let sess = d.live.agents[aidx].session
-                    if idx >= sess.available_models.len() { continue }
-                    let choice = sess.available_models[idx]
-                    let handle = agent_handle(sess)
-                    let sid = sess.id.clone()
-                    let model_id = choice.id.clone()
-                    let label = choice.label.clone()
-                    try {
-                        let updated = client.set_model(sid, model_id)?
-                        let _ = d.live.upsert_session(move updated, host.now())
-                        d.ctx.notice = "@$handle → $label"
-                    } catch { Problem { reason } => d.ctx.notice = "Model switch failed: $reason" }
-                },
-                .Send => {
-                    let .Some(room) = d.room else { continue }
-                    let body = d.draft.text()
-                    try {
-                        let sent = client.send(room.id, body.clone())?
-                        let _ = d.live.record_sent(room.id, body, sent)
-                        d.sent()
-                    } catch { Problem { reason } => d.status = "Send unconfirmed: $reason" }
-                },
-                .InterruptAndSend => {
-                    let .Some(room) = d.room else { continue }
-                    let body = d.draft.text()
-                    let targets = d.live.room_busy_targets(room.id, body)
-                    let interrupted = !targets.is_empty()
-                    if !cancel_targets(client, targets, mut d.status) { continue }
-                    try {
-                        let sent = client.send(room.id, body.clone())?
-                        let queued = d.live.record_sent(room.id, body, sent)
-                        d.sent()
-                        if interrupted && !queued { d.status = "Interrupted & sent" }
-                    } catch { Problem { reason } => d.status = "Send unconfirmed: $reason" }
-                },
-                .Interrupt => {
-                    let .Some(room) = d.room else { continue }
-                    let queued_targets = d.live.queued_interrupt_targets(room.id)
-                    if !queued_targets.is_empty() {
-                        if cancel_targets(client, queued_targets, mut d.status) {
-                            d.status = "Interrupting ${format_handles(queued_targets)} to run queued…"
-                        }
-                    } else {
-                        let busy_targets = d.live.room_interrupt_targets(room.id)
-                        if !busy_targets.is_empty() {
-                            if cancel_targets(client, busy_targets, mut d.status) {
-                                d.status = "Interrupting ${format_handles(busy_targets)}…"
-                            }
-                        } else if d.live.has_queued(room.id) {
-                            d.status = "Target is already idle"
-                        }
-                    }
-                },
+            let intent = d.input(event, screen.rt.rx.view_of())
+            if intent is .Quit { return false }
+            if d.plan(intent, client, screen.rt.cols) is .Some(cmd) {
+                dispatch(cmd_ch, move cmd)
             }
         }
+        drain_outcomes(mut screen, mut d, host, cmd_ch, out_ch)
         if ready & terminal.WAIT_EXTRA != 0 { return true }
     }
     false

@@ -211,7 +211,10 @@ fn write_request(fd: std.os.Fd, move request: Request) needs { std.sys.Net } fai
     std.sys.Net.send(fd, line)?
 }
 
-fn Client.exchange(client: Client, move request: Request) -> Reply
+const FAST_RPC_NS: u64 = 5_000_000_000
+const SLOW_RPC_NS: u64 = 30_000_000_000
+
+fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST_RPC_NS) -> Reply
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
     try {
         let fd = std.sys.Unix.connect(client.socket)?
@@ -219,7 +222,7 @@ fn Client.exchange(client: Client, move request: Request) -> Reply
         write_request(fd, move request)?
         let bytes = std.bytes.Bytes.new()
         loop {
-            let n = std.sys.read_fd_within(fd.borrow().raw_fd(), client.socket, mut bytes, 2_000_000_000, false)?
+            let n = std.sys.read_fd_within(fd.borrow().raw_fd(), client.socket, mut bytes, timeout_ns, false)?
             if n == 0 { fail Problem { reason: "Cant disconnected" } }
             if bytes.view_of()[bytes.len() - 1] == '\n' { break }
         }
@@ -295,7 +298,7 @@ fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
         session_id: client.session.clone(),
         handle: client.handle.clone(),
         cwd: if !trimmed_ws.is_empty() { trimmed_ws } else { client.cwd.clone() },
-    })?
+    }, SLOW_RPC_NS)?
     let .ChannelOpened { channel } = move reply else { fail Problem { reason: "Expected opened channel" } }
     move channel
 }
@@ -312,7 +315,7 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
         channel: .Some(spec.channel.clone()),
         handle: move handle_opt,
         role: spec.role.clone(),
-    })?
+    }, SLOW_RPC_NS)?
     let .SessionStarted { session } = move reply else { fail Problem { reason: "Expected started session" } }
     move session
 }
@@ -337,14 +340,14 @@ fn Client.cancel(client: Client, session_id: str)
 
 fn Client.resume(client: Client, session_id: str, retry_interrupted: bool) -> Session
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
-    let reply = client.exchange(.SessionResume { session_id: session_id.clone(), retry_interrupted })?
+    let reply = client.exchange(.SessionResume { session_id: session_id.clone(), retry_interrupted }, SLOW_RPC_NS)?
     let .SessionStarted { session } = move reply else { fail Problem { reason: "Unexpected resume response" } }
     move session
 }
 
 fn Client.set_model(client: Client, session_id: str, model: str) -> Session
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
-    let reply = client.exchange(.SessionSetModel { session_id: session_id.clone(), model: model.clone() })?
+    let reply = client.exchange(.SessionSetModel { session_id: session_id.clone(), model: model.clone() }, SLOW_RPC_NS)?
     let .SessionModelSet { session } = move reply else { fail Problem { reason: "Unexpected model response" } }
     move session
 }

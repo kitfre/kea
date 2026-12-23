@@ -41,6 +41,7 @@ struct Desk {
     draft: tui.TextInputState,
     status: str = "",
     online: bool = false,
+    sending: bool = false,
     cols: u16 = 0,
     default_cwd: str = "",
 }
@@ -186,6 +187,7 @@ fn Desk.sent(mut d: Desk) {
     d.mode = .Read
     d.stream.reading = .None
     d.status = ""
+    d.sending = false
 }
 
 fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {

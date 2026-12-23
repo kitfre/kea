@@ -1,0 +1,102 @@
+namespace blood_kea
+
+fn channel_help(d: Desk, narrow: bool) -> str {
+    if !d.nav.notice.is_empty() { return d.nav.notice.clone() }
+    if d.mode is .NewRoom { return "Tab field   Enter create   Esc cancel" }
+    if d.mode is .Filter { return "↑↓ select   Enter open   Esc clear" }
+    let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
+    if narrow { "↑↓  Enter  / filter  n new  $leave" }
+    else { "j/k select   Enter open   / filter   n new   r refresh   $leave" }
+}
+
+priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: bool, wide: bool) {
+    let active = d.room is .Some(room) && room.id == ch.id
+    let draft = if active { !d.draft.is_empty() }
+                else { d.saved.get_view(ch.id) is .Some(place) && !place.draft.is_empty() }
+    let unread = d.nav.unread(ch.id, ch.unread)
+    let marker = if active { "●" } else { "#" }
+    let lead = if selected { "›" } else { " " }
+    let color = if active { mint() } else if selected { ink() } else { soft() }
+    let bg = if selected { highlight() } else { panel() }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+        v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
+        if draft { v.text(" ✎ ", tui.TextOptions { foreground: amber() }) }
+        if d.nav.working.contains(ch.id) {
+            let pulse = pulse_glyph(v.now())
+            v.text(" $pulse ", tui.TextOptions { foreground: lavender() })
+        }
+        if unread > 0 { v.text(" $unread ", tui.TextOptions { foreground: sky(), bold: true }) }
+        if wide {
+            v.text_untrusted(" ${ch.id}  ", tui.TextOptions { foreground: soft() })
+            v.text_untrusted(ch.visibility, tui.TextOptions { width: .Fixed(9), foreground: soft() })
+        }
+    }
+}
+
+fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
+    let focused = d.browsing()
+    let count = d.nav.visible.len()
+    let form_h = if d.mode is .NewRoom { 3u64 } else { 0u64 }
+    let height = v.rows.to_u64().saturating_sub(3 + form_h)
+    let start = std.num.min(d.nav.cursor.saturating_sub(height / 2), count.saturating_sub(height))
+    v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text(" kea / channels", tui.TextOptions { width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true })
+            v.text("$count ", tui.TextOptions { foreground: soft() })
+        }
+        if d.mode is .NewRoom {
+            let iw = width.to_u64().saturating_sub(7).to_u16()
+            d.nav.new_name.sync_scroll(iw, 1)
+            d.nav.new_ws.sync_scroll(iw, 1)
+            v.text(" NEW ROOM", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+            let n_act = d.nav.new_field == 0
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if n_act { highlight() } else { panel() } }) { mut v =>
+                v.text(if n_act { "› name " } else { "  name " }, tui.TextOptions { foreground: if n_act { mint() } else { soft() } })
+                if n_act {
+                    tui.text_input(mut v, "new-name", mut d.nav.new_name, "room-name", tui.TextInputOptions {
+                        height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                    })
+                } else {
+                    v.text_untrusted(d.nav.new_name.text(), tui.TextOptions { width: .Fill, foreground: soft() })
+                }
+            }
+            let w_act = d.nav.new_field == 1
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if w_act { highlight() } else { panel() } }) { mut v =>
+                v.text(if w_act { "› dir  " } else { "  dir  " }, tui.TextOptions { foreground: if w_act { mint() } else { soft() } })
+                if w_act {
+                    tui.text_input(mut v, "new-ws", mut d.nav.new_ws, "optional path", tui.TextInputOptions {
+                        height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                    })
+                } else {
+                    v.text_untrusted(make_preview(d.nav.new_ws.text(), iw.to_u64()), tui.TextOptions { width: .Fill, foreground: soft() })
+                }
+            }
+        } else if d.mode is .Filter {
+            d.nav.query.sync_scroll(width.to_u64().saturating_sub(3).to_u16(), 1)
+            v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+                v.text(" / ", tui.TextOptions { foreground: mint() })
+                tui.text_input(mut v, "filter", mut d.nav.query, "Name or ID…", tui.TextInputOptions {
+                    height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                })
+            }
+        } else {
+            v.text(if focused { " / Filter  n New" } else { " c Browse" }, tui.TextOptions { height: .Fixed(1), foreground: soft() })
+        }
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if count == 0 {
+                let empty = if !d.online { " Connecting…" } else if d.nav.channels.is_empty() { " No channels" } else { " No matches" }
+                v.text(empty, tui.TextOptions { foreground: soft() })
+            }
+            for i in start..std.num.min(start + height, count) {
+                channel_row(mut v, d, d.nav.channels[d.nav.visible[i]], focused && !(d.mode is .NewRoom) && i == d.nav.cursor, !docked && width >= 46)
+            }
+        }
+        let help = if !docked { channel_help(d, width < 60) }
+                   else if d.mode is .NewRoom { if !d.nav.notice.is_empty() { d.nav.notice.clone() } else { "Tab field  Enter create" } }
+                   else if !focused { "[] cycle  Tab last room" }
+                   else if count == 0 { "n new" } else { "${d.nav.selected()} · n new" }
+        v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),
+            foreground: if !d.nav.notice.is_empty() { amber() } else if d.mode is .NewRoom { mint() } else { soft() },
+        })
+    }
+}

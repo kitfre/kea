@@ -511,3 +511,43 @@ test "search toggles room vs all-room scope, selects hits, and seeks straight to
         assert d.stream.row(d.stream.top()).at.seq == 11
     }
 }
+
+test "async command planning and outcome reconciliation protect drafts and ignore stale rooms" {
+    let client = Client { socket: "/tmp/unused.sock", handle: "you", session: "kea-you", cwd: "/repo" }
+    let d = Desk.new(.Some(fixture(1)), "/repo")
+    d.online = true
+
+    // Planning Send marks in-flight, blocks duplicate sends, and keeps the draft until confirmed.
+    let _ = d.key(tui.KeyEvent { code: 'i' })
+    let _ = d.draft.paste("hello async")
+    assert d.plan(.Send, client, 140) is .Some(.Send { .. })
+    assert d.sending && d.draft.text() == "hello async" && d.status == "Sending…"
+    assert d.plan(.Send, client, 140) is .None
+
+    // Failure keeps the draft and clears the in-flight lock.
+    let _ = d.apply(.SendFailed { room_id: "ch-7", reason: "timeout" }, 1)
+    assert !d.sending && d.draft.text() == "hello async" && d.status.contains("timeout")
+
+    // Switch rooms while a send is in flight: SentOk clears the saved draft of the original room cleanly.
+    assert d.plan(.Send, client, 140) is .Some(.Send { .. })
+    let woods = fixture(20)
+    woods.id = "ch-8"
+    woods.name = "woods"
+    d.open(move woods)
+    assert d.id() == "ch-8"
+    let _ = d.apply(.SentOk { room_id: "ch-7", body: "hello async", sent: Sent {}, interrupted: false }, 2)
+    assert !d.sending && d.saved.get_view("ch-7") is .Some(p) && p.draft.is_empty()
+
+    // Stale RoomRefreshed / OlderLoaded / SearchDone for ch-7 do not clobber ch-8.
+    let _ = d.apply(.RoomRefreshed { room: fixture(99) }, 3)
+    assert d.id() == "ch-8" && !d.has_seq(99)
+    let _ = d.apply(.SearchDone { room_id: "ch-7", query: "stale", hits: [] }, 4)
+    assert d.search.last_query.is_empty()
+
+    // RoomOpened with load_activities emits a follow-up LoadActivities command for the room's agent.
+    let s1 = Session { id: "s-garden", status: "idle", channel: .Some("ch-7"), handle: .Some("steward"), role: "steward" }
+    let _ = d.apply(.SessionsLoaded { sessions: [move s1] }, 5)
+    let follow = d.apply(.RoomOpened { room: fixture(1), load_activities: true }, 6)
+    assert d.id() == "ch-7"
+    assert follow is .Some(.LoadActivities { session_id, announce: false }) && session_id == "s-garden"
+}

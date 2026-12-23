@@ -1,0 +1,375 @@
+namespace blood_kea
+
+// Pure data commands dispatched from the UI loop to background PoolTasks workers.
+enum Command {
+    Sync { active_room: str, load_activities: bool },
+    ReloadChannels,
+    ReadRoom { id: str, open: bool, load_activities: bool },
+    Send { room_id: str, body: str },
+    InterruptAndSend { room_id: str, body: str, targets: Vec<QueuedTarget> },
+    CancelTargets { room_id: str, targets: Vec<QueuedTarget>, for_queued: bool, in_context: bool },
+    CreateRoom { name: str, workspace: str },
+    SpawnAgent { room_id: str, spec: SpawnSpec },
+    ResumeAgent { room_id: str, session_id: str, handle: str, retry_interrupted: bool },
+    SetModel { room_id: str, session_id: str, handle: str, model_id: str, label: str },
+    LoadActivities { session_id: str, announce: bool },
+    LoadOlder { room_id: str, before_seq: u64 },
+    RunSearch { room_id: str, query: str },
+    JumpHit { target_channel: str, current_channel: str, target_seq: u64, load_activities: bool },
+}
+
+// Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
+enum Outcome {
+    ChannelsLoaded { channels: Vec<Channel> },
+    ChannelsFailed { reason: str },
+    SessionsLoaded { sessions: Vec<Session> },
+    RoomOpened { room: Room, load_activities: bool },
+    RoomOpenFailed { id: str, reason: str },
+    RoomRefreshed { room: Room },
+    RoomCreated { room: Room, label: str },
+    RoomCreateFailed { reason: str },
+    SentOk { room_id: str, body: str, sent: Sent, interrupted: bool },
+    SendFailed { room_id: str, reason: str },
+    Cancelled { room_id: str, notice: str, in_context: bool },
+    CancelFailed { room_id: str, reason: str, in_context: bool },
+    AgentSpawned { room_id: str, session: Session, driver: str },
+    AgentSpawnFailed { room_id: str, reason: str },
+    AgentResumed { room_id: str, session: Session, notice: str },
+    AgentResumeFailed { room_id: str, reason: str },
+    ModelSwitched { room_id: str, session: Session, notice: str },
+    ModelSwitchFailed { room_id: str, reason: str },
+    ActivitiesLoaded { session_id: str, records: Vec<ActivityRecord>, announce: bool },
+    ActivitiesFailed { reason: str },
+    OlderLoaded { room_id: str, page: HistoryPage },
+    OlderFailed { room_id: str, reason: str },
+    SearchDone { room_id: str, query: str, hits: Vec<SearchHit> },
+    SearchFailed { reason: str },
+    HitJumped { room: Option<Room>, older_pages: Vec<HistoryPage>, target_channel: str, target_seq: u64, load_activities: bool },
+    HitJumpFailed { reason: str },
+}
+
+fn format_handles(targets: Vec<QueuedTarget>) -> str {
+    let out = ""
+    for i in 0..targets.len() {
+        if i > 0 { out.push(", ") }
+        out.push("@${targets[i].handle}")
+    }
+    move out
+}
+
+priv fn emit_outcome(out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker, move outcome: Outcome)
+    needs { terminal.TermWakeSys } {
+    let _ = out_ch.try_send(move outcome)
+    let _ = waker.wake()
+}
+
+priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    for t in targets {
+        try {
+            client.cancel(t.session)?
+        } catch {
+            Problem { reason } => return .Some("Interrupt @${t.handle} failed: $reason"),
+        }
+    }
+    .None
+}
+
+// Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
+fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc, terminal.TermWakeSys } {
+    match cmd {
+        .Sync { active_room, load_activities } => {
+            try {
+                let channels = client.channels()?
+                emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+            let sessions = client.sessions() ?? []
+            let first_sid = ""
+            if load_activities && !active_room.is_empty() {
+                for s in sessions {
+                    if s.channel is .Some(cid) && cid == active_room {
+                        if s.role == "steward" || first_sid.is_empty() {
+                            first_sid = s.id.clone()
+                            if s.role == "steward" { break }
+                        }
+                    }
+                }
+            }
+            emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions })
+            if !first_sid.is_empty() {
+                try {
+                    let records = client.activities(first_sid, 20)?
+                    emit_outcome(sink, waker, .ActivitiesLoaded { session_id: move first_sid, records: move records, announce: false })
+                } catch { Problem { reason } => emit_outcome(sink, waker, .ActivitiesFailed { reason }) }
+            }
+            if !active_room.is_empty() {
+                try {
+                    let room = client.read(active_room)?
+                    emit_outcome(sink, waker, .RoomRefreshed { room: move room })
+                } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+            }
+        },
+        .ReloadChannels => {
+            try {
+                let channels = client.channels()?
+                emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+        },
+        .ReadRoom { id, open, load_activities } => {
+            try {
+                let room = client.read(id)?
+                if open {
+                    if room.id != id { fail Problem { reason: "Unexpected channel" } }
+                    emit_outcome(sink, waker, .RoomOpened { room: move room, load_activities })
+                } else {
+                    emit_outcome(sink, waker, .RoomRefreshed { room: move room })
+                }
+            } catch {
+                Problem { reason } => {
+                    if open { emit_outcome(sink, waker, .RoomOpenFailed { id, reason }) }
+                },
+            }
+        },
+        .Send { room_id, body } => {
+            try {
+                let sent = client.send(room_id, body.clone())?
+                emit_outcome(sink, waker, .SentOk { room_id, body, sent: move sent, interrupted: false })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .SendFailed { room_id, reason }) }
+        },
+        .InterruptAndSend { room_id, body, targets } => {
+            let interrupted = !targets.is_empty()
+            if cancel_all(client, targets) is .Some(err) {
+                emit_outcome(sink, waker, .SendFailed { room_id, reason: err })
+                return
+            }
+            try {
+                let sent = client.send(room_id, body.clone())?
+                emit_outcome(sink, waker, .SentOk { room_id, body, sent: move sent, interrupted })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .SendFailed { room_id, reason }) }
+        },
+        .CancelTargets { room_id, targets, for_queued, in_context } => {
+            if cancel_all(client, targets) is .Some(err) {
+                emit_outcome(sink, waker, .CancelFailed { room_id, reason: err, in_context })
+                return
+            }
+            let handles = format_handles(targets)
+            let notice = if for_queued { "Interrupting $handles to run queued…" } else { "Interrupting $handles…" }
+            emit_outcome(sink, waker, .Cancelled { room_id, notice, in_context })
+        },
+        .CreateRoom { name, workspace } => {
+            try {
+                let ch = client.open_channel(name, workspace)?
+                let label = ch.label().to_owned()
+                let room = client.read(ch.id)?
+                emit_outcome(sink, waker, .RoomCreated { room: move room, label })
+                try {
+                    let channels = client.channels()?
+                    emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
+                } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+            } catch { Problem { reason } => emit_outcome(sink, waker, .RoomCreateFailed { reason }) }
+        },
+        .SpawnAgent { room_id, spec } => {
+            let driver = spec.driver.clone()
+            try {
+                let session = client.start_session(spec)?
+                emit_outcome(sink, waker, .AgentSpawned { room_id, session: move session, driver })
+                try {
+                    let channels = client.channels()?
+                    emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
+                } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+            } catch { Problem { reason } => emit_outcome(sink, waker, .AgentSpawnFailed { room_id, reason }) }
+        },
+        .ResumeAgent { room_id, session_id, handle, retry_interrupted } => {
+            try {
+                let session = client.resume(session_id, retry_interrupted)?
+                let notice = if retry_interrupted { "Resuming @$handle & retrying turn…" } else { "Waking @$handle…" }
+                emit_outcome(sink, waker, .AgentResumed { room_id, session: move session, notice })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .AgentResumeFailed { room_id, reason: "Wake @$handle failed: $reason" }) }
+        },
+        .SetModel { room_id, session_id, handle, model_id, label } => {
+            try {
+                let session = client.set_model(session_id, model_id)?
+                emit_outcome(sink, waker, .ModelSwitched { room_id, session: move session, notice: "@$handle → $label" })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .ModelSwitchFailed { room_id, reason: "Model switch failed: $reason" }) }
+        },
+        .LoadActivities { session_id, announce } => {
+            try {
+                let records = client.activities(session_id, 20)?
+                emit_outcome(sink, waker, .ActivitiesLoaded { session_id, records: move records, announce })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .ActivitiesFailed { reason }) }
+        },
+        .LoadOlder { room_id, before_seq } => {
+            try {
+                let page = client.history_page(room_id, .Some(before_seq), 80)?
+                emit_outcome(sink, waker, .OlderLoaded { room_id, page: move page })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .OlderFailed { room_id, reason }) }
+        },
+        .RunSearch { room_id, query } => {
+            try {
+                let hits = client.search(query, 40)?
+                emit_outcome(sink, waker, .SearchDone { room_id, query, hits: move hits })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .SearchFailed { reason }) }
+        },
+        .JumpHit { target_channel, current_channel, target_seq, load_activities } => {
+            try {
+                let opened: Option<Room> = if target_channel != current_channel {
+                    .Some(client.read(target_channel)?)
+                } else { .None }
+                let older_pages = Vec.new<HistoryPage>()
+                let cursor: Option<u64> = if opened is .Some(r) {
+                    let has = for m in r.messages { if m.seq == target_seq { break true } } else { false }
+                    if has { .None } else { r.older_cursor }
+                } else { .None }
+                for _ in 0..5u64 {
+                    let .Some(before) = cursor else { break }
+                    let page = client.history_page(target_channel, .Some(before), 80)?
+                    let has = for m in page.messages { if m.seq == target_seq { break true } } else { false }
+                    let next_c = page.next_before
+                    older_pages.push(move page)
+                    if has { break }
+                    cursor = next_c
+                }
+                emit_outcome(sink, waker, .HitJumped {
+                    room: move opened, older_pages: move older_pages,
+                    target_channel, target_seq, load_activities,
+                })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .HitJumpFailed { reason }) }
+        },
+    }
+}
+
+// Reconcile one background Outcome on the single-owned UI loop.
+// Returns an optional follow-up Command (e.g. fetching activities after opening a room).
+fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command> {
+    match outcome {
+        .ChannelsLoaded { channels } => {
+            d.nav.update(move channels, d.id())
+            let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+        },
+        .ChannelsFailed { reason } => d.nav.notice = "Channels: $reason",
+        .SessionsLoaded { sessions } => {
+            d.live.seed(move sessions, now_ns)
+            let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+            d.stream.live_dirty = true
+        },
+        .RoomOpened { room, load_activities } => {
+            d.open(move room)
+            if load_activities { return d.want_activities_cmd(false) }
+        },
+        .RoomOpenFailed { id, reason } => {
+            if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
+            d.nav.notice = "Could not open: $reason"
+        },
+        .RoomRefreshed { room } => {
+            if d.id() == room.id { d.refresh(move room) }
+        },
+        .RoomCreated { room, label } => {
+            d.open(move room)
+            d.status = "Created #$label"
+        },
+        .RoomCreateFailed { reason } => d.nav.notice = "Create failed: $reason",
+        .SentOk { room_id, body, sent, interrupted } => {
+            let queued = d.live.record_sent(room_id, body, sent)
+            if d.id() == room_id {
+                d.sent()
+                if interrupted && !queued { d.status = "Interrupted & sent" }
+            } else {
+                d.sending = false
+                if d.saved.remove(room_id) is .Some(place) {
+                    let next = place
+                    next.draft.clear()
+                    next.status = ""
+                    d.saved.insert(room_id, move next)
+                }
+            }
+        },
+        .SendFailed { room_id, reason } => {
+            d.sending = false
+            if d.id() == room_id {
+                d.status = if reason.starts_with("Interrupt ") { reason } else { "Send unconfirmed: $reason" }
+            }
+        },
+        .Cancelled { room_id, notice, in_context } => {
+            if d.id() == room_id {
+                if in_context { d.ctx.notice = notice } else { d.status = notice }
+            }
+        },
+        .CancelFailed { room_id, reason, in_context } => {
+            if d.id() == room_id {
+                if in_context { d.ctx.notice = reason } else { d.status = reason }
+            }
+        },
+        .AgentSpawned { room_id, session, driver } => {
+            let sid = session.id.clone()
+            let who = agent_handle(session)
+            let _ = d.live.upsert_session(move session, now_ns)
+            let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+            if d.id() == room_id {
+                d.ctx.agent_id = move sid
+                d.ctx.cursor = 0
+                d.ctx.expanded = ""
+                d.ctx.notice = "Started @$who ($driver)"
+            }
+        },
+        .AgentSpawnFailed { room_id, reason } => {
+            if d.id() == room_id { d.ctx.notice = "Start failed: $reason" }
+        },
+        .AgentResumed { room_id, session, notice } => {
+            let _ = d.live.upsert_session(move session, now_ns)
+            let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+            if d.id() == room_id { d.ctx.notice = notice }
+        },
+        .AgentResumeFailed { room_id, reason } => {
+            if d.id() == room_id { d.ctx.notice = reason }
+        },
+        .ModelSwitched { room_id, session, notice } => {
+            let _ = d.live.upsert_session(move session, now_ns)
+            if d.id() == room_id { d.ctx.notice = notice }
+        },
+        .ModelSwitchFailed { room_id, reason } => {
+            if d.id() == room_id { d.ctx.notice = reason }
+        },
+        .ActivitiesLoaded { session_id, records, announce } => {
+            d.live.load_activities(session_id, records)
+            if announce { d.ctx.notice = "Activity refreshed" }
+        },
+        .ActivitiesFailed { reason } => d.ctx.notice = "Activity: $reason",
+        .OlderLoaded { room_id, page } => {
+            if d.id() == room_id {
+                let added = d.prepend_older(move page)
+                d.status = if added > 0 { "Loaded $added older messages" } else { "Beginning of history" }
+            }
+        },
+        .OlderFailed { room_id, reason } => {
+            if d.id() == room_id { d.status = "History: $reason" }
+        },
+        .SearchDone { room_id, query, hits } => {
+            if d.id() == room_id { d.search.apply(query, move hits, room_id) }
+        },
+        .SearchFailed { reason } => d.search.notice = "Search: $reason",
+        .HitJumped { room, older_pages, target_channel, target_seq, load_activities } => {
+            if room is .Some(opened) { d.open(move opened) }
+            if d.id() == target_channel {
+                for page in older_pages { let _ = d.prepend_older(page.clone()) }
+                if !d.has_seq(target_seq) && d.room is .Some(r) && r.older_cursor is .Some(before) {
+                    return .Some(.LoadOlder { room_id: target_channel, before_seq: before })
+                }
+                d.seek_seq(target_seq)
+                d.status = "Jumped to #$target_seq"
+                if load_activities { return d.want_activities_cmd(false) }
+            }
+        },
+        .HitJumpFailed { reason } => d.status = "Jump failed: $reason",
+    }
+    .None
+}
+
+fn Desk.want_activities_cmd(mut d: Desk, force: bool) -> Option<Command> {
+    let rid = d.id()
+    if rid.is_empty() { return .None }
+    d.ctx.clamp(d.live, rid)
+    let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .None }
+    if !force && d.live.agents[aidx].activities_loaded { return .None }
+    .Some(.LoadActivities { session_id: d.live.agents[aidx].session.id.clone(), announce: force })
+}
