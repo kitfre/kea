@@ -21,8 +21,13 @@ fn clock_label(ms: u64) -> str needs { std.sys.Clock } {
 
 fn header(mut v: tui.View<Intent>, d: Desk, room: Room, docked: bool) {
     let paused = d.stream.reading.is_some()
-    let tint = if !d.online || paused { amber() } else { mint() }
-    let label = if !d.online { "reconnecting" } else if paused { "↑ paused" } else { "● live" }
+    let count = d.nav.unread(room.id, room.unread)
+    let tint = if !d.online { amber() } else if count > 0 { sky() } else if paused { amber() } else { mint() }
+    let label = if !d.online { "reconnecting" }
+                else if count > 0 && v.cols < 46 { "↓ $count new · t" }
+                else if count == 1 { "↓ 1 new message · t" }
+                else if count > 1 { "↓ $count new messages · t" }
+                else if paused { "↑ paused" } else { "● live" }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
         if !docked { v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true }) }
         v.text_untrusted("#${room.name} · ${room.visibility}", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
@@ -111,6 +116,7 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
     let active = d.room is .Some(room) && room.id == ch.id
     let draft = if active { !d.draft.is_empty() }
                 else { d.saved.get_view(ch.id) is .Some(place) && !place.draft.is_empty() }
+    let unread = d.nav.unread(ch.id, ch.unread)
     let marker = if active { "●" } else { "#" }
     let lead = if selected { "›" } else { " " }
     let color = if active { mint() } else if selected { ink() } else { soft() }
@@ -118,6 +124,11 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
         v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
         if draft { v.text(" ✎ ", tui.TextOptions { foreground: amber() }) }
+        if d.nav.working.contains(ch.id) {
+            let pulse = match (v.now() / PULSE_NS) % 4 { 0 => "◐", 1 => "◓", 2 => "◑", _ => "◒" }
+            v.text(" $pulse ", tui.TextOptions { foreground: lavender() })
+        }
+        if unread > 0 { v.text(" $unread ", tui.TextOptions { foreground: sky(), bold: true }) }
         if wide {
             v.text_untrusted(" ${ch.id}  ", tui.TextOptions { foreground: soft() })
             v.text_untrusted(ch.visibility, tui.TextOptions { width: .Fixed(9), foreground: soft() })
@@ -181,11 +192,29 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
     }
 }
 
+@derive(Copy)
+enum Stage { Channels, Conversation, Split }
+
+fn Desk.stage(d: Desk, cols: u16) -> Stage {
+    if d.room.is_none() { .Channels }
+    else if cols >= 100 { .Split }
+    else if d.browsing() { .Channels }
+    else { .Conversation }
+}
+
 fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     let cols = v.cols
-    if d.room.is_none() || (cols < 100 && d.browsing()) {
+    let stage = d.stage(cols)
+    if stage is .Channels {
         channels(mut v, mut d, cols, false)
-    } else if cols >= 100 {
+        return
+    }
+    // Only a visible, following timeline catches up. A full-screen picker
+    // and a paused reader keep their unread counts, even during a refresh.
+    if d.room is .Some(room) && d.stream.reading.is_none() && d.nav.unread(room.id, room.unread) > 0 {
+        d.nav.seen.insert(room.id.clone(), room.unread)
+    }
+    if stage is .Split {
         let rail = 24u16
         v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
             channels(mut v, mut d, rail, true)

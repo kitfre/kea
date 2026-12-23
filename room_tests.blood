@@ -80,15 +80,65 @@ test "channel browsing leaves the destination alone; switching restores only tha
     assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Open(1)
 }
 
-test "a split update waits for its newline and other channels do not refresh this room" {
+test "split and coalesced updates keep every room's counts without counting a replay twice" {
+    let d = Desk.new()
+    d.nav.update([choice("ch-8", "woods")], "")
     let pending = std.bytes.Bytes.new()
-    pending.push_str("{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\"}}\n{\"type\":\"event\",")
-    assert !drain_frames(mut pending, "ch-7")
+    pending.push_str("{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"unread\":3}}\n{\"type\":\"event\",")
+    let first = drain_frames(mut pending, "ch-7", mut d.nav)
+    assert first.rail && !first.history
     pending.push_str("\"channel\":{\"id\":\"ch-7\"}}\n")
-    assert drain_frames(mut pending, "ch-7")
+    let post = "{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"unread\":4}}\n"
+    pending.push_str(post)
+    pending.push_str(post)
+    let both = drain_frames(mut pending, "ch-7", mut d.nav)
+    assert both.history && both.rail && d.nav.channels[0].unread == 4
     assert pending.is_empty()
     pending.push_str("{\"type\":\"ok\"}\n")
-    assert drain_frames(mut pending, "ch-7")
+    assert drain_frames(mut pending, "ch-7", mut d.nav).history
+}
+
+test "only a visible following timeline clears new messages; a paused room stays paused across switches" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(1)
+        room.unread = 9
+        let d = Desk.new(.Some(move room))
+        d.online = true
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(60, 8, caps, tui.RunConfig {})
+        let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-other") }
+        assert d.nav.unread("ch-7", 9) == 0
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+        let other = fixture(20)
+        other.id = "ch-8"
+        d.open(move other)
+        let fresh = fixture(3)
+        fresh.unread = 11
+        d.open(move fresh)
+        let _ = screen.rt.render(1) { mut v => draw(mut v, mut d, "kea-other") }
+        assert d.nav.unread("ch-7", 11) == 2
+        assert screen.rt.out.to_str()?.contains("2 new messages")
+        let _ = d.key(tui.KeyEvent { code: 't' })
+        let _ = d.key(tui.KeyEvent { code: 'c' })
+        let _ = screen.rt.render(2) { mut v => draw(mut v, mut d, "kea-other") }
+        assert d.nav.unread("ch-7", 11) == 2
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = screen.rt.render(3) { mut v => draw(mut v, mut d, "kea-other") }
+        assert d.nav.unread("ch-7", 11) == 0
+    }
+}
+
+test "activity requires a working member and never moves the selection" {
+    let d = Desk.new()
+    d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
+    let sessions: Vec<Session> = [Session { id: "agent", channel: .Some("ch-8"), status: "running" }]
+    assert !d.nav.activity(sessions)
+    let changes = Changes {}
+    changes.frame(b"{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"memberIds\":[\"agent\"]}}", "ch-7", mut d.nav)?
+    assert d.nav.activity(sessions) && d.nav.working.contains("ch-8")
+    assert d.nav.selected() == "ch-7"
+    sessions[0].status = "idle"
+    assert d.nav.activity(sessions) && d.nav.working.is_empty()
 }
 
 test "a Cant send keeps Rust Kea's identity and encodes literal text as one frame" {

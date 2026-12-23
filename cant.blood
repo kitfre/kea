@@ -8,6 +8,7 @@ struct Problem { reason: str }
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Request {
+    ListSessions,
     ListChannels { session_id: str, include_closed: bool },
     ChannelRead { session_id: str, channel: str, limit: u64 },
     ChannelSend { session_id: str, target: str, handle: str, body: str },
@@ -24,18 +25,29 @@ struct Message {
 }
 
 @derive(std.Json)
-struct Channel { id: str, name: Option<str>, visibility: str }
+struct Channel {
+    id: str, name: Option<str>, visibility: str,
+    unread: u64 = 0,
+    @std.Json(rename: "memberIds") members: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct Session {
+    id: str, status: str,
+    @std.Json(rename: "channelId") channel: Option<str>,
+}
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
+    Sessions { sessions: Vec<Session> },
     Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
     ChannelSent { channel_id: str },
     Error { message: str },
 }
 
-struct Room { id: str, name: str, visibility: str, messages: Vec<Message> }
+struct Room { id: str, name: str, visibility: str, messages: Vec<Message>, unread: u64 = 0 }
 
 // Match Rust Kea's stable local human identity, not the invoking agent session.
 fn session_id(user: str) -> str {
@@ -91,6 +103,13 @@ fn Client.exchange(client: Client, move request: Request) -> Reply
     }
 }
 
+fn Client.sessions(client: Client) -> Vec<Session>
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    let reply = client.exchange(.ListSessions)?
+    let .Sessions { sessions } = move reply else { fail Problem { reason: "Expected sessions" } }
+    move sessions
+}
+
 fn Client.channels(client: Client) -> Vec<Channel>
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
     let reply = client.exchange(.ListChannels { session_id: client.session.clone(), include_closed: false })?
@@ -103,7 +122,7 @@ fn Client.read(client: Client, target: str) -> Room
     let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: 80 })?
     let .ChannelMessages { channel, messages } = move reply else { fail Problem { reason: "Expected room history" } }
     let name = channel.name ?? channel.id.clone()
-    Room { id: channel.id, name, visibility: channel.visibility, messages }
+    Room { id: channel.id, name, visibility: channel.visibility, messages, unread: channel.unread }
 }
 
 fn Client.send(client: Client, id: str, move body: str)
@@ -126,38 +145,52 @@ fn Client.subscribe(client: Client) -> std.os.Fd
     move fd
 }
 
-// The subscription invalidates snapshots. Never append an echo and an event
-// independently: a full read is the only writer of the visible history.
-fn invalidates(frame: [u8], id: str) -> bool fails { std.json.Bad } {
+// Apply every rail update in a batch, but read active history at most once.
+// An acknowledgement closes the initial read/subscribe gap on every connection.
+@derive(Copy)
+struct Changes { history: bool = false, rail: bool = false }
+
+fn Changes.frame(mut changes: Changes, frame: [u8], active: str, mut nav: Navigator) fails { std.json.Bad } {
     let json = std.json.Cursor.new(frame)
     let kind = json.field("type")?.as_str()?
-    // Cant acknowledges after registering the listener. Re-read to close the
-    // gap between our initial read and subscription, including on reconnect.
-    if kind == "ok" { return true }
-    if kind != "event" { return false }
-    if json.get_field("channel")? is .Some(channel) {
-        return channel.field("id")?.as_str()? == id
+    if kind == "ok" { changes.history = true; return }
+    if kind != "event" { return }
+    let .Some(channel) = json.get_field("channel")? else { return }
+    let id = channel.field("id")?.as_str()?
+    // A newly joined agent should appear on the next status sample, without
+    // waiting for the user to reopen the navigator.
+    if channel.get_field("memberIds")? is .Some(members) {
+        for i in 0..nav.channels.len() {
+            if nav.channels[i].id == id {
+                nav.channels[i].members = members.decode<Vec<str>>()?
+                break
+            }
+        }
     }
-    false
+    if id == active {
+        changes.history = true
+    } else if channel.opt_u64("unread")? is .Some(total) {
+        if nav.observe(id, total) { changes.rail = true }
+    }
 }
 
-fn drain_frames(mut pending: std.bytes.Bytes, id: str) -> bool {
-    let changed = false
+fn drain_frames(mut pending: std.bytes.Bytes, active: str, mut nav: Navigator) -> Changes {
+    let changes = Changes {}
     let start = 0u64
     let bytes = pending.view_of()
     for i in 0..bytes.len() {
         if bytes[i] == '\n' {
-            if !changed { changed = invalidates(bytes[start..i], id) ?? false }
+            changes.frame(bytes[start..i], active, mut nav) ?? ()
             start = i + 1
         }
     }
     if start > 0 { pending.consume(start) }
-    changed
+    changes
 }
 
-fn changed(fd: std.os.Fd, mut pending: std.bytes.Bytes, id: str) -> bool
+fn changed(fd: std.os.Fd, mut pending: std.bytes.Bytes, active: str, mut nav: Navigator) -> Changes
     needs { std.sys.Net } fails { std.sys.IoError } {
     let n = std.sys.Net.recv_upto(fd, mut pending, 262144)?
     if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
-    drain_frames(mut pending, id)
+    drain_frames(mut pending, active, mut nav)
 }

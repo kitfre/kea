@@ -38,17 +38,20 @@ fn run(client: Client, mut desk: Desk)
             defer std.os.close_quiet(move feed)
             let pending = std.bytes.Bytes.new()
             while screen.pump(mut host, wake, mut desk, client, .Feed(feed.borrow())) {
-                if changed(feed, mut pending, desk.id())? {
+                let changes = changed(feed, mut pending, desk.id(), mut desk.nav)?
+                if changes.history {
                     if !desk.online { desk.reload(client) }
                     if desk.room is .Some(room) { desk.refresh(client.read(room.id)?) }
                     else { desk.online = true }
-                    screen.rt.mark_dirty()
                 }
+                if changes.history || changes.rail { screen.rt.mark_dirty() }
             }
             return
         } catch {
             std.sys.IoError { .. } | Problem { .. } => {
                 desk.online = false
+                desk.nav.working.clear()
+                screen.session_due = 0
                 screen.rt.mark_dirty()
             },
         }
@@ -77,7 +80,12 @@ fn Desk.switch(mut d: Desk, client: Client, index: u64) needs { std.sys.Unix, st
     }
 }
 
-struct Screen { rt: tui.Runtime<Intent>, events: Vec<terminal.Event> }
+struct Screen {
+    rt: tui.Runtime<Intent>,
+    events: Vec<terminal.Event>,
+    session_due: u64 = 0,
+    frame_due: u64 = 0,
+}
 
 fn Screen.new(cols: u16, rows: u16, caps: terminal.Caps, config: tui.RunConfig) -> Screen {
     let rt = tui.Runtime.new<Intent>(cols, rows, .Dark, caps, config)
@@ -91,8 +99,28 @@ fn Screen.new(cols: u16, rows: u16, caps: terminal.Caps, config: tui.RunConfig) 
 @derive(Copy)
 enum Until { Feed(std.os.BorrowedFd), Retry(u64) }
 
-// Wait on the terminal and Cant in the same poll. A lone Escape has its own
-// shorter decoding deadline. No heartbeat or background reader is needed.
+const PULSE_NS: u64 = 160_000_000
+
+// Cant's identity-scoped channel feed does not include other agents' session
+// transitions. Sample their status only while the navigator is visible. The
+// animation has a separate, local clock: it never causes network requests.
+fn Screen.activity(mut screen: Screen, mut d: Desk, client: Client, host: terminal.Host) -> u64
+    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    if !d.online || d.stage(screen.rt.cols) is .Conversation || d.nav.channels.is_empty() { return 0 }
+    if host.now() >= screen.session_due {
+        if d.nav.activity(client.sessions() ?? []) { screen.rt.mark_dirty() }
+        screen.session_due = host.now() + 2_000_000_000
+    }
+    if d.nav.working.is_empty() { return screen.session_due }
+    let now = host.now()
+    if now >= screen.frame_due {
+        screen.rt.mark_dirty()
+        screen.frame_due = now + PULSE_NS
+    }
+    std.num.min(screen.session_due, screen.frame_due)
+}
+
+// Wait on the terminal and Cant together. Escape decoding can wake us earlier.
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                mut d: Desk, client: Client, until: Until) -> bool
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
@@ -103,13 +131,14 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     }
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
+        let wake_at = if until is .Feed(_) { screen.activity(mut d, client, host) } else { deadline }
         if screen.rt.is_dirty() {
             let _ = screen.rt.render(host.now()) { mut v => draw(mut v, mut d, client.session) }
             if !screen.rt.flush(mut host) { return false }
         }
         let now = host.now()
         if deadline != 0 && now >= deadline { return true }
-        let due = screen.rt.keys.wait_deadline(deadline)
+        let due = screen.rt.keys.wait_deadline(wake_at)
         let ns = if due == 0 { -1i64 } else { due.saturating_sub(now).to_i64() }
         host.sync_input_deadline(screen.rt.keys.deadline)
         let ready = wake.wait_host(mut host, extra, ns)

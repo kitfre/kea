@@ -8,6 +8,47 @@ struct Navigator {
     query: tui.TextInputState,
     previous: Option<str> = .None,
     notice: str = "",
+    seen: Map<str, u64>,
+    working: Vec<str> = [],
+}
+
+// Cant reports an absolute unread count for our identity (excluding our own
+// posts). ChannelRead only peeks. Subtract the count we actually saw locally.
+fn Navigator.unread(n: Navigator, id: str, total: u64) -> u64 {
+    total.saturating_sub(n.seen.lookup(id) ?? 0)
+}
+
+fn Navigator.reconcile(mut n: Navigator, id: str, total: u64) {
+    // A reset or a cursor advanced elsewhere can lower the daemon's total.
+    if (n.seen.lookup(id) ?? 0) > total { n.seen.insert(id.clone(), total) }
+}
+
+fn Navigator.observe(mut n: Navigator, id: str, total: u64) -> bool {
+    n.reconcile(id, total)
+    for i in 0..n.channels.len() {
+        if n.channels[i].id == id {
+            if n.channels[i].unread == total { return false }
+            n.channels[i].unread = total
+            return true
+        }
+    }
+    false
+}
+
+fn Navigator.activity(mut n: Navigator, sessions: Vec<Session>) -> bool {
+    let rooms = Vec.new<str>()
+    for ch in n.channels {
+        for agent in sessions {
+            if agent.channel is .Some(id) && id == ch.id && (agent.status == "running" || agent.status == "starting")
+                && ch.members.contains(agent.id) {
+                rooms.push(ch.id.clone())
+                break
+            }
+        }
+    }
+    if rooms == n.working { return false }
+    n.working = move rooms
+    true
 }
 
 fn Channel.label(ch: Channel) -> view str {
@@ -43,6 +84,7 @@ fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) 
         let order = std.text.cmp(std.text.lower(a.label()), std.text.lower(b.label()))
         if order is .Equal { std.text.cmp(a.id, b.id) } else { order }
     }
+    for ch in channels { n.reconcile(ch.id, ch.unread) }
     n.channels = move channels
     n.filter(if selected.is_empty() { active } else { selected })
 }

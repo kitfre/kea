@@ -24,7 +24,7 @@ struct Desk {
 
 fn Desk.new(move room: Option<Room> = .None) -> Desk {
     let mode = if room.is_some() { Mode.Read } else { Mode.Channels }
-    let nav = Navigator { query: tui.TextInputState.single_line() }
+    let nav = Navigator { query: tui.TextInputState.single_line(), seen: Map.new<str, u64>() }
     Desk { room, mode, nav, saved: Map.new<str, Place>(), draft: tui.TextInputState.multiline() }
 }
 
@@ -51,6 +51,7 @@ fn Desk.open(mut d: Desk, move room: Room) {
         d.status = move next.status
         d.stream = Stream { reading: next.reading }
     }
+    let _ = d.nav.observe(room.id, room.unread)
     d.room = .Some(move room)
     d.stream.width = 0
     d.mode = .Read
@@ -60,6 +61,7 @@ fn Desk.open(mut d: Desk, move room: Room) {
 
 fn Desk.refresh(mut d: Desk, move snapshot: Room) {
     if !d.online && !d.status.is_empty() { d.status = "Reconnected · check before resending" }
+    let _ = d.nav.observe(snapshot.id, snapshot.unread)
     d.room = .Some(move snapshot)
     d.stream.width = 0
     d.online = true
