@@ -1,0 +1,84 @@
+namespace blood_kea
+
+// Owned by the event loop, not the copyable UI model. Survives reconnects.
+linear struct UsageRuntime { plugin: Option<kea_host.Plugin> }
+
+fn UsageRuntime.close(move runtime: UsageRuntime) needs { kea_host.Wasm } {
+    let UsageRuntime { plugin } = move runtime
+    if move plugin is .Some(p) { kea_host.Plugin.close(move p) }
+}
+
+fn UsageRuntime.install(mut runtime: UsageRuntime, move next: Option<kea_host.Plugin>) needs { kea_host.Wasm } {
+    let old = std.mem.replace(mut runtime.plugin, move next)
+    if move old is .Some(p) { kea_host.Plugin.close(move p) }
+}
+
+fn Desk.reload_usage(mut d: Desk, mut runtime: UsageRuntime)
+    needs { std.sys.Env, std.sys.Fs, kea_host.Wasm } {
+    d.extensions = Extensions.load()
+    d.reset_usage(mut runtime)
+}
+
+fn Desk.reset_usage(mut d: Desk, mut runtime: UsageRuntime) needs { kea_host.Wasm } {
+    runtime.install(.None)
+    // Fence any history read that was still running when the guest unloaded.
+    d.usage = UsageState { revision: d.usage.revision + 1 }
+    if !d.extensions.enabled { return }
+    try {
+        let p = kea_host.bundled_usage()?
+        runtime.install(.Some(move p))
+        if d.status == USAGE_UNAVAILABLE { d.status = "" }
+    } catch { err => d.usage_fault(err) }
+}
+
+fn Desk.usage_fault(mut d: Desk, fault: kea_host.Fault) {
+    d.extensions.error = match fault {
+        .InvalidModule => "Invalid bundled module", .Limit => "Runtime limit reached",
+        .Trap => "Guest trapped", .BadReply => "Invalid guest reply",
+        .Denied => "Permission denied", .Runtime => "Runtime unavailable",
+    }
+    if d.mode is .Usage {
+        d.mode = .Read
+        d.status = USAGE_UNAVAILABLE
+    }
+}
+
+fn Desk.resize_usage(mut d: Desk, runtime: UsageRuntime, size: kea_ext.Viewport) needs { kea_host.Wasm } {
+    if d.usage.viewport.columns == size.columns && d.usage.viewport.rows == size.rows { return }
+    if runtime.plugin is .Some(p) {
+        try {
+            let view = p.render(size)?
+            if move view.dashboard is .Some(dash) { d.usage.dashboard = move dash }
+            d.usage.viewport = size
+        } catch { err => d.usage_fault(err) }
+    }
+}
+
+fn Desk.resolve_usage(mut d: Desk, mut runtime: UsageRuntime, input: Intent, size: kea_ext.Viewport)
+    -> Intent needs { std.sys.Env, std.sys.Fs, kea_host.Wasm } {
+    if input is .ReloadUsage { d.reload_usage(mut runtime); return .Stay }
+    if input is .ToggleUsage {
+        let before = d.extensions.enabled
+        d.extensions.toggle()
+        if before != d.extensions.enabled { d.reset_usage(mut runtime) }
+        return .Stay
+    }
+    let .UsageEvent(event) = input else { return input }
+    let .Some(p) = std.mem.replace(mut runtime.plugin, .None) else { return .Stay }
+    let frame = try { p.dispatch(event, size)? } catch {
+        err => { kea_host.Plugin.close(move p); d.usage_fault(err); return .Stay },
+    }
+    runtime.install(.Some(move p))
+    let .Some(dash) = move frame.view.dashboard else { d.usage_fault(.BadReply); return .Stay }
+    let old = d.usage.dashboard
+    let changed = old.window != dash.window || old.metric != dash.metric || old.grouping != dash.grouping
+    if old.page != dash.page || changed { d.usage.scroll = ConfigScroll {} }
+    d.usage.dashboard = move dash
+    d.usage.viewport = size
+    if changed { d.usage.project() }
+    match frame.effect {
+        .Refresh => .RefreshUsage,
+        .OpenSelected => d.open_usage_selection(),
+        _ => .Stay,
+    }
+}

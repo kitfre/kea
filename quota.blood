@@ -1,0 +1,111 @@
+namespace blood_kea
+
+// All times are UTC epoch seconds. Zero means there is no reported reset.
+struct QuotaWindow { label: str, remaining: u64, reset: u64 = 0 }
+enum QuotaStatus { Checking, Live, Cached, Unavailable(str) }
+struct Quota { status: QuotaStatus = .Live, windows: Vec<QuotaWindow> = [], at: u64 = 0 }
+struct Quotas {
+    codex: Quota = Quota {},
+    claude: Quota = Quota {},
+    agy: Quota = Quota {},
+}
+
+fn quota_now() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+fn Quotas.start() -> Quotas {
+    let pending = Quota { status: .Checking }
+    Quotas { codex: pending.clone(), agy: pending.clone(), claude: move pending }
+}
+
+const CODEX_CACHE_TTL: u64 = 86_400
+
+fn UsageState.tick_quotas(mut u: UsageState, now: u64) {
+    u.now = now
+    if u.quotas.codex.status is .Cached {
+        if now.saturating_sub(u.quotas.codex.at) > CODEX_CACHE_TTL {
+            u.quotas.codex = Quota { status: .Unavailable("cache expired · r refresh") }
+        }
+    }
+}
+
+// The log scan and live probes finish independently. Never overwrite a live
+// answer with a rollout, or present a week-old log as current account data.
+fn UsageState.codex_fallback(mut u: UsageState) {
+    if u.loading || !(u.quotas.codex.status is .Unavailable(_)) { return }
+    let cached = u.history.codex
+    if u.history.now.saturating_sub(cached.at) > CODEX_CACHE_TTL { return }
+    for w in cached.windows {
+        if w.reset > u.history.now {
+            u.quotas.codex.windows.push(w.clone())
+            u.quotas.codex.status = .Cached
+            u.quotas.codex.at = cached.at
+        }
+    }
+}
+
+// Only the projection leaves the worker. In particular, neither the account
+// identifier in the RPC reply nor raw CLI error strings belong in the UI.
+fn probe_quota(kind: ProbeKind, move response: ProbeResult, at: u64) -> Quota {
+    let data = match response {
+        .Missing => return Quota { status: .Unavailable("CLI missing") },
+        .Timeout => return Quota { status: .Unavailable("timed out") },
+        .Failed => return Quota { status: .Unavailable("probe failed") },
+        .Data(text) => move text,
+    }
+    let input = std.json.Cursor.new(data)
+    let bad = Quota { status: .Unavailable("invalid reply") }
+    let .Some(doc) = input.next_doc() ?? .None else { return move bad }
+    if (doc.raw() ?? return move bad).len() != data.trim().len() { return move bad }
+    let q = Quota { at }
+    match kind {
+        .Codex => read_codex_windows(doc, mut q),
+        .Agy => read_agy_windows(doc, mut q),
+    }
+    if q.windows.is_empty() { q.status = .Unavailable("no quota reported") }
+    move q
+}
+
+priv fn read_codex_windows(doc: std.json.Cursor, mut q: Quota) {
+    let result = doc.field("result") ?? return
+    let limits = result.field("rateLimits") ?? return
+    for key in ["primary", "secondary"] {
+        let w = limits.field(key) ?? continue
+        let used = (w.field("usedPercent") ?? continue).as_u64() ?? continue
+        if used > 100 { continue }
+        let minutes = w.u64_or("windowDurationMins", 0) ?? 0
+        let label = if minutes == 0 { key.clone() } else { codex_window_label(minutes) }
+        q.windows.push(QuotaWindow {
+            label: move label, remaining: 100 - used, reset: w.u64_or("resetsAt", 0) ?? 0,
+        })
+    }
+}
+
+priv fn read_agy_windows(doc: std.json.Cursor, mut q: Quota) {
+    if (doc.str_or("status", "SUCCESS") ?? "") != "SUCCESS" { return }
+    let command = doc.field("command") ?? return
+    let groups = (command.field("data") ?? return).field("groups") ?? return
+    while q.windows.len() < 12 {
+        let .Some(group) = groups.next_elem() ?? .None else { break }
+        let name = make_preview(terminal.sanitize(group.str_or("name", "") ?? ""), 32)
+        let buckets = group.field("buckets") ?? continue
+        while q.windows.len() < 12 {
+            let .Some(bucket) = buckets.next_elem() ?? .None else { break }
+            let pct = (bucket.field("remaining_fraction") ?? continue).as_f64() ?? continue
+            if !pct.is_finite() || pct < 0.0 || pct > 1.0 { continue }
+            let window = bucket.str_or("window", "") ?? ""
+            let period = if window == "weekly" { "Week" } else {
+                make_preview(terminal.sanitize(window), 16)
+            }
+            let label = if name.is_empty() || period.is_empty() {
+                make_preview(terminal.sanitize(bucket.str_or("name", name) ?? name), 32)
+            } else { "$name · $period" }
+            let stamp = std.time.parse_rfc3339(bucket.str_or("reset_time", "") ?? "") ?? std.time.Timestamp { ns: 0 }
+            q.windows.push(QuotaWindow {
+                label: move label, remaining: (pct * 100.0).round().to_u64(),
+                reset: std.num.max(0i64, stamp.ns / 1_000_000_000).to_u64(),
+            })
+        }
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "kea_host"
+    ffi: Ffi {
+        symbols: ["kea_load", "kea_call", "kea_drop", "kea_usage_load"]
+        linux: Link { lib_dirs: ["lib"], libs: ["kea_wasm", "dl", "pthread", "m"] }
+    }
+    deps: [Dep { name: "kea_ext", caps: [] }]
+}

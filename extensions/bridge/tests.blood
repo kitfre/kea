@@ -1,0 +1,50 @@
+namespace kea_host
+
+fn rejected(bytes: [u8]) -> bool fails { Fault } {
+    try {
+        let _ = accept(bytes, Grants { notices: true }, .Update(.Reset))?
+        false
+    } catch {
+        Fault.BadReply | Fault.Limit => true,
+        _ => ?,
+    }
+}
+
+test "the host checks both labels, state size and exact framing" {
+    let reply = kea_ext.Reply {
+        state: std.buf.new<u8>(), view: kea_ext.View { text: "ok" }, effect: .None,
+    }
+    let good = kea_ext.encode(reply)
+    let _ = accept(good.view_of(), Grants {})?
+    good.push(0)
+    assert rejected(good.view_of())?
+    reply.view.text = "first\nsecond"
+    assert rejected(kea_ext.encode(reply).view_of())?
+    reply.view.text = "ok"
+    reply.effect = .Notice("\x1b[2J")
+    assert rejected(kea_ext.encode(reply).view_of())?
+    reply.effect = .None
+    reply.state = std.buf.filled(2049, 0u8)
+    assert rejected(kea_ext.encode(reply).view_of())?
+}
+test "dashboard effects need both a grant and the corresponding user gesture" {
+    let reply = kea_ext.Reply {
+        state: std.buf.new<u8>(),
+        view: kea_ext.View { dashboard: .Some(kea_ext.Dashboard { page: .Sessions, panels: [.Context] }) },
+        effect: .OpenSelected,
+    }
+    let encoded = kea_ext.encode(reply)
+    let grants = Grants { usage: true }
+    let _ = accept(encoded.view_of(), grants, .Update(.Activate))?
+    let hooks: Vec<kea_ext.Hook> = [.Render, .Update(.Opened), .Update(.Refresh), .Update(.CycleMetric)]
+    for hook in hooks {
+        let denied = try { let _ = accept(encoded.view_of(), grants, hook)?; false } catch {
+            Fault.Denied => true, _ => ?,
+        }
+        assert denied
+    }
+    let denied = try { let _ = accept(encoded.view_of(), Grants {}, .Update(.Activate))?; false } catch {
+        Fault.Denied => true, _ => ?,
+    }
+    assert denied
+}

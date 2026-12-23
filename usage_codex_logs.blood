@@ -1,0 +1,140 @@
+namespace blood_kea
+
+fn codex_window_label(minutes: u64) -> str {
+    if minutes == 0 { return "Quota" }
+    if minutes == 10_080 { return "Week" }
+    if minutes % 1440 == 0 { return "${minutes / 1440}d" }
+    if minutes % 60 == 0 { return "${minutes / 60}h" }
+    "${minutes}m"
+}
+
+priv fn log_window(limits: std.json.Cursor, field: str, minutes: u64) -> Option<QuotaWindow> {
+    let window = limits.field(field) ?? return .None
+    let pct = window.field("used_percent") ?? return .None
+    let used = pct.as_f64() ?? std.num.parse_f64(pct.as_str() ?? "") ?? return .None
+    if !used.is_finite() || used < 0.0 || used > 100.0 { return .None }
+    let duration = window.u64_or("window_minutes", minutes) ?? minutes
+    let reset = if (window.get_field("resets_at") ?? .None) is .Some(t) { log_timestamp(t) } else { 0u64 }
+    .Some(QuotaWindow { label: codex_window_label(duration), remaining: (100.0 - used).round().to_u64(), reset })
+}
+
+fn codex_log_quota(limits: std.json.Cursor, at: u64) -> Quota {
+    // Other model pools can report separately. Don't label those as the
+    // default Codex allowance when the live probe is unavailable.
+    let id = limits.str_or("limit_id", "codex") ?? "codex"
+    if id != "codex" { return Quota {} }
+    let quota = Quota { at, status: .Cached }
+    if log_window(limits, "primary", 300) is .Some(w) { quota.windows.push(move w) }
+    if log_window(limits, "secondary", 10_080) is .Some(w) { quota.windows.push(move w) }
+    move quota
+}
+
+// Codex input includes cached tokens. Subtract cumulative counters before
+// capping an individual event, so a high session total doesn't freeze the chart.
+@derive(Copy)
+priv struct CodexCount { tokens: u64 = 0, read: u64 = 0 }
+
+priv fn codex_count(info: std.json.Cursor, field: str) -> Option<CodexCount> {
+    let obj = info.field(field) ?? return .None
+    if !((obj.kind() ?? .Null) is .Object) { return .None }
+    let read = std.num.max(obj.u64_or("cached_input_tokens", 0) ?? 0, obj.u64_or("cache_read_input_tokens", 0) ?? 0)
+    let explicit = obj.opt_u64("total_tokens") ?? return .None
+    let tokens = explicit ?? 0
+    if tokens == 0 {
+        let input = obj.u64_or("input_tokens", 0) ?? 0
+        let output = obj.u64_or("output_tokens", 0) ?? 0
+        let write = obj.u64_or("cache_write_input_tokens", 0) ?? 0
+        tokens = std.num.max(input, read).saturating_add(output).saturating_add(write)
+    }
+    if tokens == 0 && explicit is .None { return .None }
+    .Some(CodexCount { tokens, read })
+}
+
+priv struct CodexFile {
+    model: str = "codex",
+    previous: Option<CodexCount> = .None,
+    standalone: CodexCount = CodexCount {},
+    clipped: bool,
+    quota: Quota = Quota {},
+}
+
+priv fn CodexFile.delta(mut file: CodexFile, info: std.json.Cursor) -> CodexCount {
+    let last = codex_count(info, "last_token_usage") ?? CodexCount {}
+    let .Some(total) = codex_count(info, "total_token_usage") else {
+        // Remember what we already charged between cumulative reports. Don't
+        // advance the checkpoint: a repeat of it would then look like a reset.
+        file.standalone.tokens = file.standalone.tokens.saturating_add(last.tokens)
+        file.standalone.read = file.standalone.read.saturating_add(last.read)
+        return last
+    }
+    let prev = file.previous
+    if prev is .Some(p) {
+        if total.tokens == p.tokens { return CodexCount {} }
+    }
+    file.previous = .Some(total)
+    let charged = std.mem.replace(mut file.standalone, CodexCount {})
+    if prev is .Some(p) {
+        if total.tokens > p.tokens && (p.tokens > 0 || charged.tokens > 0) {
+            return CodexCount {
+                tokens: (total.tokens - p.tokens).saturating_sub(charged.tokens),
+                read: total.read.saturating_sub(p.read).saturating_sub(charged.read),
+            }
+        }
+    }
+    // First snapshot or a counter reset. A clipped prefix is NOT one turn:
+    // without a plausible last usage, use the first cumulative value only as a baseline.
+    if last.tokens > 0 && last.tokens <= total.tokens { return last }
+    if prev is .None && (file.clipped || charged.tokens > 0) { return CodexCount {} }
+    total
+}
+
+priv fn CodexFile.line(mut file: CodexFile, line: [u8], modified: u64, now: u64) -> Option<UsageSample> {
+    if std.bytes.find(line, 0, line.len(), "token_count") == line.len() &&
+       std.bytes.find(line, 0, line.len(), "turn_context") == line.len() &&
+       std.bytes.find(line, 0, line.len(), "session_meta") == line.len() { return .None }
+    let cursor = std.json.Cursor.new(line)
+    let .Some(row) = cursor.next_doc() ?? .None else { return .None }
+    if (row.raw() ?? return .None).len() != std.bytes.trim_ascii(line).len() { return .None }
+    let kind = row.str_or("type", "") ?? ""
+    let at = if (row.get_field("timestamp") ?? .None) is .Some(t) { log_timestamp(t) } else { modified }
+    let payload = row.field("payload") ?? return .None
+    if kind == "turn_context" || (kind == "session_meta" && file.model == "codex") {
+        file.model = log_model(payload.str_or("model", "") ?? "", file.model)
+        return .None
+    }
+    if kind != "event_msg" || (payload.str_or("type", "") ?? "") != "token_count" { return .None }
+    // Quota-only records have null info. Prefer the last valid snapshot on a tie.
+    if at >= file.quota.at && log_recent(at, now) {
+        if (payload.get_field("rate_limits") ?? .None) is .Some(limits) {
+            let quota = codex_log_quota(limits, at)
+            if !quota.windows.is_empty() { file.quota = move quota }
+        }
+    }
+    let delta = file.delta(payload.field("info") ?? return .None)
+    if delta.tokens == 0 || !log_recent(at, now) { return .None }
+    let tokens = std.num.min(1_000_000_000u64, delta.tokens)
+    .Some(UsageSample {
+        at, model: file.model.clone(), harness: "Codex", tokens, turns: 1,
+        cache_read: std.num.min(tokens, delta.read), cost_micros: .None,
+    })
+}
+
+fn codex_log_tail(data: [u8], clipped: bool, modified: u64, mut budget: u64, mut history: UsageHistory) {
+    let file = CodexFile { clipped }
+    let events = std.VecDeque.new<UsageSample>()
+    let start = 0u64
+    while start < data.len() {
+        let end = std.bytes.find_byte(data, start, data.len(), '\n')
+        if end - start <= 256 * 1024 {
+            if file.line(data[start..end], modified, history.now) is .Some(event) && budget > 0 {
+                if events.len() == budget { let _ = events.pop_front() }
+                events.push_back(move event)
+            }
+        }
+        start = end + 1
+    }
+    // Files are visited newest mtime first, so observation time must strictly improve.
+    if file.quota.at > history.codex.at { history.codex = move file.quota }
+    budget -= events.len()
+    while events.pop_back() is .Some(event) { history.events.push(move event) }
+}

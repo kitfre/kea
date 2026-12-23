@@ -1,0 +1,52 @@
+namespace blood_kea
+
+// Claude streams partial counters for a single assistant message. Input excludes
+// both caches. Keep component maxima (the last row may only contain output).
+@derive(Copy)
+struct ClaudeCounts {
+    index: u64,
+    input: u64,
+    output: u64,
+    read: u64,
+    write: u64,
+}
+
+fn claude_log_line(line: [u8], mut seen: Map<str, ClaudeCounts>, mut history: UsageHistory) {
+    if std.bytes.find(line, 0, line.len(), "\"usage\"") == line.len() { return }
+    let cursor = std.json.Cursor.new(line)
+    let .Some(row) = cursor.next_doc() ?? .None else { return }
+    if (row.raw() ?? return).len() != std.bytes.trim_ascii(line).len() { return }
+    if (row.str_or("type", "assistant") ?? "") != "assistant" { return }
+    let cost: Option<u64> = if (row.get_field("costUSD") ?? .None) is .Some(c) { log_micros(c) } else { .None }
+    let time = if (row.get_field("timestamp") ?? .None) is .Some(t) { log_timestamp(t) } else { 0u64 }
+    let msg = row.field("message") ?? return
+    if (msg.str_or("role", "assistant") ?? "") != "assistant" { return }
+    let at = if time > 0 { time } else { log_timestamp(msg.field("timestamp") ?? return) }
+    if !log_recent(at, history.now) { return }
+    let id = std.text.trim(msg.str_or("id", "") ?? "")
+    let model = log_model(msg.str_or("model", "") ?? "", "claude")
+    let usage = msg.field("usage") ?? return
+    let counts = ClaudeCounts {
+        index: history.events.len(), input: log_count(usage, "input_tokens"), output: log_count(usage, "output_tokens"),
+        read: log_count(usage, "cache_read_input_tokens"), write: log_count(usage, "cache_creation_input_tokens"),
+    }
+    if counts.input + counts.output + counts.read + counts.write == 0 { return }
+    if !id.is_empty() {
+        if seen.lookup(id) is .Some(prev) {
+            counts.index = prev.index
+            counts.input = std.num.max(prev.input, counts.input)
+            counts.output = std.num.max(prev.output, counts.output)
+            counts.read = std.num.max(prev.read, counts.read)
+            counts.write = std.num.max(prev.write, counts.write)
+            let old = history.events[prev.index]
+            at = std.num.max(at, old.at)
+            if old.cost_micros is .Some(n) { cost = .Some(std.num.max(n, cost ?? 0)) }
+            if old.model != "claude" && (model == "claude" || old.at >= at) { model = old.model.clone() }
+        }
+        seen.insert(move id, counts)
+    }
+    let tokens = counts.input + counts.output + counts.read + counts.write
+    let event = UsageSample { at, harness: "Claude Code", model, tokens, turns: 1, cache_read: counts.read, cost_micros: cost }
+    if counts.index == history.events.len() { history.events.push(move event) }
+    else { history.events[counts.index] = move event }
+}

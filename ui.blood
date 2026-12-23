@@ -234,6 +234,7 @@ fn hints(d: Desk, narrow: bool) -> str {
     let rid = d.id()
     let busy = !rid.is_empty() && d.live.has_interruptible(rid)
     let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()
+    let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
     if d.mode is .Write {
         let has_draft = !d.draft.text().trim().is_empty()
         if busy && has_draft {
@@ -246,12 +247,12 @@ fn hints(d: Desk, narrow: bool) -> str {
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
     } else if queued {
         if narrow { "x run queued   a context   , cfg" }
-        else { "x / Ctrl+X run queued   a context   , config   u usage   / search   q quit" }
+        else { "x / Ctrl+X run queued   a context   , config$usage_hint   / search   q quit" }
     } else if busy {
         if narrow { "x interrupt   a context   , cfg" }
-        else { "x interrupt   a context   , config   u usage   / search   i write   q quit" }
-    } else if narrow { "c ch   a ctx   , cfg   u usage   q" }
-    else { "c channels   a context   , config   u usage   / search   q quit" }
+        else { "x interrupt   a context   , config$usage_hint   / search   i write   q quit" }
+    } else if narrow { "c ch   a ctx   , cfg$usage_hint   q" }
+    else { "c channels   a context   , config$usage_hint   / search   q quit" }
 }
 
 fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
@@ -354,7 +355,7 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
         return
     }
     if stage is .UsagePage {
-        draw_usage(mut v, d)
+        draw_usage(mut v, mut d)
         return
     }
     if stage is .Channels {

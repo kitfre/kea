@@ -1,0 +1,154 @@
+namespace blood_kea
+
+fn usage_tint(name: str, index: u64, grouping: kea_ext.Grouping) -> tui.Color {
+    if name == "Other" { return soft() }
+    if grouping is .Harness {
+        if name == "Pi" { return lavender() }
+        if name == "Antigravity" { return sky() }
+        return match index % 4 { 0 => mint(), 1 => amber(), 2 => rose(), _ => ink() }
+    }
+    match index % 5 { 0 => lavender(), 1 => sky(), 2 => mint(), 3 => amber(), _ => rose() }
+}
+
+// Scale before multiplying: even saturating u64 totals can fill a small gauge.
+fn usage_scale(value: u64, peak: u64, width: u64) -> u64 {
+    if value == 0 || peak == 0 || width == 0 { return 0 }
+    if value >= peak { return width }
+    std.num.max(1u64, (value.to_f64() / peak.to_f64() * width.to_f64() + 0.5).to_u64())
+}
+
+priv struct UsageBar { ends: Vec<u64> = [] }
+
+struct UsagePlot {
+    bars: Vec<UsageBar> = [],
+    peak: u64 = 0,
+    gutter: u64,
+    width: u64,
+    height: u64,
+    legend_cols: u64,
+    legend_rows: u64,
+}
+
+// Merge adjacent buckets on tiny screens, preserving every series. Keep each
+// stack's cumulative boundaries so rounding never introduces gaps or overfill.
+fn usage_plot(chart: UsageChart, metric: kea_ext.Metric, width: u64) -> UsagePlot {
+    let gutter = std.num.min(width / 3, std.num.max(6u64, usage_value(chart.total, metric).str_width() + 2))
+    let count = std.num.min(chart.labels.len(), width - gutter)
+    let legend_cols = std.num.max(1u64, width / 21)
+    let plot = UsagePlot {
+        gutter, width: width - gutter, height: if width >= 48 { 8 } else { 5 },
+        legend_cols, legend_rows: (chart.series.len() + legend_cols - 1) / legend_cols,
+    }
+    for i in 0..count {
+        let start = i * chart.labels.len() / count
+        let end = (i + 1) * chart.labels.len() / count
+        let bar = UsageBar {}
+        let sum = 0u64
+        for s in chart.series {
+            for b in start..end { sum = sum.saturating_add(s.values[b]) }
+            bar.ends.push(sum)
+        }
+        plot.peak = std.num.max(plot.peak, sum)
+        plot.bars.push(move bar)
+    }
+    for bar in mut plot.bars {
+        for end in mut bar.ends { end = usage_scale(end, plot.peak, plot.height * 8) }
+    }
+    move plot
+}
+
+fn UsagePlot.rows(p: UsagePlot) -> u64 {
+    if p.peak == 0 { 2 } else { 1 + p.height + 2 + p.legend_rows }
+}
+
+priv fn block(eighths: u64) -> str {
+    match eighths { 1 => "▁", 2 => "▂", 3 => "▃", 4 => "▄", 5 => "▅", 6 => "▆", 7 => "▇", _ => "█" }
+}
+
+priv fn usage_cell(mut v: tui.View<Intent>, bar: UsageBar, colors: Vec<tui.Color>, floor: u64, width: u64) {
+    let top = bar.ends[bar.ends.len() - 1]
+    if top <= floor {
+        v.span(std.text.repeat(if floor == 0 { "·" } else { " " }, width), tui.Style { foreground: highlight() })
+        return
+    }
+    let i = 0u64
+    while bar.ends[i] <= floor { i += 1 }
+    // A boundary inside a full cell uses the next series as the background.
+    let fill = top - floor
+    let bg = base()
+    if fill >= 8 && bar.ends[i] < floor + 8 {
+        fill = bar.ends[i] - floor
+        let j = i + 1
+        while bar.ends[j] < floor + 8 { j += 1 }
+        bg = colors[j]
+    }
+    v.span(std.text.repeat(block(fill), width), tui.Style { foreground: colors[i], background: bg })
+}
+
+priv fn usage_ticks(p: UsagePlot, labels: Vec<str>) -> str {
+    let ticks = std.num.min(labels.len(), std.num.min(6u64, p.width / 10 + 1))
+    let out = std.text.repeat(" ", p.gutter)
+    for i in 0..ticks {
+        let index = if ticks == 1 { labels.len() - 1 } else { i * (labels.len() - 1) / (ticks - 1) }
+        let label = labels[index]
+        let w = label.str_width()
+        let center = (2 * index + 1) * p.width / (2 * labels.len())
+        let x = std.num.min(p.width.saturating_sub(w), center.saturating_sub(w / 2))
+        out.push(std.text.repeat(" ", (p.gutter + x).saturating_sub(out.str_width())))
+        out.push(label)
+    }
+    move out
+}
+
+fn draw_activity(mut v: tui.View<Intent>, p: UsagePlot, chart: UsageChart, dash: kea_ext.Dashboard) {
+    let window = match dash.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
+    let metric = match dash.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
+    let group = if dash.grouping is .Harness { "harness" } else { "model" }
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span("$metric by $group", tui.Style { foreground: ink(), bold: true })
+        v.span("  $window  ", tui.Style { foreground: sky() })
+        if !chart.ranked.is_empty() {
+            v.span(usage_value(chart.total, dash.metric), tui.Style { foreground: mint(), bold: true })
+        }
+    }
+    usage_gap(mut v)
+    if p.peak == 0 {
+        v.text("No chart data", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+        return
+    }
+    let colors = Vec.new<tui.Color>()
+    for i in 0..chart.series.len() { colors.push(usage_tint(chart.series[i].name, i, dash.grouping)) }
+    let n = p.bars.len()
+    let bar_w = std.num.max(1u64, p.width / n - 1)
+    for r in 0..p.height {
+        let y = if r == 0 { usage_value(p.peak, dash.metric) }
+                else if r == p.height / 2 && p.peak > 1 { usage_value(p.peak / 2, dash.metric) }
+                else { "" }
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+            if p.gutter >= 2 {
+                let label = make_preview(y, p.gutter - 2)
+                let pad = std.text.repeat(" ", p.gutter.saturating_sub(label.str_width() + 2))
+                v.span("$pad$label │", tui.Style { foreground: soft() })
+            }
+            for i in 0..n {
+                let w = (i + 1) * p.width / n - i * p.width / n
+                usage_cell(mut v, p.bars[i], colors, (p.height - 1 - r) * 8, bar_w)
+                if w > bar_w { v.span(std.text.repeat(" ", w - bar_w)) }
+            }
+        }
+    }
+    let opts = tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() }
+    let zero = if p.gutter >= 3 { "${std.text.repeat(" ", p.gutter - 3)}0 └" } else { "" }
+    v.text("$zero${std.text.repeat("─", p.width)}", opts)
+    v.text_untrusted(usage_ticks(p, chart.labels), opts)
+    let item_w = (p.width + p.gutter) / p.legend_cols
+    for row in 0..p.legend_rows {
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            let start = row * p.legend_cols
+            for i in start..std.num.min(chart.series.len(), start + p.legend_cols) {
+                let name = ui.tokens.fit(clean_one_line(chart.series[i].name), item_w.saturating_sub(3), .Middle)
+                v.text_untrusted("■ $name", tui.TextOptions { width: .Fixed(item_w.to_u16()), foreground: colors[i] })
+            }
+        }
+    }
+}

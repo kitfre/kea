@@ -1,14 +1,29 @@
 namespace blood_kea
 
+const USAGE_UNAVAILABLE: str = "Usage unavailable · , then 5 for Extensions"
+
 struct UsageState {
+    dashboard: kea_ext.Dashboard = kea_ext.Dashboard {},
+    viewport: kea_ext.Viewport = kea_ext.Viewport { columns: 0, rows: 0 },
+    quotas: Quotas = Quotas {},
+    now: u64 = 0,
+    history: UsageHistory = UsageHistory {},
+    chart: UsageChart = UsageChart {},
+    loading: bool = false,
+    revision: u64 = 0,
     cursor: u64 = 0,
+    scroll: ConfigScroll = ConfigScroll {},
     notice: str = "",
 }
 
+fn UsageState.project(mut u: UsageState) {
+    let d = u.dashboard
+    u.chart = usage_chart(u.history, d.window, d.metric, d.grouping)
+}
 fn session_usage_pct(sess: Session) -> u64 {
     let .Some(u) = sess.context_usage else { return 0 }
     if u.context_window == 0 { return 0 }
-    std.num.min(100u64, (u.used_tokens * 100) / u.context_window)
+    std.num.min(100u64, std.sys.telemetry_mul_div(u.used_tokens, 100, u.context_window))
 }
 
 // Sort sessions across all rooms: highest context occupancy first, then busy, then handle.
@@ -33,32 +48,55 @@ fn usage_session_order(live: Live) -> Vec<u64> {
 fn Desk.usage_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if c == terminal.KEY_ESCAPE || (key.mods == 0 && c == 'u') {
-        d.usage.notice = ""
         d.mode = .Read
         return .Stay
     }
     if key.mods != 0 { return .Stay }
     if c == 'q' { return .Quit }
+    if c == '1' { return .UsageEvent(.Select(.Overview)) }
+    if c == '2' { return .UsageEvent(.Select(.Models)) }
+    if c == '3' { return .UsageEvent(.Select(.Sessions)) }
+    if c == 'r' { return .UsageEvent(.Refresh) }
+    if c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN {
+        let step = std.num.max(1u64, d.usage.scroll.height.saturating_sub(1))
+        d.usage.scroll.by(c == terminal.KEY_PAGE_DOWN, step)
+        return .Stay
+    }
+    let page = d.usage.dashboard.page
+    let up = c == terminal.KEY_UP || c == 'k'
+    let down = c == terminal.KEY_DOWN || c == 'j'
+    if !(page is .Sessions) {
+        if up || down { d.usage.scroll.by(down, 1) }
+        if c == 't' { return .UsageEvent(.CycleWindow) }
+        if c == 'm' { return .UsageEvent(.CycleMetric) }
+        if c == 'g' && page is .Overview { return .UsageEvent(.CycleGrouping) }
+        return .Stay
+    }
+    if up || down {
+        let last = d.live.agents.len().saturating_sub(1)
+        let cur = std.num.min(d.usage.cursor, last)
+        d.usage.cursor = if down { std.num.min(cur + 1, last) } else { cur.saturating_sub(1) }
+        d.usage.scroll.follow = true
+    }
+    if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+        if d.usage.scroll.selection_hidden { d.usage.scroll.follow = true; return .Stay }
+        return .UsageEvent(.Activate)
+    }
+    .Stay
+}
+
+fn Desk.open_usage_selection(mut d: Desk) -> Intent {
     let order = usage_session_order(d.live)
-    let count = order.len()
-    if c == terminal.KEY_UP || c == 'k' { d.usage.cursor = d.usage.cursor.saturating_sub(1) }
-    if c == terminal.KEY_DOWN || c == 'j' {
-        if count > 0 { d.usage.cursor = std.num.min(d.usage.cursor + 1, count - 1) }
-    }
-    if c == 'r' {
-        d.usage.notice = "Refreshing…"
-        return .RefreshUsage
-    }
-    if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS && count > 0 {
-        let idx = order[std.num.min(d.usage.cursor, count - 1)]
-        if d.live.agents[idx].session.channel is .Some(cid) {
-            for i in 0..d.nav.channels.len() {
-                if d.nav.channels[i].id == cid {
-                    d.mode = .Read
-                    return .Open(i)
-                }
+    if order.is_empty() { return .Stay }
+    let cursor = std.num.min(d.usage.cursor, order.len() - 1)
+    if d.live.agents[order[cursor]].session.channel is .Some(cid) {
+        for i in 0..d.nav.channels.len() {
+            if d.nav.channels[i].id == cid {
+                d.mode = .Read
+                return .Open(i)
             }
         }
     }
+    d.usage.notice = "Session has no available room"
     .Stay
 }

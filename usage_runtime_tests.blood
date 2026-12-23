@@ -1,0 +1,47 @@
+namespace blood_kea
+
+test "bundled Usage updates its chart query, reflows without another read and fences old results" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-usage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let runtime = UsageRuntime { plugin: .None }
+        defer UsageRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        d.reload_usage(mut runtime)
+        let wide = kea_ext.Viewport { columns: 120, rows: 24 }
+        let small = kea_ext.Viewport { columns: 48, rows: 10 }
+        let input = d.key(tui.KeyEvent { code: 'u' })
+        let refresh = d.resolve_usage(mut runtime, input, wide)
+        let client = Client { socket: "", handle: "you", session: "kea-you" }
+        let .Some(.RefreshUsage(revision)) = d.plan(refresh, client, 120) else { assert false; return }
+        assert d.usage.dashboard.split && d.usage.loading
+        assert d.plan(refresh, client, 120).is_none()
+        let controls: Vec<u32> = ['t', 'm', 'g']
+        for code in controls {
+            let event = d.key(tui.KeyEvent { code })
+            assert d.resolve_usage(mut runtime, event, wide) == .Stay
+        }
+        d.resize_usage(runtime, small)
+        assert !d.usage.dashboard.split && d.usage.dashboard.window is .Quarter
+        assert d.usage.dashboard.metric is .Turns && d.usage.dashboard.grouping is .Model
+        assert d.usage.revision == revision
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.resolve_usage(mut runtime, .ToggleUsage, small) == .Stay
+        assert !d.extensions.enabled && d.key(tui.KeyEvent { code: 'u' }) == .Stay
+        assert d.mode is .Read && d.status == USAGE_UNAVAILABLE
+        assert d.resolve_usage(mut runtime, .ToggleUsage, small) == .Stay
+        assert !d.usage.loading && d.status.is_empty()
+        let reopen = d.key(tui.KeyEvent { code: 'u' })
+        assert d.resolve_usage(mut runtime, reopen, small) == .RefreshUsage
+        assert d.usage.dashboard.metric is .Tokens && d.usage.dashboard.grouping is .Harness
+        let _ = d.plan(.RefreshUsage, client, 48)
+        let stale: Vec<UsageUpdate> = [
+            .Status(DaemonStatus { version: "old", pid: 1 }), .Failed("old error"),
+            .Sessions([Session { id: "old", status: "idle" }]), .History(UsageHistory { note: "old logs" }),
+        ]
+        for update in move stale { let _ = d.apply(.UsageLoaded { revision, update: move update }, 0) }
+        assert d.daemon.is_none() && d.live.agents.is_empty() && d.usage.notice.is_empty()
+        assert d.usage.loading && d.usage.history.note.is_empty()
+    }
+}

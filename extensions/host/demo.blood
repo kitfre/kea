@@ -1,0 +1,45 @@
+namespace kea_demo
+
+fn read_module(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded(path, 1024 * 1024)?
+}
+
+priv fn show_frame(label: str, frame: kea_host.Frame) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$label: ${frame.view.text}\n")?
+    if frame.effect is .Notice(message) {
+        std.sys.Stdio.write_out("Notice: $message\n")?
+    }
+}
+
+fn main() -> u8 fails { std.sys.IoError, kea_host.Fault } {
+    provide { std.sys.Host, kea_host.Wasm } {
+        let args = std.os.args()
+        let benchmark = args.len() == 2 && args[1] == "--bench"
+        if args.len() != 1 && !benchmark {
+            std.sys.Stdio.eprintln("usage: ./demo <path.wasm> [--bench]")
+            return 2u8
+        }
+        let wasm = read_module(args[0])?
+        let start = std.sys.Clock.now()
+        let plugin = kea_host.load(wasm, kea_host.Grants { notices: true })?
+        defer kea_host.Plugin.close(move plugin)
+        let load_ns = std.sys.Clock.now() - start
+
+        let wide = kea_ext.Viewport { columns: 80, rows: 24 }
+        let narrow = kea_ext.Viewport { columns: 8, rows: 24 }
+        show_frame("Opened", plugin.dispatch(.Opened, wide)?)?
+        show_frame("Next", plugin.dispatch(.Next, wide)?)?
+        let small = plugin.render(narrow)?
+        std.sys.Stdio.write_out("Resize: ${small.text}\n")?
+        show_frame("Reset", plugin.dispatch(.Reset, wide)?)?
+
+        if benchmark {
+            let count = 10_000u64
+            let before = std.sys.Clock.now()
+            for _ in 0..count { let _ = plugin.dispatch(.Next, wide)? }
+            let mean_ns = (std.sys.Clock.now() - before) / count
+            std.sys.Stdio.write_out("Load: $load_ns ns; warm Next: $mean_ns ns/dispatch ($count calls)\n")?
+        }
+        0u8
+    }
+}

@@ -3,6 +3,7 @@ namespace blood_kea
 fn main() -> u8 {
     provide {
         std.sys.Host,
+        kea_host.Wasm,
         std.os.Libc,
         std.os.ExitCleanup,
         terminal.HostSys,
@@ -11,8 +12,9 @@ fn main() -> u8 {
         std.tasks.PoolTasks,
     } {
         let args = std.os.args()
+        if args.len() == 1 && args[0] == "claude-statusline" { return claude_statusline() }
         if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
-            std.sys.Stdio.eprintln("usage: blood-kea [attach [channel-name-or-id]]")
+            std.sys.Stdio.eprintln("usage: blood-kea [attach [channel-name-or-id] | claude-statusline]")
             return if args.len() == 1 && args[0] == "--help" { 0u8 } else { 2u8 }
         }
         let client = local_client()
@@ -28,7 +30,7 @@ fn main() -> u8 {
 }
 
 priv fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { std.sys.Net, std.os.Libc, terminal.TermWakeSys } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, terminal.TermWakeSys } {
     provide { std.sys.Unix.Live } {
         loop {
             let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed => break }
@@ -38,13 +40,18 @@ priv fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: s
 }
 
 fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
+    // The three workers can start both CLI probes and local history together.
+    if cmd is .RefreshUsage(revision) {
+        let _ = cmd_ch.try_send(.Probe(revision, .Codex))
+        let _ = cmd_ch.try_send(.Probe(revision, .Agy))
+    }
     let _ = cmd_ch.try_send(move cmd)
 }
 
 fn run(client: Client, mut desk: Desk)
-    needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-            std.tasks.Tasks } fails { Problem } {
+            std.tasks.Tasks, std.sys.Process, kea_host.Wasm } fails { Problem } {
     let config = tui.RunConfig { title: "Blood Kea" }
     let host = tui.open_host(config)
     defer { let _ = terminal.Host.close(move host) }
@@ -79,7 +86,10 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                  mut desk: Desk, client: Client,
                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>)
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
-            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+            terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, kea_host.Wasm } {
+    let runtime = UsageRuntime { plugin: .None }
+    defer UsageRuntime.close(move runtime)
+    desk.reload_usage(mut runtime)
     loop {
         // Only the subscription is scoped to a connection. Keep the same
         // terminal, scroll anchor, and draft through any number of disconnects.
@@ -87,7 +97,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             let feed = client.subscribe()?
             defer std.os.close_quiet(move feed)
             let pending = std.bytes.Bytes.new()
-            while screen.pump(mut host, wake, mut desk, client, cmd_ch, out_ch, .Feed(feed.borrow())) {
+            while screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, .Feed(feed.borrow())) {
                 let changes = changed(feed, mut pending, mut desk, client.session, host.now())?
                 if changes.resync || (changes.history && !desk.online) {
                     desk.online = true
@@ -116,7 +126,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             },
         }
         let retry = host.now() + 1_500_000_000
-        if !screen.pump(mut host, wake, mut desk, client, cmd_ch, out_ch, .Retry(retry)) { return }
+        if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, .Retry(retry)) { return }
     }
 }
 
@@ -221,7 +231,37 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             })
         },
         .LoadStatus => .Some(.LoadStatus),
-        .RefreshUsage => .Some(.RefreshUsage),
+        .LoadBackup => {
+            if d.cfg.backup is .Loading | .Saving { return .None }
+            d.cfg.backup = .Loading
+            d.cfg.notice = ""
+            .Some(.Backup(.Load))
+        },
+        .SaveBackup => {
+            let .Backup(driver) = d.cfg.edit else { return .None }
+            let .Ready(saved) = d.cfg.backup else { return .None }
+            let target = d.cfg.backup_target
+            let next: Option<Backup> = if driver is .Some(kind) {
+                try { .Some(checked_backup(target, kind, d.cfg.editor.text())?) } catch {
+                    Problem { reason } => { d.cfg.notice = reason; return .None },
+                }
+            } else { .None }
+            let expected = saved.get(target)
+            d.cfg.edit = .None
+            d.cfg.notice = ""
+            d.cfg.backup = .Saving
+            .Some(.Backup(.Save { target, expected, next }))
+        },
+        .ToggleUsage | .ReloadUsage | .UsageEvent(_) => .None, // handled with the runtime in pump
+        .RefreshUsage => {
+            if !d.extensions.enabled || d.usage.loading ||
+                d.usage.quotas.codex.status is .Checking || d.usage.quotas.agy.status is .Checking { return .None }
+            d.usage.quotas = Quotas.start()
+            d.usage.loading = true
+            d.usage.notice = ""
+            d.usage.revision += 1
+            .Some(.RefreshUsage(d.usage.revision))
+        },
         .ToggleVisibility => {
             let .Some(room) = d.room else { return .None }
             let next = if room.visibility == "private" { "public" } else { "private" }
@@ -378,11 +418,15 @@ fn Screen.pulse(mut screen: Screen, d: Desk, host: terminal.Host) -> u64 {
     let rail_anim = (stage is .Channels | .SplitLeft | .ThreeCol) && !d.nav.working.is_empty()
     let room_anim = !(stage is .Channels) && d.room is .Some(room) && d.live.has_busy(room.id)
     let usage_anim = stage is .UsagePage && !d.nav.working.is_empty()
-    if !rail_anim && !room_anim && !usage_anim { return 0 }
+    // Age quota readings without polling the providers again.
+    let overview = stage is .UsagePage && d.usage.dashboard.page is .Overview
+    let animate = rail_anim || room_anim || usage_anim
+    if !animate && !overview { return 0 }
     let now = host.now()
-    if now >= screen.frame_due {
+    let interval = if animate { PULSE_NS } else { 30_000_000_000u64 }
+    if now >= screen.frame_due || screen.frame_due > now + interval {
         screen.rt.mark_dirty()
-        screen.frame_due = now + PULSE_NS
+        screen.frame_due = now + interval
     }
     screen.frame_due
 }
@@ -404,10 +448,11 @@ priv fn drain_outcomes(mut screen: Screen, mut d: Desk, host: terminal.Host,
 
 // Wait on the terminal, background workers (WAIT_WAKE), and Cant feed together.
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
-               mut d: Desk, client: Client,
+               mut d: Desk, mut runtime: UsageRuntime, client: Client,
                cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
                until: Until) -> bool
-    needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+            std.sys.Fs, std.sys.Env, kea_host.Wasm } {
     let (extra, deadline) = match until {
         .Feed(fd) => (fd.raw_fd(), 0u64),
         .Retry(at) => (-1i32, at),
@@ -417,6 +462,10 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         drain_outcomes(mut screen, mut d, host, cmd_ch, out_ch)
         let wake_at = if until is .Feed(_) { screen.pulse(d, host) } else { deadline }
         if screen.rt.is_dirty() {
+            if d.mode is .Usage {
+                d.usage.tick_quotas(quota_now())
+                d.resize_usage(runtime, kea_ext.Viewport { columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64() })
+            }
             let _ = screen.rt.render(host.now()) { mut v => draw(mut v, mut d, client.session) }
             if !screen.rt.flush(mut host) { return false }
         }
@@ -437,7 +486,10 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), host.now(), mut screen.events)
         for event in screen.events {
             screen.rt.mark_dirty()
-            let intent = d.input(event, screen.rt.rx.view_of())
+            let input = d.input(event, screen.rt.rx.view_of())
+            let intent = d.resolve_usage(mut runtime, input, kea_ext.Viewport {
+                columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64(),
+            })
             if intent is .Quit { return false }
             if d.plan(intent, client, screen.rt.cols) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)

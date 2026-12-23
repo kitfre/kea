@@ -22,6 +22,11 @@ enum Intent {
     CancelAgent,
     SetModel(u64),
     LoadStatus,
+    LoadBackup,
+    SaveBackup,
+    ToggleUsage,
+    ReloadUsage,
+    UsageEvent(kea_ext.Event),
     RefreshUsage,
     ToggleVisibility,
     SaveTopic,
@@ -47,6 +52,7 @@ struct Desk {
     ctx: Context,
     search: Search,
     cfg: ConfigState,
+    extensions: Extensions = Extensions {},
     usage: UsageState = UsageState {},
     daemon: Option<DaemonStatus> = .None,
     saved: Map<str, Place>,
@@ -261,14 +267,20 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.skill_doc = .None
         d.cfg.notice = ""
         d.mode = .Config
-        if d.cfg.tab is .Skills && !d.cfg.skills_loaded { return .LoadSkills }
+        let tab = d.cfg.tab
+        let intent = d.cfg.select_tab(tab)
+        if intent != .Stay { return intent }
         if d.daemon.is_none() { return .LoadStatus }
         return .Stay
     }
     if c == 'u' {
-        d.usage.notice = ""
+        if !d.extensions.enabled || !d.extensions.error.is_empty() {
+            d.status = USAGE_UNAVAILABLE
+            return .Stay
+        }
+        d.status = ""
         d.mode = .Usage
-        return .RefreshUsage
+        return .UsageEvent(.Opened)
     }
     if c == '/' {
         d.search.notice = ""
@@ -372,12 +384,18 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 }
                 return .Stay
             }
-            if d.mode is .Config && d.cfg.skill_doc.is_some() {
-                if kind == terminal.MOUSE_SCROLL_UP { d.cfg.doc_scroll = d.cfg.doc_scroll.saturating_sub(3) }
-                if kind == terminal.MOUSE_SCROLL_DOWN { d.cfg.doc_scroll += 3 }
+            if d.mode is .Config {
+                if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                    d.cfg.scroll.by(kind == terminal.MOUSE_SCROLL_DOWN, 3)
+                }
                 return .Stay
             }
-            if d.mode is .Config | .Usage { return .Stay }
+            if d.mode is .Usage {
+                if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                    d.usage.scroll.by(kind == terminal.MOUSE_SCROLL_DOWN, 3)
+                }
+                return .Stay
+            }
             let top = d.stream.top()
             if kind == terminal.MOUSE_SCROLL_UP {
                 if top == 0 && d.has_older() { return .LoadOlder }

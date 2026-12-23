@@ -1,0 +1,207 @@
+namespace blood_kea
+
+// Cant stores managed sessions and small-agent calls in separate config sections.
+@derive(Copy, Eq)
+enum BackupTarget { Main, Small }
+
+struct Backups { main: Option<Backup>, small: Option<Backup> }
+
+fn Backups.get(pair: Backups, target: BackupTarget) -> Option<Backup> {
+    match target { .Main => pair.main.clone(), .Small => pair.small.clone() }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+enum BackupDriver { Agy, Pi, Codex }
+
+fn BackupDriver.label(driver: BackupDriver) -> str {
+    match driver { .Agy => "agy", .Pi => "pi", .Codex => "codex" }
+}
+
+@derive(Eq, std.Json)
+struct Backup { driver: BackupDriver, model: str }
+
+// Cant requires an exact provider/model ID for an explicit small-agent Pi model.
+priv fn pi_model_id(id: str) -> bool {
+    if !id.contains("/") { return false }
+    for part in id.split("/") {
+        if part.is_empty() || part.starts_with("-") || part.starts_with(".") || part.starts_with("_") { return false }
+        for c in part.chars() {
+            if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' || c == '.') { return false }
+        }
+    }
+    true
+}
+
+fn checked_backup(target: BackupTarget, driver: BackupDriver, model: str) -> Backup fails { Problem } {
+    for c in model.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail Problem { reason: "No control characters in model ID" } }
+    }
+    let id = model.trim()
+    if target is .Small {
+        if driver is .Codex { fail Problem { reason: "Small agents use agy or pi" } }
+        if id.is_empty() { return Backup { driver, model: "" } }
+        if driver is .Pi && !pi_model_id(id) { fail Problem { reason: "Use provider/model or leave blank" } }
+    }
+    if id.is_empty() || id.len() > 128 || id.starts_with("-") {
+        fail Problem { reason: "Model ID: 1–128 bytes, no leading dash" }
+    }
+    Backup { driver, model: move id }
+}
+
+fn cant_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CANT_CONFIG") is .Some(path) && !path.trim().is_empty() { return path.clone() }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && !dir.trim().is_empty() { return "$dir/cant/config.json" }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() { return "$home/.config/cant/config.json" }
+    ""
+}
+
+const MAX_CONFIG_BYTES: u64 = 512 * 1024
+
+priv fn read_config(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return std.json.object().finish(),
+        _ => ?,
+    }
+    let root = std.json.Value.parse_bytes(bytes.view_of())?
+    if !root.is_object() { fail Problem { reason: "Expected a Cant config object" } }
+    move root
+}
+
+priv fn main_backup(root: std.json.Value) -> Option<Backup> fails { Problem, std.json.Bad } {
+    let .Some(sessions) = root.get_view("sessions") else { return .None }
+    if !sessions.is_object() { fail Problem { reason: "Invalid Cant sessions section" } }
+    let .Some(value) = sessions.get_view("fallback") else { return .None }
+    if value.is_null() { return .None }
+    if value.len() != 2 { fail Problem { reason: "Invalid Cant sessions.fallback" } }
+    let fb = std.json.decode<Backup>(value.encode())?
+    .Some(checked_backup(.Main, fb.driver, fb.model)?)
+}
+
+@derive(std.Json)
+struct SmallFallback {
+    @std.Json(rename: "fallbackDriver") driver: Option<BackupDriver> = .None,
+    @std.Json(rename: "fallbackModel") model: Option<str> = .None,
+}
+
+priv fn small_backup(root: std.json.Value) -> Option<Backup> fails { Problem, std.json.Bad } {
+    let .Some(llm) = root.get_view("llm") else { return .None }
+    let fb = std.json.decode<SmallFallback>(llm.encode())?
+    if fb.driver.is_none() && fb.model.is_none() { return .None }
+    let .Some(driver) = fb.driver else { fail Problem { reason: "Missing llm.fallbackDriver" } }
+    .Some(checked_backup(.Small, driver, fb.model ?? "")?)
+}
+
+priv fn backups_in(root: std.json.Value) -> Backups fails { Problem, std.json.Bad } {
+    Backups { main: main_backup(root)?, small: small_backup(root)? }
+}
+
+// Keep unrelated Cant settings, including unknown fields and exact JSON numbers.
+priv fn replace_member(obj: std.json.Value, name: str, replacement: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..obj.len() {
+            if keys.get(i) != name { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !replacement.is_null() { out.push(name, replacement) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn patch_backup(root: std.json.Value, target: BackupTarget, next: Option<Backup>) -> std.json.Value fails { std.json.Bad } {
+    let section = if target is .Main { "sessions" } else { "llm" }
+    let obj = root.get(section) ?? .Null
+    let patched = if target is .Main {
+        replace_member(obj, "fallback", std.json.Value.parse(std.json.encode(next))?)
+    } else {
+        let driver: std.json.Value = if next is .Some(fb) { .Str { value: fb.driver.label() } } else { .Null }
+        let model: std.json.Value = if next is .Some(fb) && !fb.model.is_empty() { .Str { value: fb.model.clone() } } else { .Null }
+        let llm = replace_member(obj, "fallbackDriver", driver)
+        replace_member(llm, "fallbackModel", model)
+    }
+    replace_member(root, section, if patched.len() == 0 { .Null } else { move patched })
+}
+
+priv fn save_backup(path: str, target: BackupTarget, expected: Option<Backup>, next: Option<Backup>)
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let dir = std.path.parent(path) ?? "."
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    // Use Rust Kea's sibling config.lock and re-read inside it.
+    let lock = std.path.with_extension(path, "lock") ?? "$path.lock"
+    std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking) {
+        let root = read_config(path)?
+        if backups_in(root)?.get(target) != expected { fail Problem { reason: "Backup changed elsewhere · r reload" } }
+        if expected != next {
+            let updated = patch_backup(root, target, next)?
+            let text = std.json.format_pretty(updated.encode())?
+            text.push("\n")
+            if text.len() > MAX_CONFIG_BYTES { fail Problem { reason: "Cant config exceeds 512 KiB" } }
+            let file = std.sys.AtomicFile.create(path, 0o600)?
+            try { file.write_all(text)? } catch {
+                e => { std.sys.AtomicFile.abort(move file); fail e },
+            }
+            std.sys.AtomicFile.commit_durable(move file, .Ordered)?
+        }
+    }?
+}
+
+enum BackupRequest { Load, Save { target: BackupTarget, expected: Option<Backup>, next: Option<Backup> } }
+
+fn run_backup(path: str, move request: BackupRequest) -> Backups needs { std.sys.Fs } fails { Problem } {
+    if path.is_empty() { fail Problem { reason: "Cannot locate Cant config" } }
+    try {
+        if request is .Save { target, expected, next } { save_backup(path, target, expected, next)? }
+        backups_in(read_config(path)?)?
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Problem { reason: "Cant config busy · r reload" },
+        std.sys.IoError { .. } => fail Problem { reason: "Can't access $path · r reload" },
+        std.json.Bad { .. } => fail Problem { reason: "Invalid Cant JSON or backup · r reload" },
+        _ => ?,
+    }
+}
+
+test "quota rollover patches only sessions.fallback and rejects stale or malformed config" {
+    provide { std.sys.MemFs } {
+        let path = "/cant/config.json"
+        let fb = checked_backup(.Main, .Pi, " provider/model ")?
+        assert std.json.encode(fb) == r#"{"driver":"pi","model":"provider/model"}"#
+        assert run_backup(path, .Load)?.main.is_none()
+        let _ = run_backup(path, .Save { target: .Main, expected: .None, next: .Some(fb.clone()) })?
+        assert run_backup(path, .Load)?.main == .Some(fb.clone())
+        let stale = try {
+            let _ = run_backup(path, .Save { target: .Main, expected: .None, next: .None })?
+            false
+        } catch { Problem { .. } => true }
+        assert stale
+        let other = r#"{"llm":{"fallbackDriver":"agy"},"sessions":{"future":42}}"#
+        std.sys.write_text(path, other)?
+        let _ = run_backup(path, .Save { target: .Main, expected: .None, next: .Some(fb.clone()) })?
+        let _ = run_backup(path, .Save { target: .Main, expected: .Some(fb.clone()), next: .None })?
+        assert std.json.Value.parse(std.sys.Fs.read_text(path)?)? == std.json.Value.parse(other)?
+        std.sys.write_text(path, "{broken")?
+        let failed = try {
+            let _ = run_backup(path, .Save { target: .Main, expected: .None, next: .Some(fb.clone()) })?
+            false
+        } catch { Problem { .. } => true }
+        assert failed && std.sys.Fs.read_text(path)? == "{broken"
+    }
+}
+
+test "small agent rollover leaves main agents and llm defaults alone" {
+    provide { std.sys.MemFs } {
+        let path = "/config.json"
+        let original = r#"{"sessions":{"fallback":{"driver":"pi","model":"openai-codex/gpt-6.3-astra"}},"llm":{"defaultDriver":"agy","maxConcurrency":3}}"#
+        std.sys.write_text(path, original)?
+        let luna = checked_backup(.Small, .Pi, "openai-codex/gpt-6-luna")?
+        let saved = run_backup(path, .Save { target: .Small, expected: .None, next: .Some(luna.clone()) })?
+        assert saved.main is .Some(fb) && fb.model == "openai-codex/gpt-6.3-astra"
+        assert saved.small == .Some(luna.clone())
+        let default_model = checked_backup(.Small, .Pi, "")?
+        let _ = run_backup(path, .Save { target: .Small, expected: .Some(luna), next: .Some(default_model.clone()) })?
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("fallbackModel") && text.contains("fallbackDriver")
+        let _ = run_backup(path, .Save { target: .Small, expected: .Some(default_model), next: .None })?
+        assert std.json.Value.parse(std.sys.Fs.read_text(path)?)? == std.json.Value.parse(original)?
+        assert !pi_model_id("gpt-6-luna") && !pi_model_id("provider//model")
+    }
+}

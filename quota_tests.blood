@@ -1,0 +1,47 @@
+namespace blood_kea
+
+test "quotas: normalize used percent vs remaining fraction and respect actual window lengths" {
+    let codex = probe_quota(.Codex, .Data(r#"{"id":2,"result":{"accountId":"private","rateLimits":{"primary":{"usedPercent":92,"windowDurationMins":10080,"resetsAt":124},"secondary":null}}}"#), 100)
+    assert codex.windows.len() == 1 && codex.status is .Live
+    let w = codex.windows[0]
+    assert w.label == "Week" && w.remaining == 8 && w.reset == 124
+    let agy = probe_quota(.Agy, .Data(r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Pro","buckets":[{"window":"weekly","remaining_fraction":0.83,"reset_time":"2026-01-01T00:00:00Z"},{"window":"5h","remaining_fraction":0},{"remaining_fraction":-1}]}]}}}"#), 101)
+    assert agy.windows.len() == 2 && agy.at == 101
+    assert agy.windows[0].label == "Pro · Week" && agy.windows[0].remaining == 83 && agy.windows[0].reset == 1767225600
+    assert agy.windows[1].remaining == 0 && agy.windows[1].reset == 0
+    let error = probe_quota(.Codex, .Data(r#"{"id":2,"error":{"message":"private"}}"#), 102)
+    assert error.windows.is_empty() && error.status is .Unavailable("no quota reported")
+}
+
+test "quotas: history and probes may finish in either order, never mix revisions" {
+    let cached = Quota { at: 190, status: .Cached, windows: [
+        QuotaWindow { label: "5h", remaining: 43, reset: 200 },
+        QuotaWindow { label: "Week", remaining: 71, reset: 200000 },
+    ] }
+    for probe_first in [true, false] {
+        for live in [true, false] {
+            let d = Desk.new(.None)
+            d.usage = UsageState { revision: 2, loading: true, quotas: Quotas.start() }
+            let history = UsageHistory { now: 200, codex: cached.clone() }
+            let q = if live { Quota { at: 200, windows: [QuotaWindow { label: "Week", remaining: 19 }] } }
+                    else { Quota { status: .Unavailable("timed out") } }
+            let _ = d.apply(.QuotaLoaded { revision: 1, kind: .Agy, quota: q.clone() }, 0)
+            assert d.usage.quotas.agy.status is .Checking
+            for first in [true, false] {
+                if first == probe_first {
+                    let _ = d.apply(.QuotaLoaded { revision: 2, kind: .Codex, quota: q.clone() }, 0)
+                } else {
+                    let _ = d.apply(.UsageLoaded { revision: 2, update: .History(history.clone()) }, 0)
+                }
+            }
+            let shown = d.usage.quotas.codex
+            assert shown.windows.len() == 1
+            if live { assert shown.windows[0].remaining == 19 && shown.status is .Live }
+            else {
+                assert shown.windows[0].remaining == 71 && shown.status is .Cached
+                d.usage.tick_quotas(190 + 86_401)
+                assert d.usage.quotas.codex.windows.is_empty() && d.usage.quotas.codex.status is .Unavailable(_)
+            }
+        }
+    }
+}

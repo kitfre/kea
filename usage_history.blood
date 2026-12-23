@@ -1,0 +1,152 @@
+namespace blood_kea
+
+struct UsageHistory {
+    events: Vec<UsageSample> = [],
+    now: u64 = 0,
+    note: str = "",
+    codex: Quota = Quota {},
+}
+
+struct UsageSample {
+    at: u64,
+    harness: str,
+    model: str,
+    tokens: u64,
+    turns: u64,
+    cost_micros: Option<u64>,
+    cache_read: u64,
+}
+
+// Fs.list materializes and sorts the whole directory. Stream Linux dirents instead;
+// each path component, including the HOME prefix, is opened relative to a pinned parent.
+priv fn log_directory(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow("/")?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let parts = std.text.split(path, "/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." { continue }
+        if parts[i] == ".." { fail std.os.Errno { code: std.os.EINVAL } }
+        let child = dir.open_dir_at_nofollow(parts[i])?
+        std.os.DirFd.close_quiet(std.mem.replace(mut dir, move child))
+    }
+    move dir
+}
+
+priv struct LogCandidate { parent: str, name: str, modified: i64 }
+
+priv struct LogScan {
+    log: UsageLog,
+    files: Vec<LogCandidate> = [],
+    claude: Map<str, ClaudeCounts> = Map.new<str, ClaudeCounts>(),
+    remaining: u64 = 4_096,
+    bytes: u64 = 16_777_216, // 16 MiB
+    lines: u64 = 32_768,
+    samples: u64 = 4_096,
+}
+
+priv fn LogScan.collect(mut scan: LogScan, dir: std.os.DirFd, path: str, depth: u64) needs { std.os.Libc } {
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let dates = Vec.new<str>()
+    while scan.remaining > 0 {
+        let .Some(entry) = cursor.next(dir, mut buf, 8192) ?? .None else { break }
+        scan.remaining -= 1
+        let name = std.bytes.to_str(buf.view_range(entry.name_off, entry.name_off + entry.name_len)) ?? continue
+        let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? continue
+        let meta = std.sys.stat_meta(st)
+        if meta.kind is .Dir {
+            if std.text.contains(name, "--tmp-") { continue }
+            let descend = if scan.log is .Antigravity {
+                depth == 0 || (depth == 1 && name == ".system_generated") || (depth == 2 && name == "logs")
+            } else { depth < 6 }
+            if !descend { continue }
+            if scan.log is .Codex { dates.push(move name) }
+            else { scan.descend(dir, path, name, depth) }
+        } else if meta.kind is .File && meta.len > 0 && std.text.ends_with(name, ".jsonl") {
+            if scan.log is .Antigravity && (depth == 2 || name == "transcript_full.jsonl") { continue }
+            scan.files.push(LogCandidate { parent: path.clone(), name: move name, modified: meta.modified.ns })
+        }
+    }
+    // Codex rolls sessions into YYYY/MM/DD. Spend the visit budget newest date first.
+    dates.sort_by { a, b => std.text.cmp(b, a) }
+    for name in move dates {
+        if scan.remaining == 0 { break }
+        scan.descend(dir, path, name, depth)
+    }
+}
+
+priv fn LogScan.descend(mut scan: LogScan, dir: std.os.DirFd, path: str, name: str, depth: u64) needs { std.os.Libc } {
+    let child = dir.open_dir_at_nofollow(name) ?? return
+    defer std.os.DirFd.close_quiet(move child)
+    scan.collect(child, "$path/$name", depth + 1)
+}
+
+// Prefer recent turns even when a single long-running session exceeds the budget.
+priv fn LogScan.read_tail(mut scan: LogScan, file: LogCandidate, mut history: UsageHistory)
+    needs { std.os.Libc, std.sys.Fs } {
+    let dir = log_directory(file.parent) ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(file.name, flags, 0) ?? return
+    defer std.os.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) ?? return
+    if !(meta.kind is .File) { return }
+    let take = std.num.min(meta.len, std.num.min(scan.bytes, 4 * 1024 * 1024))
+    scan.bytes -= take
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, meta.len - take, take, mut buf) ?? return
+    let data = buf.view_of()
+    let end = n
+    let first = n
+    while end > 0 && scan.lines > 0 && (scan.samples > 0 || scan.log is .Codex) {
+        scan.lines -= 1
+        let split = std.bytes.rfind_byte(data[0..end], '\n')
+        if split is .None && take < meta.len { break } // First line may be cut.
+        let start = if split is .Some(i) { i + 1 } else { 0u64 }
+        first = start
+        if !(scan.log is .Codex) && end > start && end - start <= 256 * 1024 {
+            let count = history.events.len()
+            if scan.log is .Claude {
+                claude_log_line(data[start..end], mut scan.claude, mut history)
+            } else if usage_log_line(data[start..end], scan.log, history.now) is .Some(event) {
+                history.events.push(move event)
+            }
+            if history.events.len() > count { scan.samples -= 1 }
+        }
+        end = start.saturating_sub(1)
+    }
+    // Counters and model changes need chronological replay, but the line and
+    // sample budgets still belong to the newest records, as for the other roots.
+    if scan.log is .Codex {
+        let modified = std.num.max(0i64, file.modified / 1_000_000_000).to_u64()
+        codex_log_tail(data[first..n], take < meta.len || first > 0, modified, mut scan.samples, mut history)
+    }
+}
+
+priv fn scan_usage_root(path: str, log: UsageLog, mut history: UsageHistory) needs { std.os.Libc, std.sys.Fs } {
+    // Budget each source separately: a large Pi tree must not crowd out Cant or Antigravity.
+    let scan = LogScan { log }
+    let dir = log_directory(path) ?? return
+    defer std.os.DirFd.close_quiet(move dir)
+    scan.collect(dir, path, 0)
+    let files = std.mem.take(mut scan.files)
+    files.sort_by { a, b =>
+        if a.modified > b.modified { .Less } else if a.modified < b.modified { .Greater } else { .Equal }
+    }
+    for i in 0..std.num.min(files.len(), 96) {
+        if scan.bytes == 0 || scan.lines == 0 || (scan.samples == 0 && !(log is .Codex)) { break }
+        scan.read_tail(files[i], mut history)
+    }
+}
+
+fn read_usage_history(home: str) -> UsageHistory needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let now = quota_now()
+    let history = UsageHistory { now, note: "Partial · recent local logs only" }
+    if !std.text.starts_with(home, "/") || home.len() > 1024 { return move history }
+    scan_usage_root("$home/.pi/agent/sessions", .Pi, mut history)
+    scan_usage_root("$home/.local/share/cant/driver-sessions/pi", .Pi, mut history)
+    scan_usage_root("$home/.gemini/antigravity-cli/brain", .Antigravity, mut history)
+    scan_usage_root("$home/.claude/projects", .Claude, mut history)
+    scan_usage_root("$home/.codex/sessions", .Codex, mut history)
+    move history
+}

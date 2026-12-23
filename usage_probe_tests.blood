@@ -1,0 +1,68 @@
+namespace blood_kea
+
+priv fn fixture_probe(kind: ProbeKind, script: str, timeout_ns: u64) -> ProbeResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("kea-usage-probe")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = "${temp.path()}/fixture"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+    try { std.sys.Fs.write_all(fd, "#!/bin/sh\nset -eu\n$script\n")? } catch {
+        err => { std.sys.Fs.close_quiet(move fd); fail err },
+    }
+    std.sys.Fs.close(move fd)?
+    probe_program(kind, path, timeout_ns)
+}
+
+test "usage probe: Codex handshake, interleaved notifications and split reply without EOF" {
+    provide { std.sys.Host } {
+        let script = r#"[ "$PWD" = / ] && [ "$*" = 'app-server --listen stdio://' ] || exit 1
+read -r init
+case "$init" in *'"id":1'*'"method":"initialize"'*'"clientInfo"'*) ;; *) exit 1;; esac
+echo '{"method":"notice","params":{"id":1}}'
+echo '{"id":1,"result":{}}'
+read -r ready
+read -r request
+case "$ready" in *'"method":"initialized"'*) ;; *) exit 1;; esac
+case "$request" in *'"id":2'*'"method":"account/rateLimits/read"'*) ;; *) exit 1;; esac
+echo '{"id":2,"method":"server/request"}'
+echo '{"id":5,"result":{}}'
+printf '{"result":{"rate'
+/bin/sleep 0.02
+printf 'Limits":{}},"id":2}\r\n'
+exec /bin/sleep 5"#
+        let .Data(text) = fixture_probe(.Codex, script, 1_000_000_000)? else { assert false; return }
+        assert text == r#"{"result":{"rateLimits":{}},"id":2}"#
+    }
+}
+
+test "usage probe: initialization failure stops before rate limits" {
+    provide { std.sys.Host } {
+        let script = r#"read -r init
+echo '{"id":1,"error":{"code":-1}}'
+exec /bin/sleep 5"#
+        assert fixture_probe(.Codex, script, 1_000_000_000)? is .Failed
+    }
+}
+
+test "usage probe: Agy preserves stdout only on success, missing program is distinct" {
+    provide { std.sys.Host } {
+        let script = r#"[ "$PWD" = / ] && [ "$*" = 'usage --json' ] || exit 1
+if read -r prompt; then exit 1; fi
+echo ignored >&2
+printf '{\n  "ok":true\n}\n'"#
+        let .Data(text) = fixture_probe(.Agy, script, 1_000_000_000)? else { assert false; return }
+        assert text == "{\n  \"ok\":true\n}\n"
+        assert fixture_probe(.Agy, "echo '{}'; exit 1", 1_000_000_000)? is .Failed
+        let tmp = std.r#test.TempDir.with_prefix("kea-usage-missing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert probe_program(.Agy, "${tmp.path()}/absent", 1_000_000_000) is .Missing
+    }
+}
+
+test "usage probe: timeout while reading or waiting and reject oversized stdout" {
+    provide { std.sys.Host } {
+        assert fixture_probe(.Codex, "exec /bin/sleep 5", 150_000_000)? is .Timeout
+        assert fixture_probe(.Agy, "exec 1>&-; exec /bin/sleep 5", 150_000_000)? is .Timeout
+        assert fixture_probe(.Agy, "exec /usr/bin/head -c 300000 /dev/zero", 1_000_000_000)? is .Failed
+    }
+}

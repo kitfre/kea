@@ -1,0 +1,67 @@
+namespace blood_kea
+
+test "Claude statusline keeps only numeric windows and expires them independently" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-quota")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000_000 })
+        let path = tmp.join(".cache/blood-kea/claude-quota.json")?
+        std.sys.Stdio.Capture.feed_text(r#"{"session_id":"private"}"#)
+        assert claude_statusline() == 0 && std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Fs.exists(path)? && read_claude_quota(tmp.path(), 1000).status is .Unavailable("Set up claude-statusline")
+        std.sys.Stdio.Capture.feed_text(r#"{"cwd":"private","rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1200,"extra":"private"},"seven_day":{"used_percentage":41.2,"resets_at":400000},"spend_limit":{"used_usd":888}}}"#)
+        assert claude_statusline() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Claude · 5h 77% · Week 59% left\n"
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+        let cache = std.sys.Fs.read_text(path)?
+        assert cache == r#"{"at":1000,"five_hour":{"remaining":77,"reset":1200},"seven_day":{"remaining":59,"reset":400000}}"#
+        let q = read_claude_quota(tmp.path(), 1100)
+        assert q.at == 1000 && q.status is .Cached && q.windows.len() == 2
+        assert q.windows[0].label == "5h" && q.windows[0].remaining == 77 && q.windows[0].reset == 1200
+        let later = read_claude_quota(tmp.path(), 1200)
+        assert later.windows.len() == 1 && later.windows[0].label == "Week" && later.windows[0].remaining == 59
+        assert read_claude_quota(tmp.path(), 400000).windows.is_empty()
+        assert read_claude_quota(tmp.path(), 999).windows.is_empty()
+        std.sys.Stdio.Capture.clear_stdout()
+        for bad in ["{}", "{broken", r#"{"rate_limits":{"five_hour":{"used_percentage":-1,"resets_at":1200},"seven_day":{"used_percentage":0,"resets_at":9999999999999}}}"#] {
+            std.sys.Stdio.Capture.feed_text(bad)
+            assert claude_statusline() == 0 && std.sys.Fs.read_text(path)? == cache
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.feed_text(r#"{"rate_limits":{"five_hour":{"used_percentage":"five","resets_at":1100},"seven_day":{"used_percentage":100,"resets_at":9000}}}"#)
+        assert claude_statusline() == 0 && std.sys.Stdio.Capture.stdout_text()? == "Claude · Week 0% left\n"
+        assert read_claude_quota(tmp.path(), 1100).windows.len() == 1
+    }
+}
+
+test "Claude quota rejects symlinked and oversized data" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("claude-limit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000_000 })
+        let path = tmp.join(".cache/blood-kea/claude-quota.json")?
+        std.sys.Fs.make_dir_all(tmp.join(".cache/blood-kea")?)?
+        let target = tmp.join("target")?
+        let valid = r#"{"at":1000,"five_hour":{"remaining":20,"reset":1200}}"#
+        std.sys.write_text(target, valid)?
+        std.os.symlink(target, path)?
+        assert read_claude_quota(tmp.path(), 1000).windows.is_empty()
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, valid)?
+        assert read_claude_quota(tmp.path(), 1000).windows.len() == 1
+        std.sys.Env.Test.unset("HOME")
+        std.sys.Stdio.Capture.feed_text(r#"{"rate_limits":{"five_hour":{"used_percentage":0,"resets_at":1200}}}"#)
+        assert claude_statusline() == 0 && std.sys.Stdio.Capture.stdout_text()? == "Claude · 5h 100% left · not cached\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let padding = " "
+        for _ in 0..17u64 { padding.push(padding.clone()) }
+        std.sys.write_text(path, "$valid$padding")?
+        assert read_claude_quota(tmp.path(), 1000).windows.is_empty()
+        std.sys.Stdio.Capture.feed_text(r#"{"rate_limits":{"five_hour":{"used_percentage":0,"resets_at":1200}}}"#)
+        std.sys.Stdio.Capture.feed_text(padding)
+        assert claude_statusline() == 0 && std.sys.Stdio.Capture.stdin_left() > 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}

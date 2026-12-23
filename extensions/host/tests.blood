@@ -1,0 +1,42 @@
+namespace kea_demo
+
+test "a denied reset leaves the counter state unchanged" {
+    provide { std.sys.Host, kea_host.Wasm } {
+        let wasm = read_module("counter.wasm")?
+        let plugin = kea_host.load(wasm, kea_host.Grants {})?
+        defer kea_host.Plugin.close(move plugin)
+        let viewport = kea_ext.Viewport { columns: 80, rows: 24 }
+        let _ = plugin.dispatch(.Opened, viewport)?
+        assert plugin.dispatch(.Next, viewport)?.view.text == "Count: 1"
+        let denied = try {
+            let _ = plugin.dispatch(.Reset, viewport)?
+            false
+        } catch {
+            kea_host.Fault.Denied => true,
+            _ => ?,
+        }
+        assert denied
+        assert plugin.dispatch(.Next, viewport)?.view.text == "Count: 2"
+    }
+}
+
+test "the counter adapts at 12 columns and commits a granted reset with its notice" {
+    provide { std.sys.Host, kea_host.Wasm } {
+        let wasm = read_module("counter.wasm")?
+        let plugin = kea_host.load(wasm, kea_host.Grants { notices: true })?
+        defer kea_host.Plugin.close(move plugin)
+        let wide = kea_ext.Viewport { columns: 12, rows: 24 }
+        let narrow = kea_ext.Viewport { columns: 11, rows: 24 }
+        let opened = plugin.dispatch(.Opened, wide)?
+        assert opened.view.text == "Count: 0" && opened.effect is .None
+        let next = plugin.dispatch(.Next, wide)?
+        assert next.view.text == "Count: 1" && next.effect is .None
+        assert plugin.render(narrow)?.text == "1"
+        assert plugin.dispatch(.Next, wide)?.view.text == "Count: 2"
+        let reset = plugin.dispatch(.Reset, wide)?
+        assert reset.view.text == "Count: 0"
+        assert reset.effect is .Notice(message) && message == "Counter reset"
+        assert plugin.render(narrow)?.text == "0"
+        assert plugin.dispatch(.Next, wide)?.view.text == "Count: 1"
+    }
+}

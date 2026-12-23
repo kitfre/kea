@@ -1,0 +1,88 @@
+namespace blood_kea
+
+priv fn chart_sample(at: u64, name: str, tokens: u64) -> UsageSample {
+    UsageSample { at, model: name.clone(), harness: "Pi", tokens, turns: 1, cost_micros: .Some(0), cache_read: 0 }
+}
+
+test "usage chart includes first UTC hour and folds only five minutes of skew into now" {
+    let h = UsageHistory { now: 86_399, events: [
+        chart_sample(0, "a", 1), chart_sample(3_599, "a", 2), chart_sample(3_600, "a", 4),
+        chart_sample(86_699, "a", 8), chart_sample(86_700, "a", 16),
+    ] }
+    let c = usage_chart(h, .Day, .Tokens, .Harness)
+    assert c.labels.len() == 24 && c.labels[0] == "-23h" && c.labels[23] == "now"
+    assert c.series.len() == 1 && c.series[0].values.len() == 24
+    let v = c.series[0].values
+    assert v[0] == 3 && v[1] == 4 && v[23] == 8 && c.total == 15
+}
+
+test "usage chart aligns days at midnight UTC and weeks on ISO Mondays" {
+    let monday = 1_609_718_400u64 // 2021-01-04T00:00:00Z
+    let first = monday - 13 * 86_400
+    let h = UsageHistory { now: monday, events: [
+        chart_sample(first - 1, "a", 1), chart_sample(first, "a", 2),
+        chart_sample(monday - 1, "a", 4), chart_sample(monday, "a", 8),
+    ] }
+    let d = usage_chart(h, .Fortnight, .Tokens, .Model)
+    assert d.labels.len() == 14 && d.labels[0] == "12/22" && d.labels[13] == "01/04"
+    assert d.total == 14 && d.series[0].values[0] == 2 && d.series[0].values[12] == 4
+    let w = usage_chart(h, .Quarter, .Tokens, .Model)
+    assert w.labels.len() == 12 && w.labels[10] == "W53" && w.labels[11] == "W01"
+    assert w.total == 15 && w.series[0].values[10] == 4 && w.series[0].values[11] == 8
+}
+
+test "usage chart distinguishes no samples, unpriced, zero and partial cost" {
+    let h = UsageHistory { note: "Limited history" }
+    let empty = usage_chart(h, .Day, .Cost, .Harness)
+    assert empty.labels.len() == 24 && empty.note.contains("No activity")
+    let unknown = chart_sample(0, "a", 10)
+    unknown.cost_micros = .None
+    unknown.cache_read = 5
+    h.events.push(move unknown)
+    let missing = usage_chart(h, .Day, .Cost, .Model)
+    assert missing.note.contains("Cost unavailable") && missing.ranked.is_empty()
+    assert missing.summary.contains("50% cache") && !missing.summary.contains("$0.00")
+    h.events[0].cost_micros = .Some(0)
+    let free = usage_chart(h, .Day, .Cost, .Model)
+    assert free.summary.contains("$0.00") && free.note == h.note && free.ranked[0].value == 0
+    h.events[0].cost_micros = .None
+    let known = chart_sample(0, "b", 10)
+    known.cost_micros = .Some(1_235_000)
+    h.events.push(move known)
+    let partial = usage_chart(h, .Day, .Cost, .Model)
+    assert partial.note == "Limited history · Partial cost" && partial.summary.contains("$1.24")
+    assert partial.total == 1_235_000 && partial.ranked.len() == 1 && partial.ranked[0].name == "b"
+    assert usage_value(1, .Cost) == "<$0.01"
+}
+
+test "usage chart keeps top five models, sums Other per bucket and ranks independently of grouping" {
+    let h = UsageHistory { now: 3_600 }
+    for name in ["g", "f", "e", "d", "c", "b", "a"] {
+        h.events.push(chart_sample(0, name, if name == "g" { 1 } else { 2 }))
+    }
+    let extra = chart_sample(3_600, "g", 1)
+    extra.harness = "Antigravity"
+    extra.turns = 8
+    h.events.push(move extra)
+    let c = usage_chart(h, .Day, .Tokens, .Model)
+    assert c.series.len() == 6 && c.series[0].name == "a" && c.series[4].name == "e"
+    assert c.series[5].name == "Other" && c.series[5].values[22] == 3 && c.series[5].values[23] == 1
+    assert c.ranked.len() == 7 && c.ranked[6].name == "g"
+    let sum = 0u64
+    for s in c.series {
+        assert s.values.len() == c.labels.len()
+        for n in s.values { sum = sum.saturating_add(n) }
+    }
+    assert sum == c.total && c.total == 14
+    let turns = usage_chart(h, .Day, .Turns, .Harness)
+    assert turns.total == 15 && turns.series.len() == 2 && turns.series[0].name == "Antigravity"
+    assert turns.series[1].name == "Pi" && turns.ranked[0].name == "g" && turns.ranked[0].value == 9
+}
+
+test "usage chart saturates counters and tolerates out-of-calendar timestamps" {
+    let h = UsageHistory { now: std.u64.MAX, events: [
+        chart_sample(std.u64.MAX, "a", std.u64.MAX), chart_sample(std.u64.MAX, "a", 1),
+    ] }
+    let c = usage_chart(h, .Quarter, .Tokens, .Harness)
+    assert c.total == std.u64.MAX && c.ranked[0].value == c.total && c.series[0].values[11] == c.total
+}

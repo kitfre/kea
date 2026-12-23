@@ -1,0 +1,90 @@
+namespace blood_kea
+
+@derive(Copy)
+enum ProbeKind { Codex, Agy }
+
+enum ProbeResult { Data(str), Missing, Timeout, Failed }
+
+fn run_probe(kind: ProbeKind) -> ProbeResult needs { std.sys.Process, std.sys.Clock } {
+    let program = match kind { .Codex => "codex", .Agy => "agy" }
+    probe_program(kind, program, 4_000_000_000)
+}
+
+// Tests substitute an absolute fixture executable, never a shell command or a user path.
+fn probe_program(kind: ProbeKind, program: str, timeout_ns: u64) -> ProbeResult
+    needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = match kind {
+        .Codex => ["app-server", "--listen", "stdio://"],
+        .Agy => ["usage", "--json"],
+    }
+    cmd.cwd = "/"
+    cmd.timeout_ns = timeout_ns
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.detached = true // No controlling terminal. Keep ownership of the process group.
+    if kind is .Agy { options.stdin = .Null }
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        // The app-server stays open after replying. Also reap on timeout and protocol errors.
+        defer std.sys.IoChild.abort(move child)
+        probe_stdout(mut child, kind, deadline)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Missing,
+        std.sys.IoError { kind: .TimedOut, .. } => .Timeout,
+        std.sys.IoError { .. } => .Failed,
+    }
+}
+
+priv fn probe_stdout(mut child: std.sys.IoChild, kind: ProbeKind, deadline: u64) -> ProbeResult
+    needs { std.sys.Clock } fails { std.sys.IoError } {
+    if kind is .Codex {
+        let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"blood_kea","title":"Blood Kea","version":"0.1.0"}}}"#
+        child.write_all("$init\n")?
+    }
+    let bytes = std.bytes.Bytes.new()
+    let initialized = false
+    let start = 0u64
+    while true {
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        if remaining == 0 { return .Timeout }
+        let scan = bytes.len()
+        let n = child.read_stdout_within(mut bytes, remaining)?
+        if bytes.len() > 256 * 1024 { return .Failed }
+        if n == 0 { break }
+        if kind is .Agy { continue }
+        // Scan only new bytes, retaining any partial line and counting even ignored traffic.
+        while scan < bytes.len() {
+            let end = std.bytes.find_byte(bytes.view_of(), scan, bytes.len(), '\n')
+            if end == bytes.len() { break }
+            let line = std.bytes.trim_ascii(bytes.view_range(start, end))
+            start = end + 1
+            scan = start
+            if line.is_empty() { continue }
+            let json = std.json.Cursor.new(line)
+            let .Some(row) = json.next_doc() ?? .None else { return .Failed }
+            if (row.raw() ?? return .Failed).len() != line.len() { return .Failed }
+            // Server requests can use the same numeric ids as our requests.
+            if (row.get_field("method") ?? .None) is .Some(_) { continue }
+            let id = row.u64_or("id", 0) ?? 0
+            if !initialized && id == 1 {
+                if (row.get_field("error") ?? .None) is .Some(_) { return .Failed }
+                let result = row.field("result") ?? return .Failed
+                if (result.kind() ?? .Null) != .Object { return .Failed }
+                let ready = r#"{"method":"initialized","params":{}}"#
+                let read = r#"{"id":2,"method":"account/rateLimits/read","params":null}"#
+                child.write_all("$ready\n$read\n")?
+                initialized = true
+            } else if initialized && id == 2 {
+                return .Data(std.bytes.to_str(line) ?? return .Failed)
+            }
+        }
+    }
+    if kind is .Codex { return .Failed }
+    // Only wait after EOF: wait_within would otherwise buffer an unbounded stdout.
+    let left = deadline.saturating_sub(std.sys.Clock.now())
+    let .Some(exit) = child.wait_within(left)? else { return .Timeout }
+    if exit != .Code(0) { return .Failed }
+    .Data(std.bytes.Bytes.into_str(move bytes) ?? return .Failed)
+}

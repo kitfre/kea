@@ -1,0 +1,44 @@
+namespace kea_ext
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate }
+
+@derive(bind.Pack, Copy)
+pub struct Viewport { columns: u64, rows: u64 }
+
+@derive(bind.Pack)
+pub struct View { text: str = "", dashboard: Option<Dashboard> = .None }
+
+@derive(bind.Pack)
+pub enum Effect { None, Notice(str), Refresh, OpenSelected }
+
+pub struct Transition<S> { state: S, effect: Effect = .None }
+
+// kea_v2 is positional. The host holds the state bytes but never interprets them.
+@derive(bind.Pack, Copy)
+pub enum Hook { Update(Event), Render }
+
+@derive(bind.Pack)
+pub struct Request {
+    state: Option<buf<u8>>,
+    hook: Hook,
+    viewport: Viewport,
+}
+
+@derive(bind.Pack)
+pub struct Reply { state: buf<u8>, view: View, effect: Effect }
+
+pub fn encode<T: bind.Pack>(value: T) -> buf<u8> {
+    let out = std.buf.new<u8>()
+    value.pack(mut out)
+    move out
+}
+
+pub fn decode<T: bind.Pack>(bytes: [u8]) -> T fails { std.Malformed } {
+    let r = try { bind.reader(bytes)? } catch {
+        bind.TooLarge { .. } => fail std.Malformed { at: 0 },
+    }
+    let value: T = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    move value
+}

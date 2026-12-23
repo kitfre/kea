@@ -1,6 +1,6 @@
 namespace blood_kea
 
-struct Client { socket: str, handle: str, session: str, cwd: str = "." }
+struct Client { socket: str, handle: str, session: str, cwd: str = ".", config_path: str = "", home: str = "" }
 struct Problem { reason: str }
 
 @derive(std.Json)
@@ -349,7 +349,7 @@ fn local_client() -> Client needs { std.sys.Env } {
     let cwd = (std.sys.Env.var("PWD") ?? std.sys.Env.var("HOME") ?? ".").trim()
     if cwd.is_empty() { cwd = "." }
     let session = session_id(user)
-    Client { socket: path, handle: user, session, cwd }
+    Client { socket: path, handle: user, session, cwd, config_path: cant_config_path(), home: std.sys.Env.var("HOME") ?? "" }
 }
 
 fn write_json<T: std.Json>(fd: std.os.Fd, move payload: T) needs { std.sys.Net } fails { std.sys.IoError } {

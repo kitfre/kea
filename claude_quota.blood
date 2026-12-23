@@ -1,0 +1,100 @@
+namespace blood_kea
+
+// Only this numeric projection can reach disk. In particular, never serialize the
+// statusLine envelope: it can include local paths, session IDs and workspace info.
+@derive(Copy, std.Json)
+priv struct ClaudeWindow { remaining: u64, reset: u64 }
+
+@derive(Copy, std.Json)
+priv struct ClaudeCache {
+    at: u64,
+    @std.Json(omit_empty) five_hour: Option<ClaudeWindow>,
+    @std.Json(omit_empty) seven_day: Option<ClaudeWindow>,
+}
+
+const FIVE_HOURS: u64 = 5 * 3600
+const SEVEN_DAYS: u64 = 7 * 86400
+
+priv fn ClaudeWindow.current(w: ClaudeWindow, at: u64, now: u64, span: u64) -> bool {
+    at > 0 && at <= now && w.remaining <= 100 && w.reset > now && w.reset - at <= span
+}
+
+priv fn claude_window(limits: std.json.Cursor, name: str, at: u64, span: u64) -> Option<ClaudeWindow> {
+    let window = limits.field(name) ?? return .None
+    let used = (window.field("used_percentage") ?? return .None).as_f64() ?? return .None
+    let reset = (window.field("resets_at") ?? return .None).as_u64() ?? return .None
+    if !used.is_finite() || used < 0.0 || used > 100.0 { return .None }
+    let w = ClaudeWindow { remaining: (100.0 - used).round().to_u64(), reset }
+    if w.current(at, at, span) { .Some(w) } else { .None }
+}
+
+priv fn claude_snapshot(input: [u8], at: u64) -> Option<ClaudeCache> {
+    let doc = std.json.Cursor.new(input)
+    if (doc.raw() ?? return .None).len() != std.bytes.trim_ascii(input).len() { return .None }
+    let limits = doc.field("rate_limits") ?? return .None
+    let five_hour = claude_window(limits, "five_hour", at, FIVE_HOURS)
+    let seven_day = claude_window(limits, "seven_day", at, SEVEN_DAYS)
+    if five_hour.is_none() && seven_day.is_none() { return .None }
+    .Some(ClaudeCache { at, five_hour, seven_day })
+}
+
+// Keep both file operations relative to the same pinned, non-symlink directory.
+// Linux /proc/self/fd lets AtomicFile stage its sibling there too.
+priv fn claude_cache_dir(home: str, create: bool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if !home.starts_with("/") { fail std.os.Errno { code: std.os.EINVAL } }
+    let dir = std.os.DirFd.open_dir_nofollow(home)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    for name in [".cache", "blood-kea"] {
+        if create { let _ = dir.mkdir_at_bytes(name, 0o700) ?? () }
+        let next = dir.open_dir_at_nofollow(name)?
+        std.os.DirFd.close_quiet(std.mem.replace(mut dir, move next))
+    }
+    move dir
+}
+
+priv fn cache_claude(home: str, cache: ClaudeCache) needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let dir = claude_cache_dir(home, true)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let file = std.sys.AtomicFile.create("/proc/self/fd/${dir.raw_fd()}/claude-quota.json", 0o600)?
+    try { file.write_all(std.json.encode(cache))? } catch {
+        err => { std.sys.AtomicFile.abort(move file); fail err },
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+fn claude_statusline() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let input = std.bytes.Bytes.new()
+    let limit = 64u64 * 1024
+    while input.len() <= limit {
+        let n = std.sys.Stdio.read_in_max(mut input, limit + 1 - input.len()) ?? return 1
+        if n == 0 { break }
+    }
+    // Normal before the first API response. Never erase a previous observation.
+    if input.len() > limit { return 0 }
+    let .Some(cache) = claude_snapshot(input.view_of(), quota_now()) else { return 0 }
+    let line = "Claude"
+    if cache.five_hour is .Some(w) { line.push(" · 5h ${w.remaining}%") }
+    if cache.seven_day is .Some(w) { line.push(" · Week ${w.remaining}%") }
+    line.push(" left")
+    try { cache_claude(std.sys.Env.var("HOME") ?? "", cache)? } catch {
+        std.os.Errno { .. } | std.sys.IoError { .. } => line.push(" · not cached"),
+    }
+    std.sys.Stdio.write_out("$line\n") ?? return 1
+    0
+}
+
+fn read_claude_quota(home: str, now: u64) -> Quota needs { std.sys.Fs, std.os.Libc } {
+    let q = Quota { status: .Unavailable("Set up claude-statusline") }
+    let dir = claude_cache_dir(home, false) ?? return move q
+    defer std.os.DirFd.close_quiet(move dir)
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/self/fd/${dir.raw_fd()}/claude-quota.json", 4096) ?? return move q
+    let cache = std.json.decode_bytes<ClaudeCache>(bytes.view_of()) ?? return move q
+    if cache.five_hour is .Some(w) && w.current(cache.at, now, FIVE_HOURS) {
+        q.windows.push(QuotaWindow { label: "5h", remaining: w.remaining, reset: w.reset })
+    }
+    if cache.seven_day is .Some(w) && w.current(cache.at, now, SEVEN_DAYS) {
+        q.windows.push(QuotaWindow { label: "Week", remaining: w.remaining, reset: w.reset })
+    }
+    if !q.windows.is_empty() { q.at = cache.at; q.status = .Cached }
+    move q
+}

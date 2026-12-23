@@ -1,0 +1,148 @@
+namespace blood_kea
+
+struct UsageChart {
+    labels: Vec<str> = [],
+    series: Vec<UsageSeries> = [],
+    ranked: Vec<UsageRank> = [],
+    total: u64 = 0,
+    summary: str = "",
+    note: str = "",
+}
+
+struct UsageSeries { name: str, values: Vec<u64> }
+struct UsageRank { name: str, value: u64 }
+
+fn usage_value(value: u64, metric: kea_ext.Metric) -> str {
+    match metric {
+        .Tokens => token_label(value),
+        .Turns => "$value",
+        .Cost => {
+            if value > 0 && value < 10_000 { return "<$0.01" }
+            let cents = value.saturating_add(5_000) / 10_000
+            "$$${cents / 100}.${two((cents % 100).to_u8())}"
+        },
+    }
+}
+
+// Work in UTC bucket ordinals so windows can straddle the Unix epoch.
+priv fn ordinal(at: u64, window: kea_ext.Window) -> u64 {
+    match window {
+        .Day => at / 3_600,
+        .Fortnight => at / 86_400,
+        .Quarter => (at / 86_400 + 3) / 7, // 1970-01-01 was a Thursday.
+    }
+}
+
+priv fn tick(window: kea_ext.Window, current: u64, ago: u64) -> str {
+    if window is .Day { return if ago == 0 { "now" } else { "-${ago}h" } }
+    let index = current.to_i64() - ago.to_i64()
+    // ISO weeks belong to the year containing their Thursday.
+    let day = if window is .Quarter { index * 7 } else { index }
+    if day < std.time.CIVIL_MIN_DAY || day > std.time.CIVIL_MAX_DAY { return "—" }
+    let date = std.time.civil_from_days(day)
+    if window is .Fortnight { return "${two(date.month)}/${two(date.day)}" }
+    let jan = std.time.Date { year: date.year, month: 1, day: 1 }
+    let week = (day - std.time.days_from_civil(jan)) / 7 + 1
+    "W${two(week.to_u8())}"
+}
+
+priv struct UsageRow { series: UsageSeries, total: u64 }
+
+// Always count by model for the rankings. Only allocate bucket vectors for
+// the selected grouping, and only look up each sample's row once per group.
+priv struct UsageRows {
+    index: Map<str, u64> = Map.new<str, u64>(),
+    rows: Vec<UsageRow> = [],
+    count: u64 = 0,
+}
+
+priv fn UsageRows.add(mut r: UsageRows, name: str, bucket: u64, value: u64) {
+    let i = r.index.lookup(name) ?? r.rows.len()
+    if i == r.rows.len() {
+        r.index.insert(name.clone(), i)
+        let values = Vec.with_capacity<u64>(r.count)
+        for _ in 0..r.count { values.push(0) }
+        let series = UsageSeries { name: name.clone(), values }
+        r.rows.push(UsageRow { series, total: 0 })
+    }
+    r.rows[i].total = r.rows[i].total.saturating_add(value)
+    if r.count > 0 {
+        let prev = r.rows[i].series.values[bucket]
+        r.rows[i].series.values[bucket] = prev.saturating_add(value)
+    }
+}
+
+priv fn UsageRows.finish(move r: UsageRows, mut out: UsageChart, by_model: bool) {
+    r.rows.sort_by { a, b =>
+        if a.total != b.total { return if a.total > b.total { .Less } else { .Greater } }
+        std.text.cmp(a.series.name, b.series.name)
+    }
+    for row in move r.rows {
+        if by_model { out.ranked.push(UsageRank { name: row.series.name.clone(), value: row.total }) }
+        if r.count == 0 { continue }
+        if out.series.len() < 5 {
+            out.series.push(move row.series)
+        } else if out.series.len() == 5 {
+            row.series.name = "Other"
+            out.series.push(move row.series)
+        } else {
+            for i in 0..r.count {
+                let prev = out.series[5].values[i]
+                out.series[5].values[i] = prev.saturating_add(row.series.values[i])
+            }
+        }
+    }
+}
+
+fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Metric, grouping: kea_ext.Grouping) -> UsageChart {
+    let count: u64 = match window { .Day => 24, .Fortnight => 14, .Quarter => 12 }
+    let current = ordinal(history.now, window)
+    let out = UsageChart { note: history.note.clone() }
+    for i in 0..count { out.labels.push(tick(window, current, count - 1 - i)) }
+
+    let models = UsageRows { count: if grouping is .Model { count } else { 0 } }
+    let harnesses = UsageRows { count }
+    let tokens = 0u64
+    let turns = 0u64
+    let cache = 0u64
+    let cost = 0u64
+    let priced = false
+    let missing = false
+    for e in history.events {
+        // Allow five minutes of clock skew, folding it into the current bucket.
+        if e.at > history.now.saturating_add(300) { continue }
+        let age = current.saturating_sub(ordinal(e.at, window))
+        if age >= count { continue }
+        let bucket = count - 1 - age
+        tokens = tokens.saturating_add(e.tokens)
+        turns = turns.saturating_add(e.turns)
+        cache = cache.saturating_add(e.cache_read)
+        if e.cost_micros is .Some(amount) {
+            priced = true
+            cost = cost.saturating_add(amount)
+        } else {
+            missing = true
+            if metric is .Cost { continue }
+        }
+        let value = match metric { .Tokens => e.tokens, .Turns => e.turns, .Cost => e.cost_micros ?? 0 }
+        models.add(e.model, bucket, value)
+        if grouping is .Harness { harnesses.add(e.harness, bucket, value) }
+    }
+    models.finish(mut out, true)
+    if grouping is .Harness { harnesses.finish(mut out, false) }
+    out.total = match metric { .Tokens => tokens, .Turns => turns, .Cost => cost }
+    let share = std.num.min(cache, tokens).to_f64() / std.num.max(tokens, 1u64).to_f64()
+    let pct = (100.0 * share + 0.5).to_u64()
+    let amount = if priced { usage_value(cost, .Cost) } else { "cost —" }
+    let activity = if turns == 1 { "1 turn" } else { "$turns turns" }
+    out.summary = "${token_label(tokens)} tokens · $activity · $amount · $pct% cache"
+    let note = if !priced && !missing { "No activity in this window" }
+               else if !priced { "Cost unavailable" }
+               else if missing { "Partial cost" }
+               else { "" }
+    if !note.is_empty() {
+        if !out.note.is_empty() { out.note.push(" · ") }
+        out.note.push(note)
+    }
+    move out
+}

@@ -1,0 +1,95 @@
+namespace blood_kea
+
+@derive(Copy)
+enum UsageLog { Pi, Antigravity, Claude, Codex }
+
+fn log_timestamp(value: std.json.Cursor) -> u64 {
+    let n = value.as_u64() ?? 0
+    if n == 0 {
+        let text = value.as_str() ?? ""
+        let stamp = std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 }
+        if stamp.ns > 0 { return (stamp.ns / 1_000_000_000).to_u64() }
+        n = std.num.parse_u64(text) ?? 0
+    }
+    if n >= 100_000_000_000_000 { return n / 1_000_000 }
+    if n >= 100_000_000_000 { return n / 1000 }
+    n
+}
+
+// Only carry short model IDs across the worker boundary, never free text or paths.
+fn log_model(name: str, fallback: str) -> str {
+    if name.is_empty() || name.len() > 64 { return fallback.clone() }
+    for i in 0..name.len() {
+        let c = std.text.byte(name, i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != ':' && c != '+' {
+            return fallback.clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn log_cost(usage: std.json.Cursor) -> Option<u64> {
+    let cost = usage.field("cost") ?? return .None
+    let total = cost.field("total") ?? return .None
+    log_micros(total)
+}
+
+fn log_micros(total: std.json.Cursor) -> Option<u64> {
+    let usd = total.as_f64() ?? std.num.parse_f64(total.as_str() ?? "") ?? return .None
+    if !usd.is_finite() || usd < 0.0 { return .None }
+    if usd > 1_000_000.0 { return .Some(1_000_000_000_000) }
+    .Some((usd * 1_000_000.0).round().to_u64())
+}
+
+fn log_count(obj: std.json.Cursor, key: str) -> u64 {
+    std.num.min(1_000_000_000u64, obj.u64_or(key, 0) ?? 0)
+}
+
+fn log_recent(at: u64, now: u64) -> bool {
+    at > 0 && at >= now.saturating_sub(12 * 7 * 86400) && at <= now.saturating_add(300)
+}
+
+// Cursor validates the complete row but never builds a JSON tree for message content.
+fn usage_log_line(line: [u8], log: UsageLog, now: u64) -> Option<UsageSample> {
+    let marker = if log is .Pi { "\"usage\"" } else { "_tokens\"" }
+    if std.bytes.find(line, 0, line.len(), marker) == line.len() { return .None }
+    let cursor = std.json.Cursor.new(line)
+    let .Some(row) = cursor.next_doc() ?? .None else { return .None }
+    if (row.raw() ?? return .None).len() != std.bytes.trim_ascii(line).len() { return .None }
+    let pi = log is .Pi
+    let primary = if pi { "timestamp" } else { "created_at" }
+    let at = if (row.get_field(primary) ?? .None) is .Some(t) { log_timestamp(t) }
+        else if pi { log_timestamp((row.field("message") ?? return .None).field("timestamp") ?? return .None) }
+        else { log_timestamp(row.field("timestamp") ?? return .None) }
+    if !log_recent(at, now) { return .None }
+
+    let fallback = row.str_or("model", "") ?? ""
+    let name = if pi { (row.field("message") ?? row).str_or("model", fallback) ?? fallback } else { fallback }
+    let planner = (row.str_or("type", "") ?? "") == "PLANNER_RESPONSE"
+    let msg = if pi { row.field("message") ?? row } else { row }
+    let usage = if pi { msg.field("usage") ?? std.json.Cursor.new(line).field("usage") ?? return .None } else { msg }
+    let input = log_count(usage, "input_tokens")
+    let output = log_count(usage, "output_tokens")
+    let read = log_count(usage, "cache_read_tokens")
+    let write = log_count(usage, "cache_write_tokens")
+    let tokens = log_count(usage, "total_tokens")
+    let cost: Option<u64> = .None
+    if pi {
+        input = std.num.max(input, log_count(usage, "input"))
+        output = std.num.max(output, log_count(usage, "output"))
+        read = std.num.max(log_count(usage, "cacheRead"), std.num.max(log_count(usage, "cache_read"), log_count(usage, "cache_read_input_tokens")))
+        write = std.num.max(log_count(usage, "cacheWrite"), std.num.max(log_count(usage, "cache_write"), log_count(usage, "cache_creation_input_tokens")))
+        tokens = std.num.max(tokens, log_count(usage, "totalTokens"))
+        cost = log_cost(usage)
+    } else if !planner && input == 0 && output == 0 {
+        return .None
+    }
+    if tokens == 0 { tokens = input + output + read + write }
+    if tokens == 0 && (cost ?? 0) == 0 { return .None }
+
+    .Some(UsageSample {
+        at, harness: if pi { "Pi" } else { "Antigravity" }, turns: 1,
+        model: log_model(name, if pi { "pi" } else { "antigravity" }),
+        tokens, cache_read: std.num.min(read, tokens), cost_micros: cost,
+    })
+}

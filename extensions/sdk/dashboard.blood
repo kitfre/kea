@@ -1,0 +1,28 @@
+namespace kea_ext
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Window { Day, Fortnight, Quarter }
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Metric { Tokens, Turns, Cost }
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Grouping { Harness, Model }
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Page { Overview, Models, Sessions }
+
+// Symbolic data bindings: the host resolves and draws these without sending
+// logs, session identifiers or even the aggregated data into guest memory.
+@derive(bind.Pack, Copy, Eq)
+pub enum Panel { Activity, Rankings, Context, Summary, Quotas }
+
+@derive(bind.Pack, Eq)
+pub struct Dashboard {
+    page: Page = .Overview,
+    window: Window = .Fortnight,
+    metric: Metric = .Tokens,
+    grouping: Grouping = .Harness,
+    split: bool = false,
+    panels: Vec<Panel> = [],
+}

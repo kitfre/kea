@@ -1,14 +1,33 @@
 namespace blood_kea
 
 @derive(Copy, Eq)
-enum ConfigTab { Room, Prompts, Skills }
+enum ConfigTab { Room, Prompts, Skills, Agents, Extensions }
+
+enum BackupState { Unloaded, Loading, Saving, Ready(Backups), Failed(str) }
 
 @derive(Copy, Eq)
-enum ConfigEdit { None, Topic, AddWorkspace, Prompt }
+enum ConfigEdit { None, Topic, AddWorkspace, Prompt, Backup(Option<BackupDriver>) }
+
+// Paging and the wheel move independently of keyboard selection.
+@derive(Copy)
+struct ConfigScroll {
+    top: u64 = 0,
+    height: u64 = 1,
+    limit: u64 = 0,
+    follow: bool = true,
+    selection_hidden: bool = false,
+}
+
+fn ConfigScroll.by(mut s: ConfigScroll, down: bool, amount: u64) {
+    s.follow = false
+    s.top = if down { std.num.min(s.limit, s.top + amount) } else { s.top.saturating_sub(amount) }
+}
 
 struct ConfigState {
     tab: ConfigTab = .Room,
     edit: ConfigEdit = .None,
+    backup_target: BackupTarget = .Main,
+    backup: BackupState = .Unloaded,
     room_cursor: u64 = 0,
     prompt_cursor: u64 = 0,
     skill_cursor: u64 = 0,
@@ -16,7 +35,7 @@ struct ConfigState {
     skills: Vec<SkillEntry> = [],
     skills_loaded: bool = false,
     skill_doc: Option<SkillDoc> = .None,
-    doc_scroll: u64 = 0,
+    scroll: ConfigScroll = ConfigScroll {},
     editor: tui.TextInputState,
     notice: str = "",
 }
@@ -89,13 +108,39 @@ fn ConfigState.active_cwd(cfg: ConfigState, d: Desk) -> str {
     d.default_cwd.clone()
 }
 
+fn ConfigState.select_tab(mut cfg: ConfigState, tab: ConfigTab) -> Intent {
+    cfg.tab = tab
+    cfg.scroll = ConfigScroll {}
+    cfg.notice = ""
+    if tab is .Agents { return .LoadBackup }
+    if tab is .Skills && !cfg.skills_loaded { return .LoadSkills }
+    .Stay
+}
+
 fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
-    // Editing topic, workspace path, or multiline prompt.
     if !(d.cfg.edit is .None) {
+        d.cfg.scroll.follow = true
         if c == terminal.KEY_ESCAPE {
             d.cfg.edit = .None
             d.cfg.notice = ""
+            return .Stay
+        }
+        if d.cfg.edit is .Backup(driver) {
+            if c == terminal.KEY_TAB {
+                let next: Option<BackupDriver> = match driver {
+                    .Some(.Agy) => .Some(.Pi), .Some(.Pi) => if d.cfg.backup_target is .Main { .Some(.Codex) } else { .None },
+                    .Some(.Codex) => .None, .None => .Some(.Agy),
+                }
+                d.cfg.edit = .Backup(next)
+                d.cfg.editor.clear()
+                d.cfg.notice = ""
+            } else if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+                return .SaveBackup
+            } else if driver.is_some() {
+                d.cfg.notice = ""
+                let _ = d.cfg.editor.handle_key(key)
+            }
             return .Stay
         }
         if d.cfg.edit is .Prompt {
@@ -118,21 +163,18 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         let _ = d.cfg.editor.handle_key(key)
         return .Stay
     }
-    // Viewing a skill's SKILL.md document.
+    if c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN {
+        let step = std.num.max(1u64, d.cfg.scroll.height.saturating_sub(1))
+        d.cfg.scroll.by(c == terminal.KEY_PAGE_DOWN, step)
+        return .Stay
+    }
     if d.cfg.skill_doc.is_some() {
         if c == terminal.KEY_ESCAPE || (key.mods == 0 && (c == 'q' || c == 'h')) {
             d.cfg.skill_doc = .None
-            d.cfg.doc_scroll = 0
-            return .Stay
+            d.cfg.scroll = ConfigScroll {}
         }
-        if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') {
-            d.cfg.doc_scroll = d.cfg.doc_scroll.saturating_sub(1)
-        }
-        if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') {
-            d.cfg.doc_scroll += 1
-        }
-        if c == terminal.KEY_PAGE_UP { d.cfg.doc_scroll = d.cfg.doc_scroll.saturating_sub(10) }
-        if c == terminal.KEY_PAGE_DOWN { d.cfg.doc_scroll += 10 }
+        if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') { d.cfg.scroll.by(false, 1) }
+        if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') { d.cfg.scroll.by(true, 1) }
         return .Stay
     }
     if c == terminal.KEY_ESCAPE || (key.mods == 0 && c == ',') {
@@ -142,22 +184,27 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if key.mods != 0 { return .Stay }
     if c == 'q' { return .Quit }
-    if c == '1' { d.cfg.tab = .Room; d.cfg.notice = ""; return .Stay }
-    if c == '2' { d.cfg.tab = .Prompts; d.cfg.notice = ""; return .Stay }
-    if c == '3' {
-        d.cfg.tab = .Skills
-        d.cfg.notice = ""
-        return if !d.cfg.skills_loaded { .LoadSkills } else { .Stay }
-    }
+    let tab = d.cfg.tab
+    if c == '1' { return d.cfg.select_tab(.Room) }
+    if c == '2' { return d.cfg.select_tab(.Prompts) }
+    if c == '3' { return d.cfg.select_tab(.Skills) }
+    if c == '4' { return d.cfg.select_tab(.Agents) }
+    if c == '5' { return d.cfg.select_tab(.Extensions) }
     if c == terminal.KEY_TAB || c == 'l' || c == terminal.KEY_RIGHT {
-        d.cfg.tab = match d.cfg.tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Room }
-        d.cfg.notice = ""
-        return if d.cfg.tab is .Skills && !d.cfg.skills_loaded { .LoadSkills } else { .Stay }
+        return d.cfg.select_tab(match tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Extensions, .Extensions => .Room })
     }
     if c == 'h' || c == terminal.KEY_LEFT {
-        d.cfg.tab = match d.cfg.tab { .Room => .Skills, .Prompts => .Room, .Skills => .Prompts }
-        d.cfg.notice = ""
-        return if d.cfg.tab is .Skills && !d.cfg.skills_loaded { .LoadSkills } else { .Stay }
+        return d.cfg.select_tab(match tab { .Room => .Extensions, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents })
+    }
+    // There's one bundled extension. Navigate its details rather than a one-item list.
+    if tab is .Extensions && (c == terminal.KEY_UP || c == 'k' || c == terminal.KEY_DOWN || c == 'j') {
+        d.cfg.scroll.by(c == terminal.KEY_DOWN || c == 'j', 1)
+        return .Stay
+    }
+    d.cfg.scroll.follow = true
+    // Reveal a selection scrolled out of view before acting on it.
+    if d.cfg.scroll.selection_hidden && (c == terminal.KEY_ENTER || c == ' ' || c == 'e' || c == 'd' || c == 'x' || c == 'c' || c == 'v') {
+        return .Stay
     }
     match d.cfg.tab {
         .Room => {
@@ -202,6 +249,27 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             }
             if c == 'c' || c == 'd' { return .ClearPrompt }
         },
+        .Extensions => {
+            if key.kind == terminal.KEY_PRESS {
+                if c == ' ' { return .ToggleUsage }
+                if c == 'r' { return .ReloadUsage }
+            }
+        },
+        .Agents => {
+            if c == 'r' { return .LoadBackup }
+            if c == terminal.KEY_DOWN || c == 'j' { d.cfg.backup_target = .Small; d.cfg.notice = "" }
+            if c == terminal.KEY_UP || c == 'k' { d.cfg.backup_target = .Main; d.cfg.notice = "" }
+            if (c == terminal.KEY_ENTER || c == 'e') && key.kind == terminal.KEY_PRESS && d.cfg.backup is .Ready(saved) {
+                d.cfg.editor = tui.TextInputState.single_line()
+                if saved.get(d.cfg.backup_target) is .Some(fb) {
+                    d.cfg.edit = .Backup(.Some(fb.driver))
+                    d.cfg.editor.set_text(fb.model.clone())
+                } else {
+                    d.cfg.edit = .Backup(.Some(.Agy))
+                }
+                d.cfg.notice = ""
+            }
+        },
         .Skills => {
             let count = d.cfg.skills.len()
             if c == terminal.KEY_UP || c == 'k' { d.cfg.skill_cursor = d.cfg.skill_cursor.saturating_sub(1) }
@@ -209,6 +277,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
                 if count > 0 { d.cfg.skill_cursor = std.num.min(d.cfg.skill_cursor + 1, count - 1) }
             }
             if c == 's' {
+                d.cfg.scroll = ConfigScroll {}
                 d.cfg.skill_workspace_scope = !d.cfg.skill_workspace_scope
                 d.cfg.skill_cursor = 0
                 d.cfg.skills_loaded = false

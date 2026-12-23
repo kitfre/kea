@@ -1,0 +1,102 @@
+namespace kea_host
+
+pub extern service Wasm {
+    fn bundled_usage() -> i64 = "kea_usage_load";
+    fn load(wasm: [u8]) -> i64 = "kea_load";
+    fn call(handle: i64, request: [u8], mut output: [u8]) -> i32 = "kea_call";
+    fn drop(handle: i64) = "kea_drop";
+}
+
+@derive(Copy)
+pub enum Fault { InvalidModule, Limit, Trap, BadReply, Denied, Runtime }
+
+fn fault(code: i64) -> Fault {
+    match code {
+        -1 => .InvalidModule,
+        -2 => .Limit,
+        -3 => .Trap,
+        -4 => .BadReply,
+        _ => .Runtime,
+    }
+}
+
+@derive(Copy)
+pub struct Grants { notices: bool = false, usage: bool = false }
+
+pub linear struct Plugin {
+    priv handle: i64,
+    grants: Grants,
+    state: Option<buf<u8>> = .None,
+}
+
+pub struct Frame { view: kea_ext.View, effect: kea_ext.Effect }
+
+pub fn load(wasm: [u8], grants: Grants) -> Plugin needs { Wasm } fails { Fault } {
+    let handle = Wasm.load(wasm)
+    if handle <= 0 { fail fault(handle) }
+    Plugin { handle, grants }
+}
+
+pub fn bundled_usage() -> Plugin needs { Wasm } fails { Fault } {
+    let handle = Wasm.bundled_usage()
+    if handle <= 0 { fail fault(handle) }
+    Plugin { handle, grants: Grants { usage: true } }
+}
+
+pub fn Plugin.close(move plugin: Plugin) needs { Wasm } {
+    let Plugin { handle, .. } = move plugin
+    Wasm.drop(handle)
+}
+
+// Plain single-line labels, never terminal commands.
+fn check_label(text: str) fails { Fault } {
+    if text.len() > 256 { fail .Limit }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail .BadReply }
+    }
+}
+
+fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.Reply fails { Fault } {
+    let reply = kea_ext.decode<kea_ext.Reply>(bytes) ?? fail .BadReply
+    // Leave space for the event and viewport in the next request.
+    if reply.state.len() > 2048 { fail .Limit }
+    check_label(reply.view.text)?
+    if reply.view.dashboard is .Some(dash) {
+        if !grants.usage { fail .Denied }
+        if dash.panels.is_empty() || dash.panels.len() > 5 { fail .BadReply }
+    } else if grants.usage { fail .BadReply }
+    match reply.effect {
+        .None => (),
+        .Notice(text) => {
+            if !grants.notices || hook is .Render { fail .Denied }
+            check_label(text)?
+        },
+        .Refresh => if !grants.usage || !(hook is .Update(.Refresh) | .Update(.Opened)) { fail .Denied },
+        .OpenSelected => if !grants.usage || !(hook is .Update(.Activate)) { fail .Denied },
+    }
+    move reply
+}
+
+priv fn Plugin.invoke(plugin: Plugin, hook: kea_ext.Hook, viewport: kea_ext.Viewport)
+    -> kea_ext.Reply needs { Wasm } fails { Fault } {
+    let request = kea_ext.encode(kea_ext.Request { state: plugin.state.clone(), hook, viewport })
+    let output = std.bytes.Bytes.zeroed(4096)
+    let n = Wasm.call(plugin.handle, request.view_of(), mut output.slice_mut(0, 4096))
+    if n < 0 { fail fault(n.to_i64()) }
+    if n.to_u64() > output.len() { fail .BadReply }
+    accept(output.view_range(0, n.to_u64()), plugin.grants, hook)?
+}
+
+// Resize is read-only even if the guest ignores the SDK and returns a new state.
+pub fn Plugin.render(plugin: Plugin, viewport: kea_ext.Viewport) -> kea_ext.View needs { Wasm } fails { Fault } {
+    let reply = plugin.invoke(.Render, viewport)?
+    move reply.view
+}
+
+pub fn Plugin.dispatch(mut plugin: Plugin, event: kea_ext.Event, viewport: kea_ext.Viewport)
+    -> Frame needs { Wasm } fails { Fault } {
+    let reply = plugin.invoke(.Update(event), viewport)?
+    // Commit only once the entire response, including the effect, is authorized.
+    plugin.state = .Some(move reply.state)
+    Frame { view: move reply.view, effect: move reply.effect }
+}

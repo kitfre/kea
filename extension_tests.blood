@@ -1,0 +1,68 @@
+namespace blood_kea
+
+test "extension preferences survive restart without overwriting stale or invalid files" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-kea-extensions")?
+        defer { let _ = std.r#test.TempDir.close(move tmp) ?? () }
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.join("xdg")?)
+        let path = tmp.join("xdg/blood-kea/extensions.json")?
+        let e = Extensions.load()
+        assert e.enabled && e.notice.is_empty() && !std.sys.Fs.exists(path)?
+        let stale = Extensions.load()
+        e.toggle()
+        assert !e.enabled && e.notice.is_empty() && !Extensions.load().enabled
+        stale.error = "runtime error"
+        stale.toggle()
+        assert stale.enabled && !stale.notice.is_empty() && stale.error == "runtime error"
+        e.toggle()
+        assert e.enabled && Extensions.load().enabled
+        for bad in ["{broken", r#"{"usage":false,"other":42}"#, r#"{"usage":"no"}"#] {
+            std.sys.write_text(path, bad)?
+            let invalid = Extensions.load()
+            assert !invalid.enabled && !invalid.notice.is_empty()
+            invalid.toggle()
+            assert !invalid.enabled && !invalid.notice.is_empty() && std.sys.Fs.read_text(path)? == bad
+        }
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        let fallback = Extensions.load()
+        fallback.toggle()
+        assert !Extensions.load().enabled && std.sys.Fs.exists(tmp.join(".config/blood-kea/extensions.json")?)?
+    }
+}
+
+test "extension browser shows permissions, routes keys and scrolls at narrow widths" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        assert d.key(tui.KeyEvent { code: '5' }) == .Stay && d.cfg.tab is .Extensions
+        assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay && d.cfg.tab is .Room
+        assert d.key(tui.KeyEvent { code: 'h' }) == .Stay && d.cfg.tab is .Extensions
+        assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleUsage
+        assert d.key(tui.KeyEvent { code: ' ', kind: terminal.KEY_REPEAT }) == .Stay
+        assert d.key(tui.KeyEvent { code: 'r' }) == .ReloadUsage
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        for width in [100u16, 53u16, 40u16] {
+            let screen = Screen.new(width, 22, caps, tui.RunConfig {})
+            let _ = screen.rt.render(0) { mut v => draw_config(mut v, mut d) }
+            let frame = screen.rt.out.to_str()?
+            assert frame.contains("Extensions") && frame.contains("Enabled") && frame.contains("no conflicts")
+            assert frame.contains("PERMISSIONS") && frame.contains("aggregate local history")
+        }
+        d.extensions.enabled = false
+        let screen = Screen.new(26, 9, caps, tui.RunConfig {})
+        let _ = screen.rt.render(0) { mut v => draw_config(mut v, mut d) }
+        let compact = screen.rt.out.to_str()?
+        assert compact.contains("[5 Extensions]") && compact.contains("Disabled") && compact.contains("r reload")
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        assert d.cfg.scroll.top == 1
+        let _ = d.key(tui.KeyEvent { code: 'k' })
+        assert d.cfg.scroll.top == 0
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = screen.rt.render(1) { mut v => draw_config(mut v, mut d) }
+        assert d.cfg.scroll.selection_hidden && d.key(tui.KeyEvent { code: ' ' }) == .Stay
+        d.extensions = Extensions { error: "Module failed" }
+        let _ = screen.rt.render(2) { mut v => draw_config(mut v, mut d) }
+        assert screen.rt.out.to_str()?.contains("Module failed") && !d.cfg.scroll.selection_hidden
+    }
+}

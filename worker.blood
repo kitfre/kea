@@ -17,7 +17,9 @@ enum Command {
     RunSearch { room_id: str, query: str },
     JumpHit { target_channel: str, current_channel: str, target_seq: u64, load_activities: bool },
     LoadStatus,
-    RefreshUsage,
+    Backup(BackupRequest),
+    RefreshUsage(u64),
+    Probe(u64, ProbeKind),
     UpdateRoom { room_id: str, topic: Option<str>, visibility: Option<str> },
     AddWorkspace { room_id: str, path: str },
     RemoveWorkspace { room_id: str, path: str },
@@ -27,12 +29,19 @@ enum Command {
     ReadSkill { scope: SkillScope, cwd: str, name: str, digest: str },
 }
 
+// Every part of a Usage refresh belongs to the same loaded instance.
+enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), Failed(str), History(UsageHistory) }
+
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
     ChannelsLoaded { channels: Vec<Channel> },
     ChannelsFailed { reason: str },
     SessionsLoaded { sessions: Vec<Session> },
     StatusLoaded { status: DaemonStatus },
+    UsageLoaded { revision: u64, update: UsageUpdate },
+    QuotaLoaded { revision: u64, kind: ProbeKind, quota: Quota },
+    BackupLoaded(Backups),
+    BackupFailed(str),
     StatusFailed { reason: str },
     RoomOpened { room: Room, load_activities: bool },
     RoomOpenFailed { id: str, reason: str },
@@ -94,7 +103,7 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc, terminal.TermWakeSys } {
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, terminal.TermWakeSys } {
     match cmd {
         .Sync { active_room, load_activities } => {
             try {
@@ -253,21 +262,36 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 })
             } catch { Problem { reason } => emit_outcome(sink, waker, .HitJumpFailed { reason }) }
         },
+        .Backup(request) => {
+            try {
+                let result = run_backup(client.config_path, move request)?
+                emit_outcome(sink, waker, .BackupLoaded(move result))
+            } catch { Problem { reason } => emit_outcome(sink, waker, .BackupFailed(reason)) }
+        },
         .LoadStatus => {
             try {
                 let status = client.status()?
                 emit_outcome(sink, waker, .StatusLoaded { status: move status })
             } catch { Problem { reason } => emit_outcome(sink, waker, .StatusFailed { reason }) }
         },
-        .RefreshUsage => {
-            try {
-                let sessions = client.sessions()?
-                emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .StatusFailed { reason }) }
-            try {
-                let status = client.status()?
-                emit_outcome(sink, waker, .StatusLoaded { status: move status })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .StatusFailed { reason }) }
+        .Probe(revision, kind) => {
+            let result = run_probe(kind)
+            let quota = probe_quota(kind, move result, quota_now())
+            emit_outcome(sink, waker, .QuotaLoaded { revision, kind, quota: move quota })
+        },
+        .RefreshUsage(revision) => {
+            let claude = read_claude_quota(client.home, quota_now())
+            emit_outcome(sink, waker, .UsageLoaded { revision, update: .Claude(move claude) })
+            let sessions: UsageUpdate = try { .Sessions(client.sessions()?) } catch {
+                Problem { reason } => .Failed(reason),
+            }
+            emit_outcome(sink, waker, .UsageLoaded { revision, update: move sessions })
+            let status: UsageUpdate = try { .Status(client.status()?) } catch {
+                Problem { reason } => .Failed(reason),
+            }
+            emit_outcome(sink, waker, .UsageLoaded { revision, update: move status })
+            let history = read_usage_history(client.home)
+            emit_outcome(sink, waker, .UsageLoaded { revision, update: .History(move history) })
         },
         .UpdateRoom { room_id, topic, visibility } => {
             try {
@@ -317,6 +341,12 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
     }
 }
 
+priv fn Desk.seed_sessions(mut d: Desk, move sessions: Vec<Session>, now_ns: u64) {
+    d.live.seed(move sessions, now_ns)
+    let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+    d.stream.live_dirty = true
+}
+
 // Reconcile one background Outcome on the single-owned UI loop.
 // Returns an optional follow-up Command (e.g. fetching activities after opening a room).
 fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command> {
@@ -326,16 +356,40 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
         },
         .ChannelsFailed { reason } => d.nav.notice = "Channels: $reason",
-        .SessionsLoaded { sessions } => {
-            d.live.seed(move sessions, now_ns)
-            let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
-            d.stream.live_dirty = true
-            if d.usage.notice == "Refreshing…" { d.usage.notice = "" }
+        .SessionsLoaded { sessions } => d.seed_sessions(move sessions, now_ns),
+        .QuotaLoaded { revision, kind, quota } => {
+            if !d.extensions.enabled || revision != d.usage.revision { return .None }
+            match kind {
+                .Codex => {
+                    d.usage.quotas.codex = move quota
+                    d.usage.codex_fallback()
+                },
+                .Agy => d.usage.quotas.agy = move quota,
+            }
         },
-        .StatusLoaded { status } => {
-            d.daemon = .Some(move status)
-            if d.usage.notice == "Refreshing…" { d.usage.notice = "" }
+        .UsageLoaded { revision, update } => {
+            if !d.extensions.enabled || !d.usage.loading || revision != d.usage.revision { return .None }
+            match update {
+                .Claude(quota) => d.usage.quotas.claude = move quota,
+                .Sessions(sessions) => d.seed_sessions(move sessions, now_ns),
+                .Status(status) => d.daemon = .Some(move status),
+                .Failed(reason) => d.usage.notice = "Status: $reason",
+                .History(history) => {
+                    d.usage.history = move history
+                    d.usage.loading = false
+                    d.usage.codex_fallback()
+                    d.usage.project()
+                },
+            }
         },
+        .BackupLoaded(saved) => {
+            if d.cfg.backup is .Saving && d.mode is .Config && d.cfg.tab is .Agents {
+                d.cfg.notice = "Saved · all rooms   j/k select   Enter edit"
+            }
+            d.cfg.backup = .Ready(move saved)
+        },
+        .BackupFailed(reason) => d.cfg.backup = .Failed(reason),
+        .StatusLoaded { status } => d.daemon = .Some(move status),
         .StatusFailed { reason } => {
             if d.mode is .Usage { d.usage.notice = "Status: $reason" }
             else if d.mode is .Config { d.cfg.notice = "Status: $reason" }
@@ -466,7 +520,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .SkillsFailed { reason } => d.cfg.notice = "Skills: $reason",
         .SkillDocLoaded { doc } => {
             d.cfg.skill_doc = .Some(move doc)
-            d.cfg.doc_scroll = 0
+            d.cfg.scroll = ConfigScroll {}
             d.cfg.notice = ""
         },
         .SkillDocFailed { reason } => d.cfg.notice = "Skill read: $reason",
