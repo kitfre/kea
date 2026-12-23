@@ -15,7 +15,7 @@ The channel list docks at 100 columns and opens full-screen in narrower panes. `
 | In the room | Action |
 | --- | --- |
 | `c` | Browse channels |
-| `Tab` | Switch back to the last room |
+| `Tab` | Toggle between the two most recently visited rooms |
 | `[` / `]` | Previous / next channel alphabetically |
 | `i` | Write or resume a draft |
 | `Enter` / `Alt+Enter` | Send / insert a newline while writing |

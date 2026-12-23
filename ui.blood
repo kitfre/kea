@@ -155,7 +155,7 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
                 channel_row(mut v, d, d.nav.channels[d.nav.visible[i]], focused && i == d.nav.cursor, !docked && width >= 46)
             }
         }
-        let help = if !docked { channel_help(d, width < 60) } else if !focused { "[ ] switch   Tab back" }
+        let help = if !docked { channel_help(d, width < 60) } else if !focused { "[] cycle  Tab last room" }
                    else if count == 0 { "" } else { d.nav.selected() }
         v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),
             foreground: if !docked && !d.nav.notice.is_empty() { amber() } else { soft() },
