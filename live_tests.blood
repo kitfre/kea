@@ -86,6 +86,20 @@ test "live: busy snapshot spanning a missed idle clears old-turn activity" {
     assert live.has_busy("one") && live.next_finish("one", 4) == 0
 }
 
+test "live: a pending snapshot cannot erase a burst of newly completed calls" {
+    let live = Live {}
+    live.seed([live_session("running")], 1)
+    live.agents[0].history = .Loading(3)
+    let _ = live.push_activity("a", ActivityItem { call_id: "x", summary: "first", output: "one" }, 2)
+    let _ = live.push_activity("a", ActivityItem { call_id: "y", summary: "second" }, 3)
+    live.load_activities("a", [])
+    assert live.agents[0].items.len() == 2 && live.agents[0].items[0].output == "one"
+    assert live.agents[0].last_step() == .Some(1)
+    live.agents[0].history = .Loading(4)
+    live.load_activities("a", [])
+    assert live.agents[0].items.len() == 1 && live.agents[0].items[0].call_id == "y"
+}
+
 test "live: refresh remaps live completion and trimming cannot point into unrelated history" {
     let live = Live {}
     live.seed([live_session("running")], 1)
@@ -142,4 +156,27 @@ test "live: descriptive REPL summaries win and persisted errors survive a generi
         call_id: .Some("y"), summary: "repl eval (error)", code: .Some(code),
     }])
     assert live.agents[0].items[0].summary == "Read fern.blood" && live.agents[0].items[0].is_error
+}
+
+test "live: activity wire preserves real time, failures and live details across history refresh" {
+    let d = Desk.new()
+    d.live.seed([live_session("running")], 1)
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"session_activity","session_id":"a","call_id":"x","tool_name":"repl","active":true,"code":"(print \"fern\")","language":"janet"}"#, mut d, "self", 2)?
+    changes.frame(r#"{"type":"event","event":"session_activity","session_id":"a","call_id":"x","tool_name":"repl","active":false,"summary":"repl ✗","output":"one\ntwo\\n"}"#, mut d, "self", 3)?
+    assert d.live.agents[0].items[0].ms == 0 && d.live.agents[0].items[0].is_error
+    changes.frame(r#"{"type":"event","event":"session_activity","session_id":"a","call_id":"y","tool_name":"check","timestamp_ms":300,"is_error":true}"#, mut d, "self", 4)?
+    let rows = std.json.decode<Vec<ActivityRecord>>(r#"[
+        {"kind":"thought","timestampMs":90},
+        {"kind":"build","timestampMs":100,"isError":true},
+        {"callId":"x","kind":"repl","timestampMs":200,"code":"clipped","output":"preview"},
+        {"callId":"y","kind":"check"}
+    ]"#)?
+    d.live.load_activities("a", rows)
+    let items = d.live.agents[0].items
+    assert items.len() == 3 && d.live.agents[0].last_step() == .Some(2)
+    assert items[0].ms == 100 && items[0].is_error
+    assert items[1].ms == 200 && items[1].is_error && items[1].language == "janet"
+    assert items[1].code == "(print \"fern\")" && items[1].output == "one\ntwo\\n"
+    assert items[2].ms == 300 && items[2].is_error
 }

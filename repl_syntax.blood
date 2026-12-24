@@ -1,0 +1,115 @@
+namespace blood_kea
+
+// Janet strings use escapes in double quotes, or a matching run of backticks
+// for a raw string. Stop at the visible edge even if the string continues.
+priv fn repl_string_end(text: str, at: u64, end: u64) -> u64 {
+    let i = at + 1
+    if text.byte(at) == '"' {
+        while i < end {
+            i = std.bytes.find_byte2(text, i, end, '"', '\\')
+            if i == end { break }
+            if text.byte(i) == '"' { return i + 1 }
+            i += 2
+        }
+    } else {
+        while i < end && text.byte(i) == '`' { i += 1 }
+        let width = i - at
+        while i < end {
+            let tick = std.bytes.find_byte(text, i, end, '`')
+            i = tick
+            while i < end && text.byte(i) == '`' { i += 1 }
+            if i - tick == width { return i }
+        }
+    }
+    end
+}
+
+priv fn repl_separator(b: u8) -> bool {
+    match b {
+        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | '#' | ',' | ';' | '\'' | '~' | '|' => true,
+        _ => b <= ' ',
+    }
+}
+
+priv fn repl_word(text: str, at: u64, end: u64) -> tui.Color {
+    if text.byte(at) == ':' { return lavender() }
+    if end == text.len() || repl_separator(text.byte(end)) {
+        match text[at..end] {
+            "def" | "defn" | "var" | "set" | "fn" | "let" | "do" | "if" | "when" | "unless" | "cond" |
+            "case" | "match" | "loop" | "for" | "each" | "while" | "break" | "try" | "true" | "false" | "nil" => return lavender(),
+            _ => {},
+        }
+    }
+    let before = at
+    while before > 0 && text.byte(before - 1) <= ' ' { before -= 1 }
+    if before > 0 && text.byte(before - 1) == '(' { sky() } else { ink() }
+}
+
+fn repl_code_line(mut v: tui.View<Intent>, text: str, start: u64, end: u64) {
+    if start >= end { return }
+    let plain = start
+    let i = 0u64
+    while i < end {
+        // Before this row only quotes and comments can change lexical state.
+        if i < start { i = std.bytes.find_byte3(text, i, start, '"', '`', '#') }
+        let at = i
+        let b = text.byte(i)
+        let color = if b == '#' {
+            i = std.bytes.find_byte(text, at, end, '\n')
+            soft()
+        } else if b == '"' || b == '`' {
+            i = repl_string_end(text, at, end)
+            mint()
+        } else if repl_separator(b) {
+            i += 1
+            continue
+        } else {
+            let first = at
+            if at == start {
+                while first > 0 && !repl_separator(text.byte(first - 1)) { first -= 1 }
+            }
+            while i < end && !repl_separator(text.byte(i)) { i += 1 }
+            repl_word(text, first, i)
+        }
+        if i <= start || color == ink() { continue }
+        let left = std.num.max(start, at)
+        if plain < left { v.text_untrusted(text[plain..left], tui.TextOptions { foreground: ink() }) }
+        v.text_untrusted(text[left..i], tui.TextOptions { foreground: color })
+        plain = i
+    }
+    if plain < end { v.text_untrusted(text[plain..end], tui.TextOptions { foreground: ink() }) }
+}
+
+test "REPL syntax preserves exact code cells and colors only Janet tokens" {
+    let code = r#"  (files/read :path "文") # ok"#
+    let app = tui.TestApp.new<Intent>(30, 1)
+    let _ = app.draw { mut v =>
+        v.row(tui.Box { width: .Fill }) { mut v => repl_code_line(mut v, code, 0, code.len()) }
+    }
+    assert app.row(0) == code
+    assert terminal.cell_style(app.rt.grid, 2, 0).fg == ink().to_term()
+    assert terminal.cell_style(app.rt.grid, 3, 0).fg == sky().to_term()
+    assert terminal.cell_style(app.rt.grid, 14, 0).fg == lavender().to_term()
+    assert terminal.cell_style(app.rt.grid, 21, 0).fg == mint().to_term()
+    assert terminal.cell_style(app.rt.grid, 26, 0).fg == soft().to_term()
+}
+
+test "REPL syntax recovers quotes, long strings and comments across row boundaries" {
+    let code = "(print \"a \\\"#ok\")\n``a `\n#界`` (if x) # \"\n(files/read x)"
+    let app = tui.TestApp.new<Intent>(24, 3)
+    let tail = std.text.find(code, "#ok")?
+    let lines = wrap_editor_lines(code, 24)
+    let _ = app.draw { mut v =>
+        v.col(tui.Box { width: .Fill }) { mut v =>
+            v.row(tui.Box {}) { mut v => repl_code_line(mut v, code, tail, lines[0].end) }
+            for i in 2..4 {
+                v.row(tui.Box {}) { mut v => repl_code_line(mut v, code, lines[i].start, lines[i].end) }
+            }
+        }
+    }
+    assert app.row(0).starts_with("#ok\")") && app.row(1).starts_with("#界`` (if x) # \"")
+    assert terminal.cell_style(app.rt.grid, 0, 0).fg == mint().to_term()
+    assert terminal.cell_style(app.rt.grid, 0, 1).fg == mint().to_term()
+    assert terminal.cell_style(app.rt.grid, 7, 1).fg == lavender().to_term()
+    assert terminal.cell_style(app.rt.grid, 1, 2).fg == sky().to_term()
+}

@@ -1,0 +1,104 @@
+namespace blood_kea
+
+priv fn reader_desk() -> Desk {
+    let room = fixture(1)
+    room.unread = 3
+    let d = Desk.new(.Some(move room))
+    d.online = true
+    d.live.seed([Session { id: "s", handle: .Some("fern"), status: "running", channel: .Some("ch-7") }], 1)
+    let _ = d.live.push_activity("s", ActivityItem { call_id: "old", summary: "Older call", output: "older result" }, 2)
+    move d
+}
+
+test "Activity takes the whole screen across resizes without marking chat read; Esc restores agents then chat" {
+    provide { std.sys.Clock.Fixed } {
+        let d = reader_desk()
+        let wide = "(files/grep :path \"src\" :pattern \"a very specific search\")"
+        let _ = d.live.push_activity("s", ActivityItem {
+            call_id: "new", summary: "Search source", language: "janet", code: wide.clone(), output: "3 matches",
+        }, 3)
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("AGENTS (1)") && !app.contains("3 matches")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        for cols in [140u16, 36u16] {
+            app.resize(cols, 14)
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert app.contains("ACTIVITY · @fern") && app.contains("Search source") && app.contains("3 matches")
+            assert !app.contains("AGENTS (1)") && !app.contains("i Write") && !app.contains("line 5")
+            if cols == 140 { assert app.contains(wide) }
+            assert d.nav.unread("ch-7", 3) == 3
+        }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("AGENTS (1)") && !app.contains("3 matches") && d.nav.unread("ch-7", 3) == 3
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.mode is .Read && app.contains("i Write") && d.nav.unread("ch-7", 3) == 0
+    }
+}
+
+test "Activity pages through wrapped details, holds the paused call on arrival and follows again with G" {
+    provide { std.sys.Clock.Fixed } {
+        let d = reader_desk()
+        let _ = d.live.push_activity("s", ActivityItem {
+            call_id: "long", summary: "Inspect source", language: "janet",
+            code: "code-start\n${std.text.repeat("source ", 100)}",
+            output: "${std.text.repeat("result ", 100)}\noutput-end",
+        }, 3)
+        let app = tui.TestApp.new<Intent>(36, 12)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Inspect source") && app.contains("code-start") && !app.contains("output-end")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("code-start") && app.contains("source source") && !app.contains("output-end")
+        let _ = d.live.push_activity("s", ActivityItem { call_id: "next", summary: "Run tests", output: "tests passed" }, 4)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("1 newer") && app.contains("source source") && !app.contains("code-start")
+        for _ in 0..12 {
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            if app.contains("output-end") { break }
+        }
+        assert app.contains("result result") && app.contains("output-end")
+        let _ = d.key(tui.KeyEvent { code: 'G' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Run tests") && app.contains("tests passed") && app.contains("live")
+        let _ = d.live.push_activity("s", ActivityItem { call_id: "last", summary: "Check docs", output: "docs ready" }, 5)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Check docs") && app.contains("docs ready")
+        let _ = d.key(tui.KeyEvent { code: 'k' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("tests passed")
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("docs ready")
+    }
+}
+
+test "Activity interleaves the selected agent's messages and preserves Cant result markers" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(1)
+        room.messages[1].sender = "s"
+        room.messages[1].body = "I'll run the tests."
+        let d = Desk.new(.Some(move room))
+        d.live.seed([Session { id: "s", channel: .Some("ch-7"), status: "running" }], 1)
+        d.live.load_activities("s", [
+            ActivityRecord { call_id: .Some("first"), ms: 500_000, summary: "Check" },
+            ActivityRecord { call_id: .Some("last"), ms: 700_000, summary: "Test", language: .Some("janet"),
+                output: .Some("repl · room · g1/#4 · ok\n\n⇒ {\"passed\" 12}") },
+        ])
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let app = tui.TestApp.new<Intent>(78, 12)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(1).contains("Check") && app.row(2).contains("I'll run the tests.") && app.row(3).contains("Test")
+        assert app.contains("⇒ {\"passed\" 12}") && !app.contains("⇒ repl") && !app.contains("line 3")
+        let _ = d.live.push_activity("s", ActivityItem { call_id: "live", summary: "Build", active: true }, 2)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Build") && app.contains("I'll run the tests.") && !app.contains("passed")
+    }
+}

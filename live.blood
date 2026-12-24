@@ -11,6 +11,9 @@ struct LiveReply {
 }
 
 struct ActivityItem {
+    during_read: Option<u64> = .None,
+    row_id: i64 = 0, // Persisted ID, or a negative local ID for an anonymous live row.
+    ms: u64 = 0,
     call_id: str = "",
     tool_name: str = "",
     summary: str = "",
@@ -50,6 +53,7 @@ struct QueuedMessage {
 
 struct Live {
     history_ticket: u64 = 0,
+    anonymous_row: i64 = 0,
     agents: Vec<AgentState> = [],
     replies: Vec<LiveReply> = [],
     queued: Vec<QueuedMessage> = [],
@@ -359,7 +363,11 @@ fn Live.push_activity(mut live: Live, session_id: str, move item: ActivityItem, 
         finish_items(mut live.agents[idx].items)
         return live.agents[idx].session.channel.clone()
     }
+    if item.call_id.is_empty() { live.anonymous_row -= 1 }
     let stored = ActivityItem {
+        row_id: if item.call_id.is_empty() { live.anonymous_row } else { 0 },
+        during_read: if live.agents[idx].history is .Loading(ticket) { .Some(ticket) } else { .None },
+        ms: item.ms,
         call_id: item.call_id.clone(),
         tool_name: terminal.sanitize(item.tool_name),
         summary: move flat,
@@ -382,6 +390,8 @@ priv fn generic_repl(summary: str) -> bool {
 
 priv fn ActivityItem.label_action(mut item: ActivityItem) {
     if item.summary.is_empty() { item.summary = item.tool_name.clone() }
+    // Pi tool completions signal failure in the summary, even on persisted rows.
+    if !item.active && !item.tool_name.is_empty() && item.summary == "${item.tool_name} ✗" { item.is_error = true }
     if !generic_repl(item.summary) { return }
     if item.summary == "repl eval (error)" { item.is_error = true }
     if repl_action(item.code, item.language) is .Some(label) {
@@ -392,6 +402,7 @@ priv fn ActivityItem.label_action(mut item: ActivityItem) {
 }
 
 priv fn ActivityItem.fill_missing(mut item: ActivityItem, prev: ActivityItem) {
+    if item.ms == 0 { item.ms = prev.ms }
     if item.summary.is_empty() {
         item.summary = prev.summary.clone()
         item.inferred = prev.inferred
@@ -433,6 +444,8 @@ fn Live.load_activities(mut live: Live, session_id: str, records: Vec<ActivityRe
         let cid = if rec.call_id is .Some(c) { c.clone() } else { "" }
         if thought_activity(rec.kind, cid) { continue }
         let item = ActivityItem {
+            row_id: rec.id,
+            ms: rec.ms,
             call_id: move cid,
             tool_name: terminal.sanitize(rec.kind),
             summary: clean_one_line(rec.summary),
@@ -452,24 +465,37 @@ fn Live.load_activities(mut live: Live, session_id: str, records: Vec<ActivityRe
     for i in 0..live.agents[idx].items.len() {
         let cur = live.agents[idx].items[i]
         let completed = live.agents[idx].completed == .Some(i)
-        if !cur.active && !completed { continue }
+        if !cur.active && !completed && cur.call_id.is_empty() { continue }
         let slot = next.len()
-        for j in 0..next.len() {
+        for offset in 0..next.len() {
+            let j = next.len() - 1 - offset
             if next[j].call_id != cur.call_id { continue }
             if !cur.call_id.is_empty() || (completed && next[j].summary == cur.summary && next[j].tool_name == cur.tool_name) {
                 slot = j
                 break
             }
         }
-        if slot == next.len() { next.push(cur.clone()) }
-        else if cur.active { next[slot] = cur.clone() }
-        else {
-            next[slot].fill_missing(cur)
-            // Prefer a specific description over a guess or generic status.
-            if generic_repl(next[slot].summary) || (!cur.inferred && !generic_repl(cur.summary)) {
-                next[slot].summary = cur.summary.clone()
-                next[slot].inferred = cur.inferred
+        if slot == next.len() {
+            // Several calls may finish after this snapshot was requested.
+            // Keep all of them for this read, not just the last-step marker.
+            let raced = cur.during_read is .Some(ticket) && live.agents[idx].history == .Loading(ticket)
+            if !cur.active && !completed && !raced { continue }
+            next.push(cur.clone())
+        } else if cur.active {
+            let running = cur.clone()
+            if running.ms == 0 { running.ms = next[slot].ms }
+            next[slot] = move running
+        } else if cur.ms == 0 || next[slot].ms <= cur.ms {
+            // History may have only a clipped preview. Retain the live details
+            // even after another call has taken the completion marker.
+            let merged = cur.clone()
+            merged.row_id = next[slot].row_id
+            merged.fill_missing(next[slot])
+            if !generic_repl(next[slot].summary) && (generic_repl(cur.summary) || (cur.inferred && !next[slot].inferred)) {
+                merged.summary = next[slot].summary.clone()
+                merged.inferred = next[slot].inferred
             }
+            next[slot] = move merged
         }
         if completed { step = .Some(slot) }
     }

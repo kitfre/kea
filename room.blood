@@ -227,10 +227,8 @@ fn Desk.switch_place(mut d: Desk, target: str) {
 
 fn Desk.reset_room_panels(mut d: Desk) {
     d.ctx.agent_id = ""
-    d.ctx.in_history = false
+    d.ctx.reset_activity()
     d.ctx.next_history = .None
-    d.ctx.cursor = 0
-    d.ctx.expanded = ""
     d.ctx.notice = ""
     d.cfg.invalidate_skills()
     d.cfg.hook_panel = .None

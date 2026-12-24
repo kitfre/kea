@@ -509,8 +509,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
             if d.id() == room_id && d.mode is .Context && !d.ctx.in_history {
                 d.ctx.agent_id = move sid
-                d.ctx.cursor = 0
-                d.ctx.expanded = ""
+                d.ctx.reset_activity()
                 d.ctx.notice = "Started @$who ($driver)"
             }
         },

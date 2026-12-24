@@ -93,7 +93,7 @@ With a Cant daemon that supports Pi progress messages, each update before a tool
 
 Posted messages render as Markdown. Headings, emphasis, task lists, quotes and alerts use Kea's Frappé palette. Named links get numbered destinations at the end of each message. Tables switch to labeled records on narrow terminals. Fenced code keeps its indentation and language label, without syntax highlighting or folding. The editor and the text sent to Cant stay literal.
 
-The active room loads its latest 80 messages on switch. Use Rust Kea for the REPL and private previews.
+The active room loads its latest 80 messages on switch. Use Rust Kea for the interactive room REPL and private previews.
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 
@@ -103,7 +103,11 @@ For an example of testing without a daemon or provider CLIs, see [the worker tes
 
 Up to two small panes above the composer show who’s working, their latest completed action and what they’re doing now. Permission requests come first. Short screens collapse to one line; `A` toggles compact mode below 100 columns. At 100 columns or more `A` toggles the right sidebar instead. It opens by default at 132 columns and replaces the inline panes.
 
-In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Enter` opens its history and context usage; `Enter` on a call toggles code and output. `Esc` returns to the cards, then to chat. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. `n` adds an agent and `m` picks a model.
+In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. `n` adds an agent and `m` picks a model.
+
+**Press `Enter` on a card for full-screen Activity.** Calls run oldest to newest, with the latest open. `k` goes to an older call, `j` to a newer one. Use `PgUp`/`PgDn` to read the selected call’s wrapped code and output, and `Enter` to fold or reopen it. These keys pause following. `G` jumps to the latest call and follows again. `Esc` returns to the cards, then to chat.
+
+Activity shows recent calls retained by Cant, including any truncation in the source. Timestamps and short excerpts of that agent’s room messages appear where history provides timing. Janet code is highlighted locally, never executed by the reader.
 
 ## Notes
 

@@ -103,62 +103,66 @@ test "agent project call dispatches once without input; expired calls and polls 
 }
 
 test "visible cards hydrate one at a time and a failed read never loops" {
-    let d = Desk.new(.Some(fixture(1)))
-    d.online = true
-    for name in ["fern", "iris", "moss"] {
-        let _ = d.live.upsert_session(Session { id: name.clone(), status: "idle", channel: .Some("ch-7") }, 1)
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        for name in ["fern", "iris", "moss"] {
+            let _ = d.live.upsert_session(Session { id: name.clone(), status: "idle", channel: .Some("ch-7") }, 1)
+        }
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let app = tui.TestApp.new<Intent>(34, 11)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        let .Some(.LoadActivities { session_id, ticket, .. }) = d.card_history() else { assert false; return }
+        assert session_id == "iris"
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert d.card_history().is_none()
+        let _ = d.apply(.ActivitiesLoaded { session_id, ticket, announce: false, records: [
+            ActivityRecord { summary: "Read notes", output: .Some("not on card") },
+        ] }, 2)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert app.contains("Read notes") && !app.contains("not on card")
+        let .Some(.LoadActivities { session_id, ticket, .. }) = d.card_history() else { assert false; return }
+        assert session_id == "fern"
+        let _ = d.apply(.ActivitiesFailed { session_id, ticket, reason: "unavailable" }, 3)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert d.card_history().is_none() && d.ctx.notice.is_empty()
+        app.resize(34, 15)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert d.card_history() is .Some(.LoadActivities { session_id, .. }) && session_id == "moss"
     }
-    let _ = d.key(tui.KeyEvent { code: 'a' })
-    let _ = d.key(tui.KeyEvent { code: 'j' })
-    let app = tui.TestApp.new<Intent>(34, 11)
-    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-    let .Some(.LoadActivities { session_id, ticket, .. }) = d.card_history() else { assert false; return }
-    assert session_id == "iris"
-    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-    assert d.card_history().is_none()
-    let _ = d.apply(.ActivitiesLoaded { session_id, ticket, announce: false, records: [
-        ActivityRecord { summary: "Read notes", output: .Some("not on card") },
-    ] }, 2)
-    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-    assert app.contains("Read notes") && !app.contains("not on card")
-    let .Some(.LoadActivities { session_id, ticket, .. }) = d.card_history() else { assert false; return }
-    assert session_id == "fern"
-    let _ = d.apply(.ActivitiesFailed { session_id, ticket, reason: "unavailable" }, 3)
-    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-    assert d.card_history().is_none() && d.ctx.notice.is_empty()
-    app.resize(34, 15)
-    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-    assert d.card_history() is .Some(.LoadActivities { session_id, .. }) && session_id == "moss"
 }
 
 test "reset cards reject pre-reset activity even when the session ID and call ID are reused" {
-    for reset in [
-        r#"{"type":"event","event":"session_reset","session":{"id":"f","status":"idle","channelId":"ch-7"}}"#,
-        r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#,
-    ] {
-        let d = Desk.new(.Some(fixture(1)))
-        d.online = true
-        d.live.seed([Session { id: "f", status: "idle", channel: .Some("ch-7") }], 1)
-        let _ = d.live.push_activity("f", ActivityItem { call_id: "1", summary: "old", output: "old detail" }, 2)
-        let _ = d.key(tui.KeyEvent { code: 'a' })
-        let app = tui.TestApp.new<Intent>(34, 12)
-        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-        let .Some(.LoadActivities { ticket: stale, .. }) = d.card_history() else { assert false; return }
-        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
-        assert d.ctx.expanded == "1"
-        let pending = std.bytes.Bytes.new()
-        pending.push_str(reset)
-        pending.push_str("\n")
-        let _ = drain_frames(mut pending, mut d, "self", 3)
-        assert d.ctx.expanded.is_empty() && d.live.agents[0].items.is_empty()
-        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-        let .Some(.LoadActivities { ticket, .. }) = d.card_history() else { assert false; return }
-        let _ = d.apply(.ActivitiesLoaded { session_id: "f", ticket: stale, announce: false,
-            records: [ActivityRecord { summary: "old" }] }, 4)
-        assert d.live.agents[0].items.is_empty() && d.live.agents[0].history == .Loading(ticket)
-        let _ = d.apply(.ActivitiesLoaded { session_id: "f", ticket, announce: false,
-            records: [ActivityRecord { call_id: .Some("1"), summary: "new", output: .Some("new detail") }] }, 5)
-        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-        assert app.contains("new") && !app.contains("detail") && !app.contains("old")
+    provide { std.sys.Clock.Fixed } {
+        for reset in [
+            r#"{"type":"event","event":"session_reset","session":{"id":"f","status":"idle","channelId":"ch-7"}}"#,
+            r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#,
+        ] {
+            let d = Desk.new(.Some(fixture(1)))
+            d.online = true
+            d.live.seed([Session { id: "f", status: "idle", channel: .Some("ch-7") }], 1)
+            let _ = d.live.push_activity("f", ActivityItem { call_id: "1", summary: "old", output: "old detail" }, 2)
+            let _ = d.key(tui.KeyEvent { code: 'a' })
+            let app = tui.TestApp.new<Intent>(34, 12)
+            let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+            let .Some(.LoadActivities { ticket: stale, .. }) = d.card_history() else { assert false; return }
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+            assert d.ctx.expanded == "1"
+            let pending = std.bytes.Bytes.new()
+            pending.push_str(reset)
+            pending.push_str("\n")
+            let _ = drain_frames(mut pending, mut d, "self", 3)
+            assert d.ctx.expanded.is_empty() && d.live.agents[0].items.is_empty()
+            let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+            let .Some(.LoadActivities { ticket, .. }) = d.card_history() else { assert false; return }
+            let _ = d.apply(.ActivitiesLoaded { session_id: "f", ticket: stale, announce: false,
+                records: [ActivityRecord { summary: "old" }] }, 4)
+            assert d.live.agents[0].items.is_empty() && d.live.agents[0].history == .Loading(ticket)
+            let _ = d.apply(.ActivitiesLoaded { session_id: "f", ticket, announce: false,
+                records: [ActivityRecord { call_id: .Some("1"), summary: "new", output: .Some("new detail") }] }, 5)
+            let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+            assert app.contains("new") && !app.contains("detail") && !app.contains("old")
+        }
     }
 }

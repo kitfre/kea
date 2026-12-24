@@ -11,8 +11,14 @@ priv fn context_help(d: Desk, width: u64) -> str {
     if d.mode is .SpawnAgent { return "←→ pick  Tab next  Enter start" }
     if !d.inspecting() { return "a focus  A hide" }
     if d.ctx.agent_id.is_empty() { return "n add agent  Esc back" }
-    let action = if d.ctx.in_history { "toggle" } else { "inspect" }
-    if width < 30 { "j/k  Enter $action  Esc" } else { "j/k move  Enter $action  Esc" }
+    if d.ctx.in_history {
+        let fold = if d.ctx.expanded.is_empty() { "open" } else { "fold" }
+        if width >= 68 { return "j/k call   PgUp/Dn scroll   Enter $fold   G latest   Esc agents" }
+        if width >= 46 { return "j/k call  PgUp/Dn  Enter $fold  G live  Esc" }
+        if width >= 33 { return "j/k  PgUp/Dn  Enter  G live  Esc" }
+        return "j/k PgDn Enter G Esc"
+    }
+    if width < 30 { "j/k  Enter inspect  Esc" } else { "j/k move  Enter inspect  Esc" }
 }
 
 priv fn agent_meta(mut v: tui.View<Intent>, sess: Session, width: u64) -> u64 {
@@ -43,60 +49,127 @@ priv fn agent_meta(mut v: tui.View<Intent>, sess: Session, width: u64) -> u64 {
     rows
 }
 
-priv fn detail_block(mut v: tui.View<Intent>, label: str, text: str, color: tui.Color, width: u64, rows: u64) {
-    let shown = 0u64
-    for raw in text.lines() {
-        if shown >= rows { break }
-        let prefix = if shown == 0 { "$label │ " } else { "  │ " }
-        context_line(mut v, make_preview("$prefix$raw", width.saturating_sub(2)), color)
-        shown += 1
+// Keep the call header in view as its detail scrolls. Only the open call
+// needs wrapping; the other calls are single-row landmarks.
+@derive(Copy)
+priv enum ActivityRow { Call(u64), Code(WrapLine), Output { line: WrapLine, value: bool }, Message(u64), Reply(u64), Gap }
+
+priv fn call_heading(mut v: tui.View<Intent>, item: ActivityItem, selected: bool, open: bool, width: u64, reader: ActivityReader) needs { std.sys.Clock } {
+    let lead = if selected { "›" } else { " " }
+    let time = if width >= 48 && item.ms > 0 && item.ms <= 9_223_372_036_854 { "${clock_label(item.ms)}  " } else { "" }
+    let icon = if item.active { pulse_glyph(v.now()) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
+    let color = if item.active { lavender() } else if item.is_error { rose() } else if item.inferred { soft() } else { mint() }
+    let label = if !item.summary.is_empty() { item.summary } else if !item.tool_name.is_empty() { item.tool_name } else { "Tool call" }
+    let tag = if open && !item.language.is_empty() && width >= 24 { " ${make_preview(item.language, 12)} " }
+        else if !open && (!item.code.is_empty() || !item.output.is_empty()) { "+ " } else { "" }
+    if open && reader.max_offset > 0 && width >= 28 {
+        let count = reader.max_offset + reader.page
+        let shown = reader.offset + reader.page
+        let progress = " $shown/$count "
+        tag = if width >= 54 { "$tag$progress" } else { move progress }
+    }
+    let space = width.saturating_sub(4 + time.len() + tag.str_width())
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { panel() } }) { mut v =>
+        v.text("$lead $time$icon ", tui.TextOptions { foreground: color })
+        v.text_untrusted(make_preview(label, space), tui.TextOptions { width: .Fill, foreground: if selected { ink() } else { soft() }, bold: selected })
+        v.text_untrusted(tag, tui.TextOptions { foreground: sky() })
     }
 }
 
-// Only a focused, explicitly expanded call can reveal code or output.
-priv fn tool_history(mut v: tui.View<Intent>, d: Desk, a: AgentState, width: u64, rows: u64) {
+priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, line: WrapLine, code: bool, value: bool = false) {
+    let text = if code { item.code } else { item.output }
+    let janet = std.text.eq_ignore_ascii_case(item.language, "janet") || (item.language.is_empty() && item.tool_name.starts_with("repl"))
+    // Cant's managed REPL already labels its value, unlike plain tool output.
+    let managed = !code && text.starts_with("repl · ")
+    let arrow = !code && line.start == 0 && !managed && !value
+    let tint = if !code && item.is_error { rose() } else if managed && line.start == 0 { soft() } else { ink() }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text(if arrow { "  ⇒ " } else { "    " }, tui.TextOptions { foreground: if item.is_error { rose() } else { mint() } })
+        if janet && (code || (value && !item.is_error)) { repl_code_line(mut v, text, line.start, line.end) }
+        else { v.text_untrusted(text[line.start..line.end].clone(), tui.TextOptions { width: .Fill, foreground: tint }) }
+    }
+}
+
+priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, room: Room, replies: Vec<LiveReply>, online: bool, width: u64, rows: u64) needs { std.sys.Clock } {
     if rows == 0 { return }
     let n = a.items.len()
-    let focus = d.ctx.cursor
-    context_line(mut v, "ACTIVITY · @${agent_handle(a.session)}", mint())
-    // Leave space for the selected call and both code and output on short screens.
-    let meta = if rows >= 7 { agent_meta(mut v, a.session, width) } else { 0u64 }
-    let count = rows.saturating_sub(1 + meta)
-    if count == 0 { return }
+    let badge = if !online { "offline" } else if ctx.reader.following { "● live" }
+        else if ctx.cursor > 0 { "↓ ${ctx.cursor} newer" } else { "paused" }
+    let channel = if width >= 48 { "  /  #${room.name}" } else { "" }
+    let title = make_preview("ACTIVITY · @${agent_handle(a.session)}$channel", width.saturating_sub(3 + badge.str_width()))
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text_untrusted(" $title", tui.TextOptions { width: .Fill, foreground: mint(), bold: true })
+        v.text("$badge ", tui.TextOptions { foreground: if online && ctx.reader.following { mint() } else { amber() } })
+    }
+    let meta = if rows >= 12 { agent_meta(mut v, a.session, width) } else { 0u64 }
+    let height = rows.saturating_sub(1 + meta)
+    if height == 0 { return }
     if n == 0 {
         let empty = if a.history is .Failed { "Activity unavailable" }
-            else if d.online && a.history is .Cold | .Loading(_) { "Loading…" } else { "No recent tool calls" }
+            else if online && a.history is .Cold | .Loading(_) { "Loading…" } else { "No recent tool calls" }
         context_line(mut v, empty, soft())
         return
     }
 
-    let top = if !d.ctx.expanded.is_empty() { focus }
-        else { std.num.min(focus.saturating_sub(count / 2), n.saturating_sub(count)) }
-    for rel in top..std.num.min(n, top + count) {
-        let idx = n - 1 - rel
-        let item = a.items[idx]
-        let selected = focus == rel
-        let expanded = selected && d.ctx.expanded == activity_key(item, idx)
-        let lead = if selected { "›" } else { " " }
-        let icon = if item.active { pulse_glyph(v.now()) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
-        let color = if item.active { lavender() } else if item.is_error { rose() } else if item.inferred { soft() } else { mint() }
-        let has_code = !item.code.trim().is_empty()
-        let has_output = !item.output.trim().is_empty()
-        let suffix = if !has_code && !has_output { " " } else if expanded { "▾ " } else { "+ " }
-        let summary = if item.summary.is_empty() { item.tool_name } else { item.summary }
-        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { panel() } }) { mut v =>
-            v.text("$lead $icon ", tui.TextOptions { foreground: color })
-            v.text_untrusted(make_preview(summary, width.saturating_sub(6)), tui.TextOptions { width: .Fill, foreground: if selected { ink() } else { soft() }, bold: selected })
-            v.text(suffix, tui.TextOptions { foreground: soft() })
-        }
-        if expanded {
-            let room = count.saturating_sub(1)
-            let limit = std.num.min(6u64, if has_code && has_output { room / 2 } else { room })
-            if has_code {
-                let label = if item.language.is_empty() { "code" } else { item.language }
-                detail_block(mut v, label, item.code, mint(), width, limit)
+    let focus = n - 1 - ctx.cursor
+    let current = a.items[focus]
+    let open = ctx.expanded == activity_key(current, focus)
+    let content = width.saturating_sub(4)
+    let lines = Vec.new<ActivityRow>()
+    let head = 0u64
+    let detail = 0u64
+    let msg = 0u64
+    for i in 0..n {
+        let item = a.items[i]
+        if i == focus { head = lines.len() }
+        lines.push(.Call(i))
+        if i == focus && open {
+            if !item.code.is_empty() {
+                for line in wrap_editor_lines(item.code, content) { lines.push(.Code(line)) }
             }
-            if has_output { detail_block(mut v, "output", item.output, if item.is_error { rose() } else { soft() }, width, limit) }
+            if !item.output.is_empty() {
+                if !item.code.is_empty() && height >= 8 { lines.push(.Gap) }
+                let value = false
+                for line in wrap_editor_lines(item.output, content) {
+                    if line.start == 0 || item.output.byte(line.start - 1) == '\n' {
+                        value = item.output[line.start..line.end].starts_with("⇒ ")
+                    }
+                    lines.push(.Output { line, value })
+                }
+            }
+            detail = lines.len() - head - 1
+        }
+        // Only public room output from this session belongs between calls.
+        // Live calls without a timestamp can't anchor historical messages.
+        if item.ms == 0 { continue }
+        let until = for j in i + 1..n {
+            if a.items[j].ms != 0 { break a.items[j].ms }
+        } else { MAX_U64 }
+        while msg < room.messages.len() && room.messages[msg].ms < until {
+            let m = room.messages[msg]
+            if m.ms >= item.ms && m.sender == a.session.id { lines.push(.Message(msg)) }
+            msg += 1
+        }
+    }
+    for i in 0..replies.len() {
+        if replies[i].channel == room.id && replies[i].session == a.session.id { lines.push(.Reply(i)) }
+    }
+
+    let page = std.num.max(1u64, height.saturating_sub(1))
+    ctx.reader.page = page
+    ctx.reader.max_offset = detail.saturating_sub(page)
+    ctx.reader.offset = std.num.min(ctx.reader.offset, ctx.reader.max_offset)
+    let spare = height.saturating_sub(1 + detail)
+    let top = std.num.min(head.saturating_sub(spare / 2), lines.len().saturating_sub(height))
+    for row in top..std.num.min(lines.len(), top + height) {
+        let at = if row > head { row + ctx.reader.offset } else { row }
+        match lines[at] {
+            .Call(i) => call_heading(mut v, a.items[i], i == focus, i == focus && open, width, ctx.reader),
+            .Code(line) => call_detail(mut v, current, line, true),
+            .Output { line, value } => call_detail(mut v, current, line, false, value),
+            .Gap => context_line(mut v, "", soft()),
+            .Message(i) => context_line(mut v, "  ${make_preview(room.messages[i].body, content)}", ink()),
+            .Reply(i) => context_line(mut v, "  ${make_preview(replies[i].text, content)}", lavender()),
         }
     }
 }
@@ -183,7 +256,7 @@ priv fn model_picker(mut v: tui.View<Intent>, d: Desk, sess: Session, w: u64, ro
     }
 }
 
-fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
+fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { std.sys.Clock } {
     let rid = d.id()
     d.ctx.clamp(d.live, rid)
     let agents = d.ctx.room_agents(d.live, rid)
@@ -196,9 +269,9 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
             if d.mode is .SpawnAgent { spawn_form(mut v, mut d, w) }
             else if d.mode is .PickModel && d.ctx.agent_id == d.ctx.model_agent_id && selected is .Some(idx) {
                 model_picker(mut v, d, d.live.agents[idx].session, w, height)
-            } else if d.mode is .Context && d.ctx.in_history && selected is .Some(idx) {
+            } else if d.mode is .Context && d.ctx.in_history && selected is .Some(idx) && d.room is .Some(room) {
                 if d.live.agents[idx].history is .Cold { d.ctx.next_history = .Some(idx) }
-                tool_history(mut v, d, d.live.agents[idx], w, height)
+                tool_history(mut v, mut d.ctx, d.live.agents[idx], room, d.live.replies, d.online, w, height)
             } else { agent_stack(mut v, mut d, agents, w, height) }
         }
         if controls && selected is .Some(idx) {

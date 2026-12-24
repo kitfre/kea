@@ -3,10 +3,19 @@ namespace blood_kea
 @derive(Copy, Eq)
 enum ContextDock { Auto, Open, Closed }
 
+struct ActivityReader {
+    following: bool = true,
+    pinned: str = "", // Independent of expanded: a folded call still owns focus.
+    offset: u64 = 0, // Rows from the focused header; paint supplies the bounds.
+    page: u64 = 1,
+    max_offset: u64 = 0,
+}
+
 struct Context {
     dock: ContextDock = .Auto,
     agent_id: str = "",
-    cursor: u64 = 0, // Zero-based row in the active list; history is newest first.
+    cursor: u64 = 0, // Agent row, or distance from the newest call in history.
+    reader: ActivityReader = ActivityReader {},
     in_history: bool = false,
     next_history: Option<u64> = .None, // Live.agents index requested by the visible panel this frame.
     expanded: str = "",
@@ -41,6 +50,7 @@ fn resumable_status(status: str) -> bool {
 
 fn activity_key(item: ActivityItem, idx: u64) -> str {
     if !item.call_id.is_empty() { return item.call_id.clone() }
+    if item.row_id != 0 { return "#row:${item.row_id}" }
     "#$idx"
 }
 
@@ -88,9 +98,15 @@ fn Context.selected_agent(ctx: Context, live: Live, channel: str) -> Option<u64>
     ctx.room_agents(live, channel).get_cloned(0)
 }
 
-priv fn Context.select_row(mut ctx: Context, live: Live, agents: Vec<u64>, row: u64) {
+// A fresh turn can reuse a call ID before the next paint. Drop its old pin too.
+fn Context.reset_activity(mut ctx: Context) {
     ctx.in_history = false
+    ctx.reader = ActivityReader {}
     ctx.expanded = ""
+    ctx.cursor = 0
+}
+priv fn Context.select_row(mut ctx: Context, live: Live, agents: Vec<u64>, row: u64) {
+    ctx.reset_activity()
     ctx.cursor = row
     ctx.agent_id = if agents.is_empty() { "" } else { live.agents[agents[row]].session.id.clone() }
 }
@@ -105,24 +121,40 @@ fn Context.focus_live(mut ctx: Context, live: Live, channel: str) {
     ctx.select_row(live, agents, row)
 }
 
+// Resolve a paused call by identity after a history merge or a live append.
+// If it fell out of the rolling window, start fresh at the newest call.
+priv fn Context.sync_reader(mut ctx: Context, items: Vec<ActivityItem>) {
+    if !ctx.reader.following {
+        for i in 0..items.len() {
+            if activity_key(items[i], i) == ctx.reader.pinned {
+                ctx.cursor = items.len() - 1 - i
+                return
+            }
+        }
+    }
+    ctx.cursor = 0
+    let last = items.len().saturating_sub(1)
+    let id = if items.is_empty() { "" } else { activity_key(items[last], last) }
+    if !ctx.reader.following || ctx.expanded != id {
+        ctx.reader = ActivityReader {}
+        ctx.expanded = move id
+    }
+}
+
+priv fn Context.pause_reader(mut ctx: Context) {
+    if ctx.reader.following {
+        ctx.reader.pinned = ctx.expanded.clone()
+        ctx.reader.following = false
+    }
+}
+
 // The session ID owns focus. Status changes only move the row underneath it.
 priv fn Context.reconcile(mut ctx: Context, live: Live, agents: Vec<u64>) -> u64 {
     for i in 0..agents.len() {
         let a = live.agents[agents[i]]
         if a.session.id != ctx.agent_id { continue }
         if !ctx.in_history { ctx.cursor = i; return i }
-        let count = a.items.len()
-        ctx.cursor = std.num.min(ctx.cursor, count.saturating_sub(1))
-        // A new call may arrive while an earlier one is open.
-        if !ctx.expanded.is_empty() {
-            for j in 0..count {
-                let id = a.items[j].call_id
-                if id == ctx.expanded || (id.is_empty() && ctx.expanded == "#$j") {
-                    ctx.cursor = count - 1 - j
-                    break
-                }
-            } else { ctx.expanded = "" }
-        }
+        ctx.sync_reader(a.items)
         return i
     }
     ctx.select_row(live, agents, 0)
@@ -134,19 +166,22 @@ fn Context.clamp(mut ctx: Context, live: Live, channel: str) {
     let _ = ctx.reconcile(live, agents)
 }
 
-fn Context.step(mut ctx: Context, live: Live, channel: str, down: bool) {
+priv fn Context.step(mut ctx: Context, live: Live, agents: Vec<u64>, row: u64, down: bool) {
     ctx.notice = ""
-    let agents = ctx.room_agents(live, channel)
-    let row = ctx.reconcile(live, agents)
     if agents.is_empty() { return }
-    let count = if ctx.in_history { live.agents[agents[row]].items.len() } else { agents.len() }
-    if count == 0 { return }
-    let next = if down { std.num.min(ctx.cursor + 1, count - 1) } else { ctx.cursor.saturating_sub(1) }
-    if next == ctx.cursor { return }
-    if ctx.in_history {
-        ctx.cursor = next
-        ctx.expanded = ""
-    } else { ctx.select_row(live, agents, next) }
+    if !ctx.in_history {
+        let next = if down { std.num.min(row + 1, agents.len() - 1) } else { row.saturating_sub(1) }
+        if next != row { ctx.select_row(live, agents, next) }
+        return
+    }
+    let items = live.agents[agents[row]].items
+    if items.is_empty() { return }
+    let next = if down { ctx.cursor.saturating_sub(1) } else { std.num.min(ctx.cursor + 1, items.len() - 1) }
+    if next == ctx.cursor { ctx.pause_reader(); return }
+    let idx = items.len() - 1 - next
+    ctx.cursor = next
+    ctx.expanded = activity_key(items[idx], idx)
+    ctx.reader = ActivityReader { following: false, pinned: ctx.expanded.clone() }
 }
 
 fn Desk.inspecting(d: Desk) -> bool { d.mode is .Context | .PickModel | .SpawnAgent }
@@ -154,12 +189,16 @@ fn Desk.inspecting(d: Desk) -> bool { d.mode is .Context | .PickModel | .SpawnAg
 fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     let rid = d.id()
-    if d.mode is .Context {
-        if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') { d.ctx.step(d.live, rid, false); return .Stay }
-        if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') { d.ctx.step(d.live, rid, true); return .Stay }
-    }
+    let reading = d.ctx.in_history
     let agents = d.ctx.room_agents(d.live, rid)
     let row = d.ctx.reconcile(d.live, agents)
+    if d.mode is .Context {
+        // A removal between paint and Enter must not open a replacement agent.
+        if reading && !d.ctx.in_history { return .Stay }
+        let up = c == terminal.KEY_UP || (key.mods == 0 && c == 'k')
+        let down = c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j')
+        if up || down { d.ctx.step(d.live, agents, row, down); return .Stay }
+    }
     if d.mode is .SpawnAgent {
         if c == terminal.KEY_ESCAPE { d.mode = .Context; d.ctx.notice = ""; return .Stay }
         if c == terminal.KEY_TAB || c == terminal.KEY_DOWN {
@@ -232,17 +271,29 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if !agents.is_empty() { d.ctx.select_row(d.live, agents, (row + 1) % agents.len()) }
         return .Stay
     }
-    if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
-        if agents.is_empty() { return .Stay }
-        if !d.ctx.in_history {
-            d.ctx.in_history = true
-            d.ctx.cursor = 0
-        }
+    let enter = c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS
+    let latest = (c == 'G' && key.mods == 0) || ((c == 'g' || c == 'G') && key.mods == terminal.MOD_SHIFT)
+    let page = key.mods == 0 && (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN)
+    if !agents.is_empty() && (enter || (d.ctx.in_history && (latest || page))) {
+        d.ctx.notice = ""
         let items = d.live.agents[agents[row]].items
-        if !items.is_empty() {
-            let idx = items.len() - 1 - d.ctx.cursor
-            let id = activity_key(items[idx], idx)
-            d.ctx.expanded = if d.ctx.expanded == id { "" } else { move id }
+        if !d.ctx.in_history || latest {
+            d.ctx.in_history = true
+            d.ctx.reader = ActivityReader {}
+            d.ctx.sync_reader(items)
+            return .Stay
+        }
+        if items.is_empty() { return .Stay }
+        d.ctx.pause_reader()
+        if enter {
+            d.ctx.expanded = if d.ctx.expanded.is_empty() { d.ctx.reader.pinned.clone() } else { "" }
+            d.ctx.reader.offset = 0
+            d.ctx.reader.max_offset = 0
+        } else {
+            let offset = d.ctx.reader.offset
+            let step = d.ctx.reader.page
+            let next = if c == terminal.KEY_PAGE_DOWN { offset.saturating_add(step) } else { offset.saturating_sub(step) }
+            d.ctx.reader.offset = std.num.min(next, d.ctx.reader.max_offset)
         }
         return .Stay
     }

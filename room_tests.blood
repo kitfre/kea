@@ -449,7 +449,7 @@ test "a quiet room repaints once when its final completion pane expires" {
     }
 }
 
-test "context panel shows agents, context bar, live tool activity with inline inspect, and responsive stages" {
+test "context cards open full-screen Activity with live tool details and agent metadata" {
     provide { std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         d.online = true
@@ -483,11 +483,13 @@ test "context panel shows agents, context bar, live tool activity with inline in
 
         assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
         assert d.ctx.expanded == "c1"
+        assert d.stage(140) is .ContextOnly && d.stage(112) is .ContextOnly && d.stage(36) is .ContextOnly
         let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
         let f2 = screen.rt.capture_text()
         assert f2.contains("ACTIVITY · @steward") && f2.contains("22%") && f2.contains("220k/1.0M")
         assert f2.contains("Check protocol") && !f2.contains("secret thought")
-        assert f2.contains("janet") && f2.contains("3 matches")
+        assert f2.contains("janet") && f2.contains("files/grep") && f2.contains("3 matches")
+        assert !f2.contains("line 5") && !f2.contains("i Write")
 
         // First Esc backs out of tool history, then back to the conversation.
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })

@@ -42,21 +42,24 @@ test "context focus: arrows stay in one level, Enter inspects and Esc backs out 
     let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
     let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
     let _ = d.key(enter)
-    assert d.ctx.in_history && d.ctx.cursor == 0 && d.ctx.expanded == "new"
+    assert d.ctx.in_history && d.ctx.cursor == 0 && d.ctx.expanded == "new" && d.ctx.reader.following
     let _ = d.key(tui.KeyEvent { code: 'k' })
-    assert d.ctx.cursor == 0 && d.ctx.in_history
+    assert d.ctx.cursor == 1 && d.ctx.expanded == "old" && !d.ctx.reader.following
     let _ = d.key(enter)
     assert d.ctx.expanded.is_empty()
-    let _ = d.key(tui.KeyEvent { code: 'j' })
-    let _ = d.key(enter)
-    assert d.ctx.cursor == 1 && d.ctx.expanded == "old"
     d.live.agents[1].session.status = "waiting_permission"
     d.live.agents[1].items.push(ActivityItem { call_id: "latest" })
     d.ctx.clamp(d.live, d.id())
-    assert d.ctx.cursor == 2 && d.ctx.expanded == "old"
+    assert d.ctx.cursor == 2 && d.ctx.expanded.is_empty()
+    let _ = d.key(enter)
+    assert d.ctx.expanded == "old"
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.ctx.cursor == 1 && d.ctx.expanded == "new"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert d.ctx.cursor == 0 && d.ctx.expanded == "latest" && !d.ctx.reader.following
     let _ = d.key(esc)
     assert d.mode is .Context && !d.ctx.in_history && d.ctx.expanded.is_empty()
-    assert d.ctx.agent_id == "second" && d.ctx.cursor == 0
+    assert d.ctx.agent_id == "second" && d.ctx.cursor == 0 && d.ctx.reader.following
     let _ = d.key(esc)
     assert d.mode is .Read
 }
@@ -69,10 +72,91 @@ test "context focus: enter while loading keeps history open and Tab returns to a
     let _ = d.key(tui.KeyEvent { code: 'j' })
     assert d.ctx.in_history && d.ctx.cursor == 0 && d.ctx.expanded.is_empty()
     d.live.load_activities("a", [ActivityRecord { call_id: .Some("late"), kind: "repl" }])
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.expanded == "late" && d.ctx.reader.following
     let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
-    assert d.ctx.expanded == "late"
+    assert d.ctx.expanded.is_empty() && !d.ctx.reader.following
     assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay
     assert d.ctx.agent_id == "b" && d.ctx.cursor == 1 && !d.ctx.in_history && d.ctx.expanded.is_empty()
+    assert d.ctx.reader.following && d.ctx.reader.pinned.is_empty()
+}
+
+test "activity paging pins the call, jumps reset the viewport and G resumes the live tail" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [context_agent("a", "running")]
+    d.live.agents[0].items = [ActivityItem { call_id: "old" }, ActivityItem { call_id: "new" }]
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    d.ctx.reader.page = 5
+    d.ctx.reader.max_offset = 8
+    let down = tui.KeyEvent { code: terminal.KEY_PAGE_DOWN }
+    let up = tui.KeyEvent { code: terminal.KEY_PAGE_UP }
+    let _ = d.key(down)
+    assert d.ctx.reader.offset == 5 && !d.ctx.reader.following
+    let _ = d.live.push_activity("a", ActivityItem { call_id: "next", summary: "Read docs" }, 1)
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.cursor == 1 && d.ctx.expanded == "new" && d.ctx.reader.offset == 5
+    let _ = d.key(down)
+    assert d.ctx.reader.offset == 8
+    let _ = d.key(up)
+    assert d.ctx.reader.offset == 3
+    let _ = d.key(up)
+    assert d.ctx.reader.offset == 0
+    let _ = d.key(down)
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+    assert d.ctx.cursor == 2 && d.ctx.expanded == "old" && d.ctx.reader.offset == 0
+    let _ = d.key(tui.KeyEvent { code: 'g' })
+    assert !d.ctx.reader.following
+    let _ = d.key(tui.KeyEvent { code: 'g', mods: terminal.MOD_SHIFT })
+    assert d.ctx.reader.following && d.ctx.cursor == 0 && d.ctx.expanded == "next"
+    d.live.agents[0].items.push(ActivityItem { call_id: "last" })
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.expanded == "last"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let _ = d.key(tui.KeyEvent { code: 'G' })
+    assert d.ctx.reader.following && d.ctx.expanded == "last"
+}
+
+test "activity eviction resets the viewport and removing the agent closes its reader" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [context_agent("a", "running"), context_agent("b", "idle")]
+    d.live.agents[0].items = [ActivityItem { call_id: "old" }]
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    d.ctx.reader.max_offset = 8
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+    d.live.agents[0].items = [ActivityItem { call_id: "replacement" }]
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.reader.following && d.ctx.reader.offset == 0 && d.ctx.expanded == "replacement"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let _ = d.live.remove_session("a")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert !d.ctx.in_history && d.ctx.agent_id == "b" && d.ctx.expanded.is_empty()
+    assert d.ctx.reader.following && d.ctx.reader.pinned.is_empty()
+}
+
+test "folded anonymous calls keep their identity as history refreshes and the live window rolls" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [context_agent("a", "idle")]
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    d.live.load_activities("a", [ActivityRecord { id: 10, kind: "repl" }, ActivityRecord { id: 11, kind: "repl" }])
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(enter)
+    let _ = d.key(enter)
+    d.live.load_activities("a", [ActivityRecord { id: 11, kind: "repl" }, ActivityRecord { id: 12, kind: "repl" }])
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.cursor == 1 && d.ctx.expanded.is_empty()
+    let _ = d.key(enter)
+    assert d.ctx.expanded == activity_key(d.live.agents[0].items[0], 0)
+
+    for i in 0..MAX_ACTIVITIES {
+        let _ = d.live.push_activity("a", ActivityItem { tool_name: "repl" }, i)
+    }
+    let _ = d.key(tui.KeyEvent { code: 'G' })
+    let _ = d.key(enter)
+    let _ = d.live.push_activity("a", ActivityItem { tool_name: "repl" }, MAX_ACTIVITIES)
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.cursor == 1 && d.ctx.expanded.is_empty() && !d.ctx.reader.following
 }
 
 test "context focus: model picker never switches a replacement or newly busy session" {

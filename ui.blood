@@ -418,6 +418,7 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.mode is .Usage { return .UsagePage }
     if d.mode is .Notes { return .NotesPage }
     if d.mode is .Ask { return .AskPage }
+    if d.mode is .Context && d.ctx.in_history { return .ContextOnly }
     if d.quick_chat() { return .Conversation }
     if d.room.is_none() { return .Channels }
     if cols >= 132 {
