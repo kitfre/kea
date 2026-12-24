@@ -10,6 +10,7 @@ fn soft() -> tui.Color { tui.Color.hex(0xa5adce) }
 fn ink() -> tui.Color { tui.Color.hex(0xc6d0f5) }
 fn panel() -> tui.Color { tui.Color.hex(0x292c3c) }
 fn base() -> tui.Color { tui.Color.hex(0x303446) }
+fn mine_bg() -> tui.Color { base().tint(mint(), 26) }
 fn highlight() -> tui.Color { tui.Color.hex(0x414559) }
 
 fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
@@ -108,19 +109,19 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
     }
 }
 
-priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, tint: tui.Color, meta: tui.Color, fresh: bool) {
+priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, meta: tui.Color, fresh: bool) {
     let badge = if fresh { " ● NEW" } else { "" }
     let width = cols.saturating_sub(5 + badge.str_width())
     let suffix = if width >= detail.str_width() + 4 { " · $detail" } else { "" }
     let who = make_preview(author, width.saturating_sub(suffix.str_width()))
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-        v.span("  @$who", tui.Style { foreground: tint, bold: true })
+        v.span("  @$who", tui.Style { foreground: sky(), bold: true })
         v.span(suffix, tinted(meta))
         if fresh { v.span(badge, tui.Style { foreground: mint(), bold: true }) }
     }
 }
 
-fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str, cols: u64) needs { std.sys.Clock } {
+fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64) needs { std.sys.Clock } {
     let start = d.stream.painted_top
     let limit = std.num.min(d.stream.len(), start + d.stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
@@ -129,26 +130,30 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str, cols: u6
         }
         for i in start..limit {
             let lead = d.stream.lead(i)
-            let mine = lead is .Some(first) && room.messages[first.index].sender == session
+            let mine = d.stream.mine(i)
             let fresh = !mine && lead is .Some(first) && first.tail && d.stream.is_new(room.messages[first.index].seq)
             match d.stream.row(i).content {
+                .Gap => v.text("", tui.TextOptions { height: .Fixed(1) }),
                 .Byline(index) => {
                     let msg = room.messages[index]
-                    let author = if mine { "you" } else { msg.author.clone() }
-                    byline(mut v, cols, author, clock_label(msg.ms), if mine { mint() } else { sky() },
-                        soft(), fresh)
+                    if mine {
+                        v.text("  ▌ you  ${clock_label(msg.ms)}", tui.TextOptions {
+                            width: .Fill, height: .Fixed(1), foreground: mint(), background: mine_bg(), bold: true,
+                        })
+                    } else { byline(mut v, cols, msg.author, clock_label(msg.ms), soft(), fresh) }
                 },
                 .LiveByline(index) => {
                     let pulse = pulse_glyph(v.now())
-                    byline(mut v, cols, d.live.replies[index].author, "replying $pulse", sky(), lavender(), false)
+                    byline(mut v, cols, d.live.replies[index].author, "replying $pulse", lavender(), false)
                 },
-                .Body(line) => v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
+                .Body(line) => v.rich(tui.TextOptions {
+                    height: .Fixed(1), width: .Fill, background: if mine { mine_bg() } else { base() },
+                }) { mut v =>
                     let accent = tui.Style { foreground: mint(), bold: true }
-                    if lead is .Some(head) && head.kind is .You {
-                        v.span("  you  ", accent)
-                    } else if lead is .Some(part) && part.kind is .Yours {
-                        v.span("       ")
-                    } else if !mine && lead is .Some(next) && next.kind is .Followup {
+                    if mine {
+                        let first = lead is .Some(head) && head.kind is .You
+                        v.span(if first { "  ▌ you  " } else { "  ▌      " }, accent)
+                    } else if lead is .Some(next) && next.kind is .Followup {
                         if fresh { v.span("  ● ", accent) } else { v.span("  · ", tinted(soft())) }
                     } else {
                         v.span("    ")
@@ -393,7 +398,7 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
             if show_older {
                 v.text("  ↑ Older messages above · press ↑ or p to load", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: sky() })
             }
-            timeline(mut v, d, room, session, cols)
+            timeline(mut v, d, room, cols)
             if search_h > 0 { search_panel(mut v, mut d, cols) }
             if show_queued { queued_line(mut v, d, room.id, cols) }
             if activity_h == 1 {

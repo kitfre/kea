@@ -17,7 +17,7 @@ test "a burst aligns your messages and marks only the last incoming followup unt
         d.live.replies.push(LiveReply { session: "s", channel: "ch-7", author: "fern", text: "typing" })
         let app = tui.TestApp.new<Intent>(36, 14)
         let _ = app.draw { mut v => draw(mut v, mut d, "local") }
-        assert app.row(1) == "  you  Ready?" && app.row(2) == "       For the demo"
+        assert app.row(1) == "  ▌ you  Ready?" && app.row(2) == "  ▌      For the demo"
         assert app.row(3) == "  @fern · ${clock_label(12_000)}" && app.row(4) == "    Yes"
         assert app.row(5) == "  · One sec" && app.row(6) == "  ● All set  NEW"
         assert app.row(7) == "  @fern · replying ${pulse_glyph(0)}"
@@ -44,12 +44,48 @@ test "new markers respect the conversation width without clipping a full followu
         let _ = app.draw { mut v => draw(mut v, mut d, "local") }
         assert app.row(1).contains("@雪") && app.row(1).ends_with(" ● NEW")
         assert app.row(5) == "  ● $body"
-        assert app.row(6) == "  @you · ${clock_label(13_000)}"
-        assert app.row(7) == "    $body" && app.row(8) == "    $body"
+        // A local row has 25 body cells here: twelve double-width glyphs, then three.
+        let first = std.text.repeat("雲", 12)
+        assert app.row(6) == "  ▌ you  $first" && app.row(7) == "  ▌      雲雲雲"
+        assert app.row(8) == "  ▌      $first" && app.row(9) == "  ▌      雲雲雲"
+        let tint = mine_bg().to_term()
+        for row in 6u64..10 {
+            assert terminal.cell_style(app.rt.grid, 2, row).fg == mint().to_term()
+            for col in [0u64, 9u64, 35u64] { assert terminal.cell_style(app.rt.grid, col, row).bg == tint }
+        }
+        assert terminal.cell_style(app.rt.grid, 4, 5).bg != tint
         app.resize(110, 14)
         let _ = app.draw { mut v => draw(mut v, mut d, "local") }
         assert app.row(1).contains("@雪") && app.row(1).ends_with(" ● NEW")
         assert app.row(5).ends_with("  ● $body  NEW")
-        assert app.row(6).ends_with("  you  $body") && app.row(7).ends_with("       $body")
+        assert app.row(6).ends_with("  ▌ you  $body") && app.row(7).ends_with("  ▌      $body")
+    }
+}
+
+test "a streaming reply after local text gets a gap only at twelve or more chat rows" {
+    provide { std.sys.Clock.Fixed } {
+        let room = chat_room()
+        room.messages.push(Message { seq: 1, sender: "local", author: "me", body: "Ready?", ms: 10_000 })
+        let d = Desk.new(.Some(move room))
+        d.live.replies.push(LiveReply { session: "s", channel: "ch-7", author: "fern", text: "typing" })
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert d.stream.height == 11 && app.row(2).contains("@fern · replying")
+        app.resize(36, 15)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert d.stream.height == 12 && app.row(2).is_empty() && app.row(3).contains("@fern · replying")
+        assert terminal.cell_style(app.rt.grid, 2, 2).bg != mine_bg().to_term()
+
+        // The composer changes the available rows even without a terminal resize.
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(2).contains("@fern · replying") && app.row(3).contains("typing")
+        assert terminal.cell_style(app.rt.grid, 4, 3).bg != mine_bg().to_term()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(2).is_empty() && app.row(3).contains("@fern · replying")
+        app.resize(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(1) == "  ▌ you  Ready?" && app.row(2).contains("@fern · replying")
     }
 }
