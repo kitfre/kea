@@ -2,10 +2,13 @@ namespace blood_kea
 
 struct ReplEntry { code: str, reply: Option<ReplReply> = .None }
 
+@derive(Copy)
+enum ReplPhase { Idle, Evaluating, ConfirmReset, Resetting }
+
 struct RoomRepl {
     editor: tui.TextInputState,
     target: Option<ReplTarget> = .None,
-    busy: bool = false,
+    phase: ReplPhase = .Idle,
     history: Vec<ReplEntry> = [],
     cursor: Option<u64> = .None,
     scratch: Option<tui.TextInputState> = .None,
@@ -17,17 +20,20 @@ struct RoomRepl {
 
 fn RoomRepl.new() -> RoomRepl { RoomRepl { editor: tui.TextInputState.multiline() } }
 
+fn RoomRepl.busy(r: RoomRepl) -> bool { r.phase is .Evaluating | .Resetting }
+
 fn RoomRepl.paste(mut r: RoomRepl, text: str) {
+    if r.phase is .ConfirmReset { return }
     if r.editor.paste(text) { r.notice = "" }
 }
 
 fn RoomRepl.submit(mut r: RoomRepl) -> Option<str> {
-    if r.busy || r.target.is_none() { return .None }
+    if !(r.phase is .Idle) || r.target.is_none() { return .None }
     let code = r.editor.text()
     if code.trim().is_empty() { return .None }
     if r.history.len() >= 24 { r.history.drop_front(1) }
     r.history.push(ReplEntry { code: code.clone() })
-    r.busy = true
+    r.phase = .Evaluating
     r.editor.clear()
     r.cursor = .None
     r.scratch = .None
@@ -37,8 +43,34 @@ fn RoomRepl.submit(mut r: RoomRepl) -> Option<str> {
     .Some(move code)
 }
 
+fn RoomRepl.start_reset(mut r: RoomRepl) -> bool {
+    if !(r.phase is .ConfirmReset) || r.target.is_none() { return false }
+    r.phase = .Resetting
+    r.notice = ""
+    true
+}
+
 fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
-    if !r.busy || r.history.is_empty() { return }
+    if r.phase is .Resetting {
+        r.phase = .Idle
+        if reply.is_error {
+            r.notice = clean_one_line(reply.text)
+            return
+        }
+        // When viewing unedited history, restore the parked draft, not old code.
+        if r.cursor is .Some(i) && r.editor.text() == r.history[i].code {
+            if std.mem.replace(mut r.scratch, .None) is .Some(draft) { r.editor = move draft }
+        }
+        r.history.clear()
+        r.scratch = .None
+        r.cursor = .None
+        r.scroll = 0
+        r.max_scroll = 0
+        r.notice = "REPL reset"
+        return
+    }
+    if !(r.phase is .Evaluating) || r.history.is_empty() { return }
+    if reply.lost { r.notice = "Ctrl+R reset · workspace lost" }
     let last = r.history.len() - 1
     if reply.text.len() > 32768 {
         let suffix = "\n… (truncated)"
@@ -47,7 +79,7 @@ fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
     }
     // Leave any draft or recall made while this was running alone.
     r.history[last].reply = .Some(move reply)
-    r.busy = false
+    r.phase = .Idle
 }
 
 priv fn RoomRepl.recall(mut r: RoomRepl, older: bool) {
@@ -115,6 +147,15 @@ fn Desk.repl_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let plain = key.mods == 0
     let ctrl = key.mods == terminal.MOD_CTRL
     let press = key.kind == terminal.KEY_PRESS
+    if d.repl.phase is .ConfirmReset {
+        if plain && press && c == 'y' { return .ResetRepl }
+        if plain && (c == terminal.KEY_ESCAPE || c == 'n') { d.repl.phase = .Idle }
+        return .Stay
+    }
+    if ctrl && c == 'r' {
+        if press && d.repl.phase is .Idle && d.repl.target.is_some() { d.repl.phase = .ConfirmReset }
+        return .Stay
+    }
     if plain && c == terminal.KEY_ESCAPE { d.mode = .Read; return .Stay }
     if plain && (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) {
         let step = std.num.max(1u64, d.repl.page)
@@ -133,7 +174,7 @@ fn Desk.repl_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if c == terminal.KEY_ENTER && !press { return .Stay }
     match d.repl.editor.handle_key(key) {
-        .Submit => if press && !d.repl.busy { return .Eval },
+        .Submit => if press && d.repl.phase is .Idle { return .Eval },
         .Changed => d.repl.notice = "",
         _ => {},
     }

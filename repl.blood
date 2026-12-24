@@ -44,17 +44,27 @@ fn Desk.invalidate_repl(mut d: Desk) {
     d.sync_repl()
 }
 
-fn Desk.plan_eval(mut d: Desk) -> Option<Command> {
+fn Desk.plan_repl(mut d: Desk, intent: Intent) -> Option<Command> {
     if !(d.mode is .Repl) { return .None }
     d.sync_repl()
     let .Some(target) = d.repl.target else { return .None }
-    let .Some(code) = d.repl.submit() else { return .None }
+    let request: ReplOp = match intent {
+        .Eval => {
+            let .Some(code) = d.repl.submit() else { return .None }
+            ReplOp.Eval { code: move code }
+        },
+        .ResetRepl => {
+            if !d.repl.start_reset() { return .None }
+            ReplOp.Reset
+        },
+        _ => return .None,
+    }
     d.eval_ticket += 1
-    .Some(.Eval { ticket: d.eval_ticket, target: target.clone(), code: move code })
+    .Some(.Repl { ticket: d.eval_ticket, target: target.clone(), request: move request })
 }
 
 fn Desk.finish_eval(mut d: Desk, ticket: u64, move reply: ReplReply) {
-    if ticket != d.eval_ticket || !d.repl.busy { return }
+    if ticket != d.eval_ticket || !d.repl.busy() { return }
     d.sync_repl()
-    if d.repl.busy { d.repl.finish(move reply) }
+    if d.repl.busy() { d.repl.finish(move reply) }
 }

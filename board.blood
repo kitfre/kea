@@ -1,0 +1,37 @@
+namespace blood_kea
+
+// A read-only projection, not a second store. Notes keeps its own revision
+// and editor; Board reads must never be used as the basis for a Notes write.
+struct BoardReceipt {
+    id: str, summary: str, by: str = "", verdict: str = "", commit: str = "", checks: Vec<str> = [],
+}
+struct BoardFriction { id: str, summary: str, area: str = "", impact: str = "" }
+struct BoardPeer { handle: str, status: str, progress: str = "" }
+struct BoardBook {
+    rev: u64 = 0,
+    goal: str = "",
+    verify: str = "",
+    decisions: Vec<str> = [],
+    questions: Vec<str> = [],
+    peers: Vec<BoardPeer> = [],
+    frictions: Vec<BoardFriction> = [], // unresolved only
+    receipts: Vec<BoardReceipt> = [], // newest first, like kea/receipts
+}
+
+@derive(Copy, Eq)
+enum BoardTab { Overview, Ledger }
+struct Board {
+    tab: BoardTab = .Overview,
+    book: BoardBook = BoardBook {},
+    ticket: u64 = 0,
+    loading: bool = false,
+    loaded: bool = false,
+    dirty: bool = false,
+    notice: str = "",
+    cursor: u64 = 0, // Ledger receipt index
+    detail: bool = false,
+    expanded: bool = false, // Show the rest of the work, decisions, questions and frictions.
+    scroll: u64 = 0, // Overview or receipt detail, in lines
+    max_scroll: u64 = 0,
+    page: u64 = 1,
+}

@@ -96,7 +96,7 @@ test "Voice needs a visible review and a fresh y; setup and cancellation stay mo
     d.voice = VoiceState { checked: true, recorder: true, detail: "Local server missing" }
     let app = tui.TestApp.new<Intent>(100, 22)
     let _ = app.draw { mut v => draw_config(mut v, mut d) }
-    assert app.contains("Space to review")
+    assert app.contains("Space/Enter to send") && app.contains("Tab to review")
     assert app.contains("Local server missing") && app.contains("pw-record (found)") && app.contains("Microphone")
     assert d.key(tui.KeyEvent { code: 'i', kind: terminal.KEY_REPEAT }) == .Stay
     assert d.key(tui.KeyEvent { code: 'i' }) == .Lifecycle(.Install)

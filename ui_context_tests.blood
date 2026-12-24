@@ -45,6 +45,14 @@ test "phone context follows whole panes and gives the inspected call its own vie
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
         let _ = app.draw { mut v => context_panel(mut v, mut d, 30, false) }
         assert app.contains("@peer21") && app.contains("12/12") && !app.contains("result-")
+
+        app.resize(34, 8)
+        d.live.agents[11].session.status = "hibernated"
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+        assert app.contains("r wake  m model  n add  a hide")
+        d.live.agents[11].session.status = "interrupted"
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+        assert app.contains("r retry turn  m model  n add") && !app.contains("r wake")
     }
 }
 

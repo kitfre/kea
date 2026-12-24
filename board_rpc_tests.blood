@@ -1,0 +1,67 @@
+namespace blood_kea
+
+priv fn board_frame(bindings: str) -> str {
+    "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-7\",\"rev\":90,\"bindings\":[$bindings]}}\n"
+}
+
+test "Board RPC: project the room brief, open frictions, peer updates and newest-first receipts" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let digest = r#"{"key":"room/digest","kind":"value","rev":88,"value":{"goal":"Ship","direction":"old","verify":"PTY","decisions":["Local",false,"Opt in"],"openQuestions":["When?"]}}"#
+        let issues = r#"{"key":"room/frictions","kind":"value","rev":78,"value":[{"id":"F1","summary":"past","status":"fixed"},null,{"id":"F2","summary":"Lag","area":"UI","impact":"slow","status":"open"}]}"#
+        let newest = r#"{"id":"z","summary":"Ready","by":"steward","commit":"abc","verdict":"pass","checks":["check",null,"test"]}"#
+        let older = r#"{"id":"a","summary":"Earlier","checks":"smoke","commit":false}"#
+        let ledger = "{\"key\":\"room/receipts\",\"kind\":\"value\",\"rev\":89,\"value\":[$newest,{},$older]}"
+        let peers = r#"{"key":"fern/progress","kind":"value","rev":66,"value":"Line\ntwo"},{"key":"fern/status","kind":"value","rev":60,"value":"active"},{"key":"ash/status","kind":"value","rev":72,"value":"done"}"#
+        assert replies.try_send(board_frame("$digest,$issues,$ledger,$peers")) is .Ok(_)
+        let book = client.read_board("ch-7")?
+        assert book.rev == 90 && book.goal == "Ship" && book.verify == "PTY"
+        assert book.decisions.len() == 2 && book.decisions[1] == "Opt in" && book.questions[0] == "When?"
+        assert book.frictions.len() == 1 && book.frictions[0].id == "F2" && book.frictions[0].impact == "slow"
+        assert book.peers.len() == 2 && book.peers[0].handle == "fern" && book.peers[0].status == "active"
+        assert book.peers[0].progress == "Line two" && book.peers[1].progress.is_empty()
+        assert book.receipts.len() == 2 && book.receipts[0].id == "z" && book.receipts[1].id == "a"
+        assert book.receipts[0].by == "steward" && book.receipts[0].commit == "abc" && book.receipts[0].verdict == "pass"
+        assert book.receipts[0].checks[1] == "test" && book.receipts[1].checks[0] == "smoke" && book.receipts[1].commit.is_empty()
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        assert call.line == "{\"type\":\"room_env_snapshot\",\"channel\":\"ch-7\",\"session_id\":\"kea-you\"}\n"
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Board RPC: tolerate sparse values, not a wrong room, invalid revision or second frame" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let empty = r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":0}}"#
+        assert replies.try_send(empty.clone()) is .Ok(_)
+        assert client.read_board("ch-7")?.rev == 0
+        let ignored = r#"null,{},{"key":"room/receipts","kind":"fn","rev":8,"source":"private","value":[{"id":"no","summary":"no"}]},{"key":"room/notes","kind":"value","rev":6,"value":2}"#
+        let peers = r#"{"key":"fern/progress","kind":"value","rev":7,"value":"orphan"},{"key":"room/status","kind":"value","rev":9,"value":"private"},{"key":"ash/status","kind":"value","rev":91,"value":"future"}"#
+        let brief = r#"{"key":"room/digest","kind":"value","rev":10,"value":{"goal":{},"direction":"Here","verify":null,"decisions":42}}"#
+        assert replies.try_send(board_frame("$ignored,$peers,$brief")) is .Ok(_)
+        let book = client.read_board("ch-7")?
+        assert book.goal == "Here" && book.verify.is_empty() && book.decisions.is_empty()
+        assert book.peers.is_empty() && book.receipts.is_empty() && book.frictions.is_empty()
+        let rows = std.text.repeat("{\"id\":\"same\",\"summary\":\"item\"},", 130)
+        assert replies.try_send(board_frame("{\"key\":\"room/receipts\",\"kind\":\"value\",\"rev\":89,\"value\":[$rows{}]}")) is .Ok(_)
+        assert client.read_board("ch-7")?.receipts.len() == 128
+        for bad in [
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-8","rev":90}}"#,
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-7"}}"#,
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":-1}}"#,
+            "$empty$empty", "{bad",
+        ] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let _ = client.read_board("ch-7") ?? continue
+            assert false
+        }
+    }
+}

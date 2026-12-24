@@ -1,0 +1,108 @@
+namespace blood_kea
+
+priv fn board_rows(ids: Vec<str>) -> BoardReply {
+    let book = BoardBook {}
+    for id in ids { book.receipts.push(BoardReceipt { id: id.clone(), summary: "check" }) }
+    .Loaded(move book)
+}
+
+test "Board pages Overview, switches tabs and hands off to the Notes reader" {
+    let d = Desk.new(.Some(fixture(1)))
+    assert d.open_board(.Overview) == .LoadBoard
+    d.board.page = 4
+    d.board.max_scroll = 6
+    let _ = d.board_key(tui.KeyEvent { code: 'g', mods: terminal.MOD_SHIFT })
+    assert d.board.scroll == 6
+    let _ = d.board_key(tui.KeyEvent { code: terminal.KEY_PAGE_UP })
+    let _ = d.board_key(tui.KeyEvent { code: ' ', kind: terminal.KEY_REPEAT })
+    let _ = d.board_key(tui.KeyEvent { code: ' ', mods: terminal.MOD_SHIFT })
+    assert !d.board.expanded && d.board.scroll == 2
+    let space = tui.KeyEvent { code: ' ' }
+    let _ = d.board_key(space)
+    assert d.board.expanded && d.board.scroll == 0 && d.board.max_scroll == 0
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.board_key(enter)
+    let _ = d.board_key(space)
+    assert d.board.tab is .Ledger && d.board.expanded
+    let _ = d.board_key(enter)
+    assert !d.board.detail
+    let _ = d.board_key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.board.tab is .Overview
+    let back = tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }
+    let _ = d.board_key(back)
+    assert d.board.tab is .Ledger
+    assert d.board_key(back) == .Notes(.Load) && d.mode is .Notes && d.notes.mode is .Cards
+}
+
+test "Board keeps receipt detail by ID on refresh and closes it if that receipt disappears" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_board(.Ledger)
+    let .Some(.LoadBoard { room, ticket }) = d.plan_board() else { assert false; return }
+    let _ = d.finish_board(room, ticket, board_rows(["a", "b", "c"]))
+    d.board.page = 2
+    let _ = d.board_key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+    let _ = d.board_key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    d.board.max_scroll = 3
+    let _ = d.board_key(tui.KeyEvent { code: 'j' })
+    assert d.board.detail && d.board.cursor == 2 && d.board.scroll == 1
+    assert d.board_key(tui.KeyEvent { code: 'r' }) == .LoadBoard
+    let .Some(.LoadBoard { ticket: refresh, .. }) = d.plan_board() else { assert false; return }
+    let _ = d.finish_board(room, refresh, board_rows(["c", "b", "a"]))
+    assert d.board.detail && d.board.cursor == 0 && d.board.scroll == 1
+    let .Some(.LoadBoard { ticket: next, .. }) = d.plan_board() else { assert false; return }
+    let _ = d.finish_board(room, next, board_rows(["b"]))
+    assert !d.board.detail && d.board.cursor == 0 && d.board.scroll == 0
+    let _ = d.board_key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.board_key(esc)
+    assert d.mode is .Board && !d.board.detail
+    let _ = d.board_key(esc)
+    assert d.mode is .Read
+}
+
+test "Board distinguishes receipts sharing a session ID and closes ambiguous or renamed detail" {
+    for ambiguous in [false, true] {
+        let d = Desk.new(.Some(fixture(1)))
+        let _ = d.open_board(.Ledger)
+        let other = BoardReceipt { id: "session", summary: "Build" }
+        let quota = BoardReceipt { id: "session", summary: "Quota review" }
+        d.board.loaded = true
+        d.board.book.receipts = [other.clone(), quota.clone()]
+        d.board.cursor = 1
+        d.board.detail = true
+        let .Some(.LoadBoard { room, ticket }) = d.plan_board() else { assert false; return }
+        let fresh = BoardBook { receipts: [BoardReceipt { id: "new", summary: "Tests" }, move other, quota.clone()] }
+        let _ = d.finish_board(room, ticket, .Loaded(move fresh))
+        assert d.board.detail && d.board.cursor == 2
+        let .Some(.LoadBoard { ticket: next, .. }) = d.plan_board() else { assert false; return }
+        let changed = BoardBook { receipts: [BoardReceipt { id: "session", summary: "Renamed" }] }
+        if ambiguous { changed.receipts = [quota.clone(), move quota] }
+        let _ = d.finish_board(room, next, .Loaded(move changed))
+        assert !d.board.detail && d.board.cursor < d.board.book.receipts.len()
+    }
+}
+
+test "Board coalesces refreshes and ignores late reads across close and reopen" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_board(.Overview)
+    let .Some(.LoadBoard { room, ticket }) = d.plan_board() else { assert false; return }
+    assert room == "ch-7" && d.plan_board().is_none() && !d.board.dirty
+    for _ in 0..2 {
+        assert d.board_key(tui.KeyEvent { code: 'r' }) == .LoadBoard
+        assert d.plan_board().is_none()
+    }
+    let _ = d.finish_board("other", ticket, .Failed("wrong"))
+    assert d.board.loading && d.board.dirty && d.board.notice.is_empty()
+    let .Some(.LoadBoard { ticket: next, .. }) = d.finish_board(room, ticket, board_rows(["saved"])) else { assert false; return }
+    assert next > ticket && d.board.loading && !d.board.dirty
+    assert d.finish_board(room, next, .Failed("offline")).is_none()
+    assert d.board.loaded && d.board.notice == "offline" && d.board.book.receipts[0].id == "saved"
+    let .Some(.LoadBoard { ticket: old, .. }) = d.plan_board() else { assert false; return }
+    let _ = d.board_key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.finish_board(room, old, board_rows(["late"])).is_none()
+    assert d.mode is .Read && d.board.book.receipts[0].id == "saved"
+    let _ = d.open_board(.Overview)
+    let .Some(.LoadBoard { ticket: current, .. }) = d.plan_board() else { assert false; return }
+    let _ = d.finish_board(room, old, board_rows(["late"]))
+    assert current > old && d.board.loading && !d.board.loaded && d.board.book.receipts.is_empty()
+}

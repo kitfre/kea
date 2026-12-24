@@ -1,0 +1,106 @@
+namespace blood_kea
+
+// At (24, 2): peer byline, body, gap, local body, gap, peer byline, body.
+priv fn pick_fixture() -> Stream {
+    let room = Room { id: "ch-7", name: "garden", visibility: "private", messages: [
+        Message { seq: 1, sender: "fern", author: "Fern", ms: 1, body: "A界e\u{301}Z" },
+        Message { seq: 2, sender: "me", author: "Me", ms: 2, body: "my **words**" },
+        Message { seq: 3, sender: "fern", author: "Fern", ms: 3, body: "plain" },
+    ] }
+    let s = Stream {}
+    s.layout(room, 34, 12, [], "me")
+    s.pick_view(24, 2, 40)
+    move s
+}
+
+test "chat copy: reverse drag rounds out wide and combining clusters" {
+    let s = pick_fixture()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 31, 3)
+    s.pick_mouse(terminal.MOUSE_DRAG, 0, 30, 3)
+    assert s.pick.selected() && s.pick.text() == "界e\u{301}"
+    assert s.pick.span(1) is .Some((a, b)) && a == 1 && b == 7
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 30, 3)
+    s.pick_mouse(terminal.MOUSE_DRAG, 0, 39, 8)
+    assert s.pick.text() == "界e\u{301}"
+}
+
+test "chat copy: only body text across local and peer rows, in either direction" {
+    let s = pick_fixture()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 30, 3)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 30, 8)
+    let expected = "界e\u{301}Z\nmy words\npla"
+    assert s.pick.text() == expected && s.pick.span(2).is_none() && s.pick.span(5).is_none()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 30, 8)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 30, 3)
+    assert s.pick.text() == expected
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 36, 5)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 90, 5)
+    assert s.pick.text() == "words"
+}
+
+test "chat copy: a blank code line keeps its newline without a highlight span" {
+    let room = Room { id: "ch-7", name: "garden", visibility: "private", messages: [
+        Message { seq: 1, sender: "fern", author: "Fern", ms: 1, body: "```\nfirst\n\n  last\n```" },
+    ] }
+    let s = Stream {}
+    s.layout(room, 34, 12)
+    s.pick_view(0, 0, 40)
+    // The byline and code header precede the three code rows.
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 4, 2)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 9, 4)
+    assert s.pick.span(3).is_none() && s.pick.text() == "first\n\n  last"
+}
+
+test "chat copy: click, byline and gutters do not start selections" {
+    let s = pick_fixture()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 3)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 28, 3)
+    assert !s.pick.selected() && s.pick.text().is_empty()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 2)
+    s.pick_mouse(terminal.MOUSE_DRAG, 0, 30, 3)
+    assert !s.pick.selected()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 30, 5)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 36, 5)
+    assert !s.pick.selected()
+}
+
+test "chat copy: clip to the painted pane and return absolute stream spans" {
+    let s = pick_fixture()
+    s.painted_top = 5
+    s.pick_view(24, 2, 7)
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 3)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 60, 3)
+    assert s.pick.span(1).is_none() && s.pick.span(6).is_some() && s.pick.text() == "pla"
+}
+
+test "chat copy: unrelated updates don't break a drag but extending into stale text does" {
+    let s = pick_fixture()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 3)
+    s.history[5].at.seq = 10
+    s.pick_view(24, 2, 40)
+    s.pick_mouse(terminal.MOUSE_DRAG, 0, 32, 3)
+    assert s.pick.selected()
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 30, 8)
+    assert !s.pick.selected() && s.pick.text().is_empty()
+}
+
+test "chat copy: revalidate selected anchors and pane before painting" {
+    let s = pick_fixture()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 3)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 32, 3)
+    s.pick_view(24, 2, 40)
+    assert s.pick.selected()
+    s.history[1].at.seq = 9
+    s.pick_view(24, 2, 40)
+    assert !s.pick.selected()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 8)
+    s.pick_mouse(terminal.MOUSE_DRAG, 0, 32, 8)
+    s.pick_view(24, 2, 39)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 32, 8)
+    assert !s.pick.selected()
+    s.pick_mouse(terminal.MOUSE_PRESS, 0, 28, 8)
+    s.pick_mouse(terminal.MOUSE_RELEASE, 0, 32, 8)
+    s.order.clear()
+    s.pick_view(24, 2, 39)
+    assert !s.pick.selected() && s.pick.span(6).is_none()
+}

@@ -56,14 +56,35 @@ priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: 
 }
 
 priv fn repl_help(width: u64, multiline: bool, two: bool) -> str {
-    if width >= 90 { return "Enter run  Alt+Enter newline  Tab complete  ↑↓/Ctrl+P/N recall  PgUp/Dn scroll  Esc back" }
+    if width >= 104 { return "Enter run  Alt+Enter newline  Tab complete  ↑↓/Ctrl+P/N recall  PgUp/Dn scroll  Esc back" }
     let recall = if multiline { "Ctrl+P/N" } else { "↑↓" }
-    if width >= 75 { return "Enter run  Alt+Enter newline  Tab complete  $recall recall  PgUp/Dn  Esc" }
+    if width >= 93 { return "Enter run  Alt+Enter newline  Tab complete  $recall recall  PgUp/Dn  Esc back" }
+    if width >= 75 { return "Enter run  Alt+Enter ↵  Tab complete  $recall  PgDn  Esc" }
     if two { return "Enter run  Alt+Enter newline  Esc" }
     if width >= 32 { "Enter run  Tab complete  Esc" } else { "Enter run  Esc" }
 }
 
+// Keep untrusted eval output off the screen while asking for confirmation.
+priv fn confirm_repl_reset(mut v: tui.View<Intent>, name: str) {
+    let room = make_preview(name, v.cols.to_u64().saturating_sub(18))
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            v.text_untrusted(" Reset REPL for #${room}?", tui.TextOptions {
+                foreground: amber(), bold: true, background: panel(), width: .Fill, height: .Fixed(1),
+            })
+            v.text(" Clears Janet bindings, results,", tui.TextOptions { foreground: ink() })
+            v.text(" history and REPL pins.", tui.TextOptions { foreground: ink() })
+            v.text(" Keeps messages and notes.", tui.TextOptions { foreground: mint() })
+        }
+        v.text(" y reset  Esc cancel", tui.TextOptions {
+            foreground: amber(), bold: true, background: panel(), width: .Fill, height: .Fixed(1),
+        })
+    }
+}
+
 fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
+    let name = if d.room is .Some(room) { room.name.clone() } else { "" }
+    if d.repl.phase is .ConfirmReset { confirm_repl_reset(mut v, name); return }
     let cols = v.cols.to_u64()
     let rows = v.rows.to_u64()
     let width = std.num.max(1u64, cols.saturating_sub(4))
@@ -72,7 +93,8 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
     let header = rows >= 4
     let footer = rows >= 3
     let enabled = d.repl.target.is_some()
-    let two = enabled && rows >= 8 && cols >= 34 && cols < 75
+    let resetting = d.repl.phase is .Resetting
+    let two = enabled && !resetting && rows >= 8 && cols >= 34 && cols < 75
     let notice = enabled && !d.repl.notice.is_empty() && rows >= 5
     let extra = (if header { 1u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 })
         + (if two { 1u64 } else { 0u64 }) + (if notice { 1u64 } else { 0u64 })
@@ -83,15 +105,16 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
     let index = std.num.min(d.repl.cursor ?? latest, latest)
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
         if header {
-            let name = if d.room is .Some(room) { room.name.clone() } else { "" }
             let cwd = if d.repl.target is .Some(target) { " · ${target.cwd}" } else { "" }
-            let badge = if d.repl.busy { " Running… " } else if count > 0 { " ${index + 1}/$count" } else { "" }
+            let badge = if resetting { " Resetting… " }
+                else if d.repl.phase is .Evaluating { " Running… " }
+                else if count > 0 { " ${index + 1}/$count" } else { "" }
             let title = " Janet REPL "
             let scope = make_preview("#$name$cwd", cols.saturating_sub(title.len() + badge.str_width()))
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
                 v.text(title, tui.TextOptions { foreground: mint(), bold: true })
                 v.text_untrusted(scope, tui.TextOptions { foreground: ink(), width: .Fill })
-                v.text(badge, tui.TextOptions { foreground: if d.repl.busy { amber() } else { sky() } })
+                v.text(badge, tui.TextOptions { foreground: if d.repl.busy() { amber() } else { sky() } })
             }
         }
         if body > 0 {
@@ -107,11 +130,14 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
         repl_prompt(mut v, d.repl.editor, lines, width, editor, enabled)
         if footer {
             let multiline = d.repl.editor.line_count() > 1
-            let help = if enabled { repl_help(cols, multiline, two) } else { "Esc back" }
+            let help = if enabled && !resetting { repl_help(cols, multiline, two) } else { "Esc back" }
+            let reset = if enabled && d.repl.phase is .Idle { "  Ctrl+R reset" } else { "" }
+            if !two && 1 + help.str_width() + reset.len() <= cols { help.push(reset) }
             v.text(" $help", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
             if two {
-                let recall = if multiline { "Ctrl+P/N" } else { "↑↓ recall" }
-                v.text(" Tab complete  $recall  PgUp/Dn", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
+                let recall = if multiline { "Ctrl+P/N" } else if cols < 35 { "↑↓" } else { "↑↓ recall" }
+                let more = if cols >= 48 { " Tab complete  $recall  PgUp/Dn$reset" } else { " Tab  $recall  PgDn$reset" }
+                v.text(more, tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
             }
         }
     }

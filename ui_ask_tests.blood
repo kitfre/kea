@@ -1,5 +1,85 @@
 namespace blood_kea
 
+// At 120×30 the 86×26 frame leaves 17 columns and two rows on each side.
+priv fn floating_over_garden(app: tui.TestApp<Intent>) -> bool {
+    app.row(0).contains("#garden") && app.row(1).contains("@fern") && app.row(2).contains("line 10")
+        && terminal.cell_style(app.rt.grid, 2, 1).fg != sky().to_term()
+        && terminal.cell_style(app.rt.grid, 17, 2).fg == mint().to_term()
+}
+
+test "Ask floats over an unread room, fills a narrow terminal and restores the room on Esc" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(10)))
+        d.draft.set_text("garden draft")
+        let app = tui.TestApp.new<Intent>(120, 30)
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert d.mode is .Read && app.contains("#garden")
+        // This arrival has never been painted in the foreground.
+        let fresh = fixture(11)
+        fresh.unread = 1
+        d.refresh(move fresh)
+        let _ = d.key(tui.KeyEvent { code: '?' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert floating_over_garden(app)
+        assert app.contains("kea / Ask") && app.contains("Enter ask")
+        assert d.nav.unread("ch-7", 1) == 1 && d.stream.is_new(15)
+
+        let thread = fixture(30)
+        thread.id = "ch-9"
+        thread.name = "Side chat"
+        thread.ephemeral = true
+        d.ask.update([Channel { id: "ch-9", name: .Some("Side chat"), visibility: "private", ephemeral: true }])
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        let .Some(.Ask { ticket, job: .Open(_) }) = d.plan_ask() else { assert false; return }
+        let _ = d.finish_ask(ticket, .Opened(move thread), 1)
+        for cols in [120u16, 36u16, 120u16] {
+            app.resize(cols, if cols == 36 { 14 } else { 30 })
+            let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+            assert app.contains("Private") && app.contains("line 34") && app.contains("i reply") && app.contains("Esc back")
+            if cols == 36 {
+                assert app.row(0).contains("Ask") && !app.contains("#garden") && !app.contains("line 10")
+            } else {
+                assert floating_over_garden(app)
+                assert app.contains("Side chat") && app.contains("P keep")
+            }
+        }
+        // After re-widening, select the first word in the private pane, not the backdrop.
+        assert app.row(5).contains("line 30")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 22, row: 5, mods: 0 }, b"")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 25, row: 5, mods: 0 }, b"")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 25, row: 5, mods: 0 }, b"")
+        assert d.stream.pick.text() == "line"
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        assert d.key(esc) == .Stay && !d.stream.pick.selected() && d.ask.active() && d.id() == "ch-9"
+        let _ = d.key(esc)
+        assert d.mode is .Read && !d.ask.active() && d.id() == "ch-7" && d.draft.text() == "garden draft"
+        assert d.nav.unread("ch-7", 1) == 1 && d.stream.is_new(15)
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("#garden") && app.contains("line 15") && !app.contains("line 34")
+    }
+}
+
+test "Channels marks the room with a draft both while active and after switching away" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(10)))
+        d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], d.id())
+        d.draft.set_text("unfinished")
+        let app = tui.TestApp.new<Intent>(60, 14)
+        let _ = d.key(tui.KeyEvent { code: 'c' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.row(2).contains("● garden") && app.row(2).contains("✎")
+        assert !app.row(3).contains("✎")
+        let woods = fixture(30)
+        woods.id = "ch-8"
+        woods.name = "woods"
+        d.open(move woods)
+        let _ = d.key(tui.KeyEvent { code: 'c' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.row(2).contains("# garden") && app.row(2).contains("✎")
+        assert app.row(3).contains("● woods") && !app.row(3).contains("✎")
+    }
+}
+
 test "Ask notebook keeps a multiline question and tracks a recent chat across resize" {
     provide { std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)), "/project")

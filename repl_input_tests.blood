@@ -17,14 +17,14 @@ test "Room REPL input: one press submits, typing and leaving during eval preserv
     d.repl.paste("  42)")
     assert d.repl_key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT }) == .Stay
     assert d.repl_key(enter) == .Eval && d.repl.submit() == .Some("  (do\n  42)")
-    assert d.repl.busy && d.repl.editor.is_empty() && d.repl.history[0].reply.is_none()
+    assert d.repl.busy() && d.repl.editor.is_empty() && d.repl.history[0].reply.is_none()
     let _ = d.repl_key(tui.KeyEvent { code: 'x' })
     d.repl.paste("y")
     assert d.repl_key(enter) == .Stay && d.repl.submit().is_none()
     let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
-    assert d.mode is .Read && d.repl.busy
+    assert d.mode is .Read && d.repl.busy()
     d.repl.finish(ReplReply { text: "⇒ 42", is_error: false })
-    assert !d.repl.busy && d.repl.editor.text() == "xy" && d.repl.history.len() == 1
+    assert !d.repl.busy() && d.repl.editor.text() == "xy" && d.repl.history.len() == 1
     assert d.repl.history[0].reply is .Some(result) && result.text == "⇒ 42"
 }
 
@@ -58,7 +58,7 @@ test "Room REPL input: Tab completes a local prefix at the caret without evaluat
     d.repl.paste("(files/re)")
     let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_LEFT })
     assert d.repl_key(tab) == .Stay && d.repl.editor.text() == "(files/read)"
-    assert !d.repl.busy && d.repl.history.is_empty()
+    assert !d.repl.busy() && d.repl.history.is_empty()
     d.repl.editor.set_text("(room/")
     let _ = d.repl_key(tab)
     assert d.repl.notice.contains("room/get") && d.repl.editor.text() == "(room/"
@@ -81,4 +81,35 @@ test "Room REPL input: require a target and bound history and UTF-8 output" {
     }
     assert r.history.len() == 24 && r.history[0].code == "1"
     assert r.history[23].reply is .Some(reply) && reply.is_error && reply.text.len() <= 32768 && reply.text.ends_with("(truncated)")
+}
+
+test "room REPL: lost prompt, confirmation and reset never replay a submission" {
+    let d = input_repl()
+    let reset = tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }
+    let yes = tui.KeyEvent { code: 'y' }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    d.repl.paste("(print 42)")
+    assert d.repl.submit().is_some()
+    assert d.repl_key(reset) == .Stay && d.repl.phase is .Evaluating
+    d.repl.finish(ReplReply { text: "unavailable", lost: true, is_error: true })
+    assert d.repl.notice.contains("Ctrl+R") && !d.repl.start_reset()
+    d.repl.paste("next")
+    assert d.repl_key(reset) == .Stay && d.repl.phase is .ConfirmReset
+    d.repl.paste("y\n")
+    assert d.repl_key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.repl_key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.repl_key(esc) == .Stay && d.mode is .Repl && d.repl.phase is .Idle
+    assert d.repl.editor.text() == "next" && d.repl.history.len() == 1
+    let _ = d.repl_key(reset)
+    assert d.repl_key(yes) == .ResetRepl && d.repl.start_reset()
+    assert !d.repl.start_reset() && d.repl.submit().is_none()
+    d.repl.finish(ReplReply { text: "disconnected", is_error: true })
+    assert d.repl.notice.contains("disconnected") && d.repl.history.len() == 1
+    let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_UP })
+    assert d.repl.editor.text() == "(print 42)"
+    let _ = d.repl_key(reset)
+    assert d.repl_key(yes) == .ResetRepl && d.repl.start_reset()
+    d.repl.finish(ReplReply { text: "restarted", is_error: false })
+    assert d.repl.phase is .Idle && d.repl.editor.text() == "next" && d.repl.history.is_empty()
+    assert d.repl.cursor.is_none() && d.repl.scratch.is_none() && d.repl.notice == "REPL reset"
 }

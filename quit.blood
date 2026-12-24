@@ -1,0 +1,36 @@
+namespace blood_kea
+
+// Follow-up drafts use the same per-room storage as ordinary messages.
+// The new-question editor is independent and may be hidden behind a chat.
+fn Desk.has_drafts(d: Desk) -> bool {
+    if !d.draft.is_empty() || !d.ask.editor.is_empty() { return true }
+    for id in d.saved.keys_view() {
+        if d.saved.get_view(id) is .Some(place) && !place.draft.is_empty() { return true }
+    }
+    false
+}
+
+fn Desk.quit_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
+    if key.code == 'y' { return .Quit }
+    if key.code == 'n' || key.code == terminal.KEY_ESCAPE { d.confirm_quit = false }
+    .Stay
+}
+
+fn draw_quit(mut v: tui.View<Intent>, d: Desk) {
+    if !d.confirm_quit { return }
+    let width = std.num.min(v.cols, 38u16)
+    let framed = width >= 24 && v.rows >= 5
+    // A pending send or Ask may have completed since the quit request.
+    let title = if !d.has_drafts() { "Quit Kea?" }
+        else if width >= 34 { "Quit and discard unsent drafts?" } else { "Discard drafts?" }
+    let keys = if width >= 24 { "y quit   n/Esc cancel" } else { "y quit  n stay" }
+    v.overlay("confirm-quit", tui.Overlay {
+        width: .Fixed(width), height: .Fixed(if framed { 5u16 } else { 2u16 }),
+        border: if framed { .Rounded } else { .None }, border_color: amber(),
+        background: panel(), backdrop_alpha: 112, justify: .SpaceBetween,
+    }) { mut v =>
+        v.text(title, tui.TextOptions { width: .Fill, height: .Fixed(1), align: .Center, foreground: ink(), bold: true })
+        v.text(keys, tui.TextOptions { width: .Fill, height: .Fixed(1), align: .Center, foreground: amber() })
+    }
+}

@@ -13,9 +13,9 @@ test "room REPL: paste, run and return without sending or replacing a chat draft
     let open = tui.KeyEvent { code: ';' }
     assert d.key(open) == .Stay && d.mode is .Repl
     let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 7 } }, b"(+ 1 2)")
-    assert !d.repl.busy && d.draft.text() == "chat"
+    assert !d.repl.busy() && d.draft.text() == "chat"
     let intent = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
-    let .Some(.Eval { ticket, target, code }) = d.plan(intent) else { assert false; return }
+    let .Some(.Repl { ticket, target, request: .Eval { code } }) = d.plan(intent) else { assert false; return }
     assert target.room == "ch-7" && target.epoch == "route-A" && target.cwd == "/first" && code == "(+ 1 2)"
     let _ = d.key(tui.KeyEvent { code: '?' })
     let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
@@ -26,15 +26,15 @@ test "room REPL: paste, run and return without sending or replacing a chat draft
     assert d.repl.editor.text() == "?" && d.repl.history[0].reply is .Some(reply) && reply.text == "⇒ 3"
 }
 
-test "room REPL: reset freezes the draft and a late outcome cannot finish a new run" {
+test "room REPL: channel reset freezes the draft and a late outcome cannot finish a new run" {
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
     d.open_repl()
     d.repl.paste("first")
-    let .Some(.Eval { ticket, .. }) = d.plan(.Eval) else { assert false; return }
+    let .Some(.Repl { ticket, request: .Eval { .. }, .. }) = d.plan(.Eval) else { assert false; return }
     d.repl.paste("draft")
     let changes = Changes {}
     changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7","replRouteEpoch":"route-B"}}"#, mut d, "kea-you", 0)?
-    assert d.repl.target.is_none() && !d.repl.busy && d.repl.history.is_empty()
+    assert d.repl.target.is_none() && !d.repl.busy() && d.repl.history.is_empty()
     let next = eval_room_fixture()
     next.repl_epoch = .Some("route-B")
     next.workspaces = []
@@ -44,13 +44,52 @@ test "room REPL: reset freezes the draft and a late outcome cannot finish a new 
     d.open_repl()
     assert d.repl.editor.is_empty()
     d.repl.paste("second")
-    assert d.plan(.Eval) is .Some(.Eval { target, .. }) && target.cwd == "/launch" && target.epoch == "route-B"
+    assert d.plan(.Eval) is .Some(.Repl { target, request: .Eval { .. }, .. }) && target.cwd == "/launch" && target.epoch == "route-B"
     d.finish_eval(ticket, ReplReply { text: "late", is_error: false })
-    assert d.repl.busy && d.repl.history[0].reply.is_none()
+    assert d.repl.busy() && d.repl.history[0].reply.is_none()
     let other = eval_room_fixture()
     other.id = "ch-9"
     d.open(move other)
     assert d.repl.history.is_empty() && d.repl.target.is_none()
+}
+
+test "room REPL: reset uses a fresh ticket and never replays a lost evaluation" {
+    let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.open_repl()
+    d.repl.paste("(def a 1)")
+    let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
+    let lost = ReplReply { text: "workspace lost", is_error: true, lost: true }
+    assert d.apply(.Evaluated { ticket, reply: move lost }, 1).is_none()
+    d.repl.paste("draft")
+    assert d.plan(.ResetRepl).is_none()
+    let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+    assert d.repl.phase is .ConfirmReset && d.plan(.Eval).is_none()
+    let confirm = d.key(tui.KeyEvent { code: 'y' })
+    let .Some(.Repl { ticket: reset, target, request: .Reset }) = d.plan(confirm) else { assert false; return }
+    assert reset != ticket && target.epoch == "route-A" && target.cwd == "/first"
+    assert d.plan(confirm).is_none() && d.plan(.Eval).is_none()
+    d.finish_eval(ticket, ReplReply { text: "late", is_error: false })
+    assert d.repl.phase is .Resetting && d.repl.history.len() == 1
+    let reply = ReplReply { text: "ok", is_error: false }
+    assert d.apply(.Evaluated { ticket: reset, reply: move reply }, 2).is_none()
+    assert d.repl.phase is .Idle && d.repl.history.is_empty() && d.repl.editor.text() == "draft"
+}
+
+test "room REPL: changing route during confirmation cannot reset the new workspace" {
+    let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.open_repl()
+    d.repl.paste("draft")
+    let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+    assert d.repl.phase is .ConfirmReset
+    let next = eval_room_fixture()
+    next.repl_epoch = .Some("route-B")
+    d.refresh(move next)
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay && d.plan(.ResetRepl).is_none()
+    assert d.mode is .Repl && d.repl.target.is_none() && d.repl.editor.text() == "draft"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.open_repl()
+    assert d.repl.target is .Some(target) && target.epoch == "route-B"
+    assert d.plan(.ResetRepl).is_none() && d.eval_ticket == 0
 }
 
 test "room REPL: no unbound fallback for a missing epoch or invalid primary mount" {

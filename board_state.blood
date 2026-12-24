@@ -1,0 +1,121 @@
+namespace blood_kea
+
+enum BoardReply { Loaded(BoardBook), Failed(str) }
+
+fn Desk.open_board(mut d: Desk, tab: BoardTab) -> Intent {
+    if d.room.is_none() { return .Stay }
+    // Never carry another room's projection across an open, even during a read.
+    d.board = Board { tab, ticket: d.board.ticket }
+    d.mode = .Board
+    .LoadBoard
+}
+
+priv fn Board.show(mut b: Board, tab: BoardTab, detail: bool = false) {
+    b.tab = tab
+    b.detail = detail
+    b.scroll = 0
+    b.max_scroll = 0
+    b.page = 1
+}
+
+priv fn Board.navigate(mut b: Board, c: u32, shift: bool) {
+    let list = b.tab is .Ledger && !b.detail
+    let pos = if list { b.cursor } else { b.scroll }
+    let last = if list { b.book.receipts.len().saturating_sub(1) } else { b.max_scroll }
+    let page = std.num.max(1u64, b.page)
+    let next = if c == 'G' || (shift && c == 'g') { last }
+        else if shift { return }
+        else if c == 'g' { 0u64 }
+        else if c == 'j' || c == terminal.KEY_DOWN { pos.saturating_add(1) }
+        else if c == 'k' || c == terminal.KEY_UP { pos.saturating_sub(1) }
+        else if c == terminal.KEY_PAGE_DOWN { pos.saturating_add(page) }
+        else if c == terminal.KEY_PAGE_UP { pos.saturating_sub(page) }
+        else { return }
+    if list { b.cursor = std.num.min(last, next) } else { b.scroll = std.num.min(last, next) }
+}
+
+fn Desk.board_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind == terminal.KEY_RELEASE { return .Stay }
+    let c = key.code
+    let shift = key.mods == terminal.MOD_SHIFT
+    if !shift && key.mods != 0 { return .Stay }
+    let fresh = key.kind == terminal.KEY_PRESS
+    if fresh && c == terminal.KEY_TAB {
+        if d.board.tab is .Overview {
+            if !shift { return d.open_notes(false) }
+            d.board.show(.Ledger)
+        } else {
+            if shift { return d.open_notes(false) }
+            d.board.show(.Overview)
+        }
+        return .Stay
+    }
+    if fresh && !shift {
+        if c == terminal.KEY_ESCAPE {
+            if d.board.detail { d.board.show(.Ledger) } else { d.mode = .Read }
+            return .Stay
+        }
+        if c == ' ' && d.board.tab is .Overview {
+            d.board.expanded = !d.board.expanded
+            d.board.scroll = 0
+            d.board.max_scroll = 0
+            return .Stay
+        }
+        if c == 'r' { d.board.dirty = true; return .LoadBoard }
+        if c == '2' || c == 'n' { return d.open_notes(false) }
+        if c == '1' { d.board.show(.Overview) }
+        if c == '3' { d.board.show(.Ledger) }
+        if c == terminal.KEY_ENTER {
+            if d.board.tab is .Overview { d.board.show(.Ledger) }
+            else if !d.board.detail && d.board.cursor < d.board.book.receipts.len() { d.board.show(.Ledger, true) }
+        }
+    }
+    d.board.navigate(c, shift)
+    .Stay
+}
+
+fn Desk.plan_board(mut d: Desk) -> Option<Command> {
+    if !(d.mode is .Board) || d.room.is_none() || d.board.loading { return .None }
+    d.board.dirty = false
+    d.board.loading = true
+    d.board.notice = ""
+    d.board.ticket += 1
+    .Some(.LoadBoard { room: d.id(), ticket: d.board.ticket })
+}
+
+// One session ID can label several receipts. Don't guess if even the
+// (id, summary) pair is ambiguous on either side of a refresh.
+priv fn BoardBook.unique_receipt(book: BoardBook, prior: BoardReceipt) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..book.receipts.len() {
+        let row = book.receipts[i]
+        if row.id != prior.id || row.summary != prior.summary { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn Board.install(mut b: Board, move book: BoardBook) {
+    let selected: Option<u64> = .None
+    if b.cursor < b.book.receipts.len() {
+        let prior = b.book.receipts[b.cursor]
+        if b.book.unique_receipt(prior).is_some() { selected = book.unique_receipt(prior) }
+    }
+    // A replacement at the same index is not the detail the reader opened.
+    if b.detail && selected.is_none() { b.show(.Ledger) }
+    b.cursor = selected ?? std.num.min(b.cursor, book.receipts.len().saturating_sub(1))
+    b.book = move book
+    b.loaded = true
+}
+
+fn Desk.finish_board(mut d: Desk, room: str, ticket: u64, move reply: BoardReply) -> Option<Command> {
+    if !(d.mode is .Board) || !d.board.loading || ticket != d.board.ticket || room != d.id() { return .None }
+    d.board.loading = false
+    match move reply {
+        .Loaded(book) => d.board.install(move book),
+        .Failed(reason) => d.board.notice = reason,
+    }
+    if d.board.dirty { return d.plan_board() }
+    .None
+}

@@ -79,7 +79,7 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
     let count = d.nav.unread(room.id, room.unread)
     let tint = if !d.online { amber() } else if count > 0 { sky() } else if paused { amber() } else { mint() }
     let label = if !d.online { "reconnecting" }
-                else if count > 0 && v.cols < 46 { "↓ $count new · t" }
+                else if count > 0 && cols < 46 { "↓ $count new · t" }
                 else if count == 1 { "↓ 1 new message · t" }
                 else if count > 1 { "↓ $count new messages · t" }
                 else if paused { "↑ paused" } else { "● live" }
@@ -87,10 +87,10 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
         if d.quick_chat() {
             v.text("Ask  ", tui.TextOptions { foreground: mint(), bold: true })
             let scope = if room.visibility != "private" { "Not private" } else if room.ephemeral { "Private · 24h default" } else { "Private" }
-            if v.cols >= 52 {
+            if cols >= 52 {
                 v.text_untrusted(clean_one_line(room.name), tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
             }
-            v.text("$scope  ", tui.TextOptions { width: if v.cols >= 52 { .Hug } else { .Fill },
+            v.text("$scope  ", tui.TextOptions { width: if cols >= 52 { .Hug } else { .Fill },
                 foreground: if room.visibility == "private" { soft() } else { amber() } })
         } else {
             let visibility = " · ${clean_one_line(room.visibility)}"
@@ -121,18 +121,18 @@ priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, met
     }
 }
 
-fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64) needs { std.sys.Clock } {
-    let start = d.stream.painted_top
-    let limit = std.num.min(d.stream.len(), start + d.stream.height)
+fn timeline(mut v: tui.View<Intent>, stream: Stream, room: Room, cols: u64) needs { std.sys.Clock } {
+    let start = stream.painted_top
+    let limit = std.num.min(stream.len(), start + stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if limit == 0 {
             v.text("  No messages yet. Press i to write, or a → n to start an agent.", tui.TextOptions { foreground: soft() })
         }
         for i in start..limit {
-            let lead = d.stream.lead(i)
-            let mine = d.stream.mine(i)
-            let fresh = !mine && lead is .Some(first) && first.tail && d.stream.is_new(room.messages[first.index].seq)
-            match d.stream.row(i).content {
+            let lead = stream.lead(i)
+            let mine = stream.mine(i)
+            let fresh = !mine && lead is .Some(first) && first.tail && stream.is_new(room.messages[first.index].seq)
+            match stream.row(i).content {
                 .Gap => v.text("", tui.TextOptions { height: .Fixed(1) }),
                 .Byline(index) => {
                     let msg = room.messages[index]
@@ -142,9 +142,9 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64) needs { std
                         })
                     } else { byline(mut v, cols, msg.author, clock_label(msg.ms), soft(), fresh) }
                 },
-                .LiveByline(index) => {
+                .LiveByline(author) => {
                     let pulse = pulse_glyph(v.now())
-                    byline(mut v, cols, d.live.replies[index].author, "replying $pulse", lavender(), false)
+                    byline(mut v, cols, author, "replying $pulse", lavender(), false)
                 },
                 .Body(line) => v.rich(tui.TextOptions {
                     height: .Fixed(1), width: .Fill, background: if mine { mine_bg() } else { base() },
@@ -158,7 +158,16 @@ fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64) needs { std
                     } else {
                         v.span("    ")
                     }
-                    for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
+                    let selection = stream.pick.span(i)
+                    for run in line.runs {
+                        if selection is .Some((a, b)) && a < run.end && b > run.start {
+                            let start = std.num.max(run.start, a)
+                            let end = std.num.min(run.end, b)
+                            if run.start < start { v.span(line.text[run.start..start], run.style) }
+                            v.span(line.text[start..end], tui.Style { foreground: base(), background: mint() })
+                            if end < run.end { v.span(line.text[end..run.end], run.style) }
+                        } else { v.span(line.text[run.start..run.end], run.style) }
+                    }
                     if fresh && 4 + line.text.str_width() + 5 <= cols { v.span("  NEW", accent) }
                 },
             }
@@ -265,6 +274,9 @@ fn search_panel(mut v: tui.View<Intent>, mut d: Desk, cols: u64) {
 }
 
 fn hints(d: Desk, narrow: bool) -> str {
+    if d.mode is .Read && d.stream.pick.selected() {
+        return if narrow { "y copy  Esc clear" } else { "y / Ctrl+C copy selection   Esc clear" }
+    }
     if d.browsing() { return channel_help(d, narrow) }
     if d.mode is .Search {
         return if narrow { "Enter search/jump  Tab scope  Esc" }
@@ -292,47 +304,64 @@ fn hints(d: Desk, narrow: bool) -> str {
         } else if narrow { "Enter send   Esc keep" }
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
     } else if d.quick_chat() {
-        "? new   P keep   Esc back"
+        if d.ask.editor.is_empty() { "? new   P keep   Esc back" } else { "? draft   P keep   Esc back" }
     } else if queued {
-        if narrow { "x run queued  ? Ask  a live  , cfg" }
-        else { "x / Ctrl+X run queued   ? Ask   a live   n notes   ; REPL   , config$usage_hint   / search   q quit" }
+        if narrow { "x run queued  ? Ask  b Board  a live  , cfg" }
+        else { "x / Ctrl+X run queued   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   q quit" }
     } else if busy {
-        if narrow { "x interrupt  ? Ask  a live  , cfg" }
-        else { "x interrupt   ? Ask   a live   n notes   ; REPL   , config$usage_hint   / search   i write   q quit" }
-    } else if narrow { "c ch  ? Ask  a live  n notes  , cfg$usage_hint  q" }
-    else { "c channels   ? Ask   a live   n notes   ; REPL   , config$usage_hint   / search   q quit" }
+        if narrow { "x interrupt  ? Ask  b Board  a live  , cfg" }
+        else { "x interrupt   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   i write   q quit" }
+    } else if narrow { "c ch ? Ask a live n notes b Board , cfg$usage_hint  q" }
+    else { "c channels   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   q quit" }
 }
 
-priv fn voice_composer(mut v: tui.View<Intent>, s: VoiceState, height: u64, cols: u64) {
+priv fn voice_composer(mut v: tui.View<Intent>, d: Desk, height: u64, cols: u64) {
+    let s = d.voice
     let stopping = s.stage is .Stopping
+    let title = if stopping { "Finishing" } else { "Listening" }
+    let bars = if stopping || s.level.is_none() || cols < 32 { 0u64 } else if cols < 52 { 4u64 } else { 10u64 }
+    let destination = if d.room is .Some(room) { "#${room.name}" } else { "Room" }
+    let lead = "$title → ${make_preview(destination, cols.saturating_sub(title.len() + 12 + bars))} "
+    let rule = std.text.repeat("─", cols.saturating_sub(8 + lead.str_width() + bars))
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-        v.span(" ● ", tui.Style { foreground: if stopping { amber() } else { rose() } })
-        v.span(s.title, tui.Style { foreground: ink(), bold: true })
-        if !stopping && cols >= 38 && s.level is .Some(level) {
-            let n = std.num.min(level, 100u64) / 10
-            v.span("   ${std.text.repeat("▰", n)}${std.text.repeat("▱", 10 - n)}", tui.Style { foreground: mint() })
+        v.span(" ── ", tinted(mint()))
+        v.span("● ", tui.Style { foreground: if stopping { amber() } else { rose() } })
+        v.span("$lead$rule", tinted(mint()))
+        if bars > 0 && s.level is .Some(level) {
+            let n = std.num.min(level, 100u64) * bars / 100
+            v.span(" ${std.text.repeat("▰", n)}${std.text.repeat("▱", bars - n)}", tinted(mint()))
         }
-        if cols >= 52 { v.span("   Local · private draft", tui.Style { foreground: soft() }) }
     }
-    let text = if s.preview.is_empty() { "Waiting for speech…" } else { clean_one_line(s.preview) }
+    let preview = clean_one_line(s.preview)
+    let waiting = preview.is_empty()
+    let text = if waiting { "Waiting for speech…" } else { move preview }
     let lines = wrap_editor_lines(text, cols.saturating_sub(4))
-    v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), clip: true }) { mut v =>
-        for i in lines.len().saturating_sub(height)..lines.len() {
-            let line = lines[i]
-            v.text_untrusted("   ${text[line.start..line.end]}", tui.TextOptions {
-                width: .Fill, height: .Fixed(1), foreground: if s.preview.is_empty() { soft() } else { ink() },
+    let start = lines.len().saturating_sub(height)
+    for i in start..lines.len() {
+        let line = lines[i]
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text(if i == start { " › " } else { "   " }, tui.TextOptions { foreground: mint(), bold: true })
+            v.text_untrusted(text[line.start..line.end], tui.TextOptions {
+                width: .Fill, foreground: if waiting { soft() } else { ink() },
             })
         }
     }
-    let help = if stopping { " Esc cancel" } else if cols < 52 { " Space review  Esc cancel" }
-               else if s.level.is_none() { " Wait for words · Space review    Esc cancel" }
-               else { " Space stop and review    Esc cancel and keep draft" }
+    let help = if stopping {
+        if cols < 34 { " Esc cancel" }
+        else if s.send_on_stop { " Preparing to send…  Esc cancel" } else { " Finishing for review…  Esc cancel" }
+    } else if !d.draft.is_empty() {
+        if cols >= 46 { " Space/Enter/Tab append for review  Esc cancel" }
+        else if cols >= 36 { " Space/Enter/Tab append & review Esc" }
+        else { " Space/Enter/Tab review  Esc" }
+    } else if cols >= 45 { " Space/Enter send    Tab review    Esc cancel" }
+        else if cols >= 32 { " Space/Enter send Tab review Esc" }
+        else { " Space/↵ send Tab review Esc" }
     v.text(help, tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: mint() })
 }
 
 fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     if d.mode is .Promote { promote_composer(mut v, mut d, cols); return }
-    if d.voice.recording() { voice_composer(mut v, d.voice, input_h, cols); return }
+    if d.voice.recording() { voice_composer(mut v, d, input_h, cols); return }
     let writing = d.mode is .Write
     let tint = if writing || d.browsing() || d.mode is .Search { mint() } else { soft() }
     let lead = if d.browsing() {
@@ -372,14 +401,18 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     })
 }
 
-fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, docked: bool) needs { std.sys.Clock } {
-    let rows = v.rows.to_u64()
+fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area, docked: bool) needs { std.sys.Clock } {
+    let rows = pane.h.to_u64()
+    let cols = pane.w.to_u64()
     let editor_w = std.num.max(8u64, cols.saturating_sub(4))
     let input_h = if d.mode is .Promote { 1u64 }
-        else if d.voice.recording() { std.num.clamp(rows / 6, 1u64, 4u64) } else if d.mode is .Write {
-        let lines = wrapped_line_count(d.draft.text(), editor_w)
-        std.num.clamp(lines, 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
-    } else { 0u64 }
+        else if d.voice.recording() {
+            let lines = wrapped_line_count(clean_one_line(d.voice.preview), editor_w)
+            std.num.min(lines, std.num.clamp(rows / 6, 1u64, 4u64))
+        } else if d.mode is .Write {
+            let lines = wrapped_line_count(d.draft.text(), editor_w)
+            std.num.clamp(lines, 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
+        } else { 0u64 }
     let rid = d.id()
     let show_queued = !rid.is_empty() && d.live.has_queued(rid)
     let search_h = search_panel_height(d)
@@ -393,13 +426,16 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
     let activity_h = d.activity_height(available, cols, agents.len())
     let height = std.num.max(1u64, available.saturating_sub(activity_h))
     d.layout(width, height, session)
+    if d.mode is .Read && !d.voice.recording() {
+        d.stream.pick_view(pane.x.to_u64(), pane.y.to_u64() + (if show_older { 2u64 } else { 1u64 }), cols)
+    }
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
         if d.room is .Some(room) {
             header(mut v, d, room, cols, docked)
             if show_older {
                 v.text("  ↑ Older messages above · press ↑ or p to load", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: sky() })
             }
-            timeline(mut v, d, room, cols)
+            timeline(mut v, d.stream, room, cols)
             if search_h > 0 { search_panel(mut v, mut d, cols) }
             if show_queued { queued_line(mut v, d, room.id, cols) }
             if activity_h == 1 {
@@ -417,13 +453,14 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
 }
 
 @derive(Copy)
-enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, AskPage, ReplPage }
+enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, BoardPage, AskPage, ReplPage }
 
 fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.mode is .Config { return .ConfigPage }
     if d.mode is .Usage { return .UsagePage }
     if d.mode is .Repl { return .ReplPage }
     if d.mode is .Notes { return .NotesPage }
+    if d.mode is .Board { return .BoardPage }
     if d.mode is .Ask { return .AskPage }
     if d.mode is .Context && d.ctx.in_history { return .ContextOnly }
     if d.quick_chat() { return .Conversation }
@@ -443,8 +480,14 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
 }
 
 fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
+    d.cols = v.cols
+    draw_scene(mut v, mut d, session)
+    draw_quit(mut v, d)
+}
+
+priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     let cols = v.cols
-    d.cols = cols
+    let screen = ui.tokens.Area.new(0, 0, cols, v.rows)
     let stage = d.stage(cols)
     if stage is .ConfigPage {
         draw_config(mut v, mut d)
@@ -455,7 +498,11 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
         return
     }
     if stage is .AskPage {
-        draw_ask(mut v, d)
+        ask_window(mut v, mut d, session, screen)
+        return
+    }
+    if stage is .BoardPage {
+        draw_board(mut v, mut d)
         return
     }
     if stage is .NotesPage {
@@ -485,7 +532,7 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
             let right = 36u16
             v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
                 channels(mut v, mut d, left, true)
-                conversation(mut v, mut d, session, (cols - left - right).to_u64(), true)
+                conversation(mut v, mut d, session, ui.tokens.Area.new(left, 0, cols - left - right, screen.h), true)
                 context_panel(mut v, mut d, right, true)
             }
         },
@@ -493,16 +540,19 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
             let rail = 24u16
             v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
                 channels(mut v, mut d, rail, true)
-                conversation(mut v, mut d, session, (cols - rail).to_u64(), true)
+                conversation(mut v, mut d, session, ui.tokens.Area.new(rail, 0, cols - rail, screen.h), true)
             }
         },
         .SplitRight => {
             let right = 34u16
             v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-                conversation(mut v, mut d, session, (cols - right).to_u64(), false)
+                conversation(mut v, mut d, session, ui.tokens.Area.new(0, 0, cols - right, screen.h), false)
                 context_panel(mut v, mut d, right, true)
             }
         },
-        _ => conversation(mut v, mut d, session, cols.to_u64(), false),
+        _ => {
+            if d.quick_chat() { ask_window(mut v, mut d, session, screen) }
+            else { conversation(mut v, mut d, session, screen, false) }
+        },
     }
 }

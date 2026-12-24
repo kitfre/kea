@@ -1,0 +1,77 @@
+namespace blood_kea
+
+test "Board opens only on a fresh b, protects the room draft and leaves unseen chat unread" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(10)
+        room.unread = 2
+        let d = Desk.new(.Some(move room))
+        d.draft.set_text("unsent")
+        let b = tui.KeyEvent { code: 'b' }
+        assert hints(d, true).contains("b Board")
+        assert d.key(tui.KeyEvent { code: 'b', kind: terminal.KEY_REPEAT }) == .Stay
+        assert d.key(tui.KeyEvent { code: 'b', mods: terminal.MOD_CTRL }) == .Stay
+        assert d.key(b) == .LoadBoard && d.mode is .Board && d.board.tab is .Overview
+        let app = tui.TestApp.new<Intent>(120, 30)
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("Overview") && !app.contains("line 14") && d.nav.unread("ch-7", 2) == 2
+
+        let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 4 } }, b"oops")
+        assert d.mode is .Board && d.draft.text() == "unsent"
+        assert d.key(tui.KeyEvent { code: 'x', mods: terminal.MOD_CTRL }) == .Stay
+        d.board.max_scroll = 5
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 2, row: 3, mods: 0 }, b"")
+        assert d.board.scroll == 1
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay && d.board.tab is .Ledger
+        let other = fixture(1)
+        other.id = "ch-8"
+        let _ = d.apply(.RoomOpened { room: move other }, 0)
+        let _ = d.apply(.RoomOpenFailed { id: "ch-8", reason: "late" }, 0)
+        assert d.mode is .Board && d.id() == "ch-7"
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.mode is .Read && d.draft.text() == "unsent"
+
+        let chat = fixture(1)
+        chat.ephemeral = true
+        let quick = Desk.new(.Some(move chat))
+        assert quick.key(b) == .Stay && quick.mode is .Read
+    }
+}
+
+test "Board refreshes on its room's projected bindings and reconnect, never while hidden" {
+    let d = Desk.new(.Some(fixture(1)))
+    let open = d.key(tui.KeyEvent { code: 'b' })
+    let .Some(.LoadBoard { room, ticket }) = d.plan(open) else { assert false; return }
+    assert room == "ch-7"
+    let batch = Changes {}
+    batch.frame(r#"{"type":"event","event":"room_env_updated","channel_id":"ch-8","change":{"key":"room/digest","rev":3}}"#, mut d, "you", 0)?
+    batch.frame(r#"{"type":"event","event":"room_env_updated","channel_id":"ch-7","change":{"key":"fern/result","rev":4}}"#, mut d, "you", 0)?
+    assert !batch.board && batch.refresh_board(mut d).is_none() && !d.board.dirty
+    batch.frame(r#"{"type":"event","event":"room_env_updated","channel_id":"ch-7","change":{"key":"room/receipts","rev":5}}"#, mut d, "you", 0)?
+    assert batch.board && batch.refresh_board(mut d).is_none() && d.board.dirty
+    let first = Outcome.Board { room: room.clone(), ticket, reply: .Loaded(BoardBook { rev: 4 }) }
+    let .Some(.LoadBoard { ticket: next, .. }) = d.apply(move first, 0) else { assert false; return }
+    assert d.apply(.Board { room, ticket: next, reply: .Loaded(BoardBook { rev: 5 }) }, 0).is_none()
+    let updates = Changes {}
+    updates.frame(r#"{"type":"event","event":"room_env_updated","channel_id":"ch-7","change":{"key":"room/digest","rev":2}}"#, mut d, "you", 0)?
+    assert !updates.board
+    updates.frame(r#"{"type":"event","event":"room_env_updated","channel_id":"ch-7","change":{"key":"fern/progress","rev":6}}"#, mut d, "you", 0)?
+    let .Some(.LoadBoard { ticket: old, .. }) = updates.refresh_board(mut d) else { assert false; return }
+    let reconnect = Changes {}
+    reconnect.frame(r#"{"type":"ok"}"#, mut d, "you", 0)?
+    assert reconnect.refresh_board(mut d).is_none() && d.board.dirty
+
+    let _ = d.key(tui.KeyEvent { code: '3' })
+    let reset = Changes {}
+    reset.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#, mut d, "you", 0)?
+    assert reset.board && d.board.tab is .Ledger && d.board.ticket == old
+    assert !d.board.loaded && !d.board.loading && d.board.book.rev == 0
+    let .Some(.LoadBoard { ticket: fresh, .. }) = reset.refresh_board(mut d) else { assert false; return }
+    let _ = d.apply(.Board { room: "ch-7", ticket: old, reply: .Loaded(BoardBook { rev: 7 }) }, 0)
+    assert fresh > old && d.board.loading && !d.board.loaded && d.board.book.rev == 0
+    let _ = d.apply(.Board { room: "ch-7", ticket: fresh, reply: .Loaded(BoardBook { rev: 1 }) }, 0)
+    assert d.board.loaded && d.board.book.rev == 1
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let hidden = Changes {}
+    hidden.frame(r#"{"type":"event","event":"room_env_updated","channel_id":"ch-7","change":{"key":"room/digest","rev":7}}"#, mut d, "you", 0)?
+    assert !hidden.board && reconnect.refresh_board(mut d).is_none()
+}

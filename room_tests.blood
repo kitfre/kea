@@ -243,6 +243,16 @@ test "up arrow scrolls row by row without DECSTBM hardware scroll bands" {
     }
 }
 
+test "a cached live byline survives removal of an earlier reply in another room" {
+    let d = Desk.new(.Some(Room { id: "ch-7", name: "garden", visibility: "private", messages: [] }))
+    d.live.replies.push(LiveReply { session: "a", author: "Oak", channel: "ch-8", text: "Elsewhere" })
+    d.live.replies.push(LiveReply { session: "b", author: "Fern", channel: "ch-7", text: "Here" })
+    d.layout(40, 8)
+    assert d.live.clear_reply("a") && !d.stream.live_dirty
+    d.layout(40, 8)
+    assert d.stream.row(0).content is .LiveByline(author) && author == "Fern"
+}
+
 test "streaming replies render markdown inline, keep a paused reader anchored, and reconcile without jumping" {
     provide { std.sys.Clock.Fixed } {
         let room = fixture(10)

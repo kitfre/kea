@@ -658,8 +658,16 @@ fn Client.subscribe(client: Client) -> std.os.Fd
 // Apply every live and rail update in a batch, but read active history at most
 // once. An acknowledgement closes the initial read/subscribe gap on reconnect.
 @derive(Copy)
-struct Changes { history: bool = false, rail: bool = false, live: bool = false, resync: bool = false, notes: bool = false }
+struct Changes {
+    history: bool = false, rail: bool = false, live: bool = false,
+    resync: bool = false, notes: bool = false, board: bool = false,
+}
 
+priv fn board_binding(key: str) -> bool {
+    let part = key.split_once("/") ?? return false
+    if part.before == "room" { return part.after == "digest" || part.after == "frictions" || part.after == "receipts" }
+    !part.before.is_empty() && part.before.len() <= 64 && (part.after == "status" || part.after == "progress")
+}
 
 fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: str, now_ns: u64)
     fails { std.json.Bad } {
@@ -699,11 +707,13 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         }
     }
     if event == "room_env_updated" {
-        if !(d.mode is .Notes) || json.field("channel_id")?.as_str()? != active { return }
+        if !(d.mode is .Notes | .Board) || json.field("channel_id")?.as_str()? != active { return }
         let change = json.field("change")?
-        if change.field("key")?.as_str()? != "room/notes" { return }
+        let key = change.field("key")?.as_str()?
         let rev = change.field("rev")?.as_u64()?
-        if rev > d.notes.book.rev {
+        if d.mode is .Board {
+            if rev > d.board.book.rev && board_binding(key) { changes.board = true }
+        } else if key == "room/notes" && rev > d.notes.book.rev {
             d.notes.observed = std.num.max(d.notes.observed, rev)
             d.notes.stale = true
             changes.notes = true
@@ -740,6 +750,13 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let id = channel.field("id")?.as_str()?
         d.live.clear_channel(id)
         if id == active {
+            // Reset replaces Room Env without per-key removals. Discard the
+            // old projection and in-flight read before requesting the new one.
+            if d.mode is .Board {
+                let tab = d.board.tab
+                let _ = d.open_board(tab)
+                changes.board = true
+            }
             d.ctx.reset_activity()
             changes.history = true
             changes.live = true

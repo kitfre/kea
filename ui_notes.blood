@@ -201,9 +201,12 @@ fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) {
     let hints = note_hints(n, visible, width)
     let footer = std.num.min(hints.len(), std.num.max(1u64, rows.saturating_sub(extra + 5)))
     let height = rows.saturating_sub(1 + extra + footer)
+    let tabs = n.can_switch_tabs() && height >= 5
+    if tabs { height -= 1 }
     let inset = if height >= 10 { 1u64 } else { 0u64 }
     v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
         note_header(mut v, d, visible)
+        if tabs { board_tabs(mut v, d) }
         if height > 0 {
             v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1, inset.to_u8()), clip: true }) { mut v =>
                 if n.editing() { note_editor(mut v, n, width, height - 2 * inset) }

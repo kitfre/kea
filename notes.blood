@@ -26,6 +26,7 @@ enum NoteAction { Load, Save, Move(u64), Toggle, Color, Send, Label, FillLabels 
 
 fn Notes.new() -> Notes { Notes { editor: tui.TextInputState.multiline() } }
 fn Notes.editing(n: Notes) -> bool { n.mode is .Add | .Edit | .Draft }
+fn Notes.can_switch_tabs(n: Notes) -> bool { n.mode is .Cards && (n.work is .Idle | .Loading) }
 fn note_columns(cols: u16) -> u64 { if cols < 76 { 1 } else { 2 } }
 
 // Cursor and marks always use positions in the same revision, never filtered row numbers.
@@ -128,6 +129,12 @@ fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.notes.notice = ""
         }
         return .Stay
+    }
+    if fresh && d.notes.can_switch_tabs() {
+        if key.mods == 0 {
+            if c == '1' { return d.open_board(.Overview) }
+            if c == '3' || c == terminal.KEY_TAB { return d.open_board(.Ledger) }
+        } else if key.mods == terminal.MOD_SHIFT && c == terminal.KEY_TAB { return d.open_board(.Overview) }
     }
     if d.notes.work is .Loading { return .Stay }
     if d.notes.editing() { return d.notes.edit_key(key) }

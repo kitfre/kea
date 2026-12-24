@@ -1,0 +1,25 @@
+namespace blood_kea
+
+test "chat drag respects both rails, the local gutter and Markdown style boundaries" {
+    provide { std.sys.Clock.Fixed } {
+        let room = Room { id: "ch-7", name: "garden", visibility: "private", messages: [
+            Message { seq: 1, sender: "me", author: "local", body: "one **two** end", ms: 100 },
+        ] }
+        let d = Desk.new(.Some(move room))
+        let app = tui.TestApp.new<Intent>(140, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.stage(140) is .ThreeCol
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 34, row: 1, mods: 0 }, b"")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 38, row: 1, mods: 0 }, b"")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 38, row: 1, mods: 0 }, b"")
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Ctrl+C copy") && d.stream.pick.text() == "ne tw"
+        assert terminal.cell_style(app.rt.grid, 34, 1).bg == mint().to_term()
+        assert terminal.cell_style(app.rt.grid, 38, 1).bg == mint().to_term()
+        assert terminal.cell_style(app.rt.grid, 39, 1).bg == mine_bg().to_term()
+        let copy = tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }
+        assert d.key(copy) == .CopySelection
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+        assert !d.stream.pick.selected() && d.key(copy) == .Quit
+    }
+}

@@ -23,6 +23,27 @@ test "room REPL shows the latest reply and a highlighted draft without painting 
     }
 }
 
+test "phone REPL reset identifies the room and separates confirmation from evaluation output" {
+    provide { std.sys.Clock.Fixed } {
+        let d = repl_screen()
+        d.repl.history.push(ReplEntry { code: "(print 3)", reply: .Some(ReplReply { text: "old output", is_error: false }) })
+        let app = tui.TestApp.new<Intent>(36, 6)
+        let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Reset REPL for #garden") && app.contains("Janet bindings")
+        assert app.contains("results") && app.contains("history") && app.contains("REPL pins")
+        assert app.contains("Keeps messages and notes") && app.contains("y reset  Esc cancel")
+        assert !app.contains("old output") && !app.contains("Enter run")
+        d.repl.phase = .Resetting
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Resetting") && !app.contains("Running") && !app.contains("y reset") && !app.contains("Enter run")
+        d.repl.phase = .Idle
+        app.resize(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Ctrl+R reset")
+    }
+}
+
 test "phone REPL scrolls recalled errors, keeps suggestions and clamps after resize" {
     provide { std.sys.Clock.Fixed } {
         let d = repl_screen()
@@ -49,7 +70,7 @@ test "phone REPL scrolls recalled errors, keeps suggestions and clamps after res
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert d.repl.scroll == 0 && d.repl.max_scroll == 0 && app.contains("last frame")
         d.repl.cursor = .None
-        d.repl.busy = true
+        d.repl.phase = .Evaluating
         d.repl.notice = ""
         app.resize(24, 6)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }

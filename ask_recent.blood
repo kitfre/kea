@@ -11,13 +11,14 @@ fn Ask.update(mut a: Ask, channels: Vec<Channel>) {
         if x.updated_ms != y.updated_ms { return if x.updated_ms > y.updated_ms { .Less } else { .Greater } }
         std.text.cmp(x.id, y.id)
     }
-    // A vanished chat returns focus to the composer, never its replacement row.
+    // Losing the selected ID must not turn the next Enter into a Start.
     let cursor: Option<u64> = .None
     if a.cursor is .Some(old) && old < a.recent.len() {
         for i in 0..recent.len() {
             if recent[i].id == a.recent[old].id { cursor = .Some(i); break }
         }
     }
+    if a.cursor.is_some() && cursor.is_none() { a.missing_recent() }
     a.recent = move recent
     a.cursor = cursor
 }

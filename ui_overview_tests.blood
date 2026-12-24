@@ -1,0 +1,77 @@
+namespace blood_kea
+
+priv fn overview_desk() -> Desk {
+    let d = Desk.new(.Some(fixture(10)))
+    let _ = d.open_board(.Overview)
+    d.online = true
+    d.board.loaded = true
+    d.board.book = BoardBook {
+        goal: "Release the room board", verify: "Restart checked",
+        decisions: ["Keep Notes editable", "Pair wide cards"],
+        questions: ["What ships first?", "Show more history?"],
+        peers: [
+            BoardPeer { handle: "fern", status: "active", progress: "stale progress" },
+            BoardPeer { handle: "pine", status: "question", progress: "Choose a date" },
+        ],
+        frictions: [BoardFriction { id: "F4", summary: "Missing wake event" }],
+        receipts: [
+            BoardReceipt { id: "R52", summary: "Draft restored", checks: ["private log"] },
+            BoardReceipt { id: "R51", summary: "Color pass" },
+            BoardReceipt { id: "R50", summary: "Tabs verified" },
+        ],
+    }
+    for _ in 2..16 { d.board.book.decisions.push("Older decision") }
+    for _ in 3..52 { d.board.book.receipts.push(BoardReceipt { id: "old", summary: "Older receipt" }) }
+    d.live.seed([
+        Session { id: "a", channel: .Some("ch-7"), handle: .Some("fern"), status: "error", last_error: .Some("raw failure") },
+        Session { id: "b", channel: .Some("ch-7"), handle: .Some("ash"), status: "running" },
+    ], 1)
+    move d
+}
+
+test "Board overview: live failure outranks stale active and wide cards share a row" {
+    provide { std.sys.Clock.Fixed } {
+        let d = overview_desk()
+        let app = tui.TestApp.new<Intent>(100, 28)
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        assert d.board.max_scroll == 0 && app.contains("Release the room board") && app.contains("Restart checked")
+        assert app.contains("@fern  Error") && !app.contains("stale progress") && !app.contains("raw failure")
+        assert app.contains("@pine  question · Choose a date") && app.contains("@ash  Running")
+        let paired = false
+        for y in 0..28 {
+            if app.row(y).contains("Keep Notes editable") && app.row(y).contains("What ships first?") { paired = true }
+        }
+        assert paired && app.contains("2 of 16") && app.contains("F4  Missing wake event")
+        assert app.contains("3 of 52") && app.contains("→ Ledger") && app.contains("R52  Draft restored")
+        assert app.contains("R50  Tabs verified") && !app.contains("Older receipt") && !app.contains("private log")
+        assert !app.contains("Older decision")
+        d.board.book.frictions.push(BoardFriction { id: "F5", summary: "Late update" })
+        d.board.book.frictions.push(BoardFriction { id: "F6", summary: "Missing key", area: "Input", impact: "Cannot send" })
+        let _ = d.board_key(tui.KeyEvent { code: ' ' })
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        let _ = d.board_key(tui.KeyEvent { code: 'G' })
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        assert app.contains("Older decision") && app.contains("F6  Missing key") && !app.contains("Older receipt")
+        assert app.contains("Area  Input") && app.contains("Impact  Cannot send")
+    }
+}
+
+test "Board overview: phone stacks the cards, scrolls by line and clamps after refresh" {
+    provide { std.sys.Clock.Fixed } {
+        let d = overview_desk()
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        assert d.board.max_scroll > 0 && !app.contains("R50")
+        assert app.contains("Pair wide cards") && app.contains("Open questions") && app.contains("What ships first?")
+        let _ = d.board_key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        assert !app.contains("Direction") && app.contains("Restart checked")
+        let _ = d.board_key(tui.KeyEvent { code: 'G' })
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        assert app.contains("Missing wake event") && app.contains("3 of 52") && app.contains("R50  Tabs verified")
+        d.board.book = BoardBook {}
+        d.live.clear_all()
+        let _ = app.draw { mut v => draw_board(mut v, mut d) }
+        assert d.board.scroll == 0 && d.board.max_scroll == 0 && app.contains("No board updates yet")
+    }
+}

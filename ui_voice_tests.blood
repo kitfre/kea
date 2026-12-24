@@ -1,0 +1,49 @@
+namespace blood_kea
+
+test "inline Voice shares the composer destination and only offers send without a draft" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.voice = VoiceState { stage: .Listening, room: "ch-7" }
+        let app = tui.TestApp.new<Intent>(96, 22)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(19).contains("── ● Listening → #garden")
+        assert app.row(20) == " › Waiting for speech…"
+        assert app.row(21).contains("Space/Enter send") && app.row(21).contains("Tab review") && app.row(21).contains("Esc cancel")
+
+        d.voice.level = .Some(60)
+        d.voice.preview = "second thought"
+        let _ = d.draft.paste("first thought")
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(19).contains("▰▰▰▰▰▰▱▱▱▱") && app.row(20) == " › second thought"
+        assert app.row(21).contains("Space/Enter/Tab append for review") && !app.row(21).contains("send")
+        assert d.draft.text() == "first thought"
+    }
+}
+
+test "phone Voice follows the transcript tail and removes submit hints while finishing" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.voice = VoiceState {
+            stage: .Listening, room: "ch-7", level: .Some(50),
+            preview: "gone ${std.text.repeat("word ", 25)}tail-end",
+        }
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(10).contains("→ #garden") && app.row(10).contains("▰▰▱▱")
+        assert !app.contains("gone") && app.row(11).starts_with(" › word") && app.row(12).ends_with("tail-end")
+        assert app.row(13).contains("Space/Enter send") && app.row(13).contains("Tab review") && app.row(13).contains("Esc")
+        d.voice.stage = .Stopping
+        d.voice.send_on_stop = true
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(13).contains("Preparing to send") && app.row(13).contains("Esc cancel") && !app.contains("Enter")
+
+        d.voice.stage = .Listening
+        d.voice.send_on_stop = false
+        let _ = d.draft.paste("existing")
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(13).contains("append") && app.row(13).contains("review") && app.row(13).contains("Esc")
+        d.voice.stage = .Stopping
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(13).contains("review") && !app.row(13).contains("send") && !app.row(13).contains("Enter")
+    }
+}

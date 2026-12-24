@@ -134,8 +134,9 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                         if desk.plan_notes(.Load) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                     }
                 }
+                if changes.refresh_board(mut desk) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 if changes.live { desk.stream.live_dirty = true }
-                if changes.history || changes.rail || changes.live || changes.resync || changes.notes {
+                if changes.history || changes.rail || changes.live || changes.resync || changes.notes || changes.board {
                     screen.rt.mark_dirty()
                 }
             }
@@ -154,6 +155,13 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
         let retry = std.sys.Clock.now() + 1_500_000_000
         if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Retry(retry)) { return }
     }
+}
+
+// Batch all matching frames into one read, or one follow-up if already loading.
+fn Changes.refresh_board(changes: Changes, mut d: Desk) -> Option<Command> {
+    if !(d.mode is .Board) || !(changes.board || changes.resync) { return .None }
+    d.board.dirty = true
+    d.plan_board()
 }
 
 // A session can reset without changing its ID. Only its latest request can
@@ -189,10 +197,10 @@ fn Desk.load_skills(mut d: Desk) -> Option<Command> {
 // non-blocking UI feedback (status line, in-flight guard, local jumps).
 fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
     match intent {
-        .Quit | .Stay => .None,
+        .Quit | .Stay | .CopySelection => .None,
         .Reload => .Some(.ReloadChannels),
         .SubmitAsk => d.plan_ask(),
-        .Eval => d.plan_eval(),
+        .Eval | .ResetRepl => d.plan_repl(intent),
         .CompleteFolder => d.request_folders(),
         .Project(action) => d.plan_project(action),
         .Hooks { reload } => {
@@ -201,6 +209,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         },
         .SyncRoom => .Some(.Sync { active_room: d.id() }),
         .Notes(action) => d.plan_notes(action),
+        .LoadBoard => d.plan_board(),
         .Open(index) => {
             if index >= d.nav.channels.len() { return .None }
             let id = d.nav.channels[index].id.clone()
@@ -483,7 +492,7 @@ const SIZE_CHECK_NS: u64 = 500_000_000
 fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
-    if stage is .ConfigPage | .NotesPage | .AskPage | .ReplPage { return 0 }
+    if stage is .ConfigPage | .NotesPage | .BoardPage | .AskPage | .ReplPage { return 0 }
     let now = std.sys.Clock.now()
     // Reclaim the last finished pane even when no spinner or input remains.
     if screen.finish_due != 0 && now >= screen.finish_due { screen.rt.mark_dirty() }
@@ -543,6 +552,13 @@ priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: b
     screen.rt.resize(size.ws_col, size.ws_row)
 }
 
+// A lone Esc takes up to 25 ms to decode. Let an already-buffered cancel
+// win over a final transcript; wait_deadline wakes us to finish the key.
+fn Screen.voice_ready(screen: Screen, voice: VoiceState) -> bool {
+    if voice.send_on_stop && screen.rt.keys.cursor.mode is .Key && screen.rt.keys.deadline != 0 { return false }
+    voice.job.is_some()
+}
+
 // Wait on the terminal, background workers (WAIT_WAKE), and Cant feed together.
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                mut d: Desk, mut runtime: ExtensionRuntime, client: Client,
@@ -572,8 +588,11 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 if wake_at == 0 || poll_at < wake_at { wake_at = poll_at }
             }
         }
-        if d.voice.job.is_some() {
-            if d.poll_voice(mut runtime) { screen.rt.mark_dirty() }
+        if screen.voice_ready(d.voice) {
+            if d.poll_voice(mut runtime) is .Some(intent) {
+                if d.plan(intent) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
+                screen.rt.mark_dirty()
+            }
             let poll_at = std.sys.Clock.now() + 50_000_000
             if wake_at == 0 || poll_at < wake_at { wake_at = poll_at }
         }
@@ -613,6 +632,15 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             }
             screen.rt.mark_dirty()
             let input = d.input(event, screen.rt.rx.view_of())
+            if input is .CopySelection {
+                let text = d.stream.pick.text()
+                d.stream.deselect()
+                // OSC 52 is a write request to the viewing terminal, not proof
+                // it updated the clipboard. Never read the clipboard back.
+                if text.len() > 65536 { d.status = "Selection too large · copy up to 64 KiB" }
+                else if !text.is_empty() && !host.write(terminal.clip_seq_for(text, screen.rt.caps.mux)) { return false }
+                continue
+            }
             let size = kea_ext.Viewport { columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64() }
             let resolved = d.resolve_voice(mut runtime, input, size)
             let intent = d.resolve_usage(mut runtime, resolved, size)

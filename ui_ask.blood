@@ -31,16 +31,62 @@ priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64) nee
     }
 }
 
-fn draw_ask(mut v: tui.View<Intent>, d: Desk) needs { std.sys.Clock } {
-    let a = d.ask
+// Only the foreground owns input and unread state. When a thread parks the
+// original room, paint its committed history without indexing live replies
+// that may already have changed underneath us.
+priv fn ask_background(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     let cols = v.cols.to_u64()
-    let rows = v.rows.to_u64()
+    let rows = v.rows.to_u64() - 1
+    if d.ask.origin is .Some(.Channels) {
+        channels(mut v, mut d, cols.to_u16(), false)
+        return
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
+        if d.ask.parked is .Some(room) {
+            if d.saved.get_view(room.id) is .Some(place) { d.ask.backdrop.reading = place.reading }
+            d.ask.backdrop.layout(room, cols - 6, rows, [], session)
+            d.ask.backdrop.painted_top = d.ask.backdrop.top()
+            v.text_untrusted(" #${room.name}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: ink(), background: panel() })
+            timeline(mut v, d.ask.backdrop, room, cols)
+        } else if d.room is .Some(room) {
+            d.layout(cols - 6, rows, session)
+            header(mut v, d, room, cols, false)
+            timeline(mut v, d.stream, room, cols)
+        }
+    }
+}
+
+fn ask_window(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { std.sys.Clock } {
+    let notebook = d.mode is .Ask
+    let over_room = d.ask.origin is .Some(.Read) || d.ask.origin is .Some(.Channels)
+    if !over_room || (!notebook && d.ask.parked.is_none()) || screen.w < 68 || screen.h < 18 {
+        ask_content(mut v, mut d, session, screen)
+        return
+    }
+    ask_background(mut v, mut d, session)
+    let width = std.num.min(86u16, screen.w - 8)
+    let height = std.num.min(28u16, screen.h - 4)
+    let frame = ui.tokens.Area.new((screen.w - width) / 2, (screen.h - height) / 2, width, height)
+    v.overlay("quick-ask", tui.Overlay {
+        width: .Fixed(width), height: .Fixed(height), background: base(),
+        border: .Rounded, border_color: mint(), backdrop_alpha: 128,
+    }) { mut v =>
+        ask_content(mut v, mut d, session, frame.inset(1, 1))
+    }
+}
+
+priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area) needs { std.sys.Clock } {
+    if d.quick_chat() { conversation(mut v, mut d, session, pane, false); return }
+    let a = d.ask
+    let cols = pane.w.to_u64()
+    let rows = pane.h.to_u64()
     let margin = std.num.clamp(cols.saturating_sub(78) / 2, 1u64, 255u64)
     let width = cols.saturating_sub(2 * margin)
     let writing = a.cursor.is_none()
     let notice = clean_one_line(a.notice)
     let notice_h = if notice.is_empty() { 0u64 } else if rows >= 10 && notice.str_width() > width { 2u64 } else { 1u64 }
-    let two_lines = width < 54 && rows >= 10 && writing && !a.busy
+    let review = writing && !(a.review is .Ready)
+    let two_lines = width < 54 && rows >= 10 && writing && !a.busy && !review
     let gap = if rows >= 16 { 1u64 } else { 0u64 }
     // Header, project toggle, recent title and hints are fixed. Give even a short
     // terminal one recent row; the editor and list follow their own cursors.
@@ -80,6 +126,7 @@ fn draw_ask(mut v: tui.View<Intent>, d: Desk) needs { std.sys.Clock } {
         let back = if a.recent.is_empty() { "Esc back" } else { "Tab recent   Esc back" }
         let help = if a.busy { "Esc back · continues in background" }
                    else if !writing { "↑↓  Enter open  Tab edit  Esc back" }
+                   else if review { "Edit first  $back" }
                    else if two_lines { move back }
                    else if width < 54 { "Enter ask  $back" }
                    else { "Enter ask   Alt+Enter newline   $back" }

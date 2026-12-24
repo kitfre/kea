@@ -1,11 +1,12 @@
 namespace blood_kea
 
 @derive(Copy)
-enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search, Config, Usage, Notes, Ask, Promote, Repl }
+enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search, Config, Usage, Notes, Board, Ask, Promote, Repl }
 @derive(Copy, Eq)
 enum Intent {
     Stay,
     Send,
+    CopySelection,
     Interrupt,
     InterruptAndSend,
     Quit,
@@ -33,8 +34,10 @@ enum Intent {
     UsageEvent(kea_ext.Event),
     RefreshUsage,
     Notes(NoteAction),
+    LoadBoard,
     SubmitAsk,
     Eval,
+    ResetRepl,
     SyncRoom,
     ToggleVisibility,
     SaveTopic,
@@ -68,6 +71,7 @@ struct Desk {
     usage: UsageState = UsageState {},
     voice: VoiceState = VoiceState {},
     notes: Notes,
+    board: Board = Board {},
     ask: Ask,
     repl: RoomRepl,
     eval_ticket: u64 = 0,
@@ -79,6 +83,7 @@ struct Desk {
     status: str = "",
     online: bool = false,
     sending: bool = false,
+    confirm_quit: bool = false,
     cols: u16 = 0,
     default_cwd: str = "",
 }
@@ -307,9 +312,26 @@ fn Desk.sent(mut d: Desk) {
 
 fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind == terminal.KEY_RELEASE { return .Stay }
+    if d.confirm_quit { return d.quit_key(key) }
     let c = key.code
     if d.voice.recording() { return d.voice_key(key) }
-    if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
+    let ctrl_c = key.mods == terminal.MOD_CTRL && c == 'c'
+    if d.mode is .Read && d.stream.pick.selected() {
+        if ctrl_c || (key.mods == 0 && c == 'y') {
+            return if key.kind == terminal.KEY_PRESS { .CopySelection } else { .Stay }
+        }
+        if c == terminal.KEY_ESCAPE { d.stream.deselect(); return .Stay }
+    }
+    let intent = if ctrl_c { Intent.Quit } else { d.mode_key(key) }
+    if intent is .Quit {
+        if key.kind != terminal.KEY_PRESS { return .Stay }
+        if d.has_drafts() { d.confirm_quit = true; return .Stay }
+    } else { d.stream.deselect() }
+    intent
+}
+
+priv fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
     if d.mode is .Repl {
         if d.repl.target.is_none() && c != terminal.KEY_ESCAPE { return .Stay }
         return d.repl_key(key)
@@ -322,6 +344,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.browsing() { return d.channel_key(key) }
     if d.inspecting() { return d.context_key(key) }
     if d.mode is .Notes { return d.notes_key(key) }
+    if d.mode is .Board { return d.board_key(key) }
     if d.mode is .Search { return d.search_key(key) }
     if d.mode is .Config { return d.config_key(key) }
     if d.mode is .Usage { return d.usage_key(key) }
@@ -358,6 +381,9 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return d.open_notes(c == 'N' || key.mods == terminal.MOD_SHIFT)
     }
     if key.mods != 0 { return .Stay }
+    if c == 'b' && key.kind == terminal.KEY_PRESS && d.mode is .Read && d.room is .Some(room) && !room.ephemeral {
+        return d.open_board(.Overview)
+    }
     if c == ';' && key.kind == terminal.KEY_PRESS { d.open_repl(); return .Stay }
     if c == ',' || (c == 'f' && d.mode is .Read && key.kind == terminal.KEY_PRESS) {
         d.projects.detail = .None
@@ -458,10 +484,12 @@ priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 }
 
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
+    if d.confirm_quit && !(event is .Key { .. }) { return .Stay }
     match event {
         .Key { code, mods, kind, .. } => d.key(tui.KeyEvent { code, mods, kind }),
         .Paste { span } => {
-            if d.voice.recording() { return .Stay }
+            if d.voice.recording() || d.mode is .Board { return .Stay }
+            d.stream.deselect()
             if d.editing_folder() { d.folders.dismiss() }
             let start = span.off.to_u64()
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
@@ -469,9 +497,8 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 if d.repl.target.is_some() { d.repl.paste(text) }
             } else if d.mode is .Ask | .Promote {
                 if !d.ask.busy {
-                    if d.mode is .Promote { let _ = d.ask.name.paste(text) }
-                    else { d.ask.cursor = .None; let _ = d.ask.editor.paste(text) }
-                    d.ask.notice = ""
+                    if d.mode is .Promote { let _ = d.ask.name.paste(text); d.ask.notice = "" }
+                    else if d.ask.editor.paste(text) { d.ask.resume_edit() }
                 }
             } else if d.mode is .Notes {
                 if d.notes.editing() && d.notes.work is .Idle { let _ = d.notes.editor.paste(text) }
@@ -495,16 +522,25 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             }
             .Stay
         },
-        .Mouse { kind, .. } => {
+        .Mouse { kind, button, col, row, mods, .. } => {
+            if d.mode is .Read && !d.voice.recording() {
+                if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                    d.stream.deselect()
+                } else {
+                    if mods == 0 { d.stream.pick_mouse(kind, button, col, row) }
+                    return .Stay
+                }
+            }
             if d.mode is .Repl {
                 if kind == terminal.MOUSE_SCROLL_UP { d.repl.scroll = d.repl.scroll.saturating_sub(3) }
                 if kind == terminal.MOUSE_SCROLL_DOWN { d.repl.scroll = std.num.min(d.repl.max_scroll, d.repl.scroll + 3) }
                 return .Stay
             }
             if d.mode is .Ask | .Promote { return .Stay }
-            if d.mode is .Notes {
+            if d.mode is .Notes | .Board {
                 if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     let code: u32 = if kind == terminal.MOUSE_SCROLL_DOWN { 'j' } else { 'k' }
+                    if d.mode is .Board { return d.board_key(tui.KeyEvent { code }) }
                     if !d.notes.editing() { return d.notes_key(tui.KeyEvent { code }) }
                 }
                 return .Stay

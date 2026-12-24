@@ -1,0 +1,104 @@
+namespace blood_kea
+
+fn Client.read_board(client: Client, room: str) -> BoardBook needs { Cant } fails { Problem } {
+    let bytes = client.room_env_bytes(.RoomEnvSnapshot { channel: room.clone(), session_id: client.session.clone() })?
+    if bytes.len() > 8 * 1024 * 1024 { fail Problem { reason: "Room snapshot too large for Board" } }
+    try { board_snapshot(bytes.view_of(), room)? } catch {
+        std.json.Bad { .. } => fail Problem { reason: "Malformed Cant response" },
+        _ => ?,
+    }
+}
+
+// Bound both the amount of text retained and the number of rows examined,
+// including malformed rows. Don't stringify arbitrary JSON for display.
+priv fn board_text(raw: str, limit: u64 = 2048) -> str {
+    if raw.len() <= limit { return clean_one_line(raw) }
+    let end = raw.floor_char_boundary(limit - 3)
+    "${clean_one_line(raw[0..end])}…"
+}
+
+priv fn board_field(row: std.json.Cursor, name: str, limit: u64 = 2048) -> str {
+    board_text(row.str_or(name, "") ?? "", limit)
+}
+
+priv fn board_lines(row: std.json.Cursor, name: str, limit: u64) -> Vec<str> {
+    let values = row.field(name) ?? return []
+    let single = board_text(values.as_str() ?? "")
+    if !single.is_empty() { return [move single] }
+    let lines = Vec.new<str>()
+    for _ in 0..limit {
+        let .Some(item) = values.next_elem() ?? .None else { break }
+        let text = board_text(item.as_str() ?? continue)
+        if !text.is_empty() { lines.push(move text) }
+    }
+    move lines
+}
+
+priv fn board_friction(mut book: BoardBook, row: std.json.Cursor) {
+    if (row.str_or("status", "") ?? "") != "open" { return }
+    let id = board_field(row, "id", 128)
+    let summary = board_field(row, "summary")
+    if id.is_empty() || summary.is_empty() { return }
+    book.frictions.push(BoardFriction { id, summary, area: board_field(row, "area"), impact: board_field(row, "impact") })
+}
+
+priv fn board_receipt(mut book: BoardBook, row: std.json.Cursor) {
+    let id = board_field(row, "id", 128)
+    let summary = board_field(row, "summary")
+    if id.is_empty() || summary.is_empty() { return }
+    book.receipts.push(BoardReceipt {
+        id, summary, by: board_field(row, "by", 128), verdict: board_field(row, "verdict"),
+        commit: board_field(row, "commit", 128), checks: board_lines(row, "checks", 16),
+    })
+}
+
+priv fn board_handle(name: str) -> bool {
+    if name == "room" || name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        if !is_handle_char(name.byte(i)) && name.byte(i) != '.' { return false }
+    }
+    true
+}
+
+priv fn board_snapshot(bytes: [u8], room: str) -> BoardBook fails { Problem, std.json.Bad } {
+    let rev = room_env_rev(bytes, room)?
+    let book = BoardBook { rev }
+    let snapshot = std.json.Cursor.new(bytes).field("snapshot")?
+    let .Some(bindings) = snapshot.get_field("bindings")? else { return move book }
+    // Progress and status can arrive in either order. Only status creates a row.
+    let progress = Map.new<str, str>()
+    for _ in 0u64..4096 {
+        let .Some(binding) = bindings.next_elem()? else { break }
+        if (binding.str_or("kind", "") ?? "") != "value" { continue }
+        let stamp = binding.u64_or("rev", 0) ?? 0
+        if stamp == 0 || stamp > rev { continue }
+        let key = binding.str_or("key", "") ?? continue
+        let value = binding.field("value") ?? continue
+        if key == "room/digest" {
+            book.goal = board_field(value, "goal")
+            if book.goal.is_empty() { book.goal = board_field(value, "direction") }
+            book.verify = board_field(value, "verify")
+            book.decisions = board_lines(value, "decisions", 64)
+            book.questions = board_lines(value, "openQuestions", 64)
+        } else if key == "room/frictions" || key == "room/receipts" {
+            let friction = key == "room/frictions"
+            let count = if friction { book.frictions.len() } else { book.receipts.len() }
+            for _ in count..128 {
+                let .Some(row) = value.next_elem() ?? .None else { break }
+                if friction { board_friction(mut book, row) }
+                else { board_receipt(mut book, row) }
+            }
+        } else {
+            let part = key.split_once("/") ?? continue
+            if !board_handle(part.before) { continue }
+            if part.after == "status" && book.peers.len() < 128 {
+                let status = board_text(value.as_str() ?? continue, 128)
+                if !status.is_empty() { book.peers.push(BoardPeer { handle: part.before.clone(), status }) }
+            } else if part.after == "progress" {
+                progress.insert(part.before.clone(), board_text(value.as_str() ?? continue))
+            }
+        }
+    }
+    for peer in mut book.peers { peer.progress = progress.remove(peer.handle) ?? "" }
+    move book
+}

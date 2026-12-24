@@ -25,7 +25,76 @@ priv fn Desk.press_voice(mut d: Desk, mut runtime: ExtensionRuntime, code: u32)
     assert d.resolve_voice(mut runtime, input, size) == .Stay
 }
 
-test "voice: partial text stays private until Space and a final result; never auto-send" {
+test "voice: only a fresh host stop sends the final transcript once, through normal ack and failure" {
+    let calls = std.sync.Channel.unbounded<VoiceCall>()
+    defer std.sync.Channel.release(move calls)
+    let reports = std.sync.Channel.unbounded<VoiceReport>()
+    defer std.sync.Channel.release(move reports)
+    provide { kea_host.Wasm, std.sys.MemFs, Voice.Scripted(calls, reports) } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions.voice = true
+        let keys: Vec<u32> = [' ', terminal.KEY_ENTER]
+        for key in keys {
+            d.press_voice(mut runtime, 'v')
+            assert calls.try_recv() is .Ok(.Start(.Record))
+            assert d.key(tui.KeyEvent { code: key, kind: terminal.KEY_REPEAT }) == .Stay
+            assert d.key(tui.KeyEvent { code: key, mods: terminal.MOD_SHIFT }) == .Stay
+            assert !d.voice.send_on_stop
+            d.press_voice(mut runtime, key)
+            assert calls.try_recv() is .Ok(.Stop) && d.voice.send_on_stop
+            d.press_voice(mut runtime, key)
+            assert calls.try_recv() is .Err(.Empty)
+            assert reports.try_send(VoiceReport { text: "partial" }) is .Ok(_)
+            assert d.poll_voice(mut runtime) is .Some(.Stay) && d.draft.is_empty()
+            assert reports.try_send(VoiceReport { done: true, text: "  final\nwords " }) is .Ok(_)
+            let .Some(intent) = d.poll_voice(mut runtime) else { assert false; return }
+            assert intent == .Send && !d.voice.send_on_stop && d.mode is .Read
+            let .Some(.Send { room_id, body }) = d.plan(intent) else { assert false; return }
+            assert room_id == "ch-7" && body == "final words" && d.draft.text() == body && d.sending
+            assert d.plan(.Send).is_none()
+            if key == ' ' {
+                let _ = d.apply(.SentOk { room_id, body, sent: Sent {}, interrupted: false }, 1)
+                assert !d.sending && d.draft.is_empty()
+            } else {
+                let _ = d.apply(.SendFailed { room_id, reason: "timeout" }, 2)
+                assert !d.sending && d.draft.text() == body && d.status.contains("timeout")
+            }
+        }
+    }
+}
+
+test "voice: Tab, non-key Stop and spontaneous completion are review only" {
+    let calls = std.sync.Channel.unbounded<VoiceCall>()
+    defer std.sync.Channel.release(move calls)
+    let reports = std.sync.Channel.unbounded<VoiceReport>()
+    defer std.sync.Channel.release(move reports)
+    provide { kea_host.Wasm, std.sys.MemFs, Voice.Scripted(calls, reports) } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        for source in ["Tab", "guest", "spontaneous"] {
+            let d = Desk.new(.Some(fixture(1)))
+            d.extensions.voice = true
+            d.press_voice(mut runtime, 'v')
+            assert calls.try_recv() is .Ok(.Start(.Record))
+            if source == "Tab" {
+                d.press_voice(mut runtime, terminal.KEY_TAB)
+                d.press_voice(mut runtime, terminal.KEY_ENTER)
+            } else if source == "guest" {
+                let size = kea_ext.Viewport { columns: 100, rows: 20 }
+                assert d.resolve_voice(mut runtime, .Lifecycle(.Stop), size) == .Stay
+            }
+            if source != "spontaneous" { assert calls.try_recv() is .Ok(.Stop) }
+            assert calls.try_recv() is .Err(.Empty) && !d.voice.send_on_stop
+            assert reports.try_send(VoiceReport { done: true, text: "review me" }) is .Ok(_)
+            assert d.poll_voice(mut runtime) is .Some(.Stay)
+            assert d.mode is .Write && d.draft.text() == "review me" && !d.sending
+        }
+    }
+}
+
+test "voice: partial text stays private and an existing draft always gets an undoable review" {
     let calls = std.sync.Channel.unbounded<VoiceCall>()
     defer std.sync.Channel.release(move calls)
     let reports = std.sync.Channel.unbounded<VoiceReport>()
@@ -43,20 +112,20 @@ test "voice: partial text stays private until Space and a final result; never au
         assert calls.try_recv() is .Ok(.Start(.Record))
         assert d.voice.stage is .Listening && d.voice.job is .Some(.Record)
         assert reports.try_send(VoiceReport { text: "partial", level: .Some(64) }) is .Ok(_)
-        assert d.poll_voice(mut runtime)
-        assert !d.poll_voice(mut runtime)
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
+        assert d.poll_voice(mut runtime).is_none()
         assert d.voice.preview == "partial" && d.voice.level == .Some(64)
         assert d.draft.text() == "Existing" && d.mode is .Read
 
         d.press_voice(mut runtime, 'v')
-        d.press_voice(mut runtime, terminal.KEY_ENTER)
         assert calls.try_recv() is .Err(.Empty)
         d.press_voice(mut runtime, ' ')
+        assert !d.voice.send_on_stop
         assert calls.try_recv() is .Ok(.Stop) && d.voice.stage is .Stopping
         d.press_voice(mut runtime, terminal.KEY_ENTER)
         assert calls.try_recv() is .Err(.Empty)
         assert reports.try_send(VoiceReport { done: true, text: "  final words " }) is .Ok(_)
-        assert d.poll_voice(mut runtime)
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
         assert d.draft.text() == "Existing final words" && d.mode is .Write && !d.sending
         assert d.voice.stage is .Idle && d.voice.preview.is_empty() && d.voice.job.is_none()
         assert d.key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL }) == .Stay
@@ -64,7 +133,7 @@ test "voice: partial text stays private until Space and a final result; never au
     }
 }
 
-test "voice: cancel, room switch and worker failures preserve the original draft" {
+test "voice: cancel, room switch and worker failures disarm a stopped recording" {
     let calls = std.sync.Channel.unbounded<VoiceCall>()
     defer std.sync.Channel.release(move calls)
     let reports = std.sync.Channel.unbounded<VoiceReport>()
@@ -74,42 +143,61 @@ test "voice: cancel, room switch and worker failures preserve the original draft
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
         d.extensions.voice = true
-        let _ = d.draft.paste("keep me")
-
         d.press_voice(mut runtime, 'v')
+        d.press_voice(mut runtime, terminal.KEY_ENTER)
+        assert d.voice.send_on_stop
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(60, 8, caps, tui.RunConfig {})
+        screen.rt.step_host_bytes(b"\x1b", false, 100, mut screen.events)
+        assert screen.events.is_empty() && !screen.voice_ready(d.voice)
+        screen.rt.step_host_bytes(b"", false, 25_000_100, mut screen.events)
+        assert screen.events.len() == 1 && screen.events[0] is .Key { code, .. } && code == terminal.KEY_ESCAPE
         d.press_voice(mut runtime, terminal.KEY_ESCAPE)
+        assert screen.voice_ready(d.voice) && !d.voice.send_on_stop
         assert calls.try_recv() is .Ok(.Start(.Record))
+        assert calls.try_recv() is .Ok(.Stop)
         assert calls.try_recv() is .Ok(.Cancel)
         d.press_voice(mut runtime, 'v') // Don't let a new recording inherit the late result.
         assert calls.try_recv() is .Err(.Empty)
         assert reports.try_send(VoiceReport { done: true, text: "late" }) is .Ok(_)
-        assert d.poll_voice(mut runtime)
-        assert d.voice.job.is_none() && d.draft.text() == "keep me" && d.mode is .Read
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
+        assert d.voice.job.is_none() && d.draft.is_empty() && d.mode is .Read
 
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Ok(.Start(.Record))
+        d.press_voice(mut runtime, ' ')
+        assert calls.try_recv() is .Ok(.Stop) && d.voice.send_on_stop
         let other = fixture(1)
         other.id = "ch-8"
         d.open(move other)
         assert reports.try_send(VoiceReport { done: true, text: "wrong room" }) is .Ok(_)
-        assert d.poll_voice(mut runtime)
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
         assert calls.try_recv() is .Ok(.Cancel)
         assert d.draft.is_empty() && d.mode is .Read
         d.open(fixture(1))
-        assert d.draft.text() == "keep me"
+        assert d.draft.is_empty()
 
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Ok(.Start(.Record))
+        d.press_voice(mut runtime, ' ')
+        assert calls.try_recv() is .Ok(.Stop) && d.voice.send_on_stop
         assert reports.try_send(VoiceReport { done: true, text: "ignored", error: "disconnected" }) is .Ok(_)
-        assert d.poll_voice(mut runtime)
-        assert d.status == "disconnected" && d.draft.text() == "keep me" && d.mode is .Read
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
+        assert d.status == "disconnected" && d.draft.is_empty() && d.mode is .Read
+
+        d.press_voice(mut runtime, 'v')
+        d.press_voice(mut runtime, ' ')
+        assert calls.try_recv() is .Ok(.Start(.Record)) && calls.try_recv() is .Ok(.Stop)
+        assert reports.try_send(VoiceReport { done: true, text: " \n\t " }) is .Ok(_)
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
+        assert d.status == "No speech recognized" && d.draft.is_empty() && !d.voice.send_on_stop
 
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Ok(.Start(.Record))
         std.sync.Channel.close(reports)
-        assert d.poll_voice(mut runtime)
+        assert d.poll_voice(mut runtime) is .Some(.Stay)
         assert calls.try_recv() is .Ok(.Shutdown)
         assert d.voice.stage is .Idle && d.voice.job.is_none() && d.status == "worker closed"
-        assert d.draft.text() == "keep me" && d.mode is .Read
+        assert d.draft.is_empty() && d.mode is .Read
     }
 }

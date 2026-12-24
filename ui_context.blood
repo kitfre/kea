@@ -276,11 +276,14 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
         }
         if controls && selected is .Some(idx) {
             let st = d.live.agents[idx].session.status
-            let action = if resumable_status(st) { "r wake  m model" }
+            let action = if st == "interrupted" { "r retry turn  m model" }
+                else if resumable_status(st) { "r wake  m model" }
                 else if interruptible_status(st) { "x stop  r refresh" }
                 else if busy_status(st) { "r refresh" } else { "m model  r refresh" }
-            let hide = if docked { "  a hide" } else { "" }
-            context_line(mut v, "$action  n add$hide", soft())
+            let keys = "$action  n add"
+            let hide = "  a hide"
+            if docked && keys.len() + hide.len() < w { keys.push(hide) }
+            context_line(mut v, keys, soft())
         }
         context_line(mut v, context_help(d, w), if !d.ctx.notice.is_empty() { amber() } else if d.inspecting() { mint() } else { soft() })
     }

@@ -26,17 +26,19 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | `a` / `A` | Inspect live agents / toggle the sidebar or compact activity |
 | `;` | Open the room’s Janet REPL |
 | `,` | Configure room, prompts, skills, agents, or extensions |
+| `b` | Open the room Board: Overview, Notes and Ledger |
 | `n` / `N` | Open room Notes / review the queue |
 | `u` | Open Usage (bundled, enabled by default) |
 | `v` | Dictate locally (opt in under `,` → `5` → `v`) |
 | `Tab` | Toggle between the two most recently visited rooms |
 | `[` / `]` | Previous / next channel alphabetically |
+| Drag over message text, then `y` or `Ctrl+C` | Copy the highlighted text; `Esc` clears the selection |
 | `i` | Write or resume a draft |
 | `Enter` / `Alt+Enter` | Send / insert a newline while writing |
 | `Esc` | Return to reading, keeping the draft in memory |
 | `↑` `↓` / `k` `j` / `PgUp` `PgDn` | Move by wrapped line / message / page |
 | `g` / `t` | Oldest loaded row / follow latest |
-| `q` in read mode / `Ctrl+C` | Detach; unsent drafts are not saved to disk |
+| `q` in read mode / `Ctrl+C` | Detach; confirm with `y` if you have unsent chat drafts (`n` or `Esc` cancels). Drafts live in memory only |
 
 **Projects:** A project is a folder attached to a channel. In the channel list, `n` opens the new public room form. Leave Project blank for a conversation without a folder, or press `Tab` to move from Name to Project. An existing public name with a blank Project joins that channel and keeps its folders.
 
@@ -76,9 +78,12 @@ Use a unique attached basename, not a path. Each call follows the agent's own ro
 
 **Hooks:** In Projects (`f`), select a trusted Blood folder and press `h`, then `Space` to watch it. Save a root `.blood` file: the built-in Janet rules run Check after a quiet moment and alert you locally on failure. No configuration or daemon changes required; keep `cant-janet-runner` on `PATH`. `Esc` leaves the panel without stopping the watch. Reopen it for history, `Space` to pause/resume, or `r` while watching to reload. Changing rooms stops the watch. [Write your own rules](PROJECTS.md#local-janet-hooks) for tests and quota alerts.
 
-**Ask:** Press `?` from the channel list or while reading. Inside an editor, `?` is still punctuation. Type a question and press `Enter` to start a fresh private chat using the driver and model from Kea’s `defaultSteward` (default: `agy`). Ask starts with **Include project** off. Press `Ctrl+R` to include the primary folder (or the launch directory if there’s no project). Check the displayed path before sending. This controls which folder is attached, not sandboxing.
+**Quick Ask:** Press `?` while reading or browsing channels. Ask floats over your work when there’s space and fills smaller terminals. In editors, `?` is still punctuation.
 
-`Tab` switches between the question and Recent. Use `↑`/`↓` and `Enter` to reopen a chat. In a chat, `i` replies, `?` starts fresh and `Esc` returns to your previous screen with its draft and reading position intact. Leaving an in-flight request doesn’t cancel it. Cant normally expires inactive quick chats after 24 hours; its settings control retention. Quick chats stay outside the regular channel list and search. Press `P`, enter a name and confirm with `Enter` to keep the same conversation and agent as a permanent private room.
+- **Ask:** `Enter` starts a private chat with Kea’s `defaultSteward` driver and model (default: `agy`). **Include project** starts off each time. `Ctrl+R` includes the primary folder or, if none, the launch directory. Check the displayed path before sending. This controls attachment, not sandboxing.
+- **Hide:** `Esc` returns to your previous screen without losing your draft or reading position. It doesn’t cancel work already submitted. `?` brings back an unsent question.
+- **Resume:** `?` → `Tab` selects the chat you hid if it’s still in Recent. Check the title, use `↑`/`↓` to switch, then `Enter` to open. If the selection disappears, Enter won’t send your draft instead. Edit the question or `Tab` back from Recent to enable sending.
+- **Reply or keep:** In a chat, `i` replies and `?` opens the question editor. `P` → name → `Enter` keeps the chat and agent as a permanent private room. Otherwise, quick chats stay out of the channel list and search. Cant’s default expiry is 24 hours of inactivity.
 
 In Config, scroll long sections with the mouse wheel or `PgUp`/`PgDn`. Navigation and help stay visible. `j`/`k` moves the selection back into view.
 
@@ -86,7 +91,9 @@ In Config, scroll long sections with the mouse wheel or `PgUp`/`PgDn`. Navigatio
 
 Each backup applies across rooms. Saving edits only the selected backup (`sessions.fallback` or `llm.fallbackDriver` and `llm.fallbackModel`) in Cant's config (`CANT_CONFIG`, otherwise `$XDG_CONFIG_HOME/cant/config.json` or `~/.config/cant/config.json`). It doesn't change primary models or context rotation.
 
-Bracketed paste inserts text without submitting it. On a disconnect the client keeps your draft and retries the connection, never a send. If delivery was unconfirmed, check the stream before pressing Enter again.
+In Read mode, drag across visible message text with the left mouse button. The highlight skips names, timestamps, sidebars and the mint rail. Press `y` or `Ctrl+C` to request a copy through your terminal (OSC 52, up to 64 KiB), or `Esc` to clear it. Without a selection, `Ctrl+C` requests a normal quit. If your terminal blocks clipboard writes, use its native selection shortcut (often Shift+drag).
+
+Bracketed paste inserts text without submitting it. If Cant goes away, bkea keeps your draft and retries the connection every 1.5 seconds, never a send. When Cant is back, bkea refreshes the room and agent list without a keypress. It doesn’t start the daemon or retry interrupted turns on its own. If delivery was unconfirmed, check the stream before pressing Enter again.
 
 **Try it beside Rust Kea:** open `kea attach blood-kea` in another terminal. Send a short line from Blood, reply in Rust, then scroll up in Blood while another message arrives. `t` should bring you back to the conversation.
 
@@ -100,6 +107,8 @@ The active room loads its latest 80 messages on switch.
 
 Code runs through Cant as you, in the first attached folder or the launch directory if none is attached. Input and results aren’t posted to chat, but code can change files or shared room state. The editor needs a current Janet room route; it never falls back to a standalone evaluation. Switching rooms, disconnecting or changing the route clears local recall and results. If the route changes while editing, copy your draft before pressing `Esc`, then reopen with `;`.
 
+**Reset the REPL:** If Cant reports a lost workspace, press `Ctrl+R` in the REPL. Press `y` to confirm, or `Esc` to cancel. This clears your Janet definitions, results, history and REPL pins for the current room workspace, not messages, notes or agents. Reset doesn’t undo external effects or rerun code.
+
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 
 For an example of testing without a daemon or provider CLIs, see [the worker test](worker_tests.blood). It runs a real background worker with `Cant.Scripted`, `UsageSources.Scripted` and `std.sys.Clock.Test`. Only the RPC transport and local data sources are simulated; the client still encodes requests, decodes replies and reconciles results. Advancing the clock tests quota expiry without sleeping.
@@ -108,11 +117,21 @@ For an example of testing without a daemon or provider CLIs, see [the worker tes
 
 Up to two small panes above the composer show who’s working, their latest completed action and what they’re doing now. Permission requests come first. Short screens collapse to one line; `A` toggles compact mode below 100 columns. At 100 columns or more `A` toggles the right sidebar instead. It opens by default at 132 columns and replaces the inline panes.
 
-In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. `n` adds an agent and `m` picks a model.
+In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. On an **interrupted** agent, `r` retries the original turn, so check what already ran first. `n` adds an agent and `m` picks a model.
 
 **Press `Enter` on a card for full-screen Activity.** Calls run oldest to newest, with the latest open. `k` goes to an older call, `j` to a newer one. Use `PgUp`/`PgDn` to read the selected call’s wrapped code and output, and `Enter` to fold or reopen it. These keys pause following. `G` jumps to the latest call and follows again. `Esc` returns to the cards, then to chat.
 
 Activity shows recent calls retained by Cant, including any truncation in the source. Timestamps and short excerpts of that agent’s room messages appear where history provides timing. Janet code is highlighted locally, never executed by the reader.
+
+## Board
+
+Press `b` while reading a room. Switch with `Tab` / `Shift+Tab` or jump by number. `Esc` returns to chat with your draft and reading position intact.
+
+- **1 Overview** shows the room’s direction, active work, decisions, questions, open frictions and three newest receipts. `Space` expands or collapses the overview. `Enter` opens Ledger.
+- **2 Notes** is the same editable card view as `n`. Switch tabs from Cards, not while editing or reviewing a queue.
+- **3 Ledger** lists receipts newest first. `j`/`k` selects a receipt. Wide terminals preview it beside the list. `Enter` opens the full summary, verdict and checks. `Esc` returns to the list.
+
+Use the wheel, arrows, `j`/`k`, `PgUp`/`PgDn` or `g`/`G` to move through Overview and receipt details. `r` refreshes. Overview and Ledger read live sessions and existing Cant bindings (`room/digest`, peer status and progress, `room/frictions`, `room/receipts`). Reading a receipt never reruns its checks.
 
 ## Notes
 
@@ -152,4 +171,4 @@ Press `,` → `5` → `v` to select Voice. The first check looks for `pw-record`
 - **Fresh install (Linux x86-64):** `i` reviews the managed setup. Read to the bottom (`PgDn` if needed), then `y` confirms. Requires `/usr/bin/curl`, `/usr/bin/bzip2`, ALSA (`libasound.so.2`) and about 1.3 GB free. The two pinned GitHub releases download ~867 MiB; only the microphone executable and [Nemotron 3.5 streaming model](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) files are kept (~690 MiB). Review the model license before installation. The recognizer runs on demand without a server. `Esc` cancels an in-progress download; retry with `i`.
 - **Removal:** `d` reviews removal, `y` deletes the owned files under `$XDG_DATA_HOME/blood-kea/voice` (default `~/.local/share/blood-kea/voice`). Files that no longer match the install receipt require manual attention. Removal and enablement are separate.
 
-Back in a room, press `v` in Read mode. Watch the private preview, then press **Space** to stop and append the words to the draft as one undoable edit. For the on-demand recognizer, pause until your last words appear: it uses the last displayed text. `Esc` or `Ctrl+C` while recording cancels and keeps the draft. Enter sends only from the editor. Recording is limited to five minutes and 16 KiB of transcript. Audio is captured on the machine running Kea, not your SSH client.
+Back in a room, press `v` in Read mode. The composer shows the transcript as you speak. **Space or Enter stops and sends** the final words; `Tab` stops for review instead. If you already have a draft, all three keys append the words as one undoable edit for review without sending. For the on-demand recognizer, pause until your last words appear: it uses the last displayed text. `Esc` or `Ctrl+C` while recording cancels and keeps the draft. Recording is limited to five minutes and 16 KiB of transcript. Audio is captured on the machine running Kea, not your SSH client.

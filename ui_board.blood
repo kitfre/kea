@@ -1,0 +1,143 @@
+namespace blood_kea
+
+// Notes owns its editor and revision. Only the navigation strip is shared.
+fn board_tabs(mut v: tui.View<Intent>, d: Desk) {
+    let selected = if d.mode is .Notes { 1u64 } else if d.board.tab is .Ledger { 2u64 } else { 0u64 }
+    let labels = if v.cols >= 32 { ["1 Overview", "2 Notes", "3 Ledger"] } else { ["Overview", "Notes", "Ledger"] }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+        for i in 0..labels.len() {
+            let active = selected == i
+            v.text(" ${labels[i]} ", tui.TextOptions {
+                foreground: if active { mint() } else { soft() }, background: if active { base() } else { panel() }, bold: active,
+            })
+        }
+    }
+}
+
+priv fn board_header(mut v: tui.View<Intent>, d: Desk, width: u64) {
+    let b = d.board
+    let count = b.book.receipts.len()
+    let rev = if b.loaded { "r${b.book.rev}" } else { "" }
+    let label = if b.loading { "Refreshing…" } else if !d.online { "Offline  $rev" }
+        else if b.tab is .Ledger && count > 0 { "${b.cursor + 1}/$count  $rev" } else { rev.clone() }
+    let name = if d.room is .Some(room) { make_preview(room.name, width.saturating_sub(12 + label.str_width())) } else { "" }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+        v.text_untrusted(" Board  #$name", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+        v.text("$label ", tui.TextOptions { foreground: if d.online { soft() } else { amber() } })
+    }
+}
+
+priv fn board_help(b: Board, width: u64) -> str {
+    if b.detail { return if width < 42 { "j/k scroll  Esc list" } else { "j/k scroll  PgUp/Dn  r refresh  Esc list" } }
+    if b.tab is .Overview {
+        let more = if b.expanded { "Space less" } else { "Space more" }
+        if width < 47 { return "Tab  j/k  $more  Esc" }
+        if width < 68 { return "Tab  j/k  $more  Enter ledger  r  Esc" }
+        return "Tab switch  j/k scroll  $more  Enter ledger  r reload  Esc back"
+    }
+    if width < 38 { "Tab  j/k  Enter detail  Esc" }
+    else if width < 62 { "Tab  j/k  Enter detail  r reload  Esc" }
+    else { "Tab switch  j/k move  PgUp/Dn  Enter detail  r reload  Esc back" }
+}
+
+fn draw_board(mut v: tui.View<Intent>, mut d: Desk) needs { std.sys.Clock } {
+    let width = v.cols.to_u64()
+    let rows = v.rows.to_u64()
+    let header = rows >= 4
+    let footer = rows >= 3
+    let notice = !d.board.notice.is_empty() && rows >= 5
+    let body = rows.saturating_sub(1 + (if header { 1u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 })
+        + (if notice { 1u64 } else { 0u64 }))
+    d.board.page = std.num.max(1u64, body)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        if header { board_header(mut v, d, width) }
+        board_tabs(mut v, d)
+        if body > 0 {
+            v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+                if !d.board.loaded {
+                    let msg = if d.board.loading { "Loading board…" } else { "Board unavailable · r retry" }
+                    v.text(" $msg", tui.TextOptions { foreground: soft() })
+                } else if d.board.tab is .Overview { board_overview(mut v, mut d, width, body) }
+                else { ledger(mut v, mut d.board, width, body) }
+            }
+        }
+        if notice {
+            v.text_untrusted(" ${clean_one_line(d.board.notice)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: amber() })
+        }
+        if footer {
+            v.text(" ${board_help(d.board, width)}", tui.TextOptions {
+                width: .Fill, height: .Fixed(1), background: panel(), foreground: soft(),
+            })
+        }
+    }
+}
+
+// Show evidence beside the list when it fits. Enter gives the same receipt
+// the whole page, including checks that didn't fit in the preview.
+priv fn ledger(mut v: tui.View<Intent>, mut b: Board, width: u64, height: u64) {
+    let count = b.book.receipts.len()
+    if count == 0 { v.text(" No receipts yet", tui.TextOptions { foreground: soft() }); return }
+    b.cursor = std.num.min(b.cursor, count - 1)
+    if b.detail {
+        b.max_scroll = receipt_detail(mut v, b.book.receipts[b.cursor], width, height, b.scroll)
+        b.scroll = std.num.min(b.scroll, b.max_scroll)
+        b.page = std.num.max(1u64, height.saturating_sub(1))
+        return
+    }
+    let split = width >= 86
+    let left = if split { std.num.min(44u64, width * 2 / 5) } else { width }
+    let two = height >= 6
+    b.page = if two { height / 2 } else { height }
+    let start = std.num.min(b.cursor.saturating_sub(b.page / 2), count.saturating_sub(b.page))
+    v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.col(tui.Box { width: .Fixed(left.to_u16()), height: .Fill, background: panel(), clip: true }) { mut v =>
+            for i in start..std.num.min(count, start + b.page) {
+                let item = b.book.receipts[i]
+                let selected = i == b.cursor
+                let marker = if selected { "›" } else { " " }
+                let bg = if selected { highlight() } else { panel() }
+                let id = make_preview(item.id, left.saturating_sub(3))
+                v.text_untrusted("$marker $id", tui.TextOptions {
+                    width: .Fill, height: .Fixed(1), background: bg, foreground: if selected { mint() } else { ink() }, bold: selected,
+                })
+                if two {
+                    v.text_untrusted("  ${make_preview(item.summary, left.saturating_sub(3))}", tui.TextOptions {
+                        width: .Fill, height: .Fixed(1), foreground: soft(), background: bg,
+                    })
+                }
+            }
+        }
+        if split {
+            let _ = receipt_detail(mut v, b.book.receipts[b.cursor], width - left, height, 0)
+        }
+    }
+}
+
+priv fn receipt_detail(mut v: tui.View<Intent>, receipt: BoardReceipt, width: u64, height: u64, offset: u64) -> u64 {
+    let title = clean_one_line(receipt.id)
+    let meta = clean_one_line(receipt.verdict)
+    if !receipt.by.is_empty() { meta.push("  @${clean_one_line(receipt.by)}") }
+    if !receipt.commit.is_empty() { meta.push("  ${clean_one_line(receipt.commit)}") }
+    let text = if meta.trim().is_empty() { "" } else { "${meta.trim()}\n\n" }
+    text.push(clean_one_line(receipt.summary))
+    if !receipt.checks.is_empty() {
+        text.push("\n\nCHECKS")
+        for check in receipt.checks { text.push("\n· ${clean_one_line(check)}") }
+    }
+    let lines = wrap_editor_lines(text, width.saturating_sub(4))
+    let page = height.saturating_sub(1)
+    let limit = lines.len().saturating_sub(page)
+    let scroll = std.num.min(offset, limit)
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.x(2), clip: true }) { mut v =>
+        v.text_untrusted(title, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+        for i in scroll..std.num.min(lines.len(), scroll + page) {
+            let line = lines[i]
+            let part = text[line.start..line.end]
+            let heading = part == "CHECKS"
+            v.text_untrusted(part, tui.TextOptions {
+                width: .Fill, height: .Fixed(1), foreground: if heading { lavender() } else if i == 0 { sky() } else { ink() }, bold: heading,
+            })
+        }
+    }
+    limit
+}

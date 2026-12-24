@@ -20,12 +20,35 @@ test "Ask: only private quick chats are recent and no ephemeral chat participate
     assert d.nav.back() == .Stay
 }
 
-test "Ask: reload tracks the selected ID and returns to the composer if it vanishes" {
+test "Ask: reload tracks the selected ID; losing it cannot send a saved question" {
     let d = Desk.new()
+    let _ = d.open_ask()
+    let _ = d.ask.editor.paste("saved")
     d.ask.update([recent_chat("a", 10), recent_chat("b", 20)])
     d.ask.cursor = .Some(1)
     d.ask.update([recent_chat("a", 30), recent_chat("b", 20)])
     assert d.ask.cursor == .Some(0) && d.ask.recent[0].id == "a"
     d.ask.update([choice("a", "Promoted"), recent_chat("b", 20)])
     assert d.ask.cursor.is_none() && d.ask.recent.len() == 1
+    assert d.ask.notice.contains("edit") && d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.plan_ask().is_none() && d.ask.editor.text() == "saved"
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"?")
+    assert d.plan_ask() is .Some(.Ask { job: .Start { body, .. }, .. }) && body == "saved?"
+}
+
+test "Ask: Tab before Recent loads cannot turn Enter into a Start" {
+    let d = Desk.new()
+    let _ = d.open_ask()
+    let _ = d.ask.editor.paste("saved")
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.key(tab)
+    assert d.key(enter) == .Stay && !d.ask.notice.is_empty()
+    d.ask.update([recent_chat("a", 10)])
+    assert d.key(enter) == .Stay && d.plan_ask().is_none()
+    let _ = d.key(tab)
+    assert d.ask.cursor == .Some(0)
+    let _ = d.key(tab)
+    assert d.ask.cursor.is_none() && d.key(enter) == .SubmitAsk
+    assert d.plan_ask() is .Some(.Ask { job: .Start { body, .. }, .. }) && body == "saved"
 }

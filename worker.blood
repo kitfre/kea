@@ -2,13 +2,14 @@ namespace blood_kea
 
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
-    Eval { ticket: u64, target: ReplTarget, code: str },
+    Repl { ticket: u64, target: ReplTarget, request: ReplOp },
     Hook { ticket: u64, job: HookJob },
     InspectProject { ticket: u64, path: str },
     RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller> },
     CompleteFolder { ticket: u64, raw: str },
     Ask { ticket: u64, job: AskJob },
     Notes { room: str, ticket: u64, task: NoteTask },
+    LoadBoard { room: str, ticket: u64 },
     Sync { active_room: str },
     ReloadChannels,
     ReadRoom { id: str, open: bool },
@@ -50,6 +51,7 @@ enum Outcome {
     FoldersCompleted { ticket: u64, matches: FolderMatches },
     Ask { ticket: u64, reply: AskReply },
     Notes { room: str, ticket: u64, reply: NoteReply },
+    Board { room: str, ticket: u64, reply: BoardReply },
     ChannelsLoaded { channels: Vec<Channel> },
     ChannelsFailed { reason: str },
     SessionsLoaded { sessions: Vec<Session> },
@@ -121,8 +123,8 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
     needs { Cant, UsageSources, ProjectRunner, HookRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     match cmd {
-        .Eval { ticket, target, code } => {
-            let reply = client.eval_room(move target, move code)
+        .Repl { ticket, target, request } => {
+            let reply = client.repl_room(move target, move request)
             emit_outcome(sink, waker, .Evaluated { ticket, reply: move reply })
         },
         .Hook { ticket, job } => {
@@ -155,6 +157,10 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         .Notes { room, ticket, task } => {
             let reply = try { client.run_notes(room, move task)? } catch { Problem { reason } => .Failed(reason) }
             emit_outcome(sink, waker, .Notes { room, ticket, reply: move reply })
+        },
+        .LoadBoard { room, ticket } => {
+            let reply: BoardReply = try { .Loaded(client.read_board(room)?) } catch { Problem { reason } => .Failed(reason) }
+            emit_outcome(sink, waker, .Board { room, ticket, reply: move reply })
         },
         .Sync { active_room } => {
             try {
@@ -389,8 +395,8 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     // Opening Notes supersedes earlier navigation. A late reply must not
     // switch rooms beneath an editor or a pending conditional write.
     if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
-    // Do not divert a pending REPL paste into a different room's chat.
-    if d.ask.active() || d.mode is .Repl {
+    // Keep the foreground view bound to its room, including pending REPL pastes.
+    if d.ask.active() || d.mode is .Repl | .Board {
         if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
         if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
     }
@@ -410,6 +416,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .FoldersCompleted { ticket, matches } => d.finish_folders(ticket, move matches),
         .Ask { ticket, reply } => return d.finish_ask(ticket, move reply, now_ns),
         .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
+        .Board { room, ticket, reply } => return d.finish_board(room, ticket, move reply),
         .ChannelsLoaded { channels } => {
             d.projects.sync_channels(channels)
             d.ask.update(channels)

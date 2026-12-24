@@ -6,7 +6,7 @@ const MAX_U64: u64 = 18_446_744_073_709_551_615
 // Anchor the first visible row to a stable message, not a mutable array index.
 @derive(Copy)
 struct Anchor { seq: u64, block: u64 = 0, offset: u64 = 0, gap: bool = false }
-enum Content { Byline(u64), LiveByline(u64), Body(RichLine), Gap }
+enum Content { Byline(u64), LiveByline(str), Body(RichLine), Gap }
 struct Row { at: Anchor, content: Content }
 
 // Order committed messages and provisional replies by first-visible position so
@@ -56,6 +56,7 @@ fn Arrivals.observe(mut a: Arrivals, messages: Vec<Message>) -> u64 {
 }
 
 struct Stream {
+    pick: ChatPick = ChatPick {},
     history: Vec<Row> = [],
     history_blocks: Vec<Block> = [],
     live_rows: Vec<Row> = [], // Provisional replies and gaps depend on the current display order.
@@ -165,7 +166,8 @@ fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replie
         let item = live_items[slot]
         let start = stream.live_rows.len()
         let seq = LIVE_SEQ_BASE + slot
-        stream.live_rows.push(Row { at: Anchor { seq }, content: .LiveByline(item.index) })
+        // Another room's reply can disappear and shift global slots without invalidating this layout.
+        stream.live_rows.push(Row { at: Anchor { seq }, content: .LiveByline(replies[item.index].author.clone()) })
         markdown_body(mut stream.live_rows, seq, replies[item.index].text, width)
         // Mark the growing edge with a subtle cursor on the final body row.
         if stream.live_rows.len() > start + 1 {

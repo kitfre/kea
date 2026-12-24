@@ -1,0 +1,117 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+struct PickPane { left: u64 = 0, top: u64 = 0, cols: u64 = 0, height: u64 = 0, first: u64 = 0 }
+struct PickLine { at: Anchor, mine: bool, text: str }
+
+// Endpoints are inclusive screen cells in row-major order, relative to the pane.
+struct ChatPick {
+    pane: PickPane = PickPane {},
+    lines: Vec<Option<PickLine>> = [],
+    dragging: bool = false,
+    origin: u64 = 0,
+    tip: u64 = 0,
+}
+
+fn Stream.deselect(mut s: Stream) { s.pick = ChatPick { pane: s.pick.pane } }
+fn ChatPick.selected(p: ChatPick) -> bool { p.origin != p.tip }
+
+priv fn pick_gutter(mine: bool) -> u64 { if mine { 9 } else { 4 } }
+
+// Round a cell boundary inside a wide cluster outwards for a selection,
+// but inwards at the right edge of the pane.
+priv fn pick_byte(text: str, cells: u64, up: bool = false) -> u64 {
+    let i = 0u64
+    let x = 0u64
+    while i < text.len() && x < cells {
+        let next = std.text.cluster_bounded(text, i, text.len()).end
+        x += ui.tokens.cluster_width_with(text, i, next, .Unicode)
+        if x > cells && !up { break }
+        i = next
+    }
+    i
+}
+
+// Only the covered rows matter: streaming below a drag shouldn't cancel it.
+// Recheck on extension too, before another key can copy a stale screen row.
+priv fn Stream.pick_valid(s: Stream) -> bool {
+    let p = s.pick
+    if p.lines.is_empty() { return true }
+    let first = std.num.min(p.origin, p.tip) / p.pane.cols
+    let end = std.num.min(p.lines.len(), std.num.max(p.origin, p.tip) / p.pane.cols + 1)
+    for j in first..end {
+        let i = p.pane.first + j
+        if i >= s.len() { return false }
+        let row = s.row(i)
+        let .Some(line) = p.lines[j] else {
+            if row.content is .Body(_) { return false }
+            continue
+        }
+        if s.mine(i) != line.mine { return false }
+        let .Body(body) = row.content else { return false }
+        if row.at.seq != line.at.seq || row.at.block != line.at.block || row.at.offset != line.at.offset { return false }
+        if body.text != line.text { return false }
+    }
+    true
+}
+
+fn Stream.pick_view(mut s: Stream, left: u64, top: u64, cols: u64) {
+    let pane = PickPane { left, top, cols, height: s.height, first: s.painted_top }
+    if s.pick.pane != pane || !s.pick_valid() { s.pick = ChatPick { pane } }
+}
+
+fn Stream.pick_mouse(mut s: Stream, kind: u8, button: u8, col: u32, row: u32) {
+    if button != 0 { return }
+    let p = s.pick.pane
+    let x = col.to_u64().saturating_sub(p.left)
+    let y = row.to_u64().saturating_sub(p.top)
+    if kind == terminal.MOUSE_PRESS {
+        s.deselect()
+        if row.to_u64() < p.top || y >= p.height || x >= p.cols || p.first + y >= s.len() { return }
+        let i = p.first + y
+        let hit = s.row(i)
+        let .Body(body) = hit.content else { return }
+        let gutter = pick_gutter(s.mine(i))
+        if x < gutter || pick_byte(body.text, x - gutter) >= pick_byte(body.text, p.cols - gutter) { return }
+        let lines = Vec.new<Option<PickLine>>()
+        for j in p.first..std.num.min(p.first + p.height, s.len()) {
+            let r = s.row(j)
+            if r.content is .Body(line) {
+                lines.push(.Some(PickLine { at: r.at, mine: s.mine(j), text: line.text.clone() }))
+            } else { lines.push(.None) }
+        }
+        let origin = y * p.cols + x
+        s.pick = ChatPick { pane: p, lines: move lines, dragging: true, origin, tip: origin }
+    } else if s.pick.dragging && (kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE) {
+        s.pick.tip = if row.to_u64() < p.top { 0 } else {
+            std.num.min(y, p.height) * p.cols + std.num.min(x, p.cols - 1)
+        }
+        if kind == terminal.MOUSE_RELEASE { s.pick.dragging = false }
+        if !s.pick_valid() || (!s.pick.dragging && !s.pick.selected()) { s.deselect() }
+    }
+}
+
+fn ChatPick.span(p: ChatPick, i: u64) -> Option<(u64, u64)> {
+    if !p.selected() || i < p.pane.first || i - p.pane.first >= p.lines.len() { return .None }
+    let j = i - p.pane.first
+    let .Some(line) = p.lines[j] else { return .None }
+    let left = j * p.pane.cols + pick_gutter(line.mine)
+    let right = (j + 1) * p.pane.cols
+    let start = std.num.max(std.num.min(p.origin, p.tip), left)
+    let end = std.num.min(std.num.max(p.origin, p.tip) + 1, right)
+    if start >= end { return .None }
+    let a = pick_byte(line.text, start - left)
+    let b = pick_byte(line.text, end - left, end < right)
+    if a < b { .Some((a, b)) } else { .None }
+}
+
+fn ChatPick.text(p: ChatPick) -> str {
+    let parts = Vec.new<str>()
+    for j in 0..p.lines.len() {
+        let .Some(line) = p.lines[j] else { continue }
+        if p.span(p.pane.first + j) is .Some((a, b)) { parts.push(line.text[a..b].clone()) }
+        else if line.text.is_empty() && j > std.num.min(p.origin, p.tip) / p.pane.cols
+            && j < std.num.max(p.origin, p.tip) / p.pane.cols { parts.push("") }
+    }
+    std.text.join(parts, "\n")
+}

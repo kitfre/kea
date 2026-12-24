@@ -1,0 +1,71 @@
+namespace blood_kea
+
+test "quit guards parked drafts from another room, even in the channel picker" {
+    let d = Desk.new(.Some(fixture(1)))
+    let q = tui.KeyEvent { code: 'q' }
+    let repeat = tui.KeyEvent { code: 'q', kind: terminal.KEY_REPEAT }
+    assert d.key(repeat) == .Stay && d.key(q) == .Quit
+    let _ = d.draft.paste("remember me")
+    let other = fixture(10)
+    other.id = "ch-8"
+    d.open(move other)
+    d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], d.id())
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let before = d.nav.cursor
+    assert d.draft.is_empty() && d.key(repeat) == .Stay && !d.confirm_quit
+    assert d.key(q) == .Stay && d.confirm_quit
+    let _ = d.input(.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0, col: 1, row: 1, mods: 0 }, b"")
+    assert d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'y', mods: terminal.MOD_CTRL }) == .Stay
+    assert d.confirm_quit && d.key(tui.KeyEvent { code: 'n' }) == .Stay
+    assert !d.confirm_quit && d.mode is .Channels && d.nav.cursor == before
+    d.open(fixture(1))
+    assert d.draft.text() == "remember me" && d.key(q) == .Stay && d.confirm_quit
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Quit
+}
+
+test "quit sits above Ask, blocks paste and protects the question after Esc" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        let ctrl_c = tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let _ = d.key(tui.KeyEvent { code: '?' })
+        let _ = d.ask.editor.paste("why?")
+        assert d.key(ctrl_c) == .Stay && d.confirm_quit
+        assert d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"y") == .Stay
+        let app = tui.TestApp.new<Intent>(36, 12)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("discard unsent drafts?") && app.contains("y quit") && app.contains("Esc cancel")
+        app.resize(20, 7)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Discard drafts?") && app.contains("y quit")
+        assert d.key(esc) == .Stay && !d.confirm_quit && d.mode is .Ask && d.ask.editor.text() == "why?"
+        let _ = d.key(esc)
+        assert d.mode is .Read && d.key(ctrl_c) == .Stay && d.confirm_quit
+        let _ = d.key(esc)
+        let _ = d.key(tui.KeyEvent { code: '?' })
+        let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+        assert d.key(ctrl_c) == .Stay && d.confirm_quit
+        let quick = Room { id: "ch-9", name: "why", ephemeral: true, visibility: "private", messages: [] }
+        let session = Session { id: "agent", status: "idle", channel: .Some("ch-9") }
+        let _ = d.finish_ask(ticket, .Started { room: quick, session, sent: Sent {} }, 0)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Quit Kea?") && !app.contains("Discard drafts?")
+        let _ = d.key(esc)
+        assert d.key(ctrl_c) == .Quit
+        let _ = d.draft.paste("one more")
+        let _ = d.key(esc)
+        assert d.id() == "ch-7" && d.draft.is_empty() && d.key(ctrl_c) == .Stay && d.confirm_quit
+    }
+}
+
+test "Ctrl+C still copies a selection or cancels recording before checking drafts" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.draft.paste("unsent")
+    let ctrl_c = tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }
+    d.stream.pick.tip = 1
+    assert d.key(ctrl_c) == .CopySelection && !d.confirm_quit
+    d.stream.deselect()
+    d.voice.stage = .Listening
+    assert d.key(ctrl_c) == .Lifecycle(.Cancel) && !d.confirm_quit
+}

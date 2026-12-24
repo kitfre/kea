@@ -19,8 +19,12 @@ test "Ask: question marks stay punctuation in editors, Esc returns to the room d
     assert d.ask.workspace == "/project"
     let _ = d.key(esc)
     assert d.mode is .Read && d.draft.text() == "?" && d.id() == "ch-7"
+    let other = fixture(1)
+    other.id = "ch-8"
+    other.workspaces = [ChannelWorkspace { path: "/other" }]
+    d.open(move other)
     let _ = d.key(q)
-    assert d.ask.editor.is_empty() && d.ask.workspace.is_empty()
+    assert d.ask.editor.text() == "?" && d.ask.workspace.is_empty()
     let _ = d.key(esc)
     let _ = d.key(tui.KeyEvent { code: '/' })
     let _ = d.key(q)
@@ -67,6 +71,54 @@ test "Ask: confirmed chat parks the room, a follow-up draft and scroll position 
     assert d.draft.text() == "more?" && d.nav.previous == .Some("ch-7")
 }
 
+test "Ask: Tab finds the hidden thread after a reorder without moving Recent or sending the notebook draft" {
+    let d = Desk.new(.Some(quick_room()))
+    let hidden = Channel { id: "ch-9", name: .Some("why"), visibility: "private", ephemeral: true, updated_ms: 10 }
+    let newer = Channel { id: "ch-8", name: .Some("why"), visibility: "private", ephemeral: true, updated_ms: 20 }
+    d.ask.update([hidden.clone()])
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let q = tui.KeyEvent { code: '?' }
+    let _ = d.key(q)
+    d.ask.update([hidden, newer])
+    assert d.mode is .Ask && d.ask.cursor.is_none() && d.ask.recent[0].id == "ch-8"
+    let _ = d.ask.editor.paste("another question")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.ask.cursor == .Some(1)
+    let enter = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let .Some(.Ask { ticket, job: .Open(id) }) = d.plan(enter) else { assert false; return }
+    assert id == "ch-9"
+    let _ = d.finish_ask(ticket, .Opened(quick_room()), 1)
+    assert d.key(q) == .SyncRoom && d.ask.editor.text() == "another question" && d.ask.cursor.is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.ask.cursor == .Some(1)
+}
+
+test "Ask: missing thread falls back to Recent; detaching a pending Open keeps the unsent draft" {
+    let d = Desk.new(.Some(quick_room()))
+    let q = tui.KeyEvent { code: '?' }
+    let _ = d.key(q)
+    d.ask.update([Channel { id: "ch-8", name: .None, visibility: "private", ephemeral: true }])
+    let _ = d.ask.editor.paste("unsent")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let .Some(.Ask { ticket, job: .Open(id) }) = d.plan_ask() else { assert false; return }
+    assert id == "ch-8"
+    d.ask.update([])
+    assert d.ask.busy && d.ask.cursor.is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(q)
+    let late = quick_room()
+    late.id = "ch-8"
+    let _ = d.finish_ask(ticket, .Opened(move late), 1)
+    assert d.mode is .Ask && d.room.is_none() && d.ask.editor.text() == "unsent"
+    // A reused ID after the fallback is not a standing preference.
+    d.ask.update([
+        Channel { id: "ch-8", name: .None, visibility: "private", ephemeral: true, updated_ms: 20 },
+        Channel { id: "ch-9", name: .None, visibility: "private", ephemeral: true, updated_ms: 10 },
+    ])
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.ask.cursor == .Some(0)
+}
+
 test "Ask: Esc detaches a pending start; a late success cannot take over a newer edit" {
     let d = Desk.new()
     let q = tui.KeyEvent { code: '?' }
@@ -76,6 +128,7 @@ test "Ask: Esc detaches a pending start; a late success cannot take over a newer
     let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
     assert d.mode is .Channels && d.room.is_none()
     let _ = d.key(q)
+    assert d.ask.editor.is_empty() && d.plan_ask().is_none()
     let _ = d.ask.editor.paste("new")
     let .Some(.Ask { ticket: next, .. }) = d.plan_ask() else { assert false; return }
     let session = Session { id: "agent", status: "idle" }
@@ -84,6 +137,57 @@ test "Ask: Esc detaches a pending start; a late success cannot take over a newer
     assert d.ask.busy && d.mode is .Ask && d.room.is_none() && d.ask.editor.text() == "new"
     let _ = d.finish_ask(next, .Failed("unconfirmed"), 3)
     assert !d.ask.busy && d.ask.notice == "unconfirmed" && d.ask.editor.text() == "new"
+}
+
+test "Ask: detached Start failure restores a guarded draft without reopening the notebook" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_ask()
+    let _ = d.ask.editor.paste("original")
+    let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(esc)
+    assert d.ask.editor.is_empty()
+    assert d.finish_ask(ticket, .Failed("unconfirmed"), 1) is .Some(.ReloadChannels)
+    assert d.mode is .Read && d.id() == "ch-7" && d.ask.editor.text() == "original"
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    assert d.ask.notice.contains("check Recent")
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    assert d.key(enter) == .Stay && d.plan_ask().is_none()
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    assert d.ask.notice.contains("check Recent") && d.key(enter) == .Stay
+    let _ = d.key(tui.KeyEvent { code: '!' })
+    assert d.key(enter) == .SubmitAsk && d.ask.notice.is_empty()
+}
+
+test "Ask: checking Recent during a detached Start does not lose the failed question" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_ask()
+    let _ = d.ask.editor.paste("recover me")
+    let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+    let _ = d.leave_ask()
+    let _ = d.open_ask()
+    d.ask.update([Channel { id: "ch-9", name: .None, visibility: "private", ephemeral: true }])
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let .Some(.Ask { ticket: read, job: .Open(_) }) = d.plan_ask() else { assert false; return }
+    let _ = d.finish_ask(ticket, .Failed("offline"), 1)
+    assert d.ask.busy && d.ask.ticket == read && d.ask.notice == "Opening…"
+    let _ = d.finish_ask(read, .Opened(quick_room()), 2)
+    let _ = d.open_ask()
+    assert d.ask.editor.text() == "recover me" && d.plan_ask().is_none()
+}
+
+test "Ask: detached failure never replaces a question being typed" {
+    let d = Desk.new()
+    let _ = d.open_ask()
+    let _ = d.ask.editor.paste("old")
+    let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    let _ = d.key(tui.KeyEvent { code: 'x' })
+    let _ = d.finish_ask(ticket, .Failed("offline"), 1)
+    assert d.mode is .Ask && d.ask.editor.text() == "x" && d.ask.notice.is_empty()
+    assert d.plan_ask() is .Some(.Ask { job: .Start { body, .. }, .. }) && body == "x"
 }
 
 test "Ask: late follow-up confirmation keeps a newer draft even if already parked" {

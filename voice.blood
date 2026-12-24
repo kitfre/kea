@@ -55,6 +55,7 @@ struct VoiceState {
     error: str = "",
     job: Option<VoiceJob> = .None,
     room: str = "",
+    send_on_stop: bool = false,
     preview: str = "",
     level: Option<u64> = .None,
 }
@@ -74,12 +75,16 @@ struct VoiceReport {
 
 fn VoiceState.recording(s: VoiceState) -> bool { s.stage is .Listening | .Stopping }
 
-fn Desk.voice_key(d: Desk, key: tui.KeyEvent) -> Intent {
+fn Desk.voice_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind != terminal.KEY_PRESS { return .Stay }
     if key.code == terminal.KEY_ESCAPE || (key.mods & terminal.MOD_CTRL != 0 && key.code == 'c') {
         return .Lifecycle(.Cancel)
     }
-    if d.voice.stage is .Listening && key.mods == 0 && key.code == ' ' {
+    if !(d.voice.stage is .Listening) || key.mods != 0 { return .Stay }
+    if key.code == terminal.KEY_TAB { return .Lifecycle(.Stop) }
+    if key.code == ' ' || key.code == terminal.KEY_ENTER {
+        // Only this fresh host key can request a send. A lifecycle Stop alone cannot.
+        d.voice.send_on_stop = d.draft.is_empty() && d.mode is .Read && d.id() == d.voice.room
         return .Lifecycle(.Stop)
     }
     .Stay
@@ -141,12 +146,17 @@ fn Desk.resolve_voice(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent,
     } else if !(event is .Stop | .Cancel) {
         if !(d.mode is .Config) || !(d.cfg.tab is .Extensions) || !d.cfg.voice_selected { return .Stay }
     }
+    if event is .Stop && !(d.voice.stage is .Listening) { return .Stay }
+    if event is .Cancel | .Start { d.voice.send_on_stop = false }
     d.voice.error = ""
     let result = d.voice.step(mut runtime, event, size) ?? {
         d.voice_fault(mut runtime, "Voice extension unavailable · r reload")
         return .Stay
     }
-    let .Some(action) = result else { return .Stay }
+    let .Some(action) = result else {
+        if event is .Stop { d.voice.send_on_stop = false }
+        return .Stay
+    }
     let job: VoiceJob = match action {
         .Start => {
             d.voice.room = d.id().clone()
@@ -176,23 +186,26 @@ fn Desk.resolve_voice(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent,
     .Stay
 }
 
-// The original editor is untouched during streaming. Even a confirmed final
-// result can only enter the composer in its original room, never send a message.
-priv fn Desk.review_voice(mut d: Desk, report: VoiceReport) {
-    if d.voice.room != d.id() || !(d.mode is .Read) || d.sending { return }
+// Keep streaming text out of chat. The final edit goes through the normal
+// draft/ack path, even when the user explicitly chose to send it.
+priv fn Desk.finish_voice(mut d: Desk, report: VoiceReport, send: bool) -> Intent {
+    if d.voice.room != d.id() || !(d.mode is .Read) || d.sending { return .Stay }
+    if !report.error.is_empty() { d.status = report.error.clone(); return .Stay }
     let spoken = clean_one_line(report.text).trim()
-    if !report.error.is_empty() { d.status = report.error.clone(); return }
-    if spoken.is_empty() { d.status = "No speech recognized"; return }
+    if spoken.is_empty() { d.status = "No speech recognized"; return .Stay }
     let base = d.draft.text()
     let end = base.len()
     let suffix = if base.is_empty() || base.ends_with(" ") || base.ends_with("\n") { spoken } else { " $spoken" }
-    if !d.draft.replace_range(end, end, suffix) { d.status = "Could not append dictation"; return }
-    d.mode = .Write
+    if !d.draft.replace_range(end, end, suffix) { d.status = "Could not append dictation"; return .Stay }
     d.status = ""
+    if send && base.is_empty() { return .Send }
+    d.mode = .Write
+    .Stay
 }
 
-priv fn Desk.apply_voice(mut d: Desk, mut runtime: ExtensionRuntime, move report: VoiceReport) needs { kea_host.Wasm } fails { kea_host.Fault } {
-    let .Some(job) = d.voice.job else { return }
+priv fn Desk.apply_voice(mut d: Desk, mut runtime: ExtensionRuntime, move report: VoiceReport) -> Intent
+    needs { kea_host.Wasm } fails { kea_host.Fault } {
+    let .Some(job) = d.voice.job else { return .Stay }
     if report.done { d.voice.job = .None }
     // After cancel, drain the old job before allowing another to begin.
     if d.voice.stage is .Idle {
@@ -202,20 +215,23 @@ priv fn Desk.apply_voice(mut d: Desk, mut runtime: ExtensionRuntime, move report
             d.voice.managed = report.managed
             d.voice.detail = move report.detail
         }
-        return
+        return .Stay
     }
     if !report.done {
         d.voice.preview = move report.text
         d.voice.level = report.level
         d.voice.detail = move report.detail
         d.voice.progress = report.progress
-        return
+        return .Stay
     }
+    let send = d.voice.send_on_stop && d.voice.stage is .Stopping
+    d.voice.send_on_stop = false
     let _ = d.voice.step(mut runtime, .Finished, kea_ext.Viewport { columns: 0, rows: 0 })?
     if job is .Record {
-        d.review_voice(report)
+        let intent = d.finish_voice(report, send)
         d.voice.preview = ""
         d.voice.room = ""
+        return intent
     } else {
         d.voice.detail = move report.detail
         d.voice.progress = 0
@@ -229,19 +245,29 @@ priv fn Desk.apply_voice(mut d: Desk, mut runtime: ExtensionRuntime, move report
         }
         d.voice.error = move report.error
     }
+    .Stay
 }
 
-fn Desk.poll_voice(mut d: Desk, mut runtime: ExtensionRuntime) -> bool needs { kea_host.Wasm, Voice } {
-    if d.voice.recording() && (d.voice.room != d.id() || !(d.mode is .Read)) {
+fn Desk.poll_voice(mut d: Desk, mut runtime: ExtensionRuntime) -> Option<Intent> needs { kea_host.Wasm, Voice } {
+    let cancelled = d.voice.recording() && (d.voice.room != d.id() || !(d.mode is .Read))
+    if cancelled {
         Voice.cancel()
         runtime.drop_voice()
         d.voice.stage = .Idle
+        d.voice.send_on_stop = false
         d.voice.preview = ""
+        d.voice.room = ""
     }
     let next = try { Voice.poll()? } catch {
-        Problem { reason } => { d.voice_fault(mut runtime, reason); return true },
+        Problem { reason } => { d.voice_fault(mut runtime, reason); return .Some(.Stay) },
     }
-    let .Some(report) = move next else { return false }
-    d.apply_voice(mut runtime, move report) ?? d.voice_fault(mut runtime, "Voice extension failed")
-    true
+    let .Some(report) = move next else {
+        if cancelled { return .Some(.Stay) }
+        return .None
+    }
+    let intent = d.apply_voice(mut runtime, move report) ?? {
+        d.voice_fault(mut runtime, "Voice extension failed")
+        return .Some(.Stay)
+    }
+    .Some(intent)
 }
