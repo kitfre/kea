@@ -1,0 +1,104 @@
+namespace blood_kea
+
+fn default_hooks() -> str {
+    r#"[(hooks/on :project/changed :check-on-save
+   (fn [{:paths paths}]
+     (if (some (fn [p] (string/has-suffix? ".blood" p)) paths) [:run :blood.check])))
+ (hooks/on :check/finished :notify-failure
+   (fn [{:project project :status status}]
+     (if (some (fn [s] (= s status)) [:failed :error]) [:notify (string project ": Blood check failed")])))]"#
+}
+
+// One fresh Pure VM. Only the configured rules are code. Filenames, test names
+// and messages stay in the JSON state, with no quoting or evaluation as Janet.
+@derive(std.Json)
+priv struct HookCompute { language: str = "janet", source: str, state: HookEvent }
+
+priv const HOOK_PREFIX: str = r#"(fn [s]
+  (def hooks/on (fn [event id cb] [event id false cb]))
+  (def hooks/once (fn [event id cb] [event id true cb]))
+  (def rules (do"#
+
+priv const HOOK_SUFFIX: str = r#"  ))
+  (def need (fn [ok] (if (not ok) (error "Invalid hook"))))
+  (need (tuple? rules))
+  (need (<= (length rules) 16))
+  (def event (keyword (get s "event")))
+  (def tests (apply struct (mapcat (fn [t] [(get t "name") (keyword (get t "status"))]) (get s "tests"))))
+  (def data {:event event :project (get s "project") :paths (get s "paths")
+             :provider (get s "provider") :remaining (get s "remaining")
+             :status (if (not= "" (get s "status")) (keyword (get s "status")))
+             :tests tests :failures (get s "failures") :message (get s "message")})
+  (def decide (fn [rule]
+    (need (tuple? rule))
+    (need (= 4 (length rule)))
+    (def [on id once cb] rule)
+    (need (keyword? on))
+    (need (keyword? id))
+    (need (boolean? once))
+    (need (function? cb))
+    (def disabled (some (fn [key] (= key (string id))) (get s "disabled")))
+    (def effect (if (not= :load event) (if (= event on) (if (not disabled) (cb data)))))
+    (if (not (nil? effect)) (do
+      (need (tuple? effect))
+      (need (= 2 (length effect)))
+      (def [op arg] effect)
+      (if (= op :run) (need (keyword? arg))
+        (do (need (= op :notify)) (need (string? arg))))))
+    {"id" (string id) "event" (string on) "once" once
+     "action" (if (nil? effect) "" (string (get effect 0)))
+     "value" (if (nil? effect) "" (string (get effect 1)))}))
+  (tuple/slice (map decide rules)))"#
+
+priv fn valid_hook_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 48 { return false }
+    for c in id.chars() {
+        if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+// Notifications go straight to the terminal status line. Reject C0, DEL,
+// C1 and Unicode line/paragraph separators, even at the ends of the text.
+priv fn valid_hook_notice(text: str) -> bool {
+    if text.len() > 512 { return false }
+    let visible = false
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 { return false }
+        if !std.text.is_whitespace(c) { visible = true }
+    }
+    visible
+}
+
+// Validate the complete manifest before handing any effect to the scheduler.
+// The scheduler still checks that Check passed before starting Test.
+fn hook_program(source: str, event: HookEvent) -> Vec<HookDecision> needs { HookRunner } fails { Problem } {
+    if event.event == "usage/changed" && (event.remaining > 100 || (event.provider != "codex" && event.provider != "agy")) {
+        fail Problem { reason: "Invalid usage hook data" }
+    }
+    let input = std.json.encode(HookCompute { source: "$HOOK_PREFIX\n$source\n$HOOK_SUFFIX", state: event.clone() })
+    let raw = HookRunner.compute(input)?
+    let rules = std.json.decode<Vec<HookDecision>>(raw) ?? fail Problem { reason: "Invalid hook response" }
+    if rules.len() > 16 { fail Problem { reason: "Too many hooks (maximum 16)" } }
+    let ids = Vec.new<str>()
+    for rule in rules {
+        if !valid_hook_id(rule.id) { fail Problem { reason: "Invalid hook ID" } }
+        if ids.contains(rule.id) { fail Problem { reason: "Duplicate hook ID: ${rule.id}" } }
+        ids.push(rule.id.clone())
+        match rule.event {
+            "project/changed" | "check/finished" | "test/finished" | "build/finished" | "usage/changed" => (),
+            _ => fail Problem { reason: "Unknown hook event" },
+        }
+        if rule.action.is_empty() && rule.value.is_empty() { continue }
+        if rule.event != event.event || event.disabled.contains(rule.id) {
+            fail Problem { reason: "Unexpected effect from inactive hook" }
+        }
+        match rule.action {
+            "run" if rule.event == "project/changed" && rule.value == "blood.check" => (),
+            "run" if rule.event == "check/finished" && rule.value == "blood.test" => (),
+            "notify" if valid_hook_notice(rule.value) => (),
+            _ => fail Problem { reason: "Invalid hook effect: ${rule.id}" },
+        }
+    }
+    move rules
+}

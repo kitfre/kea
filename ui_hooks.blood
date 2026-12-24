@@ -1,0 +1,95 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+enum HookStage { Off, Switch, Loading, Watching, Paused }
+
+// A Space intended to pause must not enable a replacement watch, even at
+// the same path in another room or on a newer attachment revision.
+@derive(Eq)
+struct HookTarget { room: str, rev: u64, path: str, stage: HookStage }
+
+fn Desk.hook_folder(d: Desk) -> Option<str> {
+    let .Some(room) = d.room else { return .None }
+    if room.ephemeral || !(d.cfg.tab is .Room) || !(d.cfg.edit is .None) { return .None }
+    let i = d.cfg.room_cursor
+    if i < 2 || i >= room.attach_row() { return .None }
+    .Some(room.workspaces[i - 2].path.clone())
+}
+
+fn Desk.hook_target(d: Desk) -> Option<HookTarget> {
+    let .Some(path) = d.cfg.hook_panel else { return .None }
+    let .Some(room) = d.room else { return .None }
+    if d.hook_folder() != d.cfg.hook_panel { return .None }
+    let h = d.hooks
+    let stage = if h.room != room.id || h.rev != room.workspaces_rev { HookStage.Off }
+        else if h.path != path { if h.active { HookStage.Switch } else { HookStage.Off } }
+        else if !h.active { HookStage.Paused }
+        else if h.loading { HookStage.Loading } else { HookStage.Watching }
+    .Some(HookTarget { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), stage })
+}
+
+fn Desk.hook_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.mods != 0 { return .Stay }
+    let c = key.code
+    if c == terminal.KEY_DOWN || c == 'j' { d.cfg.scroll.by(true, 1) }
+    if c == terminal.KEY_UP || c == 'k' { d.cfg.scroll.by(false, 1) }
+    if key.kind != terminal.KEY_PRESS { return .Stay }
+    if c == terminal.KEY_ESCAPE {
+        d.cfg.hook_panel = .None
+        d.cfg.hook_shown = .None
+        d.cfg.scroll = ConfigScroll { selection_hidden: true }
+        return .Stay
+    }
+    if c != ' ' && c != 'r' { return .Stay }
+    let .Some(shown) = d.cfg.hook_shown else { return .Stay }
+    if d.cfg.scroll.top != 0 || d.cfg.scroll.selection_hidden || d.cfg.hook_shown != d.hook_target() { return .Stay }
+    if c == 'r' && shown.stage != .Watching { return .Stay }
+    d.cfg.hook_shown = .None
+    .Hooks { reload: c == 'r' }
+}
+
+fn hook_help(d: Desk) -> str {
+    if d.cfg.scroll.top > 0 { return "PgUp to controls  Esc back" }
+    let .Some(shown) = d.cfg.hook_shown else { return "Esc back" }
+    if shown.stage == .Watching {
+        return if d.cfg.scroll.limit > 0 { "Space pause  r reload  ↕  Esc back" } else { "Space pause  r reload  Esc back" }
+    }
+    if shown.stage == .Loading { return "Space pause  Esc back" }
+    if shown.stage == .Paused { return "Space resume  Esc back" }
+    "Space watch  Esc back"
+}
+
+fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64) {
+    let .Some(target) = d.hook_target() else {
+        extension_text(mut v, width, "Attachment changed · Esc to return", amber())
+        return
+    }
+    let name = make_preview(std.path.file_name(target.path) ?? target.path.clone(), width.saturating_sub(10))
+    extension_text(mut v, width, "Hooks · $name", sky())
+    let h = d.hooks
+    let source = if h.builtin { "built-in" } else { "hooks.janet" }
+    let status = match target.stage {
+        .Off => "Off", .Switch => "Off · replaces current watch", .Loading => "Loading…",
+        .Paused => if h.source.is_empty() { "Paused" } else { "Paused · $source" },
+        .Watching => "Watching · $source",
+    }
+    extension_text(mut v, width, status, if target.stage == .Watching { mint() } else { amber() })
+    extension_text(mut v, width, terminal.sanitize_visible(target.path), soft())
+    if target.stage is .Off | .Switch {
+        extension_text(mut v, width, "Space starts your hooks.janet, which may run Test.", amber())
+        extension_text(mut v, width, "If absent: built-in Check on save.", ink())
+        return
+    }
+    if !h.notice.is_empty() && (h.history.is_empty() || h.history[0] != h.notice) {
+        extension_text(mut v, width, terminal.sanitize(h.notice), amber())
+    }
+    for rule in h.rules {
+        let fired = h.disabled.contains(rule.id)
+        let suffix = if fired { " · fired" } else if rule.once { " · once" } else { "" }
+        extension_text(mut v, width, "${terminal.sanitize(rule.id)}  ${terminal.sanitize(rule.event)}$suffix", if fired { soft() } else { ink() })
+    }
+    if !h.history.is_empty() {
+        extension_text(mut v, width, "Latest · ${terminal.sanitize(h.history[0])}", sky())
+        for i in 1..h.history.len() { extension_text(mut v, width, terminal.sanitize(h.history[i]), soft()) }
+    }
+}

@@ -1,0 +1,52 @@
+namespace blood_kea
+
+shareable service HookRunner {
+    fn compute(input: str) -> str fails { Problem };
+}
+
+layer HookRunner.Live: HookRunner needs { std.sys.Process, std.sys.Clock } {
+    fn compute(input: str) -> str fails { Problem } {
+        hook_compute("cant-janet-runner", input, 1_000_000_000)?
+    }
+}
+
+// Tests substitute a fixture executable. Source and state travel only over stdin.
+fn hook_compute(program: str, input: str, timeout_ns: u64) -> str
+    needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    // Match Cant's one-shot protocol and RoomComputation result limits.
+    if input.len() > 2 * 1024 * 1024 { fail Problem { reason: "Hook request exceeds 2 MiB" } }
+    let cmd = std.sys.command(program)
+    cmd.args = ["--room-compute"]
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = timeout_ns
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.detached = true // No controlling terminal; retain ownership of the process group.
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ns)
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        defer std.sys.IoChild.abort(move child)
+        child.write_all(input)?
+        child.close_stdin()
+
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let left = deadline.saturating_sub(std.sys.Clock.now())
+            if left == 0 { fail Problem { reason: "Hook timed out" } }
+            let n = child.read_stdout_within(mut bytes, left)?
+            if bytes.len() > 512 * 1024 { fail Problem { reason: "Hook output exceeds 512 KiB" } }
+            if n == 0 { break }
+        }
+        // Wait only after EOF: wait_within buffers unread stdout internally.
+        let left = deadline.saturating_sub(std.sys.Clock.now())
+        let .Some(exit) = child.wait_within(left)? else { fail Problem { reason: "Hook timed out" } }
+        if exit != .Code(0) { fail Problem { reason: "Janet hook evaluation failed" } }
+        std.bytes.Bytes.into_str(move bytes) ?? fail Problem { reason: "Invalid UTF-8 in hook response" }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Problem { reason: "cant-janet-runner not found" },
+        std.sys.IoError { kind: .TimedOut, .. } => fail Problem { reason: "Hook timed out" },
+        std.sys.IoError { .. } => fail Problem { reason: "Cannot communicate with cant-janet-runner" },
+        _ => ?,
+    }
+}

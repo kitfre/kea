@@ -1,0 +1,150 @@
+namespace blood_kea
+
+priv layer HookRunner.Answer(raw: str): HookRunner {
+    fn compute(input: str) -> str { raw.clone() }
+}
+
+test "Janet hooks: reject malformed manifests and unauthorized effects before dispatch" {
+    let event = HookEvent { event: "project/changed", disabled: ["off"] }
+    let row = r#"{"id":"one","event":"project/changed","once":false}"#
+    for raw in [
+        "not JSON", "[$row,$row]", "[${std.text.repeat("$row,", 16)}$row]",
+        r#"[{"id":"a/b","event":"project/changed","once":false}]"#,
+        r#"[{"id":"one","event":"other","once":false}]"#,
+        r#"[{"id":"one","event":"project/changed","once":false,"action":"run","value":"blood.build"}]"#,
+        r#"[{"id":"one","event":"project/changed","once":false,"argv":["blood"]}]"#,
+        r#"[{"id":"off","event":"project/changed","once":true,"action":"notify","value":"disabled"}]"#,
+        r#"[{"id":"one","event":"test/finished","once":false,"action":"notify","value":"wrong event"}]"#,
+    ] {
+        provide { HookRunner.Answer(raw) } {
+            assert (try hook_program("[]", event)) is .Err(_)
+        }
+    }
+}
+
+test "Janet hooks: only changed can request Check and only check completion can request Test" {
+    for name in ["project/changed", "check/finished", "test/finished", "build/finished", "usage/changed"] {
+        let event = HookEvent { event: name.clone(), provider: "codex" }
+        for action in ["blood.check", "blood.test"] {
+            let row = HookDecision { id: "next", event: name.clone(), once: false, action: "run", value: action.clone() }
+            let allowed = (name == "project/changed" && action == "blood.check") || (name == "check/finished" && action == "blood.test")
+            provide { HookRunner.Answer("[${std.json.encode(row)}]") } {
+                assert ((try hook_program("[]", event)) is .Ok(_)) == allowed
+            }
+        }
+    }
+}
+
+test "Janet hooks: notify accepts one printable line up to 512 UTF-8 bytes" {
+    let event = HookEvent { event: "build/finished" }
+    let limit = std.text.repeat("λ", 256)
+    let bad: Vec<str> = ["", "   ", "$limit!", "a\nb", "x\r", "\ttext", "\x1b[2J", "del\x7f"]
+    for c in [0x9bu32, 0x2028, 0x2029, 0x3000] {
+        let text = if c == 0x3000 { "" } else { "text" }
+        text.push_scalar(c)
+        bad.push(move text)
+    }
+    let row = HookDecision { id: "line", event: "build/finished", once: false, action: "notify", value: limit.clone() }
+    provide { HookRunner.Answer("[${std.json.encode(row)}]") } {
+        assert hook_program("[]", event)?[0].value == limit
+    }
+    for text in bad {
+        row.value = text.clone()
+        provide { HookRunner.Answer("[${std.json.encode(row)}]") } {
+            assert (try hook_program("[]", event)) is .Err(_)
+        }
+    }
+}
+
+// Exercise the installed Pure VM when present, without requiring a Cant daemon.
+test "Janet hooks: built-in manifest, changed paths and check notifications" {
+    provide { std.sys.Host, HookRunner.Live } {
+        if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
+        let source = default_hooks()
+        let rules = hook_program(source, HookEvent {})?
+        assert rules.len() == 2 && rules[0].id == "check-on-save" && rules[1].id == "notify-failure"
+        assert rules[0].action.is_empty() && rules[1].action.is_empty()
+        let changed = hook_program(source, HookEvent { event: "project/changed", paths: ["src.blood"] })?
+        assert changed[0].action == "run" && changed[0].value == "blood.check" && changed[1].action.is_empty()
+        let failed = hook_program(source, HookEvent { event: "check/finished", project: "demo", status: "failed" })?
+        assert failed[0].action.is_empty() && failed[1].action == "notify" && failed[1].value.contains("demo")
+        let passed = hook_program(source, HookEvent { event: "check/finished", status: "passed" })?
+        assert passed[1].action.is_empty() && passed[1].value.is_empty()
+    }
+}
+
+test "Janet hooks: keyword events, literal paths and named tests; never call on load or after once fires" {
+    provide { std.sys.Host, HookRunner.Live } {
+        if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
+        let source = r#"[(hooks/on :project/changed :show (fn [{:paths ps}] [:notify (get ps 0)]))
+ (hooks/on :check/finished :next (fn [{:status s}] (if (= s :passed) [:run :blood.test])))
+ (hooks/once :test/finished :green (fn [{:tests tests :event ev :message msg}]
+   (if (= ev :test/finished) (if (= :passed (get tests "probe.beacon")) [:notify msg] (error "unexpected call")))))]"#
+        let rules = hook_program(source, HookEvent {})?
+        assert rules.len() == 3 && rules[2].once && rules[2].action.is_empty()
+        let path = "x\") (error \"not code\") # λ.blood"
+        let changed = hook_program(source, HookEvent { event: "project/changed", paths: [path.clone()] })?
+        assert changed[0].value == path && changed[2].action.is_empty()
+        let multiline = HookEvent { event: "project/changed", paths: ["x\nλ.blood"] }
+        assert (try hook_program(source, multiline)) is .Err(_)
+        let passed = hook_program(source, HookEvent { event: "check/finished", status: "passed" })?
+        assert passed[1].action == "run" && passed[1].value == "blood.test"
+        let event = HookEvent { event: "test/finished", message: "green!", tests: [HookTest { name: "probe.beacon", status: "passed" }] }
+        assert hook_program(source, event)?[2].value == "green!"
+        event.tests = []
+        assert (try hook_program(source, event)) is .Err(_)
+        event.disabled = ["green"]
+        let skipped = hook_program(source, event)?
+        assert skipped.len() == 3 && skipped[2].action.is_empty() && skipped[2].once
+    }
+}
+
+test "Janet hooks: notify once when usage remaining reaches 10 percent" {
+    provide { std.sys.Host, HookRunner.Live } {
+        if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
+        let source = r#"[(hooks/once :usage/changed :low-usage
+   (fn [{:provider provider :remaining remaining}]
+     (if (<= remaining 10) [:notify (string provider ": " remaining "% left")])))]"#
+        let event = HookEvent { event: "usage/changed", provider: "codex", remaining: 11 }
+        assert hook_program(source, event)?[0].action.is_empty()
+        event.remaining = 10
+        let low = hook_program(source, event)?
+        assert low[0].once && low[0].action == "notify" && low[0].value == "codex: 10% left"
+        event.provider = "agy"
+        event.remaining = 0
+        assert hook_program(source, event)?[0].value == "agy: 0% left"
+        event.remaining = 101
+        assert (try hook_program(source, event)) is .Err(_)
+    }
+}
+
+test "Janet hooks: 200 named tests reach the callback as a keyword status map" {
+    provide { std.sys.Host, HookRunner.Live } {
+        if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
+        let source = r#"[(hooks/on :test/finished :summary (fn [{:tests tests}]
+   (if (= 200 (length tests))
+     (if (= :failed (get tests "probe.0"))
+       (if (= :passed (get tests "probe.199")) [:notify "All rows present"])))))]"#
+        let event = HookEvent { event: "test/finished" }
+        for i in 0..200 {
+            event.tests.push(HookTest { name: "probe.$i", status: if i == 0 { "failed" } else { "passed" } })
+        }
+        assert hook_program(source, event)?[0].value == "All rows present"
+    }
+}
+
+test "Janet hooks: malformed source, registration and effect shapes fail closed" {
+    provide { std.sys.Host, HookRunner.Live } {
+        if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
+        for source in [
+            "[", "[1]", "[(hooks/on :project/changed :bad 1)]",
+            "[(hooks/on :project/changed :bad (fn [e] [:run :blood.build]))]",
+            "[(hooks/on :project/changed :bad (fn [e] [:run :blood.check :extra]))]",
+            r#"[(hooks/on :project/changed :bad (fn [e] [:run "blood.check"]))]"#,
+            "[(hooks/on :project/changed :bad (fn [e] [:notify :not-text]))]",
+            "[(hooks/on :project/changed :bad (fn [e] false))]",
+        ] {
+            assert (try hook_program(source, HookEvent { event: "project/changed" })) is .Err(_)
+        }
+    }
+}

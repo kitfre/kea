@@ -140,6 +140,21 @@ test "agent Test replaces a fresh local selection, never falls back to Check or 
     assert d.projects.run_for("ch-7", "/repo/demo", 0).is_none()
 }
 
+test "automatic Check and Test keep the prior agent receipt but not its hook input on the wire" {
+    let d = routing_desk()
+    let req = ProjectQuery.Request { caller: check_agent(), offer: action_offer("/tmp/build"), kind: .Test }
+    assert d.projects.query("agent-test", move req) is .Ok(_)
+    let report = ProjectReport { status: "passed", tests: [HookTest { name: "demo.one", status: "passed" }] }
+    d.projects.finished("agent-test", .Ok(move report))
+    for kind in [ProjectKind.Check, ProjectKind.Test] {
+        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 0, kind) else { assert false; return }
+        d.projects.finished(run_id, .Ok(ProjectReport { status: "passed" }))
+    }
+    let poll = ProjectQuery.Result { caller: check_agent(), run_id: "agent-test" }
+    let .Ok((receipt, .None)) = d.projects.query("poll", move poll) else { assert false; return }
+    assert receipt.status == "passed" && !std.json.encode(receipt).contains("demo.one")
+}
+
 test "receipt eviction never uncovers the original Build plan or a late inspection" {
     let d = routing_desk()
     let _ = d.key(tui.KeyEvent { code: 'f' })

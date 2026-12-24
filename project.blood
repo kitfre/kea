@@ -121,8 +121,7 @@ fn Client.validate_project(client: Client, room_id: str, path: str, caller: Opti
     if offer.plan(kind).is_none() { fail Problem { reason: "${kind.title()} no longer available" } }
 }
 
-fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Problem } {
-    let project = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
+fn check_project_root(path: str) needs { std.sys.Fs } fails { Problem } {
     if !path.starts_with("/") || std.path.normalize(path) != path { fail Problem { reason: "Invalid project root" } }
     // Cant stores canonical roots, but an ancestor may since have become a link.
     let prefix = ""
@@ -132,6 +131,11 @@ fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Pro
         let dir = std.sys.Fs.lstat(prefix) ?? fail Problem { reason: "Project root unavailable" }
         if !(dir.kind is .Dir) { fail Problem { reason: "Project root unavailable" } }
     }
+}
+
+fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Problem } {
+    check_project_root(path)?
+    let project = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
     let evidence = Vec.new<str>()
     for marker in ["package.blood", "workspace.blood"] {
         let meta = try { std.sys.Fs.lstat(std.path.join(path, marker))? } catch {

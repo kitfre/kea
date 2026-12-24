@@ -5,6 +5,7 @@ fn main() -> u8 {
         std.sys.Host,
         Cant.Live,
         ProjectRunner.Live,
+        HookRunner.Live,
         UsageSources.Live,
         kea_host.Wasm,
         VoiceIO,
@@ -37,7 +38,7 @@ fn main() -> u8 {
 }
 
 fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, ProjectRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, UsageSources, ProjectRunner, HookRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     loop {
         let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed => break }
         execute_command(client, move cmd, out_ch, waker)
@@ -56,7 +57,7 @@ fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
 fn run(client: Client, mut desk: Desk)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-            std.tasks.Tasks, Cant, UsageSources, ProjectRunner, kea_host.Wasm, Voice } fails { Problem } {
+            std.tasks.Tasks, Cant, UsageSources, ProjectRunner, HookRunner, kea_host.Wasm, Voice } fails { Problem } {
     let config = tui.RunConfig { title: "Blood Kea" }
     let host = tui.open_host(config)
     if !host.is_tty() {
@@ -142,6 +143,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
         } catch {
             std.sys.IoError { .. } => {
                 desk.online = false
+                desk.disarm_hooks()
                 desk.live.clear_all()
                 desk.nav.working.clear()
                 desk.stream.live_dirty = true
@@ -191,6 +193,10 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .SubmitAsk => d.plan_ask(),
         .CompleteFolder => d.request_folders(),
         .Project(action) => d.plan_project(action),
+        .Hooks { reload } => {
+            let .Some(path) = d.cfg.hook_panel else { return .None }
+            d.toggle_hooks(path.clone(), reload)
+        },
         .SyncRoom => .Some(.Sync { active_room: d.id() }),
         .Notes(action) => d.plan_notes(action),
         .Open(index) => {
@@ -513,7 +519,9 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk,
                 screen.rt.mark_dirty()
             },
             .Ok(outcome) => {
-                screen.rt.mark_dirty()
+                // A successful background stat sweep has no visible state of
+                // its own. Don't repaint the whole chat on every idle poll.
+                if !(outcome is .Hook { reply: .Ok(.Scanned(_)), .. }) { screen.rt.mark_dirty() }
                 if d.apply(move outcome, std.sys.Clock.now()) is .Some(follow) {
                     dispatch(cmd_ch, move follow)
                 }
@@ -548,6 +556,20 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     while host.is_tty() {
         drain_outcomes(mut screen, mut d, cmd_ch, out_ch, answers)
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
+        if d.hooks.active {
+            if d.tick_hooks(std.sys.Clock.now()) is .Some(cmd) {
+                if cmd is .RunProject { .. } { screen.rt.mark_dirty() }
+                dispatch(cmd_ch, move cmd)
+            }
+            // Workers wake us on every reply. Only arm a timer while idle.
+            if d.hooks.active && d.hooks.wait is .Idle {
+                let poll_at = d.hooks.scan_at
+                if !d.projects.busy() && !d.hooks.changed.is_empty() {
+                    poll_at = std.num.min(poll_at, d.hooks.quiet_at)
+                }
+                if wake_at == 0 || poll_at < wake_at { wake_at = poll_at }
+            }
+        }
         if d.voice.job.is_some() {
             if d.poll_voice(mut runtime) { screen.rt.mark_dirty() }
             let poll_at = std.sys.Clock.now() + 50_000_000

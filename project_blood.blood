@@ -10,6 +10,7 @@ struct ProjectReport {
     failed: Option<u64> = .None,
     failures: Vec<str> = [],
     artifact: Option<str> = .None,
+    @std.Json(omit_empty) tests: Vec<HookTest> = [],
 }
 
 @derive(std.Json)
@@ -101,10 +102,10 @@ priv struct BloodTests {
 }
 
 @derive(std.Json)
-priv struct TestChoice { name: str, observation: Option<TestObservation> }
+priv struct TestChoice { name: str, observation: Option<TestObservation>, cached: bool = false }
 
 @derive(std.Json)
-priv struct TestObservation { stop: str, detail: str = "" }
+priv struct TestObservation { stop: str, detail: str = "", ran: Option<u64> = .None }
 
 @derive(std.Json)
 priv struct TestRefusal { why: str }
@@ -119,6 +120,36 @@ priv fn BloodTests.consistent(t: BloodTests, code: i32) -> bool {
     if t.refused > 0 && t.picked == 0 { return finished == 0 }
     let picked = finished.checked_add(t.skipped) ?? return false
     t.picked == (picked.checked_add(t.refused) ?? return false) && (finished > 0 || t.refused > 0)
+}
+
+// A cache hit replays the old observation, including ran > 0. It counts in the
+// summary, but cannot fire a fresh test hook. Never shorten or alias a name.
+priv fn observed_tests(t: BloodTests) -> Vec<HookTest> {
+    let unique = Map.new<str, bool>()
+    let cached = 0u64
+    for choice in t.choices {
+        let first = !unique.contains(choice.name)
+        unique.insert(choice.name.clone(), first)
+        if choice.cached {
+            if !(choice.observation is .Some(obs) && obs.stop == "Complete") { return [] }
+            cached += 1
+        }
+    }
+    if cached != t.cached { return [] }
+    let tests = Vec.new<HookTest>()
+    let remaining = 32u64 * 1024 - 2 // array brackets; charge a comma per item
+    for choice in t.choices {
+        let .Some(obs) = choice.observation else { continue }
+        if choice.cached || obs.ran == .Some(0) || !(unique.lookup(choice.name) ?? false) { continue }
+        if choice.name.len() > remaining || choice.name.is_empty() || terminal.has_term_hazard(choice.name) { continue }
+        let status = match obs.stop { "Complete" => "passed", "Failed" => "failed", _ => continue }
+        let entry = HookTest { name: choice.name.clone(), status }
+        let size = std.json.encode(entry).len() + 1
+        if size > remaining { continue }
+        remaining -= size
+        tests.push(move entry)
+    }
+    move tests
 }
 
 fn parse_test(move capture: ProjectCapture) -> ProjectReport {
@@ -141,6 +172,7 @@ priv fn test_result(code: i32, stdout: str, stderr: str) -> ProjectReport {
     let failed = 0u64
     for choice in t.choices {
         let .Some(obs) = choice.observation else { continue }
+        if obs.stop == "Skipped" { continue }
         if obs.stop == "Complete" { passed += 1; continue }
         failed += 1
         if report.failures.len() < 8 {
@@ -152,6 +184,7 @@ priv fn test_result(code: i32, stdout: str, stderr: str) -> ProjectReport {
     if !t.choices.is_empty() && (passed != t.passed || failed != t.failed) { return move report }
     if code == 0 { report.status = "passed" }
     if code == 1 { report.status = "failed" }
+    if code == 0 || code == 1 { report.tests = observed_tests(t) }
     report.passed = .Some(t.passed)
     report.failed = .Some(t.failed)
     report.message = "${t.passed} passed · ${t.failed} failed"

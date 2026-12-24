@@ -1,5 +1,9 @@
 namespace blood_kea
 
+layer HookRunner.Unexpected: HookRunner {
+    fn compute(input: str) -> str fails { Problem } { fail Problem { reason: "Unexpected hook invocation" } }
+}
+
 // Run the real refresh commands in a deterministic order. Only the terminal
 // wake pipe is live: no network access, provider processes or user files.
 test "usage refresh survives Cant disconnect, ages fallback and rejects late probes" {
@@ -23,7 +27,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
         ] } },
     }
     provide {
-        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), UsageSources.Scripted(script), std.sys.Clock.Test,
+        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test,
         std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()

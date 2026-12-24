@@ -16,10 +16,12 @@ struct ProjectAnswer { call_id: str, reply: Result<ProjectReceipt, Problem> }
 @derive(std.Json)
 struct ProjectReceipt { run_id: str, status: str, action: str = "blood.check", report: Option<ProjectReport> = .None }
 
+enum ProjectOrigin { Local, Hook, Agent(ProjectCaller) }
+
 struct ProjectRun {
     room: str,
     path: str,
-    caller: Option<ProjectCaller>,
+    origin: ProjectOrigin,
     receipt: ProjectReceipt,
     kind: ProjectKind = .Check,
     rev: u64 = 0,
@@ -39,6 +41,7 @@ struct ProjectDetail {
 
 struct Projects {
     mount: ProjectMount = .Offline,
+    hook_seq: u64 = 0,
     ticket: u64 = 0,
     detail: Option<ProjectDetail> = .None,
     current: Option<ProjectRun> = .None,
@@ -71,17 +74,44 @@ priv fn Projects.show_receipt(mut p: Projects, room: str, path: str, rev: u64, k
 
 // The command and the receipt refer to the same plan, root and requester.
 priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
-                       move caller: Option<ProjectCaller>, move plan: ProjectPlan) -> (ProjectReceipt, Command) {
+                       move origin: ProjectOrigin, move plan: ProjectPlan) -> (ProjectReceipt, Command) {
+    let automated = origin is .Hook
+    let caller: Option<ProjectCaller> = if origin is .Agent(agent) { .Some(agent.clone()) } else { .None }
     let receipt = ProjectReceipt { run_id: id.clone(), status: "running", action: plan.kind.id() }
     let run = ProjectRun {
-        room: room.clone(), path: path.clone(), rev, caller: caller.clone(), kind: plan.kind, receipt: receipt.clone(),
+        room: room.clone(), path: path.clone(), rev, origin, kind: plan.kind, receipt: receipt.clone(),
     }
-    p.previous = std.mem.replace(mut p.current, .Some(move run))
+    let prior = std.mem.replace(mut p.current, .Some(move run))
+    // A burst of automatic Check → Test runs can finish between two agent
+    // polls. Reuse the watch's slot instead of evicting the other receipt.
+    if !(automated && prior is .Some(old) && old.origin is .Hook) {
+        p.previous = move prior
+    }
     if p.detail is .Some(d) && d.room == room && d.path == path && d.rev == rev && !d.detached {
         p.show_receipt(room, path, rev, plan.kind)
     }
     let command = Command.RunProject { run_id: id.clone(), room: room.clone(), path: path.clone(), rev, caller, plan }
     (move receipt, move command)
+}
+
+// No path, flags or arguments come from Janet. Like a local run this goes
+// through validate_project on the worker just before invoking Blood.
+fn Projects.start_hook(mut p: Projects, room: str, path: str, rev: u64, kind: ProjectKind) -> Option<Command> {
+    if p.busy() || kind is .Build { return .None }
+    p.hook_seq += 1
+    let (_, cmd) = p.start("hook-${p.hook_seq}", room, path, rev, .Hook, ProjectPlan { kind })
+    .Some(move cmd)
+}
+
+// The per-test event map is local hook input, not part of the bounded
+// project/result wire summary.
+priv fn ProjectRun.agent_receipt(r: ProjectRun) -> ProjectReceipt {
+    let receipt = r.receipt.clone()
+    if std.mem.replace(mut receipt.report, .None) is .Some(report) {
+        report.tests.clear()
+        receipt.report = .Some(move report)
+    }
+    move receipt
 }
 
 // Only a request starts work. Polling never dispatches or retries a command.
@@ -90,21 +120,21 @@ fn Projects.query(mut p: Projects, id: str, move query: ProjectQuery) -> Result<
     if p.mount != .Ready { return .Err(move unavailable) }
     match move query {
         .Result { caller, run_id } => {
-            if p.current is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.receipt.clone(), .None)) }
-            if p.previous is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.receipt.clone(), .None)) }
+            if p.current is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.agent_receipt(), .None)) }
+            if p.previous is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.agent_receipt(), .None)) }
             .Err(move unavailable)
         },
         .Request { caller, offer, kind } => {
             if p.busy() { return .Err(Problem { reason: "A project action is already running" }) }
             let .Some(plan) = offer.plan(kind) else { return .Err(move unavailable) }
-            let (receipt, command) = p.start(id, caller.room, offer.cwd, caller.rev, .Some(caller.clone()), move plan)
+            let (receipt, command) = p.start(id, caller.room, offer.cwd, caller.rev, .Agent(caller.clone()), move plan)
             .Ok((move receipt, .Some(move command)))
         },
     }
 }
 
 priv fn ProjectRun.owned_by(r: ProjectRun, caller: ProjectCaller, id: str) -> bool {
-    r.receipt.run_id == id && r.room == caller.room && r.caller is .Some(owner) && owner.id == caller.id && (r.rev == caller.rev || r.receipt.status == "stale")
+    r.receipt.run_id == id && r.room == caller.room && r.origin is .Agent(owner) && owner.id == caller.id && (r.rev == caller.rev || r.receipt.status == "stale")
 }
 
 priv fn attached(folders: Vec<ChannelWorkspace>, path: str) -> bool {
@@ -202,7 +232,7 @@ fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
     let .Some(plan) = offer.plan(detail.kind) else { return .None }
     let path = detail.path.clone()
     let id = "local-${d.projects.ticket}"
-    let (_, command) = d.projects.start(id, room.id, path, room.workspaces_rev, .None, move plan)
+    let (_, command) = d.projects.start(id, room.id, path, room.workspaces_rev, .Local, move plan)
     .Some(move command)
 }
 

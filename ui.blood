@@ -56,9 +56,19 @@ fn clock_label(ms: u64) -> str needs { std.sys.Clock } {
     "${two(clock.hour)}:${two(clock.minute)}"
 }
 
-priv fn project_hint(room: Room) -> str {
+priv fn Room.watched(room: Room, h: Hooks) -> Option<u64> {
+    if room.ephemeral || !h.active || h.loading || h.room != room.id || h.rev != room.workspaces_rev { return .None }
+    for i in 0..room.workspaces.len() { if room.workspaces[i].path == h.path { return .Some(i) } }
+    .None
+}
+
+priv fn project_hint(room: Room, hooks: Hooks, spare: u64) -> str {
     let count = room.workspaces.len()
     if count == 0 { return "f Projects" }
+    if room.watched(hooks) is .Some(i) {
+        let watch = "f Watching · ${room.workspaces[i].project_name()}"
+        return if watch.str_width() + 5 <= spare { move watch } else { "f Watching" }
+    }
     let more = if count > 1 { " +${count - 1}" } else { "" }
     "f ◆ ${room.workspaces[0].project_name()}$more"
 }
@@ -86,7 +96,7 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
             let available = cols.saturating_sub(4 + label.str_width() + visibility.str_width())
             let name = make_preview(room.name, available)
             let spare = available.saturating_sub(name.str_width())
-            let project = project_hint(room)
+            let project = project_hint(room, d.hooks, spare)
             let needed = project.str_width() + 5 // three spaces on either side, one already reserved
             let show_project = spare >= needed
             let brand_space = if show_project { spare - needed } else { spare }
@@ -257,8 +267,9 @@ fn hints(d: Desk, narrow: bool) -> str {
     }
     if !d.status.is_empty() { return d.status.clone() }
     let rid = d.id()
-    if d.mode is .Read && d.room is .Some(room) && d.projects.visible_run(rid, room.workspaces_rev) is .Some(run) {
-        return "${run.label()}  f view  i write"
+    if d.mode is .Read && d.room is .Some(room) {
+        if d.projects.visible_run(rid, room.workspaces_rev) is .Some(run) { return "${run.label()}  f view  i write" }
+        if !d.hooks.notification.is_empty() && room.watched(d.hooks).is_some() { return clean_one_line(d.hooks.notification) }
     }
     let busy = !rid.is_empty() && d.live.has_interruptible(rid)
     let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()

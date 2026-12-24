@@ -15,6 +15,7 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
         return
     }
+    if d.cfg.hook_panel.is_some() { draw_hooks(mut v, d, width); return }
     if d.projects.detail is .Some(detail) {
         if detail.room == room.id { draw_project(mut v, d.projects, detail, width) }
         return
@@ -66,8 +67,9 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
         v.col(tui.Box { width: .Fill, height: .Fixed(h.to_u16()), background: if sel { highlight() } else { base() } }) { mut v =>
             v.text("$lead$marker$name$tag", tui.TextOptions { height: .Fixed(1), foreground: if i == 0 { sky() } else { ink() }, bold: sel })
             if receipt is .Some(run) {
-                let hint = if w >= 23 { "  Enter" } else { "" }
-                v.text("      ${run.label()}$hint", tui.TextOptions { height: .Fixed(1), foreground: run.tint(), bold: true })
+                let label = run.label()
+                let hint = if w >= label.str_width() + 7 { "  Enter" } else { "" }
+                v.text("      $label$hint", tui.TextOptions { height: .Fixed(1), foreground: run.tint(), bold: true })
             }
             for ln in lines {
                 v.text("      ${path[ln.start..ln.end]}", tui.TextOptions { height: .Fixed(1), foreground: soft() })
@@ -322,6 +324,7 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
 }
 
 priv fn config_footer(d: Desk, cols: u64) -> str {
+    if d.cfg.hook_panel.is_some() { return hook_help(d) }
     if d.projects.detail.is_some() { return project_help(d, cols) }
     if d.voice_setup_open() { return voice_setup_help(d, cols) }
     if d.cfg.edit is .AddWorkspace && d.folders.menu_help() is .Some(help) { return help.clone() }
@@ -340,7 +343,10 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
             else if cols < 53 || d.cfg.scroll.limit == 0 { "j/k select  Space toggle  r reload" }
             else { "j/k select  Space toggle  r reload  PgUp/PgDn scroll" },
         .Agents => "j/k select   Enter edit   r reload   Esc back",
-        .Room => if cols < 54 { "Enter inspect  + Attach  d Detach" }
+        .Room => if d.hook_folder().is_some() {
+            if cols < 54 { "Enter view  h Hooks  d Detach" }
+            else { "Enter inspect   h Hooks   + Attach   d Detach   j/k select   Tab section" }
+        } else if cols < 54 { "Enter inspect  + Attach  d Detach" }
             else { "Enter inspect   + Attach folder   d Detach   j/k select   v visibility   t topic   Tab section" },
         .Prompts => "1–5 or Tab section   j/k select   Enter edit   c clear   Esc back",
         .Skills => "1–5 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
@@ -394,6 +400,10 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
         }
     }
     d.cfg.scroll.place(mut v, slot, height, focus)
+    d.cfg.hook_shown = .None
+    if d.cfg.hook_panel.is_some() && w >= 21 && height >= 3 && d.cfg.scroll.top == 0 {
+        d.cfg.hook_shown = d.hook_target()
+    }
     d.cfg.project_shown = .None
     if d.projects.detail.is_some() && w >= 21 && height >= 3 {
         d.cfg.project_shown = d.project_review()
@@ -439,7 +449,7 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
             config_body(mut v, mut d, cols, rows.saturating_sub(3))
         }
         let help = config_footer(d, cols)
-        if d.cfg.scroll.limit > 0 && d.projects.detail.is_none() && !(d.cfg.tab is .Extensions) && d.cfg.edit is .None && d.cfg.notice.is_empty() {
+        if d.cfg.scroll.limit > 0 && d.projects.detail.is_none() && d.cfg.hook_panel.is_none() && !(d.cfg.tab is .Extensions) && d.cfg.edit is .None && d.cfg.notice.is_empty() {
             if d.cfg.scroll.selection_hidden { help = "↕ PgUp/PgDn   Enter return to selection" }
             else if !(d.cfg.tab is .Room) || cols >= 48 { help = "↕ PgUp/PgDn   $help" }
         }

@@ -1,0 +1,121 @@
+namespace blood_kea
+
+priv fn hook_ui_room() -> Room {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/code/blood-kea" }, ChannelWorkspace { path: "/fork/blood-kea" }]
+    room.workspaces_rev = 4
+    move room
+}
+
+test "Hooks on a phone: only the painted folder toggles, pauses and reloads" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(hook_ui_room()))
+        let app = tui.TestApp.new<Intent>(40, 9)
+        let space = tui.KeyEvent { code: ' ' }
+        let reload = tui.KeyEvent { code: 'r' }
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("h Hooks")
+        let _ = d.key(tui.KeyEvent { code: 'h' })
+        assert d.key(space) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Hooks · blood-kea") && app.contains("/fork/blood-kea") && app.contains("Space watch")
+        assert app.contains("Space starts your hooks.janet") && app.contains("may run Test") && app.contains("built-in Check")
+        assert d.key(reload) == .Stay && d.key(tui.KeyEvent { code: ' ', kind: terminal.KEY_REPEAT }) == .Stay
+        let on = d.key(space)
+        assert on == .Hooks { reload: false } && d.key(space) == .Stay
+        let .Some(.Hook { ticket, job: .Load { path, .. } }) = d.plan(on) else { assert false; return }
+        assert path == "/fork/blood-kea"
+        d.finish_hook(ticket, .Ok(.Loaded { source: HookSource { text: "", builtin: true }, files: [], rules: [
+            HookDecision { id: "check-on-save", event: "project/changed", once: false },
+            HookDecision { id: "check-failed", event: "check/finished", once: false },
+        ] }), 0)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Watching · built-in") && app.contains("check-on-save  project/changed")
+        assert app.contains("check-failed  check/finished") && app.contains("Space pause  r reload")
+        let pause = d.key(space)
+        assert pause == .Hooks { reload: false } && d.plan(pause).is_none() && !d.hooks.active
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Latest · Paused") && app.contains("Space resume") && d.key(reload) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        assert d.key(space) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("PgUp to controls") && app.contains("Watching · 2 rules")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_UP })
+        assert d.key(space) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let resume = d.key(space)
+        let .Some(.Hook { ticket: next, .. }) = d.plan(resume) else { assert false; return }
+        d.finish_hook(next, .Ok(.Loaded { source: HookSource { text: "", builtin: false }, files: [], rules: [] }), 1)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Watching · hooks.janet") && d.key(reload) == .Hooks { reload: true }
+        assert d.key(reload) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.cfg.hook_panel.is_none() && d.key(tui.KeyEvent { code: 'd' }) == .Stay
+    }
+}
+
+test "Hooks never opens from an editor or hidden row and never exposes another room's state" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(hook_ui_room()))
+        let app = tui.TestApp.new<Intent>(40, 9)
+        let h = tui.KeyEvent { code: 'h' }
+        let space = tui.KeyEvent { code: ' ' }
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        d.cfg.scroll.selection_hidden = true
+        assert d.key(h) == .Stay && d.cfg.hook_panel.is_none()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        d.hooks = Hooks { room: "ch-8", path: "/code/blood-kea", rev: 4, history: ["elsewhere"], notice: "other room" }
+        let _ = d.key(h)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Space watch") && !app.contains("elsewhere") && !app.contains("other room")
+        // A watch appearing between paint and Space is not a request to pause it.
+        d.hooks = Hooks { room: "ch-7", path: "/code/blood-kea", rev: 4, active: true }
+        assert d.key(space) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let changed = hook_ui_room()
+        changed.workspaces_rev += 1
+        d.refresh(move changed)
+        assert !d.hooks.active && d.cfg.hook_panel.is_none() && d.key(space) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: '+' })
+        let _ = d.key(h)
+        assert d.cfg.edit is .AddWorkspace && d.cfg.hook_panel.is_none() && d.cfg.editor.text() == "h"
+    }
+}
+
+test "a passing Check clears the hook alert but preserves a send warning" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(hook_ui_room()))
+        let app = tui.TestApp.new<Intent>(90, 12)
+        let rule = HookDecision { id: "check-failed", event: "check/finished", once: false }
+        d.hooks = Hooks { room: "ch-7", path: "/code/blood-kea", rev: 4, active: true, scan_at: 100, rules: [rule.clone()] }
+        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/code/blood-kea", 4, .Check) else { assert false; return }
+        let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "failed" }) }, 1)
+        let .Some(.Hook { ticket, job: .Evaluate { .. } }) = d.tick_hooks(2) else { assert false; return }
+        rule.action = "notify"
+        rule.value = "Blood check failed"
+        d.status = "Send failed"
+        d.finish_hook(ticket, .Ok(.Evaluated([move rule])), 3)
+        assert hints(d, false) == "Send failed"
+        d.status = ""
+        assert hints(d, false).contains("Blood check failed")
+        d.hooks.rev = 5
+        assert !hints(d, false).contains("Blood check failed")
+        d.hooks.rev = 4
+        d.hooks.room = "ch-8"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.row(0).contains("Watching") && !app.contains("Blood check failed")
+        d.hooks.room = "ch-7"
+        let .Some(.RunProject { run_id: next, .. }) = d.projects.start_hook("ch-7", "/code/blood-kea", 4, .Check) else { assert false; return }
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(0).contains("Watching · blood-kea") && app.contains("Check · Running… · hook")
+        assert !app.contains("Blood check failed")
+        d.status = "Send failed"
+        let _ = d.apply(.ProjectFinished { run_id: next, response: .Ok(ProjectReport { status: "passed" }) }, 4)
+        assert hints(d, false) == "Send failed" && d.hooks.notification.is_empty()
+        d.status = ""
+        assert !hints(d, false).contains("Blood check failed")
+    }
+}

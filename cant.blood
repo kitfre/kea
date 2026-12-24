@@ -661,7 +661,9 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     let kind = json.field("type")?.as_str()?
     if kind == "ok" { changes.history = true; changes.resync = true; return }
     if kind == "channel_deleted" {
-        d.projects.reconcile(json.field("channel_id")?.as_str()?, [])
+        let id = json.field("channel_id")?.as_str()?
+        if d.id() == id { d.disarm_hooks() }
+        d.projects.reconcile(id, [])
         changes.rail = true
         return
     }
@@ -673,8 +675,10 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     if event == "channel_updated" || event == "channel_reset" {
         if json.get_field("channel")? is .Some(ch) {
             let id = ch.field("id")?.as_str()?
-            if d.projects.watching(id) {
-                d.projects.observe(ch.decode<Channel>()?)
+            if d.projects.watching(id) || (id == active && (d.hooks.active || d.cfg.hook_panel.is_some())) {
+                let channel = ch.decode<Channel>()?
+                d.observe_hooks(channel)
+                d.projects.observe(channel)
                 changes.rail = true
             }
         }

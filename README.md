@@ -22,7 +22,7 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | --- | --- |
 | `?` | Ask a fresh question or reopen a quick chat |
 | `c` | Browse channels |
-| `f` | Jump to Projects in channel settings |
+| `f` | Jump to Projects in channel settings; `h` on a folder opens Hooks |
 | `a` / `A` | Inspect live agents / toggle the sidebar or compact activity |
 | `,` | Configure room, prompts, skills, agents, or extensions |
 | `n` / `N` | Open room Notes / review the queue |
@@ -71,7 +71,9 @@ Use trusted checkouts. These commands run as you, on the current files, and can 
 
 Use `f` in the run's room and `Enter` on the folder to see the caller and result. No need to press `r`. Rerunning from the keyboard starts a separate local run. `d` on the folder list detaches the folder; it doesn’t stop a running command. Nothing posts to chat.
 
-Use a unique attached basename, not a path. Each call follows the agent's own room, not the foreground tab. The tool names are visible daemon-wide, but Kea checks direct Pi session membership and excludes quick chats. New Pi agents in regular rooms with folders get a discovery hint. There is one running project action per window; the latest two receipts are in memory only, and don't migrate on takeover. See [PROJECTS.md](PROJECTS.md) for the wire format and limits.
+Use a unique attached basename, not a path. Each call follows the agent's own room, not the foreground tab. The tool names are visible daemon-wide, but Kea checks direct Pi session membership and excludes quick chats. New Pi agents in regular rooms with folders get a discovery hint. There is one running project action per window; two receipts are kept in memory, and don't migrate on takeover. Consecutive automatic runs reuse one slot. See [PROJECTS.md](PROJECTS.md) for the wire format and limits.
+
+**Hooks:** In Projects (`f`), select a trusted Blood folder and press `h`, then `Space` to watch it. Save a root `.blood` file: the built-in Janet rules run Check after a quiet moment and alert you locally on failure. No configuration or daemon changes required; keep `cant-janet-runner` on `PATH`. `Esc` leaves the panel without stopping the watch. Reopen it for history, `Space` to pause/resume, or `r` while watching to reload. Changing rooms stops the watch. [Write your own rules](PROJECTS.md#local-janet-hooks) for tests and quota alerts.
 
 **Ask:** Press `?` from the channel list or while reading. Inside an editor, `?` is still punctuation. Type a question and press `Enter` to start a fresh private chat using the driver and model from Kea’s `defaultSteward` (default: `agy`). Ask starts with **Include project** off. Press `Ctrl+R` to include the primary folder (or the launch directory if there’s no project). Check the displayed path before sending. This controls which folder is attached, not sandboxing.
 

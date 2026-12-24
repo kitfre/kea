@@ -34,6 +34,8 @@ struct ConfigState {
     voice_selected: bool = false,
     review_shown: Option<kea_ext.SetupStage> = .None,
     project_shown: Option<ProjectReview> = .None,
+    hook_panel: Option<str> = .None,
+    hook_shown: Option<HookTarget> = .None,
     skill_workspace_scope: bool = false,
     skills: Vec<SkillEntry> = [],
     skills_loaded: bool = false,
@@ -224,6 +226,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.scroll.by(c == terminal.KEY_PAGE_DOWN, step)
         return .Stay
     }
+    if d.cfg.hook_panel.is_some() { return d.hook_key(key) }
     if d.projects.detail.is_some() { return d.project_key(key) }
     if d.voice_setup_open() { return d.setup_key(key) }
     if d.cfg.skill_doc.is_some() {
@@ -251,6 +254,15 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == '5' { return d.cfg.select_tab(.Extensions) }
     if c == terminal.KEY_TAB || c == 'l' || c == terminal.KEY_RIGHT {
         return d.cfg.select_tab(match tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Extensions, .Extensions => .Room })
+    }
+    if c == 'h' && d.hook_folder() is .Some(path) {
+        d.cfg.scroll.follow = true
+        if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
+        d.cfg.hook_panel = .Some(path)
+        d.cfg.hook_shown = .None
+        d.cfg.scroll = ConfigScroll {}
+        d.cfg.notice = ""
+        return .Stay
     }
     if c == 'h' || c == terminal.KEY_LEFT {
         return d.cfg.select_tab(match tab { .Room => .Extensions, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents })

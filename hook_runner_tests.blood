@@ -1,0 +1,47 @@
+namespace blood_kea
+
+// A stand-in executable keeps the app's tests independent of a Cant installation.
+priv fn hook_fixture(script: str, input: str = "", timeout_ns: u64 = 1_000_000_000) -> Result<str, Problem>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("kea-hook")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let path = temp.join("fixture")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700)?
+    try { std.sys.Fs.write_all(fd, "#!/bin/sh\nset -eu\n$script\n")? } catch {
+        err => { std.sys.Fs.close_quiet(move fd); fail err },
+    }
+    std.sys.Fs.close(move fd)?
+    try hook_compute(path, input, timeout_ns)
+}
+
+test "hook runner: fixed arguments, root cwd, request only on stdin to EOF" {
+    provide { std.sys.Host } {
+        let script = r#"[ "$PWD" = / ] && [ "$#" = 1 ] && [ "$1" = --room-compute ] || exit 1
+[ -z "${HOME+x}" ] || exit 2
+echo ignored >&2
+exec /bin/cat"#
+        let payload = std.text.repeat("x", 128 * 1024)
+        let input = "{\"source\":\"$payload\"}"
+        assert hook_fixture(script, input)? is .Ok(output) && output == input
+    }
+}
+
+test "hook runner: reject failed commands, malformed bytes and oversized replies" {
+    provide { std.sys.Host } {
+        assert hook_fixture("echo '{}'; exit 1")? is .Err(e) && e.reason.contains("evaluation failed")
+        assert hook_fixture(r#"printf '\377'"#)? is .Err(e) && e.reason.contains("UTF-8")
+        assert hook_fixture("exec /usr/bin/head -c 524289 /dev/zero")? is .Err(e) && e.reason.contains("512 KiB")
+    }
+}
+
+test "hook runner: bound a blocked write, a silent runner and a wait after EOF" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let large = std.text.repeat("x", 1024 * 1024)
+        assert hook_fixture("exec /bin/sleep 5", large, 150_000_000)? is .Err(e) && e.reason.contains("timed out")
+        for script in ["exec /bin/sleep 5", "exec 1>&-; exec /bin/sleep 5"] {
+            assert hook_fixture(script, "{}", 150_000_000)? is .Err(e) && e.reason.contains("timed out")
+        }
+        assert std.sys.Clock.now() - start < 3_000_000_000
+    }
+}

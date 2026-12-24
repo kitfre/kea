@@ -91,7 +91,8 @@ fn ProjectRun.label(run: ProjectRun) -> str {
     let status = match run.receipt.status {
         "running" => "Running…", "passed" => "Passed", "failed" => "Failed", "stale" => "Stale", _ => "Error",
     }
-    "${run.kind.title()} · $status"
+    let source = if run.origin is .Hook { " · hook" } else { "" }
+    "${run.kind.title()} · $status$source"
 }
 
 fn ProjectRun.tint(run: ProjectRun) -> tui.Color {
@@ -101,7 +102,7 @@ fn ProjectRun.tint(run: ProjectRun) -> tui.Color {
 fn draw_project(mut v: tui.View<Intent>, p: Projects, detail: ProjectDetail, width: u64) {
     if p.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
         extension_text(mut v, width, run.label(), run.tint())
-        if run.caller is .Some(caller) {
+        if run.origin is .Agent(caller) {
             extension_text(mut v, width, "Requested by @${terminal.sanitize_visible(caller.handle)}", lavender())
         }
         extension_text(mut v, width, terminal.sanitize_visible(detail.path), ink())

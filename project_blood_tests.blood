@@ -50,13 +50,40 @@ test "Blood test: cached passes count, assert details survive but test logs stay
     let pass = parse_test(.Exited { code: 0, stdout: green.clone(), stderr: "" })
     assert pass.status == "passed" && pass.passed == .Some(1) && pass.failed == .Some(0)
     assert pass.message.contains("1 cached") && pass.failures.is_empty()
+    assert pass.tests.is_empty() && !std.json.encode(pass).contains("\"tests\"")
     assert parse_test(.Exited { code: 1, stdout: green, stderr: "" }).status == "error"
     let red = r#"{"ok":false,"exit_code":1,"picked":2,"executed":1,"cached":1,"passed":1,"failed":1,"skipped":0,"refused":0,"refusals":[],
-        "choices":[{"name":"demo.one","observation":{"stop":"Complete"}},
+        "choices":[{"name":"demo.one","cached":true,"observation":{"stop":"Complete","ran":1}},
                    {"name":"demo.two","observation":{"stop":"Failed","detail":"\u001b[2Jassert failed\n0 != 1","stdout":"PRIVATE"}}]}"#
     let failed = parse_test(.Exited { code: 1, stdout: red, stderr: "PRIVATE" })
     assert failed.status == "failed" && failed.passed == .Some(1) && failed.failed == .Some(1)
     assert failed.failures == ["demo.two: assert failed\n0 != 1"] && !std.json.encode(failed).contains("PRIVATE")
+    assert failed.tests.len() == 1 && failed.tests[0].name == "demo.two" && failed.tests[0].status == "failed"
+}
+
+test "Blood test: hooks require a unique fresh observation and a consistent result" {
+    let raw = r#"{"ok":true,"exit_code":0,"picked":6,"executed":3,"cached":1,"passed":4,"failed":0,"skipped":2,"refused":0,"refusals":[],
+        "choices":[{"name":"demo.dupe","cached":false,"observation":{"stop":"Complete","ran":1}},
+                   {"name":"demo.the named test 💫","cached":false,"observation":{"stop":"Complete","ran":1}},
+                   {"name":"demo.dupe","cached":true,"observation":{"stop":"Complete","ran":1}},
+                   {"name":"demo.none","observation":null},
+                   {"name":"demo.skipped","observation":{"stop":"Skipped","ran":0}},
+                   {"name":"demo.unsafe\u001b[2J","observation":{"stop":"Complete","ran":1}}]}"#
+    let r = parse_test(.Exited { code: 0, stdout: raw.clone(), stderr: "" })
+    assert r.status == "passed" && r.tests.len() == 1
+    assert r.tests[0].name == "demo.the named test 💫" && r.tests[0].status == "passed"
+    let mismatch = raw.replace("\"cached\":true", "\"cached\":false")
+    assert parse_test(.Exited { code: 0, stdout: mismatch, stderr: "" }).tests.is_empty()
+    assert parse_test(.Exited { code: 1, stdout: raw, stderr: "" }).tests.is_empty()
+}
+
+test "Blood test: hooks bound escaped JSON without shortening identities" {
+    let name = std.text.repeat("\\", 17000)
+    let template = r#"{"ok":true,"exit_code":0,"picked":2,"executed":2,"cached":0,"passed":2,"failed":0,"skipped":0,"refused":0,"refusals":[],
+        "choices":[{"name":NAME,"observation":{"stop":"Complete"}},{"name":"demo.ok","observation":{"stop":"Complete"}}]}"#
+    let raw = template.replace("NAME", std.json.encode(name))
+    let r = parse_test(.Exited { code: 0, stdout: raw, stderr: "" })
+    assert r.tests.len() == 1 && r.tests[0].name == "demo.ok" && std.json.encode(r.tests).len() <= 32768
 }
 
 test "Blood test: bound the count and size of forwarded assertion details" {

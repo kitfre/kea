@@ -1,6 +1,6 @@
 # Programmable projects in Kea
 
-**Implemented:** automatic discovery and Blood Check, Test and Build, from the TUI or a managed Pi agent. See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
+**Implemented:** automatic discovery and Blood Check, Test and Build, from the TUI or a managed Pi agent, plus [local Janet hooks](#local-janet-hooks). See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
 
 Kea owns detection, execution, parsing and display. Cant exposes five capabilities over a live adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
 
@@ -60,11 +60,48 @@ Pi → Cant → project_adapter.blood → run / result ─────┴→ Des
 
 Preserve the text. Extract optional file and 1-based line/column from a recognized `-->` line, working from the right. An unfamiliar diagnostic still counts. Only report Passed for a successful exit with a valid affirmative check response. Distinguish compiler rejection from missing tool, timeout, truncated or unreadable output. No automatic file access based on a diagnostic.
 
+## Local Janet hooks
+
+**Try it without a config file.** In a normal room press `f`, pick a trusted Blood folder, `h` → `Space`. Wait for **Watching · built-in**. The first scan is a baseline, not a run. Save a root `.blood` file; a burst of edits should give you one Check. Try a type error, then fix it. `f` → `Enter` on that folder shows diagnostics. `f` → `h` shows the loaded rules and recent activity, newest first. No chat posts.
+
+- `Esc` leaves the panel. `Space` pauses or resumes from a new baseline; already dispatched commands finish normally. While watching, `r` rereads the rules and resets history and one-shot IDs. Fix a load error and press `Space` to try again.
+- The watch belongs to **one exact room, attachment revision and folder per window**, not to a basename or an agent. Watching another folder replaces it. Changing rooms, changing attachments, losing the feed or quitting stops it. A fresh window starts off. Use the Projects **Ready** window to observe agent actions; other windows don't receive its results.
+- Kea reads `$XDG_CONFIG_HOME/blood-kea/hooks.janet` (default `~/.config/blood-kea/hooks.janet`) on start, resume and reload. Absent means built-in Check on save and notify on failed Check. A file **replaces** the defaults; invalid rules stop the watch. Kea never loads hooks from a repository. Review [examples/hooks.janet](examples/hooks.janet) before copying: it can run **Test**, which executes checkout code as you.
+
+A file is a Janet expression returning a tuple of rules. This one checks edits and notifies once on the first successful Check:
+
+```janet
+[(hooks/on :project/changed :check-on-save
+   (fn [event] [:run :blood.check]))
+ (hooks/once :check/finished :green
+   (fn [{:status status}]
+     (if (= status :passed) [:notify "Back to green!"])))]
+```
+
+The second argument is a unique keyword ID (1–48 ASCII letters, digits, `-` or `_`). `hooks/once` is consumed when its effect fires, not when an event arrives. Pause/resume preserves fired IDs. Use `def`, `fn` and `if` rather than REPL macros like `defn` or `when`. Helpers can return closures; see the named-test example in the sample file. Return `nil` for no action. Any event can return `[:notify "text"]` (one nonblank line, ≤512 UTF-8 bytes). Notices stay local. For runs, only the following two edges are supported:
+
+| Event | Data in addition to `:event` and `:project` (folder name) | Permitted run |
+| --- | --- | --- |
+| `:project/changed` | `:paths` — changed basenames, including creates and deletes | `[:run :blood.check]` |
+| `:check/finished` | `:status` — `:passed`, `:failed` or `:error`; `:message` | `[:run :blood.test]` only after a pass |
+| `:test/finished` | Same, plus `:tests` (exact name → `:passed` or `:failed`) and `:failures` (display summaries) | None |
+| `:build/finished` | `:status`, `:message` | None |
+| `:usage/changed` | `:provider` (`"codex"` or `"agy"`), `:remaining` (minimum % across live windows) | None |
+
+`blood test --list` shows qualified test names. The test map contains fresh, unambiguous observations only, bounded to 32 KiB. Cached passes count in totals but **not** in this map. Missing, skipped or truncated results aren't passes. Usage reports the first live minimum and changes to it, per provider. Only the latest pending reading matters. Open Usage or refresh it as usual; hooks don't poll providers, count expired windows or use cached readings.
+
+### Execution and limits
+
+- `hook_files.blood` polls metadata about every 400 ms on a worker. Only non-hidden regular `.blood` files at the selected root count, not symlinks, nested packages or `.blood/` outputs. At most 4,096 directory entries. `hook_state.blood` waits 500 ms after the last observed change, coalesces saves during a run and rescans before dispatch. A newer observed save cancels a queued Test. This is a mutable checkout, not a file snapshot.
+- One matching run per event, in rule order. Local, agent and hook completions for this folder can produce events. The scheduler uses the same single slot and fresh pre-spawn validation as Projects. Consecutive hook runs reuse one receipt slot so they don't immediately evict an agent's result. History (12 entries) and pending completions (8) are in memory only.
+- `hook_janet.blood` runs the user file (≤16 KiB, ≤16 rules) in a fresh Pure VM via `cant-janet-runner --room-compute`. No live REPL bindings, filesystem tools, shells, agent calls or daemon writes. State is JSON data, never evaluated as code. The runner limits state to 64 KiB; Kea bounds execution to one second and output to 512 KiB. Kea validates effects and owns command arguments. A bad reply or timeout stops the watch; inspect the panel, fix the file and resume.
+
 ## Verification
 
 - [x] **Discovery:** scripted room and filesystem tests cover both markers, duplicate names, symlinks, attachment revisions and wrong callers.
 - [x] **Lifecycle:** isolated Cant 0.1.0 daemon with two private rooms, same-name folders, real managed Janet sessions and scripted Pi drivers. Verify room-specific discovery while switching rooms, existing tools, second-window standby and takeover, restart and clean unmount.
 - [x] **Check:** disposable Blood package, no source edits in the real checkout. Check the local run key in a narrow PTY. Verify that an agent can start a run without any terminal input, inspect a failure, fix it, and recheck. Scope receipts to the requester.
+- [x] **Hooks:** isolated two-room terminal with real Blood and Janet. Five quick saves → one failing Check, then repair. Pause/resume without replay, reload Check → Test rules, one notification across two named passes, no further starts after a room switch. Simulated quota results exercise the Usage hook without probing accounts.
 - [x] **State and I/O:** exercise stale rendering, late replies, busy rejection, expired calls, polling without replay, attachment changes and lost adapter. Exercise timeout, simultaneous stdout/stderr, oversized output and parser drift. Run `blood check`, `blood test`, `blood lint *.blood`.
 
 ## Design beyond Blood (proposed)
@@ -110,7 +147,7 @@ Now `(project/build "blood-kea")` and **Build** both propose the release command
 | --- | --- | --- |
 | **2 · Prove extensibility** | Add Cargo and Just. Exercise a real Cargo + Just collision, a remembered choice disappearing and an explicitly selected nested root. Add a custom action without touching Cant or REPL signatures. | New `project_cargo.blood`, `project_just.blood`, `project_prefs.blood`; extend provider, UI and fixture tests. ~300–550 lines. |
 | **3 · Make results travel** | Pipe failed tests into a private view. Run a built binary through a PTY worker. Change the binary underneath it and prove we don't test the wrong artifact. | Kea result, artifact and view modules; no new language-specific Cant calls. |
-| **4 · Automate and distribute** | A local opt-in hook checks on save, coalescing changes and ignoring its own outputs. Then run the same plan on a second host with an explicitly matched checkout. | Separate design review for event sources, worker transport, permissions, snapshot transfer and recovery. |
+| **4 · Distribute** | Run the same plan on a second host with an explicitly matched checkout. | Separate design review for worker transport, permissions, snapshot transfer and recovery. |
 
 ## Longer term: packages, not prompt collections
 

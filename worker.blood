@@ -2,6 +2,7 @@ namespace blood_kea
 
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
+    Hook { ticket: u64, job: HookJob },
     InspectProject { ticket: u64, path: str },
     RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller> },
     CompleteFolder { ticket: u64, raw: str },
@@ -39,6 +40,7 @@ enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), 
 
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
+    Hook { ticket: u64, reply: Result<HookReply, Problem> },
     ProjectMount(ProjectMount),
     ProjectCall { call_id: str, query: ProjectQuery, deadline: u64 },
     ProjectInspected { ticket: u64, response: Result<ProjectActions, Problem> },
@@ -115,8 +117,12 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, ProjectRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, UsageSources, ProjectRunner, HookRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     match cmd {
+        .Hook { ticket, job } => {
+            let reply = try run_hook(move job)
+            emit_outcome(sink, waker, .Hook { ticket, reply: move reply })
+        },
         .InspectProject { ticket, path } => {
             let response: Result<ProjectActions, Problem> = try { .Ok(inspect_project(path)?) } catch {
                 Problem { reason } => .Err(Problem { reason: move reason }),
@@ -386,7 +392,13 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .ProjectMount(mount) => d.projects.mount = mount,
         .ProjectCall { .. } => (), // handled with its reply channel in drain_outcomes
         .ProjectInspected { ticket, response } => d.projects.inspected(ticket, move response),
-        .ProjectFinished { run_id, response } => d.projects.finished(run_id, move response),
+        .Hook { ticket, reply } => d.finish_hook(ticket, move reply, now_ns),
+        .ProjectFinished { run_id, response } => {
+            if d.projects.busy() {
+                d.projects.finished(run_id, move response)
+                d.hook_completion(run_id)
+            }
+        },
         .FoldersCompleted { ticket, matches } => d.finish_folders(ticket, move matches),
         .Ask { ticket, reply } => return d.finish_ask(ticket, move reply, now_ns),
         .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
@@ -404,6 +416,8 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .SessionsLoaded { sessions } => d.seed_sessions(move sessions, now_ns),
         .QuotaLoaded { revision, kind, quota } => {
             if !d.extensions.enabled || revision != d.usage.revision { return .None }
+            // Reuse the user's live refresh. Hooks never initiate a quota probe.
+            d.hook_quota(match kind { .Codex => "codex", .Agy => "agy" }, quota)
             match kind {
                 .Codex => {
                     d.usage.quotas.codex = move quota

@@ -1,0 +1,248 @@
+namespace blood_kea
+
+// At most one load/scan/evaluation per generation. Project execution uses
+// the ordinary worker lane, so scans continue while a Check or Test runs.
+enum HookWait { Idle, Load, Scan, Evaluate { event: str, passed: bool, provider: str }, Superseded }
+
+struct Hooks {
+    room: str = "", path: str = "", rev: u64 = 0,
+    active: bool = false, loading: bool = false, builtin: bool = true,
+    rules: Vec<HookDecision> = [], disabled: Vec<str> = [],
+    history: Vec<str> = [], notice: str = "", notification: str = "",
+    ticket: u64 = 0, wait: HookWait = .Idle,
+    source: str = "", files: Vec<HookFile> = [], scan_at: u64 = 0,
+    changed: Vec<str> = [], quiet_at: u64 = 0,
+    seen: str = "", events: Vec<HookEvent> = [], run: Option<HookDecision> = .None,
+    notification_provider: str = "",
+    remaining: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv fn Hooks.record(mut h: Hooks, text: str) {
+    h.notice = check_excerpt(text, 512)
+    let rows: Vec<str> = [h.notice.clone()]
+    for row in h.history {
+        if rows.len() >= 12 { break }
+        rows.push(row.clone())
+    }
+    h.history = move rows
+}
+
+priv fn Hooks.stop(mut h: Hooks, reason: str) {
+    h.notification = ""
+    h.active = false
+    h.loading = false
+    h.wait = .Idle
+    h.events.clear()
+    h.changed.clear()
+    h.run = .None
+    h.record(reason)
+}
+
+fn Desk.stop_hooks(mut d: Desk) {
+    if d.hooks.active { d.hooks.stop("Stopped · room or attachment changed") }
+}
+
+priv fn Desk.watching_hooks(mut d: Desk) -> bool {
+    if !d.hooks.active { return false }
+    if d.room is .Some(r) && !r.ephemeral && r.id == d.hooks.room && r.workspaces_rev == d.hooks.rev
+        && attached(r.workspaces, d.hooks.path) { return true }
+    d.stop_hooks()
+    false
+}
+
+fn Desk.toggle_hooks(mut d: Desk, path: str, reload: bool) -> Option<Command> {
+    let .Some(room) = d.room else { return .None }
+    if room.ephemeral || !attached(room.workspaces, path) { return .None }
+    let same = d.hooks.room == room.id && d.hooks.path == path && d.hooks.rev == room.workspaces_rev
+    if reload && !(same && d.hooks.active) { return .None }
+    if same && d.hooks.active && !reload {
+        d.hooks.stop("Paused")
+        return .None
+    }
+    let ticket = d.hooks.ticket + 1
+    let h = Hooks {
+        room: room.id.clone(), path: path.clone(), rev: room.workspaces_rev,
+        active: true, loading: true, ticket, wait: .Load, notice: "Loading hooks…",
+    }
+    if same && !reload {
+        h.disabled = d.hooks.disabled.clone()
+        h.history = d.hooks.history.clone()
+    }
+    // A job already under way belongs to the previous generation.
+    if d.projects.current is .Some(r) { h.seen = r.receipt.run_id.clone() }
+    d.hooks = move h
+    let config = if d.extensions.dir.is_empty() { "" } else { std.path.join(d.extensions.dir, "hooks.janet") }
+    .Some(.Hook { ticket, job: .Load { path: path.clone(), config } })
+}
+
+priv fn Hooks.accepts(h: Hooks, decision: HookDecision, event: str) -> bool {
+    if decision.event != event || h.disabled.contains(decision.id) { return false }
+    for rule in h.rules {
+        if rule.id == decision.id { return rule.event == event && rule.once == decision.once }
+    }
+    false
+}
+
+priv fn Hooks.fired(mut h: Hooks, decision: HookDecision) {
+    if decision.once { h.disabled.push(decision.id.clone()) }
+    h.record("${decision.id} · ${decision.value}")
+}
+
+// Treat callback results as suggestions. Never derive executable arguments
+// from them. A once rule is consumed only when its effect actually fires.
+priv fn Desk.hook_decisions(mut d: Desk, event: str, passed: bool, provider: str, decisions: Vec<HookDecision>) {
+    for item in decisions {
+        if !d.hooks.accepts(item, event) { continue }
+        if item.action == "notify" && !item.value.trim().is_empty() {
+            d.hooks.fired(item)
+            d.hooks.notification = d.hooks.notice.clone()
+            d.hooks.notification_provider = provider.clone()
+        } else if item.action == "run" && d.hooks.run.is_none() {
+            let check = event == "project/changed" && item.value == "blood.check"
+            let tests = event == "check/finished" && item.value == "blood.test" && passed && d.hooks.changed.is_empty()
+            if check || tests {
+                // A save during debounce or VM evaluation can precede the next poll.
+                // Confirm the snapshot before acting on it, for Check and Test alike.
+                d.hooks.run = .Some(item.clone())
+                d.hooks.scan_at = 0
+            }
+        }
+    }
+    if event == "project/changed" && d.hooks.run.is_none() { d.hooks.changed.clear() }
+}
+
+priv fn Hooks.scanned(mut h: Hooks, move files: Vec<HookFile>, now: u64) {
+    let changes = changed_hooks(h.files, files)
+    h.files = move files
+    h.scan_at = now + 400_000_000
+    if changes.is_empty() { return }
+    // Invalidate a queued Test, or fold a not-yet-started Check into this burst.
+    h.run = .None
+    h.quiet_at = now + 500_000_000
+    for path in changes {
+        if !h.changed.contains(path) { h.changed.push(path.clone()) }
+    }
+}
+
+fn Desk.finish_hook(mut d: Desk, ticket: u64, move reply: Result<HookReply, Problem>, now: u64) {
+    if !d.watching_hooks() || ticket != d.hooks.ticket || d.hooks.wait is .Idle { return }
+    let wait = std.mem.replace(mut d.hooks.wait, .Idle)
+    match move reply {
+        .Err(problem) => d.hooks.stop("Hooks stopped · ${problem.reason}"),
+        .Ok(.Loaded { source, files, rules }) => {
+            if !(wait is .Load) { d.hooks.stop("Unexpected hooks response"); return }
+            d.hooks.source = source.text
+            d.hooks.builtin = source.builtin
+            d.hooks.rules = move rules
+            d.hooks.files = move files
+            d.hooks.loading = false
+            d.hooks.scan_at = now + 400_000_000
+            d.hooks.record("Watching · ${d.hooks.rules.len()} rules")
+        },
+        .Ok(.Scanned(files)) => {
+            if !(wait is .Scan) { d.hooks.stop("Unexpected hooks response"); return }
+            d.hooks.scanned(move files, now)
+        },
+        .Ok(.Evaluated(decisions)) => {
+            if wait is .Superseded { return }
+            let .Evaluate { event, passed, provider } = wait else { d.hooks.stop("Unexpected hooks response"); return }
+            d.hook_decisions(event, passed, provider, decisions)
+        },
+    }
+}
+
+fn Desk.tick_hooks(mut d: Desk, now: u64) -> Option<Command> {
+    if !d.watching_hooks() || !(d.hooks.wait is .Idle) { return .None }
+    if now >= d.hooks.scan_at {
+        d.hooks.ticket += 1
+        d.hooks.wait = .Scan
+        return .Some(.Hook { ticket: d.hooks.ticket, job: .Scan { path: d.hooks.path.clone() } })
+    }
+    if d.hooks.run.is_some() {
+        if d.projects.busy() { return .None }
+        let .Some(rule) = std.mem.replace(mut d.hooks.run, .None) else { return .None }
+        let kind = if rule.value == "blood.check" { ProjectKind.Check } else { ProjectKind.Test }
+        let cmd = d.projects.start_hook(d.hooks.room, d.hooks.path, d.hooks.rev, kind)
+        if kind is .Check { d.hooks.changed.clear() }
+        if cmd.is_some() {
+            d.hooks.notification = ""
+            d.hooks.fired(rule)
+        }
+        return move cmd
+    }
+    let event = if d.hooks.events.try_remove(0) is .Some(item) {
+        // Another provider's result may already have fired the last once rule.
+        if item.event == "usage/changed" && !d.hooks.watches_usage() { return .None }
+        move item
+    } else {
+        if d.hooks.changed.is_empty() || now < d.hooks.quiet_at || d.projects.busy() { return .None }
+        HookEvent { event: "project/changed", paths: d.hooks.changed.clone() }
+    }
+    event.project = std.path.file_name(d.hooks.path) ?? return .None
+    event.disabled = d.hooks.disabled.clone()
+    d.hooks.ticket += 1
+    d.hooks.wait = .Evaluate { event: event.event.clone(), passed: event.status == "passed", provider: event.provider.clone() }
+    .Some(.Hook { ticket: d.hooks.ticket, job: .Evaluate { source: d.hooks.source.clone(), event } })
+}
+
+priv fn Hooks.watches_usage(h: Hooks) -> bool {
+    for rule in h.rules {
+        if rule.event == "usage/changed" && !h.disabled.contains(rule.id) { return true }
+    }
+    false
+}
+
+// Quota refreshes must never evict a project completion from the bounded FIFO.
+priv fn Hooks.enqueue(mut h: Hooks, move event: HookEvent) {
+    if h.events.len() >= 8 {
+        if event.event == "usage/changed" { return }
+        let drop = 0u64
+        for i in 0..h.events.len() {
+            if h.events[i].event == "usage/changed" { drop = i; break }
+        }
+        if h.events.try_remove(drop) is .Some(old) && old.event == "usage/changed" {
+            let _ = h.remaining.remove(old.provider)
+        }
+    }
+    if event.event == "usage/changed" { h.remaining.insert(event.provider.clone(), event.remaining) }
+    h.events.push(move event)
+}
+
+fn Desk.hook_quota(mut d: Desk, provider: str, quota: Quota) {
+    if !d.watching_hooks() || d.hooks.loading || !(quota.status is .Live) || quota.windows.is_empty() { return }
+    let minimum: Option<u64> = .None
+    for window in quota.windows {
+        if window.reset != 0 && window.reset <= quota.at { continue }
+        minimum = .Some(std.num.min(minimum ?? window.remaining, window.remaining))
+    }
+    if d.hooks.remaining.lookup(provider) == minimum { return }
+    // Supersede only this provider. Keep the VM lane busy until its reply arrives.
+    if d.hooks.notification_provider == provider { d.hooks.notification = "" }
+    if d.hooks.wait is .Evaluate { provider: pending, .. } && pending == provider { d.hooks.wait = .Superseded }
+    for i in 0..d.hooks.events.len() {
+        if d.hooks.events[i].provider == provider { let _ = d.hooks.events.try_remove(i); break }
+    }
+    let _ = d.hooks.remaining.remove(provider)
+    let .Some(remaining) = minimum else { return }
+    if d.hooks.watches_usage() {
+        d.hooks.enqueue(HookEvent { event: "usage/changed", provider: provider.clone(), remaining })
+    }
+}
+
+fn Desk.hook_completion(mut d: Desk, id: str) {
+    if !d.watching_hooks() || d.hooks.seen == id { return }
+    let .Some(run) = d.projects.current else { return }
+    if run.receipt.run_id != id || run.room != d.hooks.room || run.path != d.hooks.path
+        || run.rev != d.hooks.rev || run.receipt.status == "running" { return }
+    d.hooks.seen = id.clone()
+    d.hooks.notification = ""
+    d.hooks.record("${run.kind.title()} · ${run.receipt.status}")
+    // A stale completion has no report. Clear the last notification but
+    // never feed a stale run to the callbacks.
+    let .Some(report) = run.receipt.report else { return }
+    let name = match run.kind { .Check => "check/finished", .Test => "test/finished", .Build => "build/finished" }
+    d.hooks.enqueue(HookEvent {
+        event: name, status: report.status.clone(), message: report.message.clone(),
+        failures: report.failures.clone(), tests: report.tests.clone(),
+    })
+}

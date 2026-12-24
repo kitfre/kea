@@ -14,6 +14,7 @@ enum Intent {
     CreateRoom,
     CompleteFolder,
     Project(ProjectIntent),
+    Hooks { reload: bool },
     SpawnAgent,
     LoadOlder,
     RunSearch,
@@ -60,6 +61,7 @@ struct Desk {
     search: Search,
     cfg: ConfigState,
     projects: Projects = Projects {},
+    hooks: Hooks = Hooks {},
     folders: FolderInput = FolderInput {},
     extensions: Extensions = Extensions {},
     usage: UsageState = UsageState {},
@@ -172,7 +174,23 @@ priv fn ConfigState.sync_projects(mut cfg: ConfigState, old: Vec<ChannelWorkspac
     }
 }
 
+// A detached checkout is not the old target even if reattached before the
+// next timer tick. Invalidate the modal and outstanding hook jobs together.
+fn Desk.disarm_hooks(mut d: Desk) {
+    if d.hooks.active { d.stop_hooks() }
+    if d.cfg.hook_panel.is_some() {
+        d.cfg.hook_panel = .None
+        d.cfg.scroll = ConfigScroll { selection_hidden: true }
+    }
+}
+
+fn Desk.observe_hooks(mut d: Desk, ch: Channel) {
+    if d.room is .Some(room) && room.id == ch.id && (ch.closed || ch.archived_at.is_some()
+        || ch.ephemeral || room.workspaces_rev != ch.workspaces_rev) { d.disarm_hooks() }
+}
+
 fn Desk.apply_channel_meta(mut d: Desk, move ch: Channel) {
+    d.observe_hooks(ch)
     d.projects.observe(ch)
     let .Some(room) = std.mem.replace(mut d.room, .None) else { return }
     if room.id != ch.id { d.room = .Some(move room); return }
@@ -215,6 +233,7 @@ fn Desk.reset_room_panels(mut d: Desk) {
     d.ctx.expanded = ""
     d.ctx.notice = ""
     d.cfg.invalidate_skills()
+    d.cfg.hook_panel = .None
     d.cfg.edit = .None
     d.cfg.notice = ""
 }
@@ -234,6 +253,9 @@ fn Desk.open(mut d: Desk, move room: Room) {
 
 priv fn Desk.install_room(mut d: Desk, move room: Room) {
     if d.id() != room.id { d.projects.detail = .None }
+    if room.ephemeral || d.id() != room.id || (d.room is .Some(old) && old.workspaces_rev != room.workspaces_rev) {
+        d.disarm_hooks()
+    }
     d.projects.reconcile(room.id, room.workspaces, room.workspaces_rev)
     let seq = d.stream.arrivals.observe(room.messages)
     d.nav.record_seq(room.id, seq)
@@ -285,7 +307,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.voice.recording() { return d.voice_key(key) }
     if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
     if d.mode is .Ask | .Promote { return d.ask_key(key) }
-    if d.projects.detail.is_none() && d.can_ask() && (c == '?' || (c == '/' && key.mods == terminal.MOD_SHIFT))
+    if d.cfg.hook_panel.is_none() && d.projects.detail.is_none() && d.can_ask() && (c == '?' || (c == '/' && key.mods == terminal.MOD_SHIFT))
         && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && key.kind == terminal.KEY_PRESS {
         return d.open_ask()
     }
@@ -330,6 +352,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.mods != 0 { return .Stay }
     if c == ',' || (c == 'f' && d.mode is .Read && key.kind == terminal.KEY_PRESS) {
         d.projects.detail = .None
+        d.cfg.hook_panel = .None
         if c == 'f' {
             d.cfg.tab = .Room
             d.cfg.room_cursor = 2
