@@ -1,0 +1,141 @@
+namespace blood_kea
+
+struct ReplEntry { code: str, reply: Option<ReplReply> = .None }
+
+struct RoomRepl {
+    editor: tui.TextInputState,
+    target: Option<ReplTarget> = .None,
+    busy: bool = false,
+    history: Vec<ReplEntry> = [],
+    cursor: Option<u64> = .None,
+    scratch: Option<tui.TextInputState> = .None,
+    notice: str = "",
+    scroll: u64 = 0,
+    max_scroll: u64 = 0,
+    page: u64 = 1,
+}
+
+fn RoomRepl.new() -> RoomRepl { RoomRepl { editor: tui.TextInputState.multiline() } }
+
+fn RoomRepl.paste(mut r: RoomRepl, text: str) {
+    if r.editor.paste(text) { r.notice = "" }
+}
+
+fn RoomRepl.submit(mut r: RoomRepl) -> Option<str> {
+    if r.busy || r.target.is_none() { return .None }
+    let code = r.editor.text()
+    if code.trim().is_empty() { return .None }
+    if r.history.len() >= 24 { r.history.drop_front(1) }
+    r.history.push(ReplEntry { code: code.clone() })
+    r.busy = true
+    r.editor.clear()
+    r.cursor = .None
+    r.scratch = .None
+    r.scroll = 0
+    r.max_scroll = 0
+    r.notice = ""
+    .Some(move code)
+}
+
+fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
+    if !r.busy || r.history.is_empty() { return }
+    let last = r.history.len() - 1
+    if reply.text.len() > 32768 {
+        let suffix = "\n… (truncated)"
+        let end = reply.text.floor_char_boundary(32768 - suffix.len())
+        reply.text = "${reply.text[0..end]}$suffix"
+    }
+    // Leave any draft or recall made while this was running alone.
+    r.history[last].reply = .Some(move reply)
+    r.busy = false
+}
+
+priv fn RoomRepl.recall(mut r: RoomRepl, older: bool) {
+    let i = r.cursor ?? r.history.len()
+    if (older && i == 0) || (!older && i == r.history.len()) { return }
+    let next = if older { i - 1 } else { i + 1 }
+    if next == r.history.len() {
+        if std.mem.replace(mut r.scratch, .None) is .Some(draft) { r.editor = move draft }
+        r.cursor = .None
+    } else {
+        // Park the whole editor so returning to the draft restores caret and undo.
+        if r.cursor.is_none() { r.scratch = .Some(std.mem.replace(mut r.editor, tui.TextInputState.multiline())) }
+        r.cursor = .Some(next)
+        r.editor.set_text(r.history[next].code.clone())
+    }
+    r.scroll = 0
+    r.max_scroll = 0
+    r.notice = ""
+}
+
+priv fn repl_symbol(b: u8) -> bool {
+    is_handle_char(b) || b == '/' || b == '?' || b == '!' || b == '.' || b >= 128
+}
+
+// Suggestions are local text, never an eval against the room environment.
+priv fn RoomRepl.complete(mut r: RoomRepl) {
+    let text = r.editor.text()
+    let end = r.editor.caret()
+    let start = end
+    while start > 0 && repl_symbol(text.byte(start - 1)) { start -= 1 }
+    if start == end || (end < text.len() && repl_symbol(text.byte(end))) {
+        r.notice = "Tab at the end of a name"
+        return
+    }
+    let prefix = text[start..end]
+    let matches = Vec.new<str>()
+    for name in ["def", "defn", "var", "let", "fn", "each", "map", "filter", "reduce", "get", "keys", "length",
+                 "print", "string", "string/join", "string/split", "doc",
+                 "files/read", "files/read-many", "files/list", "files/grep", "files/find",
+                 "room/get", "room/list", "room/put", "peers/list", "channels/read", "channels/list", "system/run"] {
+        if name.starts_with(prefix) { matches.push(name.clone()) }
+    }
+    for entry in r.history {
+        if !(entry.reply is .Some(reply) && !reply.is_error) { continue }
+        for head in ["(def ", "(defn ", "(var "] {
+            if !entry.code.starts_with(head) { continue }
+            let i = head.len()
+            while i < entry.code.len() && repl_symbol(entry.code.byte(i)) { i += 1 }
+            let name = entry.code[head.len()..i]
+            if name.len() <= 128 && name.starts_with(prefix) && !matches.contains(name) { matches.push(name.clone()) }
+        }
+    }
+    if matches.is_empty() { r.notice = "No local matches"; return }
+    let first = matches[0]
+    let n = first.len()
+    for name in matches { n = std.num.min(n, std.bytes.common_prefix_len(first, name)) }
+    n = first.floor_char_boundary(n)
+    if n > prefix.len() { let _ = r.editor.insert(first[prefix.len()..n]) }
+    r.notice = if matches.len() == 1 { "" } else { std.text.join(matches.slice(0, std.num.min(4u64, matches.len())), "  ") }
+}
+
+fn Desk.repl_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind == terminal.KEY_RELEASE { return .Stay }
+    let c = key.code
+    let plain = key.mods == 0
+    let ctrl = key.mods == terminal.MOD_CTRL
+    let press = key.kind == terminal.KEY_PRESS
+    if plain && c == terminal.KEY_ESCAPE { d.mode = .Read; return .Stay }
+    if plain && (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) {
+        let step = std.num.max(1u64, d.repl.page)
+        d.repl.scroll = if c == terminal.KEY_PAGE_UP { d.repl.scroll.saturating_sub(step) }
+                        else { std.num.min(d.repl.max_scroll, d.repl.scroll.saturating_add(step)) }
+        return .Stay
+    }
+    if (ctrl && (c == 'p' || c == 'n')) ||
+        (plain && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) && d.repl.editor.line_count() == 1) {
+        d.repl.recall(c == 'p' || c == terminal.KEY_UP)
+        return .Stay
+    }
+    if plain && c == terminal.KEY_TAB {
+        if press { d.repl.complete() }
+        return .Stay
+    }
+    if c == terminal.KEY_ENTER && !press { return .Stay }
+    match d.repl.editor.handle_key(key) {
+        .Submit => if press && !d.repl.busy { return .Eval },
+        .Changed => d.repl.notice = "",
+        _ => {},
+    }
+    .Stay
+}

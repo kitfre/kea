@@ -1,0 +1,61 @@
+namespace blood_kea
+
+priv fn repl_screen() -> Desk {
+    let room = fixture(1)
+    room.repl_epoch = .Some("epoch")
+    let d = Desk.new(.Some(move room), "/work/demo")
+    let _ = d.key(tui.KeyEvent { code: ';' })
+    move d
+}
+
+test "room REPL shows the latest reply and a highlighted draft without painting chat" {
+    provide { std.sys.Clock.Fixed } {
+        let d = repl_screen()
+        d.repl.history.push(ReplEntry { code: "(+ 1 2)", reply: .Some(ReplReply { text: "⇒ 3", is_error: false }) })
+        let _ = d.repl.editor.paste("(print :ready)")
+        let app = tui.TestApp.new<Intent>(140, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Janet REPL") && app.contains("#garden") && app.contains("/work/demo")
+        assert app.contains("(+ 1 2)") && app.contains("⇒ 3") && !app.contains("i Write")
+        assert app.row(14).contains("(print :ready)") && terminal.cell_style(app.rt.grid, 4, 14).fg == sky().to_term()
+        assert terminal.cell_style(app.rt.grid, 17, 14).bg == mint().to_term()
+        assert app.contains("Enter run") && app.contains("Alt+Enter") && app.contains("Tab complete") && app.contains("Esc back")
+    }
+}
+
+test "phone REPL scrolls recalled errors, keeps suggestions and clamps after resize" {
+    provide { std.sys.Clock.Fixed } {
+        let d = repl_screen()
+        let code = "(do\n  (error :oops))"
+        d.repl.history.push(ReplEntry { code: code.clone(), reply: .Some(ReplReply {
+            text: "bad input\x1b[31m\n${std.text.repeat("trace frame\n", 12)}last frame", is_error: true,
+        }) })
+        d.repl.history.push(ReplEntry { code: "(second-call)" })
+        d.repl.cursor = .Some(0)
+        d.repl.notice = "files/read  files/read-many"
+        d.repl.editor.set_text(code)
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("bad input") && !app.contains("\x1b") && !app.contains("last frame")
+        assert !app.contains("second-call") && app.contains("files/read-many") && app.contains("Ctrl+P/N")
+        assert d.repl.max_scroll > 0 && d.repl.page > 1
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.repl.scroll > 0 && !app.contains("bad input")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("last frame") && terminal.cell_style(app.rt.grid, 3, 1).fg == rose().to_term()
+        app.resize(90, 30)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.repl.scroll == 0 && d.repl.max_scroll == 0 && app.contains("last frame")
+        d.repl.cursor = .None
+        d.repl.busy = true
+        d.repl.notice = ""
+        app.resize(24, 6)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Running") && app.contains("second-call") && app.contains("Esc")
+        d.invalidate_repl()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Esc back") && !app.contains("Enter run") && !app.contains("second-call")
+    }
+}

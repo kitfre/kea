@@ -24,6 +24,7 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | `c` | Browse channels |
 | `f` | Jump to Projects in channel settings; `h` on a folder opens Hooks |
 | `a` / `A` | Inspect live agents / toggle the sidebar or compact activity |
+| `;` | Open the room’s Janet REPL |
 | `,` | Configure room, prompts, skills, agents, or extensions |
 | `n` / `N` | Open room Notes / review the queue |
 | `u` | Open Usage (bundled, enabled by default) |
@@ -93,7 +94,11 @@ With a Cant daemon that supports Pi progress messages, each update before a tool
 
 Posted messages render as Markdown. Headings, emphasis, task lists, quotes and alerts use Kea's Frappé palette. Named links get numbered destinations at the end of each message. Tables switch to labeled records on narrow terminals. Fenced code keeps its indentation and language label, without syntax highlighting or folding. The editor and the text sent to Cant stay literal.
 
-The active room loads its latest 80 messages on switch. Use Rust Kea for the interactive room REPL and private previews.
+The active room loads its latest 80 messages on switch.
+
+**Room REPL:** Press `;` while reading a regular room. Try `(def x 41)`, then `(+ x 1)`. `Enter` runs Janet, `Alt+Enter` inserts a newline, and `Tab` completes common names and recent definitions locally. `↑`/`↓` recall single-line inputs; `Ctrl+P`/`Ctrl+N` also work in multiline code. `PgUp`/`PgDn` or the wheel scroll the selected input and result. `Esc` returns to chat without cancelling a run or changing your message draft.
+
+Code runs through Cant as you, in the first attached folder or the launch directory if none is attached. Input and results aren’t posted to chat, but code can change files or shared room state. The editor needs a current Janet room route; it never falls back to a standalone evaluation. Switching rooms, disconnecting or changing the route clears local recall and results. If the route changes while editing, copy your draft before pressing `Esc`, then reopen with `;`.
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 

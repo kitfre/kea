@@ -1,0 +1,118 @@
+namespace blood_kea
+
+priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, enabled: bool) {
+    let text = input.text()
+    let caret = input.caret()
+    let focus = caret_visual_row(lines, caret, width)
+    let start = (focus + 1).saturating_sub(height)
+    for i in start..start + height {
+        let line = lines[i]
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel(), clip: true }) { mut v =>
+            v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: mint(), bold: true })
+            if enabled && i == focus {
+                let at = std.num.clamp(caret, line.start, line.end)
+                let next = if at < line.end { std.text.cluster_bounded(text, at, line.end).end } else { at }
+                repl_code_line(mut v, text, line.start, at)
+                v.text_untrusted(if at < next { text[at..next].clone() } else { " " },
+                    tui.TextOptions { foreground: base(), background: mint() })
+                repl_code_line(mut v, text, next, line.end)
+            } else { repl_code_line(mut v, text, line.start, line.end) }
+        }
+    }
+}
+
+// Scroll code and reply as one document; never interpret output as markup.
+priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: u64) {
+    if r.history.is_empty() {
+        r.scroll = 0
+        r.max_scroll = 0
+        if r.target.is_none() {
+            v.text_untrusted(" ${clean_one_line(r.notice)}", tui.TextOptions { foreground: amber(), width: .Fill })
+        } else { v.text("  No evaluations yet", tui.TextOptions { foreground: soft() }) }
+        return
+    }
+    let entry = r.history[index]
+    let code = wrap_editor_lines(entry.code, width)
+    let failed = entry.reply is .Some(reply) && reply.is_error
+    let output = if entry.reply is .Some(reply) { terminal.sanitize(reply.text) } else { "Running…" }
+    let result = wrap_editor_lines(output, width)
+    let count = code.len() + result.len()
+    r.max_scroll = count.saturating_sub(r.page)
+    r.scroll = std.num.min(r.scroll, r.max_scroll)
+    for i in r.scroll..std.num.min(count, r.scroll + r.page) {
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
+            if i < code.len() {
+                let line = code[i]
+                v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: sky() })
+                repl_code_line(mut v, entry.code, line.start, line.end)
+            } else {
+                let line = result[i - code.len()]
+                let tint = if failed { rose() } else if entry.reply.is_none() { amber() } else { ink() }
+                v.text(if failed { " ! " } else { "   " }, tui.TextOptions { foreground: tint })
+                v.text_untrusted(output[line.start..line.end], tui.TextOptions { foreground: tint })
+            }
+        }
+    }
+}
+
+priv fn repl_help(width: u64, multiline: bool, two: bool) -> str {
+    if width >= 90 { return "Enter run  Alt+Enter newline  Tab complete  ↑↓/Ctrl+P/N recall  PgUp/Dn scroll  Esc back" }
+    let recall = if multiline { "Ctrl+P/N" } else { "↑↓" }
+    if width >= 75 { return "Enter run  Alt+Enter newline  Tab complete  $recall recall  PgUp/Dn  Esc" }
+    if two { return "Enter run  Alt+Enter newline  Esc" }
+    if width >= 32 { "Enter run  Tab complete  Esc" } else { "Enter run  Esc" }
+}
+
+fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
+    let cols = v.cols.to_u64()
+    let rows = v.rows.to_u64()
+    let width = std.num.max(1u64, cols.saturating_sub(4))
+    let lines = wrap_editor_lines(d.repl.editor.text(), width)
+    let editor = std.num.min(lines.len(), std.num.clamp(rows / 3, 1u64, 8u64))
+    let header = rows >= 4
+    let footer = rows >= 3
+    let enabled = d.repl.target.is_some()
+    let two = enabled && rows >= 8 && cols >= 34 && cols < 75
+    let notice = enabled && !d.repl.notice.is_empty() && rows >= 5
+    let extra = (if header { 1u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 })
+        + (if two { 1u64 } else { 0u64 }) + (if notice { 1u64 } else { 0u64 })
+    let body = rows.saturating_sub(editor + extra)
+    d.repl.page = std.num.max(1u64, body)
+    let count = d.repl.history.len()
+    let latest = count.saturating_sub(1)
+    let index = std.num.min(d.repl.cursor ?? latest, latest)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        if header {
+            let name = if d.room is .Some(room) { room.name.clone() } else { "" }
+            let cwd = if d.repl.target is .Some(target) { " · ${target.cwd}" } else { "" }
+            let badge = if d.repl.busy { " Running… " } else if count > 0 { " ${index + 1}/$count" } else { "" }
+            let title = " Janet REPL "
+            let scope = make_preview("#$name$cwd", cols.saturating_sub(title.len() + badge.str_width()))
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+                v.text(title, tui.TextOptions { foreground: mint(), bold: true })
+                v.text_untrusted(scope, tui.TextOptions { foreground: ink(), width: .Fill })
+                v.text(badge, tui.TextOptions { foreground: if d.repl.busy { amber() } else { sky() } })
+            }
+        }
+        if body > 0 {
+            v.col(tui.Box { width: .Fill, height: .Fixed(body.to_u16()), clip: true }) { mut v =>
+                repl_entry(mut v, mut d.repl, index, width)
+            }
+        }
+        if notice {
+            v.text_untrusted(" ${make_preview(d.repl.notice, cols.saturating_sub(1))}", tui.TextOptions {
+                foreground: amber(), width: .Fill, height: .Fixed(1),
+            })
+        }
+        repl_prompt(mut v, d.repl.editor, lines, width, editor, enabled)
+        if footer {
+            let multiline = d.repl.editor.line_count() > 1
+            let help = if enabled { repl_help(cols, multiline, two) } else { "Esc back" }
+            v.text(" $help", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
+            if two {
+                let recall = if multiline { "Ctrl+P/N" } else { "↑↓ recall" }
+                v.text(" Tab complete  $recall  PgUp/Dn", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
+            }
+        }
+    }
+}

@@ -1,0 +1,50 @@
+namespace blood_kea
+
+@derive(Eq)
+struct ReplTarget { room: str, epoch: str, cwd: str }
+struct ReplReply { text: str, is_error: bool }
+
+@derive(std.Json)
+priv struct EvalKey {
+    @std.Json(rename: "sessionId") session_id: str,
+    cwd: str, language: str = "janet",
+    @std.Json(rename: "workerDriver") worker_driver: str = "agy",
+}
+
+@derive(std.Json)
+priv struct EvalRoute { @std.Json(rename: "channelId") channel_id: str, epoch: str }
+
+@derive(std.Json)
+priv struct EvalOp { op: str = "eval", code: str }
+
+// A distinct tag is essential: an old daemon must reject this, never run it unbound.
+@derive(std.Json)
+priv struct EvalRpc {
+    @std.Json(rename: "type") kind: str = "repl_room_v1",
+    key: EvalKey, request: EvalOp, route: EvalRoute,
+}
+
+fn Client.eval_room(client: Client, move target: ReplTarget, move code: str) -> ReplReply needs { Cant } {
+    if client.session != session_id(client.handle) {
+        return ReplReply { text: "Room REPL requires the local human session", is_error: true }
+    }
+    if target.room.trim().is_empty() || target.epoch.trim().is_empty() || !target.cwd.starts_with("/") {
+        return ReplReply { text: "Room REPL route unavailable", is_error: true }
+    }
+    let rpc = EvalRpc {
+        key: EvalKey { session_id: client.session.clone(), cwd: target.cwd },
+        request: EvalOp { code },
+        route: EvalRoute { channel_id: target.room, epoch: target.epoch },
+    }
+    // A missing response does not mean the code did not run. Never retry.
+    let reply = try { client.exchange_json(move rpc, SLOW_RPC_NS)? } catch {
+        Problem { reason } => return ReplReply { text: "Eval unconfirmed · ${clean_one_line(reason)}", is_error: true },
+    }
+    let .Repl { text, status, is_error } = move reply else {
+        return ReplReply { text: "Eval unconfirmed · unexpected Cant response", is_error: true }
+    }
+    let failed = is_error || status != "ok"
+    let safe = terminal.sanitize(text)
+    if failed && safe.trim().is_empty() { return ReplReply { text: "Janet evaluation failed", is_error: true } }
+    ReplReply { text: safe, is_error: failed }
+}

@@ -1,0 +1,84 @@
+namespace blood_kea
+
+priv fn input_repl() -> Desk {
+    let d = Desk.new()
+    d.mode = .Repl
+    d.repl.target = .Some(ReplTarget { room: "ch-7", cwd: "/work", epoch: "one" })
+    move d
+}
+
+test "Room REPL input: one press submits, typing and leaving during eval preserve the next draft" {
+    let d = input_repl()
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    d.repl.paste("  ")
+    assert d.repl.submit().is_none()
+    d.repl.paste("(do")
+    let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })
+    d.repl.paste("  42)")
+    assert d.repl_key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.repl_key(enter) == .Eval && d.repl.submit() == .Some("  (do\n  42)")
+    assert d.repl.busy && d.repl.editor.is_empty() && d.repl.history[0].reply.is_none()
+    let _ = d.repl_key(tui.KeyEvent { code: 'x' })
+    d.repl.paste("y")
+    assert d.repl_key(enter) == .Stay && d.repl.submit().is_none()
+    let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.mode is .Read && d.repl.busy
+    d.repl.finish(ReplReply { text: "⇒ 42", is_error: false })
+    assert !d.repl.busy && d.repl.editor.text() == "xy" && d.repl.history.len() == 1
+    assert d.repl.history[0].reply is .Some(result) && result.text == "⇒ 42"
+}
+
+test "Room REPL input: recall restores scratch caret and respects multiline arrows" {
+    let d = input_repl()
+    d.repl.history.push(ReplEntry { code: "(do\n  1)" })
+    d.repl.history.push(ReplEntry { code: "2" })
+    d.repl.paste("(界)")
+    let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    d.repl.page = 5
+    d.repl.max_scroll = 3
+    let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+    assert d.repl.scroll == 3
+    let up = tui.KeyEvent { code: terminal.KEY_UP }
+    let down = tui.KeyEvent { code: terminal.KEY_DOWN }
+    let _ = d.repl_key(up)
+    assert d.repl.scroll == 0 && d.repl.cursor == .Some(1) && d.repl.editor.text() == "2"
+    let _ = d.repl_key(tui.KeyEvent { code: 'p', mods: terminal.MOD_CTRL })
+    let _ = d.repl_key(up)
+    assert d.repl.editor.caret() <= 3
+    let _ = d.repl_key(down)
+    assert d.repl.cursor == .Some(0) && d.repl.editor.text() == "(do\n  1)"
+    let _ = d.repl_key(tui.KeyEvent { code: 'n', mods: terminal.MOD_CTRL })
+    let _ = d.repl_key(down)
+    assert d.repl.cursor.is_none() && d.repl.editor.text() == "(界)" && d.repl.editor.caret() == 4
+}
+
+test "Room REPL input: Tab completes a local prefix at the caret without evaluating" {
+    let d = input_repl()
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    d.repl.paste("(files/re)")
+    let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    assert d.repl_key(tab) == .Stay && d.repl.editor.text() == "(files/read)"
+    assert !d.repl.busy && d.repl.history.is_empty()
+    d.repl.editor.set_text("(room/")
+    let _ = d.repl_key(tab)
+    assert d.repl.notice.contains("room/get") && d.repl.editor.text() == "(room/"
+    d.repl.history.push(ReplEntry { code: "(def my-value 5)", reply: .Some(ReplReply { text: "5", is_error: false }) })
+    d.repl.editor.set_text("my-v")
+    let _ = d.repl_key(tab)
+    assert d.repl.editor.text() == "my-value" && d.repl.notice.is_empty()
+}
+
+test "Room REPL input: require a target and bound history and UTF-8 output" {
+    let r = RoomRepl.new()
+    r.paste("0")
+    assert r.submit().is_none() && r.editor.text() == "0"
+    r.target = .Some(ReplTarget { room: "ch-7", cwd: "/work", epoch: "one" })
+    for i in 0..25u64 {
+        r.editor.set_text("$i")
+        assert r.submit().is_some()
+        let text = if i == 24 { std.text.repeat("界", 12000) } else { "ok" }
+        r.finish(ReplReply { text, is_error: i == 24 })
+    }
+    assert r.history.len() == 24 && r.history[0].code == "1"
+    assert r.history[23].reply is .Some(reply) && reply.is_error && reply.text.len() <= 32768 && reply.text.ends_with("(truncated)")
+}

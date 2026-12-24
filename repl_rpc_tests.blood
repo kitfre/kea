@@ -1,0 +1,83 @@
+namespace blood_kea
+
+test "room REPL worker sends only the observed Janet route and returns the submission ticket" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let capture = ProjectCapture.Error("No project expected")
+    let script = UsageScript {}
+    provide {
+        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "You", session: "kea-you", cwd: "/home/demo" }
+        assert replies.try_send(r#"{"type":"channel_messages","channel":{"id":"ch-7","name":"garden","visibility":"public","replRouteEpoch":"Epoch-A","workspaces":[{"path":"/work/demo"}]},"messages":[]}"#) is .Ok(_)
+        let room = client.read("ch-7")?
+        assert calls.try_recv() is .Ok(_)
+        let .Some(epoch) = room.repl_epoch else { assert false; return }
+        let target = ReplTarget { room: room.id, epoch, cwd: room.workspaces[0].path.clone() }
+        assert replies.try_send(r#"{"type":"repl","workspaceId":"fixture","generation":1,"submissionId":1,"status":"ok","isError":false,"text":"⇒ 3\nprint: fern"}"#) is .Ok(_)
+        execute_command(client, .Eval { ticket: 19, target, code: "(print \"fern\")\n(+ 1 2)" }, outcomes, wake.waker())
+        let .Ok(.Evaluated { ticket, reply }) = outcomes.try_recv() else { assert false; return }
+        assert ticket == 19 && !reply.is_error && reply.text == "⇒ 3\nprint: fern"
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        assert call.socket == "fixture" && call.timeout_ns == SLOW_RPC_NS
+        let expected = r#"{"type":"repl_room_v1","key":{"sessionId":"kea-you","cwd":"/work/demo","language":"janet","workerDriver":"agy"},"request":{"op":"eval","code":"(print \"fern\")\n(+ 1 2)"},"route":{"channelId":"ch-7","epoch":"Epoch-A"}}"#
+        assert call.line == "$expected\n"
+        assert calls.try_recv() is .Err(.Empty) && outcomes.try_recv() is .Err(.Empty)
+    }
+}
+
+test "late navigation cannot redirect a REPL paste; a new epoch invalidates before refresh" {
+    let room = fixture(1)
+    room.repl_epoch = .Some("epoch-A")
+    let d = Desk.new(.Some(move room), "/demo")
+    d.open_repl()
+    let other = fixture(1)
+    other.id = "ch-8"
+    let _ = d.apply(.RoomOpened { room: move other }, 1)
+    let _ = d.apply(.RoomOpenFailed { id: "ch-8", reason: "closed" }, 2)
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 2 } }, b"42")
+    assert d.id() == "ch-7" && d.mode is .Repl && d.repl.editor.text() == "42" && d.draft.is_empty()
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7","replRouteEpoch":"epoch-A"}}"#, mut d, "kea-you", 3)?
+    assert d.repl.target.is_some()
+    changes.frame(r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7","replRouteEpoch":"epoch-B"}}"#, mut d, "kea-you", 4)?
+    assert d.repl.target.is_none() && d.repl.editor.text() == "42" && d.plan(.Eval).is_none()
+}
+
+test "room REPL never falls back to an agent or unbound evaluation and never retries" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/work" }
+        let target = ReplTarget { room: "ch-7", epoch: "epoch-1", cwd: client.cwd.clone() }
+        let agent = client.clone()
+        agent.session = "sess_agent"
+        assert agent.eval_room(target.clone(), "42").is_error
+        assert client.eval_room(ReplTarget { room: "ch-7", epoch: "", cwd: "/work" }, "42").is_error
+        assert calls.try_recv() is .Err(.Empty)
+        for bad in [
+            r#"{"type":"error","message":"\u001b[31mstale route\u001b[0m"}"#,
+            r#"{"type":"repl","text":"failed","status":"ok","isError":true}"#,
+            r#"{"type":"repl","text":"lost","status":"lost","isError":false}"#,
+            r#"{"type":"repl","text":"missing status","isError":false}"#,
+            r#"{"type":"ok"}"#, "{bad", "",
+        ] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let reply = client.eval_room(target.clone(), "42")
+            assert reply.is_error && !reply.text.is_empty() && !terminal.has_term_hazard(reply.text)
+            if bad.contains("stale route") { assert reply.text.contains("stale route") }
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            assert std.json.Cursor.new(call.line).field("type")?.as_str()? == "repl_room_v1"
+            assert calls.try_recv() is .Err(.Empty)
+        }
+    }
+}

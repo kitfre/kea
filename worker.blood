@@ -2,6 +2,7 @@ namespace blood_kea
 
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
+    Eval { ticket: u64, target: ReplTarget, code: str },
     Hook { ticket: u64, job: HookJob },
     InspectProject { ticket: u64, path: str },
     RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller> },
@@ -40,6 +41,7 @@ enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), 
 
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
+    Evaluated { ticket: u64, reply: ReplReply },
     Hook { ticket: u64, reply: Result<HookReply, Problem> },
     ProjectMount(ProjectMount),
     ProjectCall { call_id: str, query: ProjectQuery, deadline: u64 },
@@ -119,6 +121,10 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
     needs { Cant, UsageSources, ProjectRunner, HookRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     match cmd {
+        .Eval { ticket, target, code } => {
+            let reply = client.eval_room(move target, move code)
+            emit_outcome(sink, waker, .Evaluated { ticket, reply: move reply })
+        },
         .Hook { ticket, job } => {
             let reply = try run_hook(move job)
             emit_outcome(sink, waker, .Hook { ticket, reply: move reply })
@@ -383,12 +389,14 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     // Opening Notes supersedes earlier navigation. A late reply must not
     // switch rooms beneath an editor or a pending conditional write.
     if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
-    if d.ask.active() {
+    // Do not divert a pending REPL paste into a different room's chat.
+    if d.ask.active() || d.mode is .Repl {
         if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
         if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
     }
     let skill_revision = d.cfg.skill_revision
     match outcome {
+        .Evaluated { ticket, reply } => d.finish_eval(ticket, move reply),
         .ProjectMount(mount) => d.projects.mount = mount,
         .ProjectCall { .. } => (), // handled with its reply channel in drain_outcomes
         .ProjectInspected { ticket, response } => d.projects.inspected(ticket, move response),

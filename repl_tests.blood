@@ -1,0 +1,65 @@
+namespace blood_kea
+
+priv fn eval_room_fixture() -> Room {
+    let r = fixture(1)
+    r.repl_epoch = .Some("route-A")
+    r.workspaces = [ChannelWorkspace { path: "/first" }, ChannelWorkspace { path: "/second" }]
+    move r
+}
+
+test "room REPL: paste, run and return without sending or replacing a chat draft" {
+    let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.draft.set_text("chat")
+    let open = tui.KeyEvent { code: ';' }
+    assert d.key(open) == .Stay && d.mode is .Repl
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 7 } }, b"(+ 1 2)")
+    assert !d.repl.busy && d.draft.text() == "chat"
+    let intent = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let .Some(.Eval { ticket, target, code }) = d.plan(intent) else { assert false; return }
+    assert target.room == "ch-7" && target.epoch == "route-A" && target.cwd == "/first" && code == "(+ 1 2)"
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.refresh(eval_room_fixture())
+    let _ = d.apply(.Evaluated { ticket, reply: ReplReply { text: "⇒ 3", is_error: false } }, 1)
+    assert d.mode is .Read && d.draft.text() == "chat" && !d.sending
+    let _ = d.key(open)
+    assert d.repl.editor.text() == "?" && d.repl.history[0].reply is .Some(reply) && reply.text == "⇒ 3"
+}
+
+test "room REPL: reset freezes the draft and a late outcome cannot finish a new run" {
+    let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.open_repl()
+    d.repl.paste("first")
+    let .Some(.Eval { ticket, .. }) = d.plan(.Eval) else { assert false; return }
+    d.repl.paste("draft")
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7","replRouteEpoch":"route-B"}}"#, mut d, "kea-you", 0)?
+    assert d.repl.target.is_none() && !d.repl.busy && d.repl.history.is_empty()
+    let next = eval_room_fixture()
+    next.repl_epoch = .Some("route-B")
+    next.workspaces = []
+    d.refresh(move next)
+    assert d.plan(.Eval).is_none() && d.repl.editor.text() == "draft"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.open_repl()
+    assert d.repl.editor.is_empty()
+    d.repl.paste("second")
+    assert d.plan(.Eval) is .Some(.Eval { target, .. }) && target.cwd == "/launch" && target.epoch == "route-B"
+    d.finish_eval(ticket, ReplReply { text: "late", is_error: false })
+    assert d.repl.busy && d.repl.history[0].reply.is_none()
+    let other = eval_room_fixture()
+    other.id = "ch-9"
+    d.open(move other)
+    assert d.repl.history.is_empty() && d.repl.target.is_none()
+}
+
+test "room REPL: no unbound fallback for a missing epoch or invalid primary mount" {
+    let d = Desk.new(.Some(fixture(1)), "/launch")
+    d.open_repl()
+    assert d.repl.target.is_none() && d.plan(.Eval).is_none()
+    let next = eval_room_fixture()
+    next.workspaces[0].path = "relative"
+    d.open(move next)
+    d.open_repl()
+    assert d.repl.target.is_none() && d.plan(.Eval).is_none()
+}

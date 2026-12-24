@@ -143,6 +143,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
         } catch {
             std.sys.IoError { .. } => {
                 desk.online = false
+                desk.invalidate_repl()
                 desk.disarm_hooks()
                 desk.live.clear_all()
                 desk.nav.working.clear()
@@ -191,6 +192,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .Quit | .Stay => .None,
         .Reload => .Some(.ReloadChannels),
         .SubmitAsk => d.plan_ask(),
+        .Eval => d.plan_eval(),
         .CompleteFolder => d.request_folders(),
         .Project(action) => d.plan_project(action),
         .Hooks { reload } => {
@@ -481,7 +483,7 @@ const SIZE_CHECK_NS: u64 = 500_000_000
 fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
-    if stage is .ConfigPage | .NotesPage | .AskPage { return 0 }
+    if stage is .ConfigPage | .NotesPage | .AskPage | .ReplPage { return 0 }
     let now = std.sys.Clock.now()
     // Reclaim the last finished pane even when no spinner or input remains.
     if screen.finish_due != 0 && now >= screen.finish_due { screen.rt.mark_dirty() }

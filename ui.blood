@@ -280,6 +280,7 @@ fn hints(d: Desk, narrow: bool) -> str {
     let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()
     let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
     if d.extensions.voice { usage_hint.push("   v voice") }
+
     if d.mode is .Write {
         let has_draft = !d.draft.text().trim().is_empty()
         if busy && has_draft {
@@ -294,12 +295,12 @@ fn hints(d: Desk, narrow: bool) -> str {
         "? new   P keep   Esc back"
     } else if queued {
         if narrow { "x run queued  ? Ask  a live  , cfg" }
-        else { "x / Ctrl+X run queued   ? Ask   a live   n notes   , config$usage_hint   / search   q quit" }
+        else { "x / Ctrl+X run queued   ? Ask   a live   n notes   ; REPL   , config$usage_hint   / search   q quit" }
     } else if busy {
         if narrow { "x interrupt  ? Ask  a live  , cfg" }
-        else { "x interrupt   ? Ask   a live   n notes   , config$usage_hint   / search   i write   q quit" }
+        else { "x interrupt   ? Ask   a live   n notes   ; REPL   , config$usage_hint   / search   i write   q quit" }
     } else if narrow { "c ch  ? Ask  a live  n notes  , cfg$usage_hint  q" }
-    else { "c channels   ? Ask   a live   n notes   , config$usage_hint   / search   q quit" }
+    else { "c channels   ? Ask   a live   n notes   ; REPL   , config$usage_hint   / search   q quit" }
 }
 
 priv fn voice_composer(mut v: tui.View<Intent>, s: VoiceState, height: u64, cols: u64) {
@@ -416,11 +417,12 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, d
 }
 
 @derive(Copy)
-enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, AskPage }
+enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, AskPage, ReplPage }
 
 fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.mode is .Config { return .ConfigPage }
     if d.mode is .Usage { return .UsagePage }
+    if d.mode is .Repl { return .ReplPage }
     if d.mode is .Notes { return .NotesPage }
     if d.mode is .Ask { return .AskPage }
     if d.mode is .Context && d.ctx.in_history { return .ContextOnly }
@@ -446,6 +448,10 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
     let stage = d.stage(cols)
     if stage is .ConfigPage {
         draw_config(mut v, mut d)
+        return
+    }
+    if stage is .ReplPage {
+        draw_repl(mut v, mut d)
         return
     }
     if stage is .AskPage {

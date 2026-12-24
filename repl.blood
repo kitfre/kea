@@ -1,0 +1,60 @@
+namespace blood_kea
+
+// Only Cant can grant a room route. A working directory alone is never one.
+priv fn Desk.repl_target(d: Desk) -> Option<ReplTarget> {
+    let .Some(room) = d.room else { return .None }
+    let .Some(epoch) = room.repl_epoch else { return .None }
+    if room.ephemeral || room.id.is_empty() || epoch.is_empty() || epoch.len() > 256 { return .None }
+    for c in epoch.chars() {
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) { return .None }
+    }
+    let cwd = d.project_dir()
+    if !cwd.starts_with("/") || cwd.len() > 4096 || cwd.contains("\0") { return .None }
+    .Some(ReplTarget { room: room.id.clone(), epoch: epoch.clone(), cwd: move cwd })
+}
+
+fn Desk.open_repl(mut d: Desk) {
+    if !(d.mode is .Read) || d.room.is_none() { return }
+    let target = d.repl_target()
+    if d.repl.target.is_none() || d.repl.target != target {
+        d.repl = RoomRepl.new()
+        d.repl.target = move target
+    }
+    if d.repl.target.is_none() { d.repl.notice = "No Janet room route · Esc to return" }
+    d.mode = .Repl
+}
+
+// Never rebind an open editor. Keep the old text visible for copying until
+// Esc, but drop recall and outstanding results as soon as the route changes.
+fn Desk.sync_repl(mut d: Desk) {
+    if d.repl.target.is_none() || d.repl.target == d.repl_target() { return }
+    let next = RoomRepl.new()
+    if d.mode is .Repl {
+        next.editor = move d.repl.editor
+        next.notice = "Room changed · Esc then ; to reopen"
+    }
+    d.repl = move next
+}
+
+fn Desk.invalidate_repl(mut d: Desk) {
+    if std.mem.replace(mut d.room, .None) is .Some(room) {
+        room.repl_epoch = .None
+        d.room = .Some(move room)
+    }
+    d.sync_repl()
+}
+
+fn Desk.plan_eval(mut d: Desk) -> Option<Command> {
+    if !(d.mode is .Repl) { return .None }
+    d.sync_repl()
+    let .Some(target) = d.repl.target else { return .None }
+    let .Some(code) = d.repl.submit() else { return .None }
+    d.eval_ticket += 1
+    .Some(.Eval { ticket: d.eval_ticket, target: target.clone(), code: move code })
+}
+
+fn Desk.finish_eval(mut d: Desk, ticket: u64, move reply: ReplReply) {
+    if ticket != d.eval_ticket || !d.repl.busy { return }
+    d.sync_repl()
+    if d.repl.busy { d.repl.finish(move reply) }
+}

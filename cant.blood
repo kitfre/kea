@@ -215,6 +215,7 @@ struct Message {
 @derive(std.Json)
 struct Channel {
     id: str, name: Option<str>, visibility: str,
+    @std.Json(rename: "replRouteEpoch") repl_epoch: Option<str> = .None,
     kind: str = "", closed: bool = false,
     @std.Json(rename: "archivedAt") archived_at: Option<u64> = .None,
     ephemeral: bool = false,
@@ -298,6 +299,7 @@ struct Sent {
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
     Ok,
+    Repl { text: str, status: str, @std.Json(rename: "isError") is_error: bool },
     Status { status: DaemonStatus },
     Sessions { sessions: Vec<Session> },
     Channels { channels: Vec<Channel> },
@@ -328,6 +330,7 @@ enum Reply {
 
 struct Room {
     id: str,
+    repl_epoch: Option<str> = .None,
     name: str,
     visibility: str,
     ephemeral: bool = false,
@@ -460,6 +463,7 @@ fn Client.read(client: Client, target: str) -> Room
     } else { .None }
     Room {
         id: channel.id, name, visibility: channel.visibility, topic, messages, unread: channel.unread,
+        repl_epoch: if channel.closed || channel.archived_at.is_some() { .None } else { channel.repl_epoch },
         workspaces: channel.workspaces, workspaces_rev: channel.workspaces_rev, prompts, older_cursor: older, ephemeral: channel.ephemeral,
     }
 }
@@ -664,7 +668,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     if kind == "ok" { changes.history = true; changes.resync = true; return }
     if kind == "channel_deleted" {
         let id = json.field("channel_id")?.as_str()?
-        if d.id() == id { d.disarm_hooks() }
+        if d.id() == id { d.disarm_hooks(); d.invalidate_repl() }
         d.projects.reconcile(id, [])
         changes.rail = true
         return
@@ -677,6 +681,15 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     if event == "channel_updated" || event == "channel_reset" {
         if json.get_field("channel")? is .Some(ch) {
             let id = ch.field("id")?.as_str()?
+            // Revoke immediately, but never pair a new epoch with the old mounts.
+            // Only a complete room snapshot can establish the replacement route.
+            if id == active {
+                let epoch = ch.opt_str("replRouteEpoch") ?? .None
+                if event == "channel_reset" || (d.room is .Some(room) && room.repl_epoch != epoch) {
+                    d.invalidate_repl()
+                    changes.live = true
+                }
+            }
             if d.projects.watching(id) || (id == active && (d.hooks.active || d.cfg.hook_panel.is_some())) {
                 let channel = ch.decode<Channel>()?
                 d.observe_hooks(channel)
