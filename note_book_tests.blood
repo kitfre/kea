@@ -1,0 +1,92 @@
+namespace blood_kea
+
+test "note book: projection and headline edit preserve wrapper, hidden rows and opaque fields" {
+    let raw = r#"{"extra":123456789012345678901234567890,"notes":[null,{"id":" N8 ","title":"Label","summary":" main ","text":"other","body":"detail","status":" Pending ","target":"@@alice","unknown":[1.20e+8]},"plain",{"text":"work","status":"active"}]}"#
+    let book = NoteBook.parse(raw.clone(), 7, .Some("doc"))?
+    assert book.raw == raw && book.rev == 7 && book.doc == .Some("doc") && book.items.len() == 3
+    let card = book.items[0]
+    assert card.id == "N8" && card.title == "Label" && card.text == "main" && card.details == "detail"
+    assert card.owner == "alice" && card.status is .Pending && card.tone is .Mint
+    assert book.items[2].tone is .Amber && (book.patch(.Toggle(2)) ?? "") == ""
+    let next = book.patch(.Edit(0, " edited ", .Mint))?
+    assert next == raw.replace(" main ", "edited")
+    let moved = NoteBook.parse(move next, 8, .None)?.patch(.Move(1, 0))?
+    assert moved.starts_with(r#"{"extra":123456789012345678901234567890,"notes":[null,"plain",{"id":" N8 ""#)
+}
+
+test "note book: legacy shorthand and title-only edits promote only when required" {
+    let book = NoteBook.parse(r#"{"items":["plain",{"title":"only","custom":true}]}"#, 1, .None)?
+    assert book.patch(.Edit(0, "new", .Lavender))? == r#"{"items":["new",{"title":"only","custom":true}]}"#
+    assert book.patch(.Toggle(0))? == r#"{"items":[{"text":"plain","status":"done"},{"title":"only","custom":true}]}"#
+    assert book.patch(.Color(0))? == r#"{"items":[{"text":"plain","tone":"mint"},{"title":"only","custom":true}]}"#
+    let edit = book.patch(.Edit(1, "body", .Sky))?
+    assert edit == r#"{"items":["plain",{"title":"only","custom":true,"text":"body","tone":"sky"}]}"#
+}
+
+test "note book: reserve explicit IDs including hidden entries and append queued notes" {
+    let book = NoteBook.parse(r#"["A",null,{"id":" N1 ","text":"B"},{"id":"N5"},{"id":"N40"}]"#, 1, .None)?
+    assert book.items.len() == 2 && book.items[0].id == "N6" && book.items[1].id == "N1"
+    let raw = book.patch(.Add(" Next ", .Sky))?
+    let next = NoteBook.parse(move raw, 2, .None)?
+    assert next.items.len() == 3 && next.items[2].id == "N41" && next.items[2].text == "Next"
+    assert next.items[2].status is .Queued && next.items[2].tone is .Sky
+}
+
+test "note book: ambiguous identity, unsupported shapes and unsafe overwrites fail closed" {
+    for raw in [r#"{"items":false}"#, r#"{"items":[],"notes":[]}"#, r#"[{"id":" N1 "},{"id":"N1","text":"x"}]"#, r#"[{"id":"a","id":"b","text":"x"}]"#] {
+        let rejected = try { let _ = NoteBook.parse(raw.clone(), 1, .None)?; false } catch { Problem { .. } => true }
+        assert rejected
+    }
+    let book = NoteBook.parse(r#"[{"title":"only","text":null,"tone":{},"status":[],"id":"N18446744073709551615"}]"#, 1, .None)?
+    assert (book.patch(.Edit(0, "new", .Lavender)) ?? "") == ""
+    assert (book.patch(.Toggle(0)) ?? "") == "" && (book.patch(.Color(0)) ?? "") == ""
+    assert (book.patch(.Add("new", .Mint)) ?? "") == "" && (book.patch(.Move(0, 1)) ?? "") == ""
+}
+
+test "note book: label tags normalize, deduplicate and clamp without rewriting wire tags" {
+    let raw = r##"[{"text":"x","tags":["  #UI Bug ","ui-bug"," ###","Rust_Core","notes","extra-1","extra-2","extra-3"]},{"text":"y","tags":["abcdefghijklmnopqrstuvwxyz",42,null,"B\nC"]}]"##
+    let book = NoteBook.parse(raw.clone(), 1, .None)?
+    assert book.items[0].tags == ["ui-bug", "rust-core", "notes", "extra-1", "extra-2"]
+    assert book.items[1].tags == ["abcdefghijklmnopqrstuvwx", "b-c"]
+    assert clean_note_label(" #İ---ThÉ ", true) == "i̇-thé"
+    assert book.raw == raw
+}
+
+priv fn one_label(index: u64, label: NoteLabel, fill: bool) -> NoteChange {
+    .Labels([NotePatch { index, label: label.clone() }], fill)
+}
+
+test "note book: fill missing labels independently, leave existing title, tags and body untouched" {
+    let label = NoteLabel { title: "New label", tags: ["ui", "rust-core", "one-two"] }
+    let raw = r##"{"notes":[null,{"text":"  A  ","tags":["#Old Tag"],"opaque":1.20e+8},{"title":"Legacy","tags":[]}]}"##
+    let book = NoteBook.parse(raw.clone(), 1, .None)?
+    let first = book.patch(one_label(0, label, true))?
+    assert first == raw.replace("1.20e+8", "1.20e+8,\"title\":\"New label\"")
+    let filled = NoteBook.parse(move first, 2, .None)?
+    assert filled.patch(one_label(0, label, true))? == filled.raw
+    assert book.patch(one_label(1, label, true))? == raw.replace("[]", r#"["ui","rust-core","one-two"]"#)
+    let overwritten = book.patch(one_label(1, label, false))?
+    assert overwritten == raw.replace(r#""title":"Legacy","tags":[]"#, r#""title":"New label","tags":["ui","rust-core","one-two"],"text":"Legacy""#)
+}
+
+test "note book: labels keep shorthand and title-only bodies verbatim, reject incompatible metadata" {
+    let label = NoteLabel { title: "New", tags: ["api"] }
+    let book = NoteBook.parse(r#"["  plain  ",{"title":"  title  "},{"title":null,"text":"body","tags":null}]"#, 1, .None)?
+    assert book.patch(one_label(0, label, true))?.starts_with(r#"[{"text":"  plain  ","title":"New","tags":["api"]}"#)
+    assert book.patch(one_label(1, label, false))?.contains(r#"{"title":"New","text":"  title  ","tags":["api"]}"#)
+    assert book.patch(one_label(2, label, true))?.contains(r#"{"title":"New","text":"body","tags":["api"]}"#)
+    let invalid = NoteBook.parse(r#"[{"text":"x","tags":["valid",{"opaque":2}]},{"text":"x","tags":"value"},{"text":"x","title":{}},{"title":"body","text":{}}]"#, 1, .None)?
+    for i in 0..invalid.items.len() { assert (invalid.patch(one_label(i, label, false)) ?? "") == "" }
+    assert (invalid.patch(one_label(0, label, true)) ?? "") == ""
+}
+
+test "note book: batch labels address visible positions and reject a conflicting target" {
+    let book = NoteBook.parse(r#"["same",null,"same",{"text":"other","tags":[false]}]"#, 1, .None)?
+    let a = NotePatch { index: 0, label: NoteLabel { title: "First", tags: ["x"] } }
+    let b = NotePatch { index: 1, label: NoteLabel { title: "Second", tags: ["y"] } }
+    let next = book.patch(.Labels([a.clone(), b.clone()], true))?
+    assert next == r#"[{"text":"same","title":"First","tags":["x"]},null,{"text":"same","title":"Second","tags":["y"]},{"text":"other","tags":[false]}]"#
+    assert (book.patch(.Labels([a.clone(), a.clone()], true)) ?? "") == ""
+    b.index = 2
+    assert (book.patch(.Labels([move a, move b], true)) ?? "") == ""
+}

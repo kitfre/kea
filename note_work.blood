@@ -1,0 +1,162 @@
+namespace blood_kea
+
+struct NoteLabel { title: str, tags: Vec<str> }
+struct NotePatch { index: u64, label: NoteLabel }
+
+// Generate one at a time. The batch belongs to this ticket chain, not to
+// the cursor: navigation is free, and Esc drops all unsaved labels.
+struct LabelBatch {
+    fill: bool, targets: Vec<u64> = [], patches: Vec<NotePatch> = [],
+}
+
+// A single in-flight operation per view. Closing and reopening the same room
+// invalidates even an old read for that room. Only a confirmed CAS replaces the book.
+enum NoteTask {
+    Read,
+    Generate(LabelBatch, str),
+    Write { expected: u64, doc: Option<str>, raw: str, cursor: u64 },
+    Send { rev: u64, target: NoteTarget, text: str },
+}
+enum NoteReply { Generated(LabelBatch), Loaded(NoteBook), Saved(NoteBook, u64), Sent(Sent), Failed(str) }
+
+fn Client.run_notes(client: Client, room: str, move task: NoteTask) -> NoteReply needs { Cant } fails { Problem } {
+    match move task {
+        .Read => .Loaded(client.read_notes(room)?),
+        .Generate(batch, text) => {
+            let index = batch.targets[batch.patches.len()]
+            let label = client.generate_note_label(room, text)?
+            batch.patches.push(NotePatch { index, label })
+            .Generated(move batch)
+        },
+        .Write { expected, doc, raw, cursor } => .Saved(client.save_notes(room, expected, doc, raw)?, cursor),
+        .Send { rev, target, text } => .Sent(client.send_notes(room, rev, target, text)?),
+    }
+}
+
+priv fn Notes.label_task(n: Notes, move batch: LabelBatch) -> NoteTask fails { Problem } {
+    if batch.patches.len() < batch.targets.len() {
+        let index = batch.targets[batch.patches.len()]
+        let text = n.book.items[index].text.clone()
+        return .Generate(move batch, move text)
+    }
+    // No writes until every label succeeded. A concurrent edit invalidates
+    // the whole batch, even if the affected row has a synthetic ID.
+    let raw = n.book.patch(.Labels(move batch.patches, batch.fill))?
+    if raw == n.book.raw { fail Problem { reason: "Labels unchanged" } }
+    .Write { expected: n.book.rev, doc: n.book.doc.clone(), raw: move raw, cursor: n.cursor }
+}
+
+priv fn Notes.task(n: Notes, action: NoteAction) -> NoteTask fails { Problem } {
+    if !(action is .Load) && (!n.loaded || n.stale) {
+        fail Problem { reason: "Notes changed · review before continuing" }
+    }
+    let i = n.cursor
+    let next = i
+    let change: NoteChange = match action {
+        .Save => {
+            let text = n.editor.text().trim()
+            if text.is_empty() { fail Problem { reason: "Write a note first" } }
+            if n.mode is .Add {
+                next = n.book.items.len()
+                NoteChange.Add(text, n.tone)
+            } else { NoteChange.Edit(i, text, n.tone) }
+        },
+        .Move(to) => { next = to; NoteChange.Move(i, to) },
+        .Label | .FillLabels => {
+            let batch = LabelBatch { fill: action is .FillLabels }
+            if batch.fill {
+                for j in 0..n.book.items.len() {
+                    let card = n.book.items[j]
+                    if !(card.status is .Done) && (card.title.is_empty() || card.tags.is_empty()) {
+                        batch.targets.push(j)
+                    }
+                }
+            } else if i < n.book.items.len() { batch.targets.push(i) }
+            if batch.targets.is_empty() { fail Problem { reason: "No missing labels" } }
+            return n.label_task(move batch)?
+        },
+        .Toggle => .Toggle(i),
+        .Color => .Color(i),
+        .Send => {
+            let .Some(target) = n.target else { fail Problem { reason: "No steward selected" } }
+            let text = n.editor.text().trim()
+            if text.is_empty() { fail Problem { reason: "Empty message" } }
+            return .Send { rev: n.book.rev, target: target.clone(), text }
+        },
+        .Load => return .Read,
+    }
+    let raw = n.book.patch(move change)?
+    .Write { expected: n.book.rev, doc: n.book.doc.clone(), raw: move raw, cursor: next }
+}
+
+fn Desk.plan_notes(mut d: Desk, action: NoteAction) -> Option<Command> {
+    if !(d.mode is .Notes) || d.room.is_none() || !(d.notes.work is .Idle) { return .None }
+    let task = try { d.notes.task(action)? } catch {
+        Problem { reason } => { d.notes.notice = reason; return .None },
+    }
+    .Some(d.start_notes(move task))
+}
+
+priv fn Desk.start_notes(mut d: Desk, move task: NoteTask) -> Command {
+    d.notes.notice = ""
+    d.notes.work = match task {
+        .Generate(batch, _) => {
+            d.notes.notice = "Labeling ${batch.patches.len() + 1}/${batch.targets.len()}…"
+            NoteWork.Labeling
+        },
+        .Read => { d.notes.observed = 0; NoteWork.Loading },
+        .Write { .. } => .Saving,
+        .Send { .. } => .Sending,
+    }
+    d.notes.ticket += 1
+    .Notes { room: d.id(), ticket: d.notes.ticket, task: move task }
+}
+
+fn Desk.finish_notes(mut d: Desk, room: str, ticket: u64, move reply: NoteReply) -> Option<Command> {
+    if !(d.mode is .Notes) || d.id() != room || ticket != d.notes.ticket { return .None }
+    let work = d.notes.work
+    d.notes.work = .Idle
+    match move reply {
+        .Generated(batch) => {
+            if d.notes.stale { d.notes.notice = "Notes changed · labels discarded"; return .None }
+            let task = try { d.notes.label_task(move batch)? } catch {
+                Problem { reason } => { d.notes.notice = reason; return .None },
+            }
+            return .Some(d.start_notes(move task))
+        },
+        .Failed(reason) => {
+            // Never retry a write or handoff on an ambiguous transport failure.
+            if work is .Sending | .Saving || (work is .Loading && d.notes.loaded) { d.notes.stale = true }
+            d.notes.notice = clean_one_line(reason)
+            return .None
+        },
+        .Sent(sent) => {
+            let _ = d.live.record_sent(room, d.notes.editor.text(), sent)
+            d.notes.editor.clear()
+            d.notes.target = .None
+            d.notes.mode = .Queue
+            d.notes.marked.clear()
+            d.notes.notice = "Sent · notes remain queued"
+            return .None
+        },
+        .Loaded(book) => {
+            d.notes.book = move book
+            // Ctrl+R keeps an unsaved edit, never replays it against a new index.
+            if d.notes.mode is .Edit | .Add {
+                d.notes.mode = .Add
+                d.notes.notice = "Unsaved copy · Enter adds a new note"
+            }
+        },
+        .Saved(book, cursor) => {
+            d.notes.book = move book
+            d.notes.mode = .Cards
+            d.notes.cursor = cursor
+            d.notes.editor.clear()
+        },
+    }
+    d.notes.loaded = true
+    d.notes.stale = d.notes.observed > d.notes.book.rev
+    d.notes.marked.clear()
+    d.notes.clamp()
+    .None
+}

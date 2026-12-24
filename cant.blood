@@ -3,9 +3,13 @@ namespace blood_kea
 struct Client { socket: str, handle: str, session: str, cwd: str = ".", config_path: str = "", home: str = "" }
 struct Problem { reason: str }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 struct ChannelWorkspace {
     path: str,
+}
+
+fn ChannelWorkspace.project_name(ws: ChannelWorkspace) -> str {
+    clean_one_line(std.path.file_name(ws.path) ?? ws.path.clone())
 }
 
 @derive(std.Json)
@@ -40,7 +44,7 @@ enum SkillOrigin {
 fn SkillOrigin.label(o: SkillOrigin) -> str {
     match o {
         .Room => "room",
-        .Workspace => "workspace",
+        .Workspace => "project",
         .Workbench => "workbench",
         .SharedGlobal => "shared",
         .SharedRepo => "repo",
@@ -181,6 +185,7 @@ enum Request {
         channel: Option<str>,
         handle: Option<str>,
         role: str,
+        system_prompt: Option<str> = .None,
     },
     SessionCancel { session_id: str },
     SessionResume { session_id: str, retry_interrupted: bool },
@@ -210,10 +215,17 @@ struct Message {
 @derive(std.Json)
 struct Channel {
     id: str, name: Option<str>, visibility: str,
+    kind: str = "", closed: bool = false,
+    @std.Json(rename: "archivedAt") archived_at: Option<u64> = .None,
+    ephemeral: bool = false,
+    @std.Json(rename: "expiresAtMs") expires_at_ms: Option<u64> = .None,
+    @std.Json(rename: "lastActivityMs") updated_ms: u64 = 0,
     topic: Option<str> = .None,
     unread: u64 = 0,
     @std.Json(rename: "memberIds") members: Vec<str> = [],
+    @std.Json(rename: "members") member_handles: Vec<str> = [],
     workspaces: Vec<ChannelWorkspace> = [],
+    @std.Json(rename: "workspacesRev") workspaces_rev: u64 = 0,
     prompts: Option<RoomPrompts> = .None,
 }
 
@@ -235,6 +247,7 @@ struct Session {
     id: str,
     status: str,
     driver: str = "",
+    cwd: str = "",
     model: Option<str> = .None,
     @std.Json(rename: "availableModels") available_models: Vec<ModelOption> = [],
     @std.Json(rename: "channelId") channel: Option<str> = .None,
@@ -288,7 +301,7 @@ enum Reply {
     Sessions { sessions: Vec<Session> },
     Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
-    ChannelOpened { channel: Channel },
+    ChannelOpened { channel: Channel, message: Option<Message> = .None },
     ChannelUpdatedResp { channel: Channel },
     ChannelSent {
         channel_id: str,
@@ -316,10 +329,12 @@ struct Room {
     id: str,
     name: str,
     visibility: str,
+    ephemeral: bool = false,
     topic: str = "",
     messages: Vec<Message>,
     unread: u64 = 0,
     workspaces: Vec<ChannelWorkspace> = [],
+    workspaces_rev: u64 = 0,
     prompts: RoomPrompts = RoomPrompts {},
     older_cursor: Option<u64> = .None,
 }
@@ -369,10 +384,12 @@ shareable service Cant {
 
 layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc } {
     fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
-        // Unix is task-local; the service shared by workers holds no socket.
-        provide { std.sys.Unix.Live } {
-            let fd = std.sys.Unix.connect(socket)?
+        // A full daemon backlog must not strand the adapter on shutdown.
+        // After connect, preserve the normal send semantics for large messages.
+        try {
+            let fd = std.os.unix_connect_nonblocking(socket)?
             defer std.os.close_quiet(move fd)
+            std.os.fcntl_nonblocking(fd.borrow().raw_fd(), false)?
             std.sys.Net.send(fd, line)?
             let bytes = std.bytes.Bytes.new()
             loop {
@@ -380,6 +397,9 @@ layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc } {
                 if n == 0 { return std.bytes.Bytes.new() }
                 if bytes.view_of()[bytes.len() - 1] == '\n' { return move bytes }
             }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, socket),
+            _ => ?,
         }
     }
 }
@@ -439,7 +459,7 @@ fn Client.read(client: Client, target: str) -> Room
     } else { .None }
     Room {
         id: channel.id, name, visibility: channel.visibility, topic, messages, unread: channel.unread,
-        workspaces: channel.workspaces, prompts, older_cursor: older,
+        workspaces: channel.workspaces, workspaces_rev: channel.workspaces_rev, prompts, older_cursor: older, ephemeral: channel.ephemeral,
     }
 }
 
@@ -547,11 +567,19 @@ fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
         handle: client.handle.clone(),
         cwd: if !trimmed_ws.is_empty() { trimmed_ws } else { client.cwd.clone() },
     }, SLOW_RPC_NS)?
-    let .ChannelOpened { channel } = move reply else { fail Problem { reason: "Expected opened channel" } }
+    let .ChannelOpened { channel, .. } = move reply else { fail Problem { reason: "Expected opened channel" } }
     move channel
 }
 
-struct SpawnSpec { driver: str, cwd: str, channel: str, handle: str, role: str }
+struct SpawnSpec {
+    driver: str, cwd: str, channel: str, handle: str, role: str,
+    system_prompt: Option<str> = .None,
+}
+
+fn project_agent_hint(room: Room) -> Option<str> {
+    if room.ephemeral || room.workspaces.is_empty() { return .None }
+    .Some("Kea Projects: search live REPL help for project.actions (read-only), project.check, project.test, project.build and project.result. Check, Test and Build start immediately and can run repository code. Pass only a unique attached folder name, not a path or flags. Poll project.result with the returned run_id; don't resubmit a running action. If unavailable, use repository guidance.")
+}
 
 fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
     needs { Cant } fails { Problem } {
@@ -563,6 +591,7 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
         channel: .Some(spec.channel.clone()),
         handle: move handle_opt,
         role: spec.role.clone(),
+        system_prompt: spec.system_prompt.clone(),
     }, SLOW_RPC_NS)?
     let .SessionStarted { session } = move reply else { fail Problem { reason: "Expected started session" } }
     move session
@@ -624,23 +653,50 @@ fn Client.subscribe(client: Client) -> std.os.Fd
 // Apply every live and rail update in a batch, but read active history at most
 // once. An acknowledgement closes the initial read/subscribe gap on reconnect.
 @derive(Copy)
-struct Changes { history: bool = false, rail: bool = false, live: bool = false, resync: bool = false }
+struct Changes { history: bool = false, rail: bool = false, live: bool = false, resync: bool = false, notes: bool = false }
 
 fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: str, now_ns: u64)
     fails { std.json.Bad } {
     let json = std.json.Cursor.new(frame)
     let kind = json.field("type")?.as_str()?
     if kind == "ok" { changes.history = true; changes.resync = true; return }
+    if kind == "channel_deleted" {
+        d.projects.reconcile(json.field("channel_id")?.as_str()?, [])
+        changes.rail = true
+        return
+    }
     if kind != "event" { return }
     let event = if json.get_field("event")? is .Some(ev) { ev.as_str()? } else { "channel_updated" }
     let active = d.id()
-    if event == "channel_updated" {
+    // A review can belong to an inactive room. Process each attachment change
+    // in order, even if a detach and reattach arrive in the same read.
+    if event == "channel_updated" || event == "channel_reset" {
+        if json.get_field("channel")? is .Some(ch) {
+            let id = ch.field("id")?.as_str()?
+            if d.projects.watching(id) {
+                d.projects.observe(ch.decode<Channel>()?)
+                changes.rail = true
+            }
+        }
+    }
+    if event == "room_env_updated" {
+        if !(d.mode is .Notes) || json.field("channel_id")?.as_str()? != active { return }
+        let change = json.field("change")?
+        if change.field("key")?.as_str()? != "room/notes" { return }
+        let rev = change.field("rev")?.as_u64()?
+        if rev > d.notes.book.rev {
+            d.notes.observed = std.num.max(d.notes.observed, rev)
+            d.notes.stale = true
+            changes.notes = true
+        }
+    } else if event == "channel_updated" {
         let .Some(channel) = json.get_field("channel")? else { return }
         let id = channel.field("id")?.as_str()?
         if channel.get_field("memberIds")? is .Some(members) {
             for i in 0..d.nav.channels.len() {
                 if d.nav.channels[i].id == id {
                     d.nav.channels[i].members = members.decode<Vec<str>>()?
+                    d.nav.channels[i].member_handles = if channel.get_field("members")? is .Some(names) { names.decode<Vec<str>>()? } else { [] }
                     if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
                     break
                 }
@@ -664,11 +720,17 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let .Some(channel) = json.get_field("channel")? else { return }
         let id = channel.field("id")?.as_str()?
         d.live.clear_channel(id)
-        if id == active { changes.history = true; changes.live = true }
+        if id == active {
+            d.ctx.expanded = ""
+            changes.history = true
+            changes.live = true
+        }
     } else if event == "session_updated" || event == "session_reset" {
         let sess = json.field("session")?.decode<Session>()?
         let in_active = sess.channel is .Some(ch) && ch == active
-        let changed = d.live.upsert_session(move sess, now_ns)
+        let reset = event == "session_reset"
+        if reset && d.ctx.agent_id == sess.id { d.ctx.expanded = "" }
+        let changed = d.live.upsert_session(move sess, now_ns, reset)
         if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
         if in_active && changed && d.status.starts_with("Interrupt") { d.status = "" }
         if in_active || changed { changes.live = true }

@@ -1,0 +1,55 @@
+namespace blood_kea
+
+priv fn chat_room() -> Room {
+    Room { id: "ch-7", name: "garden", visibility: "private", messages: [] }
+}
+
+test "a burst aligns your messages and marks only the last incoming followup until acknowledged" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(chat_room()))
+        let room = chat_room()
+        room.messages.push(Message { seq: 1, sender: "local", author: "me", body: "Ready?", ms: 10_000 })
+        room.messages.push(Message { seq: 2, sender: "local", author: "me", body: "For the demo", ms: 11_000 })
+        room.messages.push(Message { seq: 3, sender: "s", author: "fern", body: "Yes", ms: 12_000 })
+        room.messages.push(Message { seq: 4, sender: "s", author: "fern", body: "One sec", ms: 13_000 })
+        room.messages.push(Message { seq: 5, sender: "s", author: "fern", body: "**All** set", ms: 14_000 })
+        d.refresh(move room)
+        d.live.replies.push(LiveReply { session: "s", channel: "ch-7", author: "fern", text: "typing" })
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(1) == "  you  Ready?" && app.row(2) == "       For the demo"
+        assert app.row(3) == "  @fern · ${clock_label(12_000)}" && app.row(4) == "    Yes"
+        assert app.row(5) == "  · One sec" && app.row(6) == "  ● All set  NEW"
+        assert app.row(7) == "  @fern · replying ${pulse_glyph(0)}"
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert !app.contains("NEW") && app.row(6) == "  · All set"
+        assert d.stream.len() == 8 && d.stream.top() == 0
+    }
+}
+
+test "new markers respect the conversation width without clipping a full followup" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(chat_room()))
+        let room = chat_room()
+        let body = std.text.repeat("雲", 15)
+        room.messages.push(Message { seq: 1, sender: "a", author: std.text.repeat("雪", 60), body: "Hi", ms: 10_000 })
+        room.messages.push(Message { seq: 2, sender: "b", author: "fern", body: "Look", ms: 11_000 })
+        room.messages.push(Message { seq: 3, sender: "b", author: "fern", body: body.clone(), ms: 12_000 })
+        for seq in 4..6 {
+            room.messages.push(Message { seq, sender: "local", author: "me", body: body.clone(), ms: 13_000 })
+        }
+        d.refresh(move room)
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(1).contains("@雪") && app.row(1).ends_with(" ● NEW")
+        assert app.row(5) == "  ● $body"
+        assert app.row(6) == "  @you · ${clock_label(13_000)}"
+        assert app.row(7) == "    $body" && app.row(8) == "    $body"
+        app.resize(110, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(1).contains("@雪") && app.row(1).ends_with(" ● NEW")
+        assert app.row(5).ends_with("  ● $body  NEW")
+        assert app.row(6).ends_with("  you  $body") && app.row(7).ends_with("       $body")
+    }
+}

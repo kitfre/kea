@@ -1,58 +1,28 @@
 namespace blood_kea
 
-priv fn status_icon(status: str, now: u64) -> str {
-    if busy_status(status) {
-        if status == "waiting_permission" { return "⚠" }
-        return pulse_glyph(now)
-    }
-    if status == "idle" { return "●" }
-    if status == "hibernated" { return "◌" }
-    if status == "interrupted" { return "⊘" }
-    if status == "error" { return "✗" }
-    "○"
+priv fn context_line(mut v: tui.View<Intent>, text: str, color: tui.Color) {
+    v.text_untrusted(" $text", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: color })
 }
 
-priv fn status_color(status: str) -> tui.Color {
-    if status == "waiting_permission" || status == "interrupted" { return amber() }
-    if busy_status(status) { return lavender() }
-    if status == "idle" { return mint() }
-    if status == "error" { return rose() }
-    soft()
-}
-
-priv fn context_help(d: Desk, rid: str, docked: bool) -> str {
+priv fn context_help(d: Desk, width: u64) -> str {
     if !d.ctx.notice.is_empty() { return d.ctx.notice.clone() }
+    if d.mode is .PickModel && d.ctx.agent_id != d.ctx.model_agent_id { return "Agent changed · Esc back" }
     if d.mode is .PickModel { return "j/k pick  Enter apply  Esc back" }
     if d.mode is .SpawnAgent { return "←→ pick  Tab next  Enter start" }
     if !d.inspecting() { return "a focus  A hide" }
-    let base_hint = if d.ctx.selected_agent(d.live, rid) is .Some(aidx) {
-        let st = d.live.agents[aidx].session.status
-        if resumable_status(st) { "r wake  m model  n add  a hide" }
-        else if interruptible_status(st) { "x stop  n add  Enter view" }
-        else { "m model  n add  r refresh" }
-    } else {
-        if docked { "n add agent  Esc back  a hide" } else { "n add agent  Esc back" }
-    }
-    if docked { move base_hint } else { "$base_hint  Esc" }
+    if d.ctx.agent_id.is_empty() { return "n add agent  Esc back" }
+    let action = if d.ctx.in_history { "toggle" } else { "inspect" }
+    if width < 30 { "j/k  Enter $action  Esc" } else { "j/k move  Enter $action  Esc" }
 }
 
-priv fn agent_card(mut v: tui.View<Intent>, agent: AgentState, selected: bool, active_agent: bool, width: u64) {
-    let sess = agent.session
-    let bg = if selected { highlight() } else { panel() }
-    let lead = if selected { "›" } else if active_agent { "·" } else { " " }
-    let icon = status_icon(sess.status, v.now())
-    let icon_color = status_color(sess.status)
-    let who = agent_handle(sess)
-    let role_tag = if !sess.role.is_empty() { " · ${sess.role}" } else { "" }
-    let st = terminal.sanitize(sess.status)
-    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-        v.text("$lead $icon ", tui.TextOptions { foreground: icon_color })
-        v.text_untrusted("@$who$role_tag", tui.TextOptions { width: .Fill, foreground: if selected || active_agent { ink() } else { soft() }, bold: selected || active_agent })
-        v.text_untrusted(" $st ", tui.TextOptions { foreground: icon_color })
+priv fn agent_meta(mut v: tui.View<Intent>, sess: Session, width: u64) -> u64 {
+    let rows = 0u64
+    if sess.model.is_some() || !sess.driver.is_empty() {
+        let model = sess.model ?? "default"
+        let driver = if sess.driver.is_empty() { "" } else { " · ${sess.driver}" }
+        context_line(mut v, make_preview("  $model$driver", width.saturating_sub(2)), soft())
+        rows += 1
     }
-    let model = if sess.model is .Some(m) && !m.is_empty() { terminal.sanitize(m) } else { "default" }
-    let meta = if !sess.driver.is_empty() { "$model · ${terminal.sanitize(sess.driver)}" } else { move model }
-    v.text_untrusted("    ${make_preview(meta, width.saturating_sub(5))}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
     if sess.context_usage is .Some(u) && u.context_window > 0 {
         let pct = std.num.min(100u64, (u.used_tokens * 100) / u.context_window)
         let fill = std.num.min(10u64, (pct + 5) / 10)
@@ -64,150 +34,181 @@ priv fn agent_card(mut v: tui.View<Intent>, agent: AgentState, selected: bool, a
             v.span("${pct}% ", tui.Style { foreground: ink() })
             v.span(ratio, tui.Style { foreground: soft() })
         }
+        rows += 1
     }
     if sess.last_error is .Some(err) && !err.trim().is_empty() {
-        let brief = make_preview(err, width.saturating_sub(7))
-        v.text_untrusted("    ✗ $brief", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: rose() })
+        context_line(mut v, "✗ ${make_preview(err, width.saturating_sub(4))}", rose())
+        rows += 1
+    }
+    rows
+}
+
+priv fn detail_block(mut v: tui.View<Intent>, label: str, text: str, color: tui.Color, width: u64, rows: u64) {
+    let shown = 0u64
+    for raw in text.lines() {
+        if shown >= rows { break }
+        let prefix = if shown == 0 { "$label │ " } else { "  │ " }
+        context_line(mut v, make_preview("$prefix$raw", width.saturating_sub(2)), color)
+        shown += 1
     }
 }
 
-priv fn detail_block(mut v: tui.View<Intent>, label: str, text: str, color: tui.Color, width: u64, max_lines: u64) {
-    if text.trim().is_empty() { return }
-    v.text("    $label", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), bold: true })
-    let budget = std.num.max(8u64, width.saturating_sub(8))
-    let shown = 0u64
-    for raw in text.lines() {
-        if shown >= max_lines {
-            v.text("    │ …", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
-            break
+// Only a focused, explicitly expanded call can reveal code or output.
+priv fn tool_history(mut v: tui.View<Intent>, d: Desk, a: AgentState, width: u64, rows: u64) {
+    if rows == 0 { return }
+    let n = a.items.len()
+    let focus = d.ctx.cursor
+    context_line(mut v, "ACTIVITY · @${agent_handle(a.session)}", mint())
+    // Leave space for the selected call and both code and output on short screens.
+    let meta = if rows >= 7 { agent_meta(mut v, a.session, width) } else { 0u64 }
+    let count = rows.saturating_sub(1 + meta)
+    if count == 0 { return }
+    if n == 0 {
+        let empty = if a.history is .Failed { "Activity unavailable" }
+            else if d.online && a.history is .Cold | .Loading(_) { "Loading…" } else { "No recent tool calls" }
+        context_line(mut v, empty, soft())
+        return
+    }
+
+    let top = if !d.ctx.expanded.is_empty() { focus }
+        else { std.num.min(focus.saturating_sub(count / 2), n.saturating_sub(count)) }
+    for rel in top..std.num.min(n, top + count) {
+        let idx = n - 1 - rel
+        let item = a.items[idx]
+        let selected = focus == rel
+        let expanded = selected && d.ctx.expanded == activity_key(item, idx)
+        let lead = if selected { "›" } else { " " }
+        let icon = if item.active { pulse_glyph(v.now()) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
+        let color = if item.active { lavender() } else if item.is_error { rose() } else if item.inferred { soft() } else { mint() }
+        let has_code = !item.code.trim().is_empty()
+        let has_output = !item.output.trim().is_empty()
+        let suffix = if !has_code && !has_output { " " } else if expanded { "▾ " } else { "+ " }
+        let summary = if item.summary.is_empty() { item.tool_name } else { item.summary }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { panel() } }) { mut v =>
+            v.text("$lead $icon ", tui.TextOptions { foreground: color })
+            v.text_untrusted(make_preview(summary, width.saturating_sub(6)), tui.TextOptions { width: .Fill, foreground: if selected { ink() } else { soft() }, bold: selected })
+            v.text(suffix, tui.TextOptions { foreground: soft() })
         }
-        let line = make_preview(raw, budget)
-        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-            v.span("    │ ", tui.Style { foreground: soft() })
-            v.span(line, tui.Style { foreground: color })
+        if expanded {
+            let room = count.saturating_sub(1)
+            let limit = std.num.min(6u64, if has_code && has_output { room / 2 } else { room })
+            if has_code {
+                let label = if item.language.is_empty() { "code" } else { item.language }
+                detail_block(mut v, label, item.code, mint(), width, limit)
+            }
+            if has_output { detail_block(mut v, "output", item.output, if item.is_error { rose() } else { soft() }, width, limit) }
         }
-        shown += 1
+    }
+}
+
+priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, width: u64, height: u64) {
+    let focused = d.mode is .Context
+    let cursor = if focused { d.ctx.cursor } else { 0u64 }
+    let room = if d.room is .Some(r) { " · #${r.name}" } else { "" }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text_untrusted(" AGENTS (${agents.len()})$room", tui.TextOptions { width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true })
+        if agents.len() > 1 { v.text(" ${cursor + 1}/${agents.len()} ", tui.TextOptions { foreground: soft() }) }
+    }
+    if agents.is_empty() {
+        context_line(mut v, "No agents yet", soft())
+        return
+    }
+    if height < 2 { return }
+    let compact = height - 1 < PANE_ROWS
+    let count = if compact { 1u64 } else { (height - 1) / PANE_ROWS }
+    let top = std.num.min(cursor.saturating_sub(count / 2), agents.len().saturating_sub(count))
+    for i in top..std.num.min(agents.len(), top + count) {
+        let idx = agents[i]
+        let selected = focused && cursor == i
+        if d.live.agents[idx].history is .Cold && (selected || d.ctx.next_history.is_none()) {
+            d.ctx.next_history = .Some(idx)
+        }
+        if compact { activity_compact(mut v, d.live.agents[idx], width, 0) }
+        else { activity_pane(mut v, d.live.agents[idx], width, selected) }
+    }
+}
+
+priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) {
+    v.text(" ADD AGENT", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+    let f0 = d.ctx.spawn_field == 0
+    let f1 = d.ctx.spawn_field == 1
+    let f2 = d.ctx.spawn_field == 2
+    let drv = spawn_driver_name(d.ctx.spawn_driver)
+    let rol = spawn_role_name(d.ctx.spawn_role)
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f0 { highlight() } else { panel() } }) { mut v =>
+        v.text(if f0 { "› driver  " } else { "  driver  " }, tui.TextOptions { foreground: if f0 { mint() } else { soft() } })
+        v.text("‹ $drv ›", tui.TextOptions { foreground: ink(), bold: f0 })
+    }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f1 { highlight() } else { panel() } }) { mut v =>
+        v.text(if f1 { "› role    " } else { "  role    " }, tui.TextOptions { foreground: if f1 { mint() } else { soft() } })
+        v.text("‹ $rol ›", tui.TextOptions { foreground: ink(), bold: f1 })
+    }
+    let hw = std.num.max(8u64, w.saturating_sub(11)).to_u16()
+    d.ctx.spawn_handle.sync_scroll(hw, 1)
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f2 { highlight() } else { panel() } }) { mut v =>
+        v.text(if f2 { "› handle  " } else { "  handle  " }, tui.TextOptions { foreground: if f2 { mint() } else { soft() } })
+        if f2 {
+            tui.text_input(mut v, "spawn-handle", mut d.ctx.spawn_handle, "optional", tui.TextInputOptions {
+                height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+            })
+        } else {
+            let shown = if d.ctx.spawn_handle.is_empty() { "(default)" } else { d.ctx.spawn_handle.text() }
+            v.text_untrusted(shown, tui.TextOptions { width: .Fill, foreground: soft() })
+        }
+    }
+    let dir = d.project_dir()
+    if !dir.is_empty() {
+        let path = ui.tokens.fit(clean_one_line(dir), w.saturating_sub(11), .Middle)
+        v.text_untrusted("  start   $path", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
+    }
+}
+
+priv fn model_picker(mut v: tui.View<Intent>, d: Desk, sess: Session, w: u64, rows: u64) {
+    v.text_untrusted(" MODEL · @${agent_handle(sess)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+    let count = rows.saturating_sub(1)
+    let n = sess.available_models.len()
+    let start = std.num.min(d.ctx.model_cursor.saturating_sub(count / 2), n.saturating_sub(count))
+    for i in start..std.num.min(start + count, n) {
+        let opt = sess.available_models[i]
+        let is_sel = i == d.ctx.model_cursor
+        let is_cur = sess.model is .Some(m) && m == opt.id
+        let lead = if is_sel { "›" } else { " " }
+        let mark = if is_cur { "●" } else { " " }
+        let bg = if is_sel { highlight() } else { panel() }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+            v.text_untrusted("$lead $mark ${make_preview(opt.label, w.saturating_sub(6))}", tui.TextOptions {
+                width: .Fill, foreground: if is_sel { ink() } else if is_cur { mint() } else { soft() }, bold: is_sel,
+            })
+        }
     }
 }
 
 fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
     let rid = d.id()
     d.ctx.clamp(d.live, rid)
-    let focused = d.inspecting()
-    let w = width.to_u64()
     let agents = d.ctx.room_agents(d.live, rid)
-    let selected_agent = d.ctx.selected_agent(d.live, rid)
-    let room_name = if d.room is .Some(r) { "#${r.name}" } else { "room" }
+    let selected = d.ctx.selected_agent(d.live, rid)
+    let w = width.to_u64()
+    let controls = d.mode is .Context && !d.ctx.in_history && v.rows >= 8 && !agents.is_empty()
+    let height = v.rows.to_u64().saturating_sub(if controls { 2u64 } else { 1u64 })
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
-        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
-            v.text_untrusted(" context · $room_name", tui.TextOptions {
-                width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true,
-            })
-            v.text(if focused { "n add " } else { "a " }, tui.TextOptions { foreground: soft() })
-        }
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-            v.text(" AGENTS (${agents.len()})", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), bold: true })
-            if agents.is_empty() {
-                v.text("  No agents yet · press n to add", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
-            }
-            for i in 0..agents.len() {
-                let aidx = agents[i]
-                let is_sel = focused && d.mode is .Context && d.ctx.cursor == i
-                let is_active = selected_agent is .Some(cur) && cur == aidx
-                agent_card(mut v, d.live.agents[aidx], is_sel, is_active, w)
-            }
-            v.text("", tui.TextOptions { height: .Fixed(1) })
-            if d.mode is .SpawnAgent {
-                v.text(" ADD AGENT", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
-                let f0 = d.ctx.spawn_field == 0
-                let f1 = d.ctx.spawn_field == 1
-                let f2 = d.ctx.spawn_field == 2
-                let drv = spawn_driver_name(d.ctx.spawn_driver)
-                let rol = spawn_role_name(d.ctx.spawn_role)
-                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f0 { highlight() } else { panel() } }) { mut v =>
-                    v.text(if f0 { "› driver  " } else { "  driver  " }, tui.TextOptions { foreground: if f0 { mint() } else { soft() } })
-                    v.text("‹ $drv ›", tui.TextOptions { foreground: ink(), bold: f0 })
-                }
-                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f1 { highlight() } else { panel() } }) { mut v =>
-                    v.text(if f1 { "› role    " } else { "  role    " }, tui.TextOptions { foreground: if f1 { mint() } else { soft() } })
-                    v.text("‹ $rol ›", tui.TextOptions { foreground: ink(), bold: f1 })
-                }
-                let hw = std.num.max(8u64, w.saturating_sub(11)).to_u16()
-                d.ctx.spawn_handle.sync_scroll(hw, 1)
-                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f2 { highlight() } else { panel() } }) { mut v =>
-                    v.text(if f2 { "› handle  " } else { "  handle  " }, tui.TextOptions { foreground: if f2 { mint() } else { soft() } })
-                    if f2 {
-                        tui.text_input(mut v, "spawn-handle", mut d.ctx.spawn_handle, "optional", tui.TextInputOptions {
-                            height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
-                        })
-                    } else {
-                        let shown = if d.ctx.spawn_handle.is_empty() { "(default)" } else { d.ctx.spawn_handle.text() }
-                        v.text_untrusted(shown, tui.TextOptions { width: .Fill, foreground: soft() })
-                    }
-                }
-                let ws_dir = if d.room is .Some(r) && !r.workspaces.is_empty() { r.workspaces[0].path.clone() } else { d.default_cwd.clone() }
-                if !ws_dir.is_empty() {
-                    v.text_untrusted("  dir     ${make_preview(ws_dir, w.saturating_sub(11))}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
-                }
-            } else if d.mode is .PickModel && selected_agent is .Some(aidx) {
-                let sess = d.live.agents[aidx].session
-                v.text_untrusted(" MODEL · @${agent_handle(sess)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
-                for i in 0..sess.available_models.len() {
-                    let opt = sess.available_models[i]
-                    let is_sel = i == d.ctx.model_cursor
-                    let is_cur = sess.model is .Some(m) && m == opt.id
-                    let lead = if is_sel { "›" } else { " " }
-                    let mark = if is_cur { "●" } else { " " }
-                    let bg = if is_sel { highlight() } else { panel() }
-                    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-                        v.text_untrusted("$lead $mark ${make_preview(opt.label, w.saturating_sub(6))}", tui.TextOptions {
-                            width: .Fill, foreground: if is_sel { ink() } else if is_cur { mint() } else { soft() }, bold: is_sel,
-                        })
-                    }
-                }
-            } else if selected_agent is .Some(aidx) {
-                let ag = d.live.agents[aidx]
-                let act_hdr = if agents.len() > 1 { " ACTIVITY · @${agent_handle(ag.session)}" } else { " ACTIVITY" }
-                v.text_untrusted(act_hdr, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), bold: true })
-                let n_items = ag.items.len()
-                if n_items == 0 {
-                    let empty = if !ag.activities_loaded && d.online { "  Loading…" } else { "  No recent tool calls" }
-                    v.text(empty, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
-                } else {
-                    let sel_rel = if d.ctx.cursor >= agents.len() { d.ctx.cursor - agents.len() } else { 0u64 }
-                    let start_rel = if sel_rel >= 6 { sel_rel - 4 } else { 0u64 }
-                    for rel in start_rel..n_items {
-                        let item_idx = n_items - 1 - rel
-                        let item = ag.items[item_idx]
-                        let row_idx = agents.len() + rel
-                        let is_sel = focused && d.ctx.cursor == row_idx
-                        let bg = if is_sel { highlight() } else { panel() }
-                        let lead = if is_sel { "›" } else { " " }
-                        let icon = if item.active { pulse_glyph(v.now()) } else if item.is_error { "✗" } else { "✓" }
-                        let ic_color = if item.active { lavender() } else if item.is_error { rose() } else { mint() }
-                        let has_detail = !item.code.trim().is_empty() || !item.output.trim().is_empty()
-                        let key_id = activity_key(item, item_idx)
-                        let is_exp = d.ctx.expanded == key_id
-                        let suffix = if !has_detail { " " } else if is_exp { "▾ " } else { "+ " }
-                        let summary = make_preview(item.summary, std.num.max(8u64, w.saturating_sub(8)))
-                        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-                            v.text("$lead $icon ", tui.TextOptions { foreground: ic_color })
-                            v.text_untrusted(summary, tui.TextOptions { width: .Fill, foreground: if is_sel { ink() } else { soft() }, bold: is_sel })
-                            v.text(suffix, tui.TextOptions { foreground: soft() })
-                        }
-                        if is_exp {
-                            let code_lbl = if !item.language.is_empty() { item.language.clone() } else { "code" }
-                            detail_block(mut v, code_lbl, item.code, mint(), w, 6)
-                            detail_block(mut v, "output", item.output, if item.is_error { rose() } else { soft() }, w, 6)
-                        }
-                    }
-                }
-            }
+            if d.mode is .SpawnAgent { spawn_form(mut v, mut d, w) }
+            else if d.mode is .PickModel && d.ctx.agent_id == d.ctx.model_agent_id && selected is .Some(idx) {
+                model_picker(mut v, d, d.live.agents[idx].session, w, height)
+            } else if d.mode is .Context && d.ctx.in_history && selected is .Some(idx) {
+                if d.live.agents[idx].history is .Cold { d.ctx.next_history = .Some(idx) }
+                tool_history(mut v, d, d.live.agents[idx], w, height)
+            } else { agent_stack(mut v, mut d, agents, w, height) }
         }
-        let help = context_help(d, rid, docked)
-        v.text_untrusted(" $help", tui.TextOptions {
-            width: .Fill, height: .Fixed(1),
-            foreground: if !d.ctx.notice.is_empty() { amber() } else if focused { mint() } else { soft() },
-        })
+        if controls && selected is .Some(idx) {
+            let st = d.live.agents[idx].session.status
+            let action = if resumable_status(st) { "r wake  m model" }
+                else if interruptible_status(st) { "x stop  r refresh" }
+                else if busy_status(st) { "r refresh" } else { "m model  r refresh" }
+            let hide = if docked { "  a hide" } else { "" }
+            context_line(mut v, "$action  n add$hide", soft())
+        }
+        context_line(mut v, context_help(d, w), if !d.ctx.notice.is_empty() { amber() } else if d.inspecting() { mint() } else { soft() })
     }
 }

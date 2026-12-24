@@ -14,6 +14,7 @@ struct ActivityItem {
     call_id: str = "",
     tool_name: str = "",
     summary: str = "",
+    inferred: bool = false,
     code: str = "",
     language: str = "",
     output: str = "",
@@ -21,13 +22,18 @@ struct ActivityItem {
     is_error: bool = false,
 }
 
+@derive(Copy, Eq)
+enum ActivityHistory { Cold, Loading(u64), Ready, Failed }
+
 struct AgentState {
     session: Session,
     started_ns: u64 = 0,
+    finished_until: u64 = 0,
+    completed: Option<u64> = .None,
     activity: str = "",
     replying: bool = false,
     items: Vec<ActivityItem> = [],
-    activities_loaded: bool = false,
+    history: ActivityHistory = .Cold,
 }
 
 struct QueuedTarget {
@@ -43,6 +49,7 @@ struct QueuedMessage {
 }
 
 struct Live {
+    history_ticket: u64 = 0,
     agents: Vec<AgentState> = [],
     replies: Vec<LiveReply> = [],
     queued: Vec<QueuedMessage> = [],
@@ -121,21 +128,25 @@ fn mentions_handle(body: str, handle: str) -> bool {
     false
 }
 
-fn trim_items(mut items: Vec<ActivityItem>) {
-    if items.len() <= MAX_ACTIVITIES { return }
-    let kept = Vec.new<ActivityItem>()
-    for i in items.len() - MAX_ACTIVITIES..items.len() { kept.push(items[i].clone()) }
-    items = move kept
+priv fn thought_activity(tool: str, call_id: str) -> bool {
+    std.text.eq_ignore_ascii_case(tool, "thought") || call_id == "thought" || call_id.starts_with("thought-")
 }
 
-fn finish_items(mut items: Vec<ActivityItem>) {
-    let kept = Vec.new<ActivityItem>()
-    for item in items {
-        let next = item.clone()
-        next.active = false
-        kept.push(move next)
-    }
-    items = move kept
+// Only a live completion earns this marker. Inactive items alone may be
+// inspection history, or just a running tool cleared when a session stopped.
+fn AgentState.last_step(a: AgentState) -> Option<u64> {
+    a.completed
+}
+
+priv fn AgentState.trim_items(mut a: AgentState) {
+    if a.items.len() <= MAX_ACTIVITIES { return }
+    let drop = a.items.len() - MAX_ACTIVITIES
+    if a.completed is .Some(i) { a.completed = if i < drop { .None } else { .Some(i - drop) } }
+    a.items = a.items.slice(drop, a.items.len())
+}
+
+priv fn finish_items(mut items: Vec<ActivityItem>) {
+    for item in mut items { item.active = false }
 }
 
 fn Live.find_agent(live: Live, session_id: str) -> Option<u64> {
@@ -145,36 +156,63 @@ fn Live.find_agent(live: Live, session_id: str) -> Option<u64> {
     .None
 }
 
+priv fn new_agent(move sess: Session, now_ns: u64) -> AgentState {
+    let started_ns = if busy_status(sess.status) { now_ns } else { 0u64 }
+    AgentState { session: move sess, started_ns }
+}
+
+// Session snapshots and feed updates share a single turn boundary. A finish
+// is a display deadline, never a substitute for the actual busy status.
+priv fn AgentState.observe(mut a: AgentState, move sess: Session, now_ns: u64) {
+    if a.session.channel != sess.channel {
+        a = new_agent(move sess, now_ns)
+        return
+    }
+    let prev = a.session.status
+    let busy = busy_status(sess.status)
+    // A refresh may have missed the intermediate idle event. The last
+    // completed turn's sequence changes only at a turn boundary.
+    let previous_turn = if a.session.last_turn_metrics is .Some(m) { m.turn_seq } else { 0u64 }
+    let advanced = sess.last_turn_metrics is .Some(m) && m.turn_seq > previous_turn
+    let continuing = busy && busy_status(prev) && !advanced && !(sess.status == "starting" && prev != "starting")
+    let idle = sess.status == "idle" && sess.interrupted_turn_seq.is_none() && sess.last_error.is_none()
+    let finished = idle && (prev == "running" || prev == "starting") && a.session.interrupted_turn_seq.is_none()
+    if finished { a.finished_until = now_ns.saturating_add(2_500_000_000) }
+    else if !idle || prev != "idle" { a.finished_until = 0 }
+    if !continuing {
+        if a.finished_until == 0 { a.completed = .None }
+        a.started_ns = if busy { now_ns } else { 0u64 }
+        a.activity = ""
+        a.replying = false
+        finish_items(mut a.items)
+    } else if a.started_ns == 0 { a.started_ns = now_ns }
+    a.session = move sess
+}
+
+fn Live.next_finish(live: Live, channel: str, now: u64) -> u64 {
+    let next = 0u64
+    for a in live.agents {
+        if a.finished_until <= now || (next > 0 && a.finished_until >= next) { continue }
+        if a.session.channel is .Some(cid) && cid == channel { next = a.finished_until }
+    }
+    next
+}
+
 fn Live.seed(mut live: Live, move sessions: Vec<Session>, now_ns: u64) {
     let next = Vec.new<AgentState>()
-    for sess in sessions {
-        let now_busy = busy_status(sess.status)
-        let started_ns = if now_busy { now_ns } else { 0u64 }
-        let activity = ""
-        let replying = false
-        let items = Vec.new<ActivityItem>()
-        let loaded = false
+    for sess in move sessions {
         if live.find_agent(sess.id) is .Some(i) {
-            let prev = live.agents[i]
-            items = prev.items.clone()
-            loaded = prev.activities_loaded
-            if !now_busy { finish_items(mut items) }
-            if now_busy && busy_status(prev.session.status) {
-                started_ns = if prev.started_ns != 0 { prev.started_ns } else { now_ns }
-                activity = prev.activity.clone()
-                replying = prev.replying
-            }
-        }
-        next.push(AgentState {
-            session: sess.clone(), started_ns, activity, replying,
-            items: move items, activities_loaded: loaded,
-        })
+            let a = live.agents.swap_remove(i) ?? continue
+            a.observe(move sess, now_ns)
+            next.push(move a)
+        } else { next.push(new_agent(move sess, now_ns)) }
     }
     live.agents = move next
     // Drop replies whose session is no longer busy.
     let kept = Vec.new<LiveReply>()
     for reply in live.replies {
         let keep = live.find_agent(reply.session) is .Some(i) && busy_status(live.agents[i].session.status)
+            && live.agents[i].session.channel is .Some(cid) && cid == reply.channel
         if keep { kept.push(reply.clone()) }
     }
     live.replies = move kept
@@ -229,10 +267,18 @@ fn Live.prune_empty_queued(mut live: Live) {
     live.queued = move kept
 }
 
-fn Live.upsert_session(mut live: Live, move sess: Session, now_ns: u64) -> bool {
-    let prev_status = ""
+priv fn AgentState.clear_activity(mut a: AgentState) {
+    a.history = .Cold
+    a.items.clear()
+    a.activity = ""
+    a.finished_until = 0
+    a.completed = .None
+    a.replying = false
+}
+
+fn Live.upsert_session(mut live: Live, move sess: Session, now_ns: u64, reset: bool = false) -> bool {
     let existing = live.find_agent(sess.id)
-    if existing is .Some(i) { prev_status = live.agents[i].session.status.clone() }
+    let prev_status = if existing is .Some(i) { live.agents[i].session.status.clone() } else { "" }
     let prev_busy = busy_status(prev_status)
     let now_busy = busy_status(sess.status)
     let claimed_turn = sess.status == "running" && sess.interrupted_turn_seq.is_none()
@@ -242,27 +288,13 @@ fn Live.upsert_session(mut live: Live, move sess: Session, now_ns: u64) -> bool 
     } else if sess.status == "stopped" || sess.status == "error" || sess.status == "interrupted" {
         live.clear_queued_for(sess.id)
     }
-    let reply_cleared = if !now_busy { live.clear_reply(sess.id) } else { false }
+    let moved = existing is .Some(i) && live.agents[i].session.channel != sess.channel
+    let reply_cleared = if !now_busy || moved || reset { live.clear_reply(sess.id) } else { false }
     if existing is .Some(i) {
-        if now_busy && !prev_busy {
-            live.agents[i].started_ns = now_ns
-            live.agents[i].activity = ""
-            live.agents[i].replying = false
-            finish_items(mut live.agents[i].items)
-        } else if !now_busy {
-            live.agents[i].started_ns = 0
-            live.agents[i].activity = ""
-            live.agents[i].replying = false
-            finish_items(mut live.agents[i].items)
-        } else if live.agents[i].started_ns == 0 {
-            live.agents[i].started_ns = now_ns
-        }
-        live.agents[i].session = move sess
-    } else {
-        let started_ns = if now_busy { now_ns } else { 0u64 }
-        live.agents.push(AgentState { session: move sess, started_ns })
-    }
-    reply_cleared || prev_busy != now_busy || claimed_turn
+        live.agents[i].observe(move sess, now_ns)
+        if reset { live.agents[i].clear_activity() }
+    } else { live.agents.push(new_agent(move sess, now_ns)) }
+    reply_cleared || moved || prev_busy != now_busy || claimed_turn
 }
 
 fn Live.remove_session(mut live: Live, session_id: str) -> bool {
@@ -311,16 +343,14 @@ fn Live.push_delta(mut live: Live, session_id: str, text: str, pos: Option<Reply
 
 fn Live.push_activity(mut live: Live, session_id: str, move item: ActivityItem, now_ns: u64) -> Option<str> {
     let .Some(idx) = live.find_agent(session_id) else { return .None }
-    let is_thought = item.tool_name == "thought"
-    if is_thought {
+    if thought_activity(item.tool_name, item.call_id) {
         if item.active && live.agents[idx].started_ns == 0 { live.agents[idx].started_ns = now_ns }
         return live.agents[idx].session.channel.clone()
     }
     let flat = clean_one_line(item.summary)
-    let empty_clear = !item.active && flat.is_empty() && item.call_id.is_empty()
+    let empty_clear = !item.active && flat.is_empty() && item.call_id.is_empty() && item.tool_name.is_empty()
         && item.code.is_empty() && item.output.is_empty()
     if item.active {
-        if !flat.is_empty() { live.agents[idx].activity = flat.clone() }
         if live.agents[idx].started_ns == 0 { live.agents[idx].started_ns = now_ns }
     } else {
         live.agents[idx].activity = ""
@@ -332,66 +362,121 @@ fn Live.push_activity(mut live: Live, session_id: str, move item: ActivityItem, 
     let stored = ActivityItem {
         call_id: item.call_id.clone(),
         tool_name: terminal.sanitize(item.tool_name),
-        summary: if !flat.is_empty() { move flat } else { terminal.sanitize(item.tool_name) },
+        summary: move flat,
         code: terminal.sanitize(item.code),
         language: terminal.sanitize(item.language),
         output: terminal.sanitize(item.output),
         active: item.active,
         is_error: item.is_error,
     }
-    if !stored.call_id.is_empty() {
-        for i in 0..live.agents[idx].items.len() {
-            if live.agents[idx].items[i].call_id == stored.call_id {
-                let prev = live.agents[idx].items[i].clone()
-                if stored.summary.is_empty() { stored.summary = prev.summary }
-                if stored.tool_name.is_empty() { stored.tool_name = prev.tool_name }
-                if stored.code.is_empty() { stored.code = prev.code }
-                if stored.language.is_empty() { stored.language = prev.language }
-                if stored.output.is_empty() { stored.output = prev.output }
-                live.agents[idx].items[i] = move stored
-                return live.agents[idx].session.channel.clone()
-            }
+    live.agents[idx].store_activity(move stored)
+    live.agents[idx].session.channel.clone()
+}
+
+priv fn generic_repl(summary: str) -> bool {
+    match summary {
+        "repl eval" | "repl eval (running)" | "repl eval (ok)" | "repl eval (error)" => true,
+        _ => false,
+    }
+}
+
+priv fn ActivityItem.label_action(mut item: ActivityItem) {
+    if item.summary.is_empty() { item.summary = item.tool_name.clone() }
+    if !generic_repl(item.summary) { return }
+    if item.summary == "repl eval (error)" { item.is_error = true }
+    if repl_action(item.code, item.language) is .Some(label) {
+        item.summary = move label
+        item.inferred = true
+    }
+    else if item.is_error { item.summary = "repl eval (error)" }
+}
+
+priv fn ActivityItem.fill_missing(mut item: ActivityItem, prev: ActivityItem) {
+    if item.summary.is_empty() {
+        item.summary = prev.summary.clone()
+        item.inferred = prev.inferred
+    }
+    if item.tool_name.is_empty() { item.tool_name = prev.tool_name.clone() }
+    if item.code.is_empty() { item.code = prev.code.clone() }
+    if item.language.is_empty() { item.language = prev.language.clone() }
+    if item.output.is_empty() { item.output = prev.output.clone() }
+    if prev.is_error { item.is_error = true }
+}
+
+// A call can complete out of start order. Record the completion, not the
+// tail of the list; an active update to that same slot revokes its marker.
+priv fn AgentState.store_activity(mut a: AgentState, move item: ActivityItem) {
+    let slot = a.items.len()
+    if !item.call_id.is_empty() {
+        for i in 0..a.items.len() {
+            if a.items[i].call_id == item.call_id { slot = i; break }
         }
     }
-    if !stored.summary.is_empty() || !stored.code.is_empty() || !stored.output.is_empty() {
-        live.agents[idx].items.push(move stored)
-        trim_items(mut live.agents[idx].items)
+    if slot < a.items.len() {
+        let prev = a.items[slot]
+        // An ID reused in another turn must not inherit its old summary.
+        if prev.active || a.completed == .Some(slot) { item.fill_missing(prev) }
     }
-    live.agents[idx].session.channel.clone()
+    item.label_action()
+    if item.active && !item.summary.is_empty() { a.activity = item.summary.clone() }
+    if item.summary.is_empty() && item.code.is_empty() && item.output.is_empty() { return }
+    if a.completed == .Some(slot) { a.completed = .None }
+    if !item.active && !item.summary.is_empty() && busy_status(a.session.status) { a.completed = .Some(slot) }
+    if slot < a.items.len() { a.items[slot] = move item }
+    else { a.items.push(move item); a.trim_items() }
 }
 
 fn Live.load_activities(mut live: Live, session_id: str, records: Vec<ActivityRecord>) {
     let .Some(idx) = live.find_agent(session_id) else { return }
     let next = Vec.new<ActivityItem>()
     for rec in records {
-        if rec.kind == "thought" { continue }
         let cid = if rec.call_id is .Some(c) { c.clone() } else { "" }
-        let flat = clean_one_line(rec.summary)
-        next.push(ActivityItem {
+        if thought_activity(rec.kind, cid) { continue }
+        let item = ActivityItem {
             call_id: move cid,
             tool_name: terminal.sanitize(rec.kind),
-            summary: if !flat.is_empty() { move flat } else { terminal.sanitize(rec.kind) },
+            summary: clean_one_line(rec.summary),
             code: terminal.sanitize(rec.code ?? ""),
             language: terminal.sanitize(rec.language ?? ""),
             output: terminal.sanitize(rec.output ?? ""),
             active: false,
             is_error: rec.is_error,
-        })
+        }
+        item.label_action()
+        next.push(move item)
     }
-    // Preserve any currently in-flight live items not yet persisted.
-    for cur in live.agents[idx].items {
-        if !cur.active { continue }
-        let found = false
-        if !cur.call_id.is_empty() {
-            for existing in next {
-                if existing.call_id == cur.call_id { found = true; break }
+    // A history request can race the latest live completion. Keep its slot
+    // by call ID, or append it if not persisted yet. No history-only row
+    // becomes evidence of a completed step in the current turn.
+    let step: Option<u64> = .None
+    for i in 0..live.agents[idx].items.len() {
+        let cur = live.agents[idx].items[i]
+        let completed = live.agents[idx].completed == .Some(i)
+        if !cur.active && !completed { continue }
+        let slot = next.len()
+        for j in 0..next.len() {
+            if next[j].call_id != cur.call_id { continue }
+            if !cur.call_id.is_empty() || (completed && next[j].summary == cur.summary && next[j].tool_name == cur.tool_name) {
+                slot = j
+                break
             }
         }
-        if !found { next.push(cur.clone()) }
+        if slot == next.len() { next.push(cur.clone()) }
+        else if cur.active { next[slot] = cur.clone() }
+        else {
+            next[slot].fill_missing(cur)
+            // Prefer a specific description over a guess or generic status.
+            if generic_repl(next[slot].summary) || (!cur.inferred && !generic_repl(cur.summary)) {
+                next[slot].summary = cur.summary.clone()
+                next[slot].inferred = cur.inferred
+            }
+        }
+        if completed { step = .Some(slot) }
     }
-    trim_items(mut next)
+    live.agents[idx].completed = step
     live.agents[idx].items = move next
-    live.agents[idx].activities_loaded = true
+    live.agents[idx].trim_items()
+    live.agents[idx].history = .Ready
 }
 
 fn Live.reconcile_message(mut live: Live, channel: str, msg: Message) -> bool {
@@ -431,6 +516,9 @@ fn Live.reconcile_room(mut live: Live, room: Room) -> bool {
 }
 
 fn Live.clear_channel(mut live: Live, channel: str) {
+    for a in mut live.agents {
+        if a.session.channel is .Some(cid) && cid == channel { a.clear_activity() }
+    }
     let kept_r = Vec.new<LiveReply>()
     for r in live.replies {
         if r.channel != channel { kept_r.push(r.clone()) }
@@ -444,6 +532,7 @@ fn Live.clear_channel(mut live: Live, channel: str) {
 }
 
 fn Live.clear_all(mut live: Live) {
+    // Keep history_ticket monotonic: reads from before reconnect can still arrive.
     live.agents.clear()
     live.replies.clear()
     live.queued.clear()

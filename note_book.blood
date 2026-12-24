@@ -1,0 +1,326 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+enum NoteTone { Amber, Lavender, Mint, Sky, Soft }
+
+@derive(Copy, Eq)
+enum NoteStatus { Queued, Pending, Assigned, Done }
+
+struct NoteCard {
+    id: str, text: str, title: str = "", details: str = "", owner: str = "",
+    tone: NoteTone = .Lavender, status: NoteStatus = .Queued, tags: Vec<str> = [],
+}
+
+struct NoteBook {
+    rev: u64 = 0, doc: Option<str> = .None, raw: str = "[]", items: Vec<NoteCard> = [],
+}
+
+enum NoteChange {
+    Add(str, NoteTone), Edit(u64, str, NoteTone), Move(u64, u64), Color(u64), Toggle(u64),
+    Labels(Vec<NotePatch>, bool), // true fills missing only
+}
+
+fn NoteTone.next(t: NoteTone) -> NoteTone {
+    match t {
+        .Amber => .Lavender, .Lavender => .Mint, .Mint => .Sky, .Sky => .Soft, .Soft => .Amber,
+    }
+}
+
+priv fn NoteTone.wire(t: NoteTone) -> str {
+    match t {
+        .Amber => "amber", .Lavender => "lavender", .Mint => "mint", .Sky => "sky", .Soft => "soft",
+    }
+}
+
+priv fn note_field(row: std.json.Value, key: str) -> str {
+    let .Some(field) = row.get_view(key) else { return "" }
+    let .Some(text) = field.as_str_view() else { return "" }
+    text.trim()
+}
+
+priv fn note_status(row: std.json.Value) -> NoteStatus {
+    match std.text.ascii_lower_str(note_field(row, "status")) {
+        "done" | "ok" | "complete" | "completed" => .Done,
+        "assigned" | "active" | "in_progress" | "working" => .Assigned,
+        "pending" => .Pending,
+        _ => .Queued,
+    }
+}
+
+priv fn note_tone(row: std.json.Value, status: NoteStatus) -> NoteTone {
+    match std.text.ascii_lower_str(note_field(row, "tone")) {
+        "amber" => .Amber, "lavender" => .Lavender, "mint" => .Mint, "sky" => .Sky, "soft" => .Soft,
+        _ => match status { .Assigned => .Amber, .Queued => .Lavender, .Pending => .Mint, .Done => .Soft },
+    }
+}
+
+// The field that supplied the visible body is also the edit target, except
+// for title-only notes: preserve their label and add a separate text field.
+priv fn headline(row: std.json.Value) -> (str, str) {
+    if row is .Str { value } { return ("", value.trim()) }
+    for key in ["summary", "text", "note", "body", "title"] {
+        let text = note_field(row, key)
+        if !text.is_empty() { return (key.clone(), move text) }
+    }
+    ("", "")
+}
+
+// Collapse separators before counting Unicode scalars. Stored tags are only
+// normalized for display; reading a note must never rewrite its wire value.
+fn clean_note_label(raw: str, tag: bool) -> str {
+    let limit = if tag { 24u64 } else { 64u64 }
+    let prefix = tag
+    let gap = false
+    let count = 0u64
+    let out = ""
+    for c in raw.trim().chars() {
+        if prefix && c == '#' { continue }
+        prefix = false
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) || (tag && (c == '_' || c == '-')) {
+            gap = count > 0
+            continue
+        }
+        if gap {
+            if count + 1 >= limit { break }
+            out.push(if tag { "-" } else { " " })
+            count += 1
+            gap = false
+        }
+        out.push_char(if tag { std.text.lower_char(c) } else { c })
+        count += 1
+        // Rust's full lowercase mapping expands dotted I; Blood's is scalar-only.
+        if tag && c == 0x130 && count < limit { out.push_scalar(0x307); count += 1 }
+        if count == limit { break }
+    }
+    move out
+}
+
+fn add_note_tag(mut tags: Vec<str>, raw: str) {
+    let tag = clean_note_label(raw, true)
+    if !tag.is_empty() && !tags.contains(tag) { tags.push(move tag) }
+}
+
+priv fn card_tags(row: std.json.Value) -> Vec<str> {
+    let tags = Vec.new<str>()
+    let .Some(field) = row.get_view("tags") else { return [] }
+    if field is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } { add_note_tag(mut tags, value) }
+            if tags.len() == 5 { break }
+        }
+    }
+    move tags
+}
+
+priv fn project_note_card(row: std.json.Value, move id: str, move text: str) -> NoteCard {
+    let details = ""
+    for key in ["details", "body", "summary", "note"] {
+        let other = note_field(row, key)
+        if !other.is_empty() && other != text { details = move other; break }
+    }
+    let who = note_field(row, if row.get_view("owner") is .Some(_) { "owner" } else { "target" })
+    let start = 0u64
+    while start < who.len() && who.byte(start) == '@' { start += 1 }
+    let owner = std.text.from_utf8_slice(who[start..who.len()]) ?? ""
+    let status = note_status(row)
+    NoteCard { id, text, title: note_field(row, "title"), details, owner, status, tone: note_tone(row, status), tags: card_tags(row) }
+}
+
+// Keep raw offsets local to one revision. A synthetic ID is only a display
+// label: positions never refer to hidden entries or to a different revision.
+priv struct NoteSource {
+    root: std.json.Value,
+    key: str,
+    rows: buf<std.json.Value>,
+    high: u64,
+    slots: Vec<u64> = [],
+    cards: Vec<NoteCard> = [],
+}
+
+priv fn unique_fields(row: std.json.Value) fails { Problem } {
+    if row is .Object { keys, .. } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if !seen.insert(keys.get(i).clone()) { fail Problem { reason: "Duplicate room/notes field" } }
+        }
+    }
+}
+
+priv fn note_source(raw: str) -> NoteSource fails { Problem } {
+    let root = std.json.Value.parse(raw) ?? fail Problem { reason: "Invalid room/notes JSON" }
+    unique_fields(root)?
+    let key = ""
+    for name in ["items", "notes"] {
+        if root.get_view(name) is .Some(v) && v.is_array() {
+            if !key.is_empty() { fail Problem { reason: "Ambiguous room/notes binding" } }
+            key = name.clone()
+        }
+    }
+    let array = if key.is_empty() { std.mem.replace(mut root, .Null) } else { root.get(key) ?? .Null }
+    let .List { items } = move array else { fail Problem { reason: "Unsupported room/notes binding" } }
+    let reserved = Set.new<str>()
+    let high = items.len()
+    for i in 0..items.len() {
+        unique_fields(items.get(i))?
+        let id = note_field(items.get(i), "id")
+        if id.is_empty() { continue }
+        if id.starts_with("N") { high = std.num.max(high, std.num.parse_u64(id.strip_prefix("N") ?? "") ?? 0) }
+        if !reserved.insert(move id) { fail Problem { reason: "Duplicate note ID" } }
+    }
+    let overflow = items.len()
+    let src = NoteSource { root, key, rows: move items, high }
+    for i in 0..src.rows.len() {
+        let row = src.rows.get(i)
+        let id = note_field(row, "id")
+        if id.is_empty() {
+            id = "N${i + 1}"
+            while reserved.contains(id) { overflow += 1; id = "N$overflow" }
+        }
+        let (_, text) = headline(row)
+        if text.is_empty() { continue }
+        src.slots.push(i)
+        src.cards.push(project_note_card(row, move id, move text))
+    }
+    move src
+}
+
+fn NoteBook.parse(move raw: str, rev: u64, move doc: Option<str>) -> NoteBook fails { Problem } {
+    let src = note_source(raw)?
+    NoteBook { raw, rev, doc, items: move src.cards }
+}
+
+priv fn NoteSource.at(src: NoteSource, index: u64) -> u64 fails { Problem } {
+    if index >= src.slots.len() { fail Problem { reason: "Note no longer available" } }
+    src.slots[index]
+}
+
+// Replace in situ rather than rebuilding the note from its projection. A
+// shorthand string gains an object only when it needs a second field.
+priv fn put_note_field(row: std.json.Value, key: str, value: std.json.Value) -> std.json.Value fails { Problem } {
+    let out = std.json.object()
+    if row.is_str() { out.push("text", row) }
+    let replaced = false
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key {
+                if value.is_str() && !values.get(i).is_str() && !(key == "title" && values.get(i).is_null()) {
+                    fail Problem { reason: "Cannot replace non-string note $key" }
+                }
+                out.push(key, value)
+                replaced = true
+            } else { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    if !replaced { out.push(key, value) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+// A projection may skip malformed tags. Never use that as evidence the wire
+// field is empty or safe to overwrite. Null, as in Rust Kea, means missing.
+priv fn labelled_row(row: std.json.Value, card: NoteCard, label: NoteLabel, fill_missing: bool)
+    -> Option<std.json.Value> fails { Problem } {
+    if row.get_view("title") is .Some(old) && !old.is_null() && !old.is_str() {
+        fail Problem { reason: "Incompatible note title" }
+    }
+    let has_tags = false
+    if row.get_view("tags") is .Some(old) && !old.is_null() {
+        let .List { items } = old else { fail Problem { reason: "Incompatible note tags" } }
+        for i in 0..items.len() {
+            if !items.get(i).is_str() { fail Problem { reason: "Incompatible note tags" } }
+        }
+        has_tags = items.len() > 0
+    }
+    let set_title = !label.title.is_empty() && label.title != card.title && (!fill_missing || card.title.is_empty())
+    let set_tags = !label.tags.is_empty() && label.tags != card.tags && (!fill_missing || !has_tags)
+    if !set_title && !set_tags { return .None }
+
+    let next = row.clone()
+    if set_title {
+        // Preserve even the original spacing when the title *is* the body.
+        let (source, _) = headline(row)
+        if source == "title" {
+            next = put_note_field(row, "text", row.get("title") ?? .Null)?
+        }
+        next = put_note_field(next, "title", .Str { value: label.title.clone() })?
+    }
+    if set_tags {
+        let items = std.buf.new<std.json.Value>()
+        for tag in label.tags { items.push(.Str { value: tag.clone() }) }
+        next = put_note_field(next, "tags", .List { items: move items })?
+    }
+    .Some(move next)
+}
+
+priv fn checked_body(text: str) -> str fails { Problem } {
+    let body = text.trim()
+    if body.is_empty() { fail Problem { reason: "Empty note" } }
+    move body
+}
+
+fn NoteBook.patch(book: NoteBook, move change: NoteChange) -> str fails { Problem } {
+    let src = note_source(book.raw)?
+    match change {
+        .Add(text, tone) => {
+            let next = src.high.checked_add(1) ?? fail Problem { reason: "Note ID overflow" }
+            let note = std.json.object()
+            note.push("id", .Str { value: "N$next" })
+            note.push("text", .Str { value: checked_body(text)? })
+            note.push("status", .Str { value: "queued" })
+            note.push("tone", .Str { value: tone.wire() })
+            src.rows.push(std.json.ObjectBuilder.finish(move note))
+        },
+        .Move(from, to) => {
+            let i = src.at(from)?
+            let target = src.at(to)?
+            while i < target { src.rows.swap(i, i + 1); i += 1 }
+            while i > target { src.rows.swap(i, i - 1); i -= 1 }
+        },
+        .Edit(index, text, tone) => {
+            let i = src.at(index)?
+            let body = checked_body(text)?
+            let (key, old) = headline(src.rows.get(i))
+            if key == "title" { key = "text" }
+            if body != old {
+                let val: std.json.Value = .Str { value: move body }
+                let row = if key.is_empty() { move val } else { put_note_field(src.rows.get(i), key, val)? }
+                src.rows.set(i, move row)
+            }
+            if tone != src.cards[index].tone {
+                let row = put_note_field(src.rows.get(i), "tone", .Str { value: tone.wire() })?
+                src.rows.set(i, move row)
+            }
+        },
+        .Labels(patches, fill_missing) => {
+            let seen = Set.new<u64>()
+            let changed = false
+            for patch in patches {
+                if !seen.insert(patch.index) { fail Problem { reason: "Duplicate note label target" } }
+                let i = src.at(patch.index)?
+                if labelled_row(src.rows.get(i), src.cards[patch.index], patch.label, fill_missing)? is .Some(row) {
+                    src.rows.set(i, move row)
+                    changed = true
+                }
+            }
+            if !changed { return book.raw.clone() }
+        },
+        .Color(index) => {
+            let i = src.at(index)?
+            let tone = src.cards[index].tone.next()
+            let row = put_note_field(src.rows.get(i), "tone", .Str { value: tone.wire() })?
+            src.rows.set(i, move row)
+        },
+        .Toggle(index) => {
+            let i = src.at(index)?
+            let status = match src.cards[index].status {
+                .Assigned => fail Problem { reason: "Steward controls active notes" },
+                .Done => "queued",
+                .Queued | .Pending => "done",
+            }
+            let row = put_note_field(src.rows.get(i), "status", .Str { value: move status })?
+            src.rows.set(i, move row)
+        },
+    }
+    let list: std.json.Value = .List { items: move src.rows }
+    if src.key.is_empty() { return list.encode() }
+    put_note_field(src.root, src.key, list)?.encode()
+}

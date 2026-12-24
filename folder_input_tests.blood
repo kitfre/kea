@@ -1,0 +1,83 @@
+namespace blood_kea
+
+priv fn folder_ticket(mut d: Desk, expected: str) -> u64 {
+    let intent = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert intent == .CompleteFolder
+    let .Some(.CompleteFolder { ticket, raw }) = d.plan(intent) else { assert false; return 0 }
+    assert raw == expected && !d.folders.notice.is_empty()
+    ticket
+}
+
+test "Attach completion fills a unique path or a menu choice without submitting" {
+    let d = Desk.new(.Some(fixture(1)), "/repo")
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    let _ = d.key(enter)
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_CTRL }) == .Stay
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB, kind: terminal.KEY_REPEAT }) == .Stay
+    let one = folder_ticket(mut d, "/repo")
+    assert d.key(enter) == .Stay
+    assert d.apply(.FoldersCompleted { ticket: one, matches: FolderMatches { paths: ["/repo/"] } }, 1).is_none()
+    assert d.cfg.editor.text() == "/repo/" && d.folders.notice.is_empty()
+    let ticket = folder_ticket(mut d, "/repo/")
+    let choices = FolderMatches { paths: ["/repo/a/", "/repo/b/"] }
+    let _ = d.apply(.FoldersCompleted { ticket, matches: move choices }, 2)
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert d.folders.cursor == 1 && d.cfg.editor.text() == "/repo/"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL }) == .Stay
+    assert d.key(enter) == .Stay && d.cfg.edit is .AddWorkspace && d.folders.paths.is_empty()
+    assert d.cfg.editor.text() == "/repo/b/"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(enter) == .AddWorkspace
+    assert d.plan(.AddWorkspace) is .Some(.AddWorkspace { path: "/repo/b/", .. })
+}
+
+test "Attach ignores replies after cancel and reopen, edits or paste" {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/existing" }]
+    let d = Desk.new(.Some(move room), "/repo")
+    let add = tui.KeyEvent { code: '+' }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    let _ = d.key(add)
+    let old = folder_ticket(mut d, "")
+    let _ = d.key(esc)
+    let _ = d.key(esc)
+    assert d.cfg.edit is .None && d.plan(.CompleteFolder).is_none()
+    let _ = d.key(add)
+    let next = folder_ticket(mut d, "")
+    let _ = d.apply(.FoldersCompleted { ticket: old, matches: FolderMatches { paths: ["late/"] } }, 1)
+    assert d.cfg.editor.is_empty() && next != old
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.apply(.FoldersCompleted { ticket: next, matches: FolderMatches { paths: ["b/", "c/"] } }, 2)
+    assert d.cfg.editor.text() == "a" && d.folders.paths.is_empty()
+    let ticket = folder_ticket(mut d, "a")
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"b")
+    let _ = d.apply(.FoldersCompleted { ticket, matches: FolderMatches { paths: ["a/"] } }, 3)
+    assert d.cfg.editor.text() == "ab" && d.folders.notice.is_empty()
+}
+
+test "New Room Tab moves to project, then completes; field changes dismiss suggestions" {
+    let d = Desk.new()
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    let _ = d.key(tui.KeyEvent { code: 'x' })
+    assert d.key(tab) == .Stay && d.nav.new_field == 1
+    let old = folder_ticket(mut d, "")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT })
+    assert d.nav.new_field == 0
+    let _ = d.apply(.FoldersCompleted { ticket: old, matches: FolderMatches { paths: ["late/"] } }, 1)
+    assert d.nav.new_ws.is_empty() && d.nav.new_name.text() == "x"
+    let _ = d.key(tab)
+    let first = folder_ticket(mut d, "")
+    let _ = d.apply(.FoldersCompleted { ticket: first, matches: FolderMatches { paths: ["a/", "b/"] } }, 2)
+    assert d.key(tab) == .Stay && d.nav.new_ws.text() == "a/" && d.nav.new_field == 1
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+    assert d.nav.new_field == 0
+    let _ = d.key(tab)
+    let ticket = folder_ticket(mut d, "a/")
+    let _ = d.apply(.FoldersCompleted { ticket, matches: FolderMatches { paths: ["a/b/", "a/c/"] } }, 3)
+    assert d.key(esc) == .Stay && d.folders.paths.is_empty() && d.mode is .NewRoom
+    assert d.key(esc) == .Stay && d.mode is .Channels
+}

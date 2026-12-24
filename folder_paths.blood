@@ -1,0 +1,48 @@
+namespace blood_kea
+
+struct FolderMatches {
+    paths: Vec<str> = [],
+    notice: str = "",
+}
+
+// Leave dot components to the filesystem: link/.. need not be the launch directory.
+fn project_path(raw: str, cwd: str, home: str) -> str {
+    let path = raw.trim()
+    if path.is_empty() { return "" }
+    if !home.is_empty() {
+        if path == "~" { return home.clone() }
+        if path.starts_with("~/") {
+            let start = if home.ends_with("/") { 2u64 } else { 1u64 }
+            return "$home${path[start..path.len()]}"
+        }
+    }
+    std.path.join(cwd, path)
+}
+
+fn complete_folders(raw: str, cwd: str, home: str) -> FolderMatches needs { std.sys.Fs } {
+    if terminal.has_term_hazard(raw) { return FolderMatches { notice: "Invalid folder text" } }
+    // Expand only the directory we list. A trailing space in the leaf is literal.
+    let text = if raw == "~" && !home.is_empty() { "~/" } else { raw.clone() }
+    let split = if std.bytes.rfind_byte(text, '/') is .Some(i) { i + 1 } else { 0u64 }
+    let parent = text[0..split]
+    let prefix = text[split..text.len()]
+    let dir = if parent.is_empty() { cwd.clone() } else { project_path(parent, cwd, home) }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => return FolderMatches { notice: "Cannot list folder" },
+    }
+    entries.retain { e =>
+        e.kind is .Dir && e.name.starts_with(prefix) && (!e.name.starts_with(".") || prefix.starts_with("."))
+            && !terminal.has_term_hazard(e.name)
+    }
+    if entries.is_empty() { return FolderMatches { notice: "No matching folders" } }
+    entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let out = FolderMatches {}
+    for e in entries {
+        if out.paths.len() == 100 { out.notice = "First 100 matches · type more"; break }
+        // Keep a literal leading space or '~' from changing meaning on submit.
+        if parent.is_empty() && (e.name.starts_with(" ") || e.name == "~") {
+            out.paths.push("./${e.name}/")
+        } else { out.paths.push("$parent${e.name}/") }
+    }
+    move out
+}

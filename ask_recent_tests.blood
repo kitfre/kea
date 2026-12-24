@@ -1,0 +1,31 @@
+namespace blood_kea
+
+priv fn recent_chat(id: str, updated_ms: u64, visibility: str = "private") -> Channel {
+    Channel { id: id.clone(), name: .None, visibility: visibility.clone(), ephemeral: true, updated_ms }
+}
+
+test "Ask: only private quick chats are recent and no ephemeral chat participates in navigation" {
+    let d = Desk.new()
+    let channels: Vec<Channel> = [
+        choice("z", "Zulu"), recent_chat("d", 10), recent_chat("public", 40, "public"),
+        recent_chat("c", 20), choice("a", "Alpha"), recent_chat("b", 10),
+    ]
+    d.ask.update(channels)
+    d.nav.update(move channels, "a")
+    assert d.ask.cursor.is_none() && d.ask.recent.len() == 3
+    assert d.ask.recent[0].id == "c" && d.ask.recent[1].id == "b" && d.ask.recent[2].id == "d"
+    assert d.nav.channels.len() == 2 && d.nav.selected() == "a" && d.nav.channels[1].id == "z"
+    assert d.nav.adjacent("a", true) == .Open(1) && d.nav.adjacent("z", true) == .Open(0)
+    d.nav.previous = .Some("c")
+    assert d.nav.back() == .Stay
+}
+
+test "Ask: reload tracks the selected ID and returns to the composer if it vanishes" {
+    let d = Desk.new()
+    d.ask.update([recent_chat("a", 10), recent_chat("b", 20)])
+    d.ask.cursor = .Some(1)
+    d.ask.update([recent_chat("a", 30), recent_chat("b", 20)])
+    assert d.ask.cursor == .Some(0) && d.ask.recent[0].id == "a"
+    d.ask.update([choice("a", "Promoted"), recent_chat("b", 20)])
+    assert d.ask.cursor.is_none() && d.ask.recent.len() == 1
+}

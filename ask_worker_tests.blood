@@ -1,0 +1,100 @@
+namespace blood_kea
+
+priv fn quick_question() -> AskJob {
+    .Start { body: "hello", workspace: "", driver: "pi", model: .None }
+}
+
+test "Ask worker: start only sends once, after opening the room and starting its agent" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let opened = r#"{"type":"channel_opened","channel":{"id":"ch-13","name":"hello","kind":"room","closed":false,"visibility":"private","ephemeral":true,"memberIds":["kea-you"],"workspaces":[]}}"#
+        let started = r#"{"type":"session_started","session":{"id":"agent","status":"idle","channelId":"ch-13","role":"steward","handle":"steward","cwd":"/","driver":"pi"}}"#
+        let sent = r#"{"type":"channel_sent","channel_id":"ch-13","message":{"seq":4,"from":"kea-you","fromHandle":"you","body":"hello","timestampMs":123},"deliveries":[{"peer":"agent","status":"enqueued"}]}"#
+        assert replies.try_send(opened.clone()) is .Ok(_)
+        assert replies.try_send(started.clone()) is .Ok(_)
+        assert replies.try_send(move sent) is .Ok(_)
+        let .Started { room, session, sent: ack } = client.run_ask(quick_question()) else { assert false; return }
+        assert room.id == "ch-13" && room.ephemeral && room.visibility == "private" && session.id == "agent"
+        assert room.messages.len() == 1 && room.messages[0].seq == 4 && room.messages[0].body == "hello"
+        assert ack.message is .Some(m) && m.seq == 4 && ack.deliveries[0].peer == "agent"
+        for kind in ["channel_open_private", "session_start", "channel_send"] {
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            let row = std.json.Cursor.new(call.line)
+            assert row.field("type")?.as_str()? == kind
+            if kind == "channel_send" { assert row.field("target")?.as_str()? == "ch-13" && row.field("body")?.as_str()? == "hello" }
+        }
+        assert calls.try_recv() is .Err(.Empty)
+
+        // A room can survive an agent failure. No attempt to send without the agent.
+        assert replies.try_send(opened.clone()) is .Ok(_)
+        let .Failed(reason) = client.run_ask(quick_question()) else { assert false; return }
+        assert reason.contains("Room created") && reason.contains("no message sent")
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+
+        // A matching channel ID alone doesn't confirm a posted question.
+        assert replies.try_send(move opened) is .Ok(_)
+        assert replies.try_send(move started) is .Ok(_)
+        assert replies.try_send(r#"{"type":"channel_sent","channel_id":"ch-13"}"#) is .Ok(_)
+        let .Failed(warning) = client.run_ask(quick_question()) else { assert false; return }
+        assert warning.contains("send unconfirmed") && warning.contains("Recent")
+        for _ in 0..3 { assert calls.try_recv() is .Ok(_) }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Ask worker: a recent entry must still resolve to the same private ephemeral room" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        for ch in [
+            Channel { id: "other", name: .None, visibility: "private", ephemeral: true },
+            Channel { id: "ch-13", name: .None, visibility: "public", ephemeral: true },
+            Channel { id: "ch-13", name: .None, visibility: "private" },
+        ] {
+            assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: ch.clone(), messages: [] })) is .Ok(_)
+            assert client.run_ask(.Open("ch-13")) is .Failed(_)
+        }
+        assert replies.try_send(r#"{"type":"channel_messages","channel":{"id":"ch-13","name":"hello","visibility":"private","ephemeral":true},"messages":[]}"#) is .Ok(_)
+        assert client.run_ask(.Open("ch-13")) is .Opened(room) && room.id == "ch-13"
+    }
+}
+
+test "Ask worker: late navigation cannot replace Ask; recent reload keeps send warnings" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_ask()
+    let other = fixture(1)
+    other.id = "ch-8"
+    let _ = d.apply(.RoomOpened { room: other.clone() }, 0)
+    let _ = d.apply(.RoomCreated { room: move other, label: "late" }, 0)
+    let _ = d.apply(.RoomOpenFailed { id: "ch-8", reason: "offline" }, 0)
+    assert d.mode is .Ask && d.id() == "ch-7"
+    let _ = d.apply(.ChannelsLoaded { channels: [
+        choice("ch-7", "garden"), Channel { id: "ch-9", name: .None, visibility: "private", ephemeral: true },
+    ] }, 0)
+    assert d.ask.recent.len() == 1 && d.ask.recent[0].id == "ch-9" && d.nav.channels.len() == 1
+    let _ = d.apply(.ChannelsFailed { reason: "offline" }, 0)
+    assert d.ask.notice.contains("offline")
+    d.ask.busy = true
+    assert d.apply(.Ask { ticket: d.ask.ticket, reply: .Failed("send unconfirmed") }, 0) is .Some(.ReloadChannels)
+    let _ = d.apply(.ChannelsFailed { reason: "offline" }, 0)
+    assert d.ask.notice == "send unconfirmed"
+}
+
+test "Ask worker: global search retains only the active room and normal navigation targets" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.update([choice("ch-8", "other")], d.id())
+    let hits = Vec.new<SearchHit>()
+    for id in ["ch-9", "ch-7", "ch-8"] {
+        hits.push(SearchHit { channel_id: id.clone(), seq: 1, author: "agent", snippet: "found" })
+    }
+    let _ = d.apply(.SearchDone { room_id: "ch-7", query: "found", hits: move hits }, 0)
+    assert d.search.hits.len() == 2
+    assert d.search.hits[0].channel_id == "ch-7" && d.search.hits[1].channel_id == "ch-8"
+}

@@ -1,0 +1,89 @@
+namespace blood_kea
+
+test "phone context follows whole panes and gives the inspected call its own viewport" {
+    let d = Desk.new(.Some(fixture(1)))
+    for i in 10u64..22u64 {
+        let _ = d.live.upsert_session(Session {
+            id: "s$i", handle: .Some("peer$i"), channel: .Some("ch-7"), status: "running",
+        }, 1)
+    }
+    for i in 10u64..24u64 {
+        let _ = d.live.push_activity("s21", ActivityItem {
+            call_id: "c$i", summary: "Review $i", code: "code-$i", output: "result-$i",
+        }, 2)
+    }
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let app = tui.TestApp.new<Intent>(34, 11)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    assert app.contains("AGENTS (12)") && app.contains("@peer10") && app.contains("@peer11")
+    assert app.contains("Enter inspect") && !app.contains("@peer12")
+    app.resize(34, 8)
+    for i in 11u64..22u64 {
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert app.row(1).contains("@peer$i") && app.row(1).starts_with("╭›") && app.row(4).starts_with("╰")
+    }
+    assert !app.contains("code-") && !app.contains("result-")
+    d.ctx.next_history = .None
+    app.resize(34, 5)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    assert app.contains("@peer21") && !app.contains("╭") && app.contains("Enter inspect")
+    assert d.ctx.next_history == .Some(11)
+    d.ctx.next_history = .None
+    app.resize(30, 8)
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 30, false) }
+    assert d.ctx.next_history == .Some(11) && app.contains("ACTIVITY · @peer21") && !app.contains("AGENTS")
+    assert app.contains("Review 23") && app.contains("code-23") && app.contains("result-23")
+    for _ in 0u64..13u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 30, false) }
+    assert app.contains("Review 10") && !app.contains("code-") && !app.contains("result-")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 30, false) }
+    assert app.contains("code-10") && app.contains("result-10") && app.contains("Esc")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 30, false) }
+    assert app.contains("@peer21") && app.contains("12/12") && !app.contains("result-")
+}
+
+test "sidebar cards keep their height and focused session through completion and expiry" {
+    let d = Desk.new(.Some(fixture(1)))
+    let fern = Session { id: "f", handle: .Some("fern"), channel: .Some("ch-7"), status: "running" }
+    d.live.seed([fern.clone(), Session { id: "ash", channel: .Some("ch-7"), status: "idle" }], 1)
+    let app = tui.TestApp.new<Intent>(34, 24)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.row(1).contains("@fern") && app.row(5).contains("@ash") && !app.contains("ACTIVITY")
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    fern.status = "idle"
+    for i in 10u64..22u64 { fern.available_models.push(ModelOption { id: "m$i", label: "Model $i" }) }
+    let _ = d.live.upsert_session(move fern, 2)
+    d.ctx.next_history = .None
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.row(1).contains("@ash") && app.row(5).contains("@fern") && app.row(5).starts_with("╭›")
+    assert app.row(5).contains("Finished") && !app.contains("ACTIVITY")
+    assert d.ctx.next_history == .Some(0) // selected fern, ahead of the first visible card
+    d.ctx.next_history = .None
+    d.live.agents[0].history = .Failed
+    app.tick(3_000_000_000)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.row(5).contains("@fern") && app.row(8).starts_with("╰") && !app.contains("Finished")
+    assert app.row(5).contains("Idle") && !app.contains("ACTIVITY")
+    assert d.ctx.next_history == .Some(1)
+    d.ctx.next_history = .None
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.contains("Activity unavailable") && d.ctx.next_history.is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    app.resize(34, 8)
+    let _ = d.key(tui.KeyEvent { code: 'm' })
+    for _ in 0u64..11u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.contains("MODEL · @fern") && app.contains("Model 21") && !app.contains("Model 10")
+    let _ = d.live.remove_session("f")
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.contains("Agent changed") && !app.contains("MODEL · @ash")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+    assert app.contains("ADD AGENT") && app.contains("handle") && !app.contains("@fern")
+}

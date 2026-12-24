@@ -1,0 +1,110 @@
+namespace blood_kea
+
+priv fn notes_fixture() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.mode = .Notes
+    d.notes.loaded = true
+    d.notes.book.items = [
+        NoteCard { id: "N1", text: "Bring back the compact header for very narrow panes.", tone: .Amber },
+        NoteCard {
+            id: "N2", text: "Check the status line", title: "Polish", details: "Try a short terminal.",
+            owner: "fern", status: .Assigned, tone: .Mint, tags: ["ui", "small-screen"],
+        },
+        NoteCard { id: "N3", text: "Explain how to reload", status: .Pending },
+        NoteCard { id: "N4", text: "Revisit the footer", status: .Done, tone: .Sky },
+    ]
+    move d
+}
+
+test "Notes cards reflow with cursor; queue keeps book indices and never sends on Enter" {
+    provide { std.sys.Clock.Fixed } {
+        let d = notes_fixture()
+        let app = tui.TestApp.new<Intent>(100, 22)
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert app.contains("#garden") && app.row(0).contains("2 queued")
+        assert app.row(0).contains("1/3") && app.row(0).contains("1 done") && !app.contains("N4")
+        assert app.contains("› N1") && app.contains("@fern") && app.contains("assigned")
+        assert app.contains("Polish") && app.contains("Try a short terminal.") && app.contains("#ui #small-screen")
+        assert d.key(tui.KeyEvent { code: 'j' }) == .Stay && d.notes.cursor == 2
+        app.resize(34, 12)
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert app.contains("› N3") && !app.contains("N1")
+        assert d.key(tui.KeyEvent { code: 'k' }) == .Stay && d.notes.cursor == 1
+        let _ = d.key(tui.KeyEvent { code: 'N' })
+        let _ = d.key(tui.KeyEvent { code: ' ' })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert app.contains("✓ N1") && app.contains("› · N3") && !app.contains("N2")
+        assert app.contains("1 marked") && app.contains("Enter draft")
+        d.nav.channels = [Channel { id: "ch-7", name: .None, visibility: "public", members: ["s1"] }]
+        d.live.seed([Session { id: "s1", status: "idle", role: "steward", handle: .Some("fern"), channel: .Some("ch-7") }], 0)
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay && d.notes.mode is .Draft
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert app.contains("Draft to @fern") && app.contains("Ctrl+S send to room") && !app.contains("Enter save")
+        assert app.contains("Other @mentions quoted") && app.contains("Enter newline") && app.contains("Esc back")
+        assert d.notes.editor.text().contains("N1:") && !d.notes.editor.text().contains("N3:")
+        d.notes.stale = true
+        d.notes.notice = "Delivery unconfirmed · check before retrying"
+        let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+        assert app.contains("Delivery unconfirmed") && app.contains("retrying") && !app.contains("Notes may be stale")
+        assert !app.contains("Ctrl+S") && app.contains("Esc then r reload")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+        assert app.contains("Notes may be stale") && app.contains("r reload") && !app.contains("Esc then")
+    }
+}
+
+test "Notes phone shows visible positions, reopen and a way back from all done" {
+    let d = notes_fixture()
+    d.notes.book.items[0].status = .Done
+    d.notes.cursor = 1
+    let app = tui.TestApp.new<Intent>(34, 10)
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.row(0).contains("1/2") && app.row(0).contains("2 done") && app.contains("› N2")
+    assert app.contains("D show done") && app.contains("t label") && app.contains("T fill missing")
+    let _ = d.key(tui.KeyEvent { code: 'D' })
+    let _ = d.key(tui.KeyEvent { code: 'h' })
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.row(0).contains("1/4") && app.contains("› N1") && app.contains("d reopen")
+    assert app.contains("D hide done") && app.contains("t label") && app.contains("T fill missing")
+    for card in mut d.notes.book.items { card.status = .Done }
+    let _ = d.key(tui.KeyEvent { code: 'D' })
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.row(0).contains("4 done") && app.contains("All done") && !app.contains("N1")
+    assert app.contains("D show done") && app.contains("a add") && !app.contains("d reopen")
+}
+
+test "Notes labels keep title and body visible; labeling offers only cancel and navigation" {
+    let d = notes_fixture()
+    d.notes.cursor = 1
+    let app = tui.TestApp.new<Intent>(34, 12)
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.contains("Polish") && app.contains("Check the status line") && app.contains("#ui #small-screen")
+    assert app.contains("t label") && app.contains("T fill missing")
+    app.resize(34, 10)
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.contains("Polish") && app.contains("Check the status line") && app.contains("#ui")
+    d.notes.work = .Labeling
+    d.notes.notice = "Labeling 1/2…"
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.contains("Labeling 1/2…") && app.contains("Esc cancel") && app.contains("hjkl move")
+    assert !app.contains("t label") && !app.contains("T fill missing") && !app.contains("e edit")
+}
+
+test "Notes editor shows tone and save failure without losing stale guidance" {
+    let d = notes_fixture()
+    let app = tui.TestApp.new<Intent>(38, 11)
+    let _ = d.key(tui.KeyEvent { code: 'e' })
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.contains("Edit note") && app.contains("Amber") && app.contains("Enter save")
+    assert app.contains("narrow panes.") && app.contains("Alt+Enter newline")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    d.notes.work = .Saving
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.contains("Lavender") && app.contains("Saving…")
+    d.notes.work = .Idle
+    d.notes.notice = "Notes changed · refresh and review · Conflicting update"
+    d.notes.stale = true
+    let _ = app.draw { mut v => draw_notes(mut v, mut d) }
+    assert app.contains("Conflicting update") && app.contains("Ctrl+R keep as new") && !app.contains("Enter save")
+}

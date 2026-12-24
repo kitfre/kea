@@ -1,0 +1,191 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+enum NoteMode { Cards, Queue, Add, Edit, Draft }
+@derive(Copy)
+enum NoteWork { Idle, Loading, Saving, Sending, Labeling }
+struct Notes {
+    book: NoteBook = NoteBook {},
+    mode: NoteMode = .Cards,
+    work: NoteWork = .Idle,
+    loaded: bool = false,
+    stale: bool = false,
+    ticket: u64 = 0,
+    observed: u64 = 0,
+    cursor: u64 = 0,
+    show_done: bool = false,
+    marked: Vec<u64> = [],
+    editor: tui.TextInputState,
+    tone: NoteTone = .Mint,
+    notice: str = "",
+    target: Option<NoteTarget> = .None,
+}
+
+@derive(Copy, Eq)
+enum NoteAction { Load, Save, Move(u64), Toggle, Color, Send, Label, FillLabels }
+
+fn Notes.new() -> Notes { Notes { editor: tui.TextInputState.multiline() } }
+fn Notes.editing(n: Notes) -> bool { n.mode is .Add | .Edit | .Draft }
+fn note_columns(cols: u16) -> u64 { if cols < 76 { 1 } else { 2 } }
+
+// Cursor and marks always use positions in the same revision, never filtered row numbers.
+priv fn Notes.visible_at(n: Notes, i: u64) -> bool {
+    if i >= n.book.items.len() { return false }
+    let status = n.book.items[i].status
+    if n.mode is .Queue | .Draft { return status is .Queued | .Pending }
+    n.show_done || !(status is .Done)
+}
+
+fn Notes.visible(n: Notes) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    for i in 0..n.book.items.len() {
+        if n.visible_at(i) { rows.push(i) }
+    }
+    move rows
+}
+
+fn Notes.clamp(mut n: Notes) {
+    if n.visible_at(n.cursor) { return }
+    // Queue falls back to its first row. Cards prefer the successor, then predecessor.
+    let previous = 0u64
+    for i in n.visible() {
+        if n.mode is .Queue | .Draft || i > n.cursor { n.cursor = i; return }
+        previous = i
+    }
+    n.cursor = previous
+}
+
+fn Desk.open_notes(mut d: Desk, queue: bool) -> Intent {
+    if d.room.is_none() { return .Stay }
+    let ticket = d.notes.ticket
+    d.notes = Notes.new()
+    d.notes.ticket = ticket
+    if queue { d.notes.mode = .Queue }
+    d.mode = .Notes
+    .Notes(.Load)
+}
+
+priv fn Notes.edit_key(mut n: Notes, key: tui.KeyEvent) -> Intent {
+    let fresh = key.kind == terminal.KEY_PRESS
+    if n.stale && n.mode is .Add | .Edit && key.mods == terminal.MOD_CTRL && key.code == 'r' && fresh {
+        return .Notes(.Load)
+    }
+    if n.mode is .Draft {
+        if key.mods == terminal.MOD_CTRL && (key.code == 's' || key.code == 'S') && fresh { return .Notes(.Send) }
+        if key.code == terminal.KEY_ENTER && key.mods == 0 {
+            if fresh { let _ = n.editor.insert("\n") }
+            return .Stay
+        }
+    } else if key.code == terminal.KEY_TAB && key.mods == 0 {
+        if fresh { n.tone = n.tone.next() }
+        return .Stay
+    }
+    match n.editor.handle_key(key) {
+        .Submit => if fresh && !(n.mode is .Draft) { return .Notes(.Save) },
+        .Changed => if !n.stale { n.notice = "" },
+        _ => {},
+    }
+    .Stay
+}
+
+priv fn Notes.navigate(mut n: Notes, code: u32, cols: u16, reorder: bool) -> Intent {
+    let rows = n.visible()
+    let i = rows.index_of(n.cursor) ?? return .Stay
+    let stride = if n.mode is .Queue { 1u64 } else { note_columns(cols) }
+    let last = rows.len() - 1
+    let to = if code == 'j' || code == 'J' || code == terminal.KEY_DOWN { std.num.min(i + stride, last) }
+        else if code == 'k' || code == 'K' || code == terminal.KEY_UP { i.saturating_sub(stride) }
+        else if code == 'h' || code == 'H' || code == terminal.KEY_LEFT { i.saturating_sub(1) }
+        else if code == 'l' || code == 'L' || code == terminal.KEY_RIGHT { std.num.min(i + 1, last) }
+        else { return .Stay }
+    if reorder && n.mode is .Cards && to != i { return .Notes(.Move(rows[to])) }
+    n.cursor = rows[to]
+    .Stay
+}
+
+fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let fresh = key.kind == terminal.KEY_PRESS
+    if d.notes.work is .Saving | .Sending || (d.notes.work is .Loading && d.notes.editing()) { return .Stay }
+    if d.notes.work is .Labeling {
+        if c == terminal.KEY_ESCAPE && key.mods == 0 && fresh {
+            d.notes.ticket += 1
+            d.notes.work = .Idle
+            d.notes.notice = "Labeling cancelled"
+            return .Stay
+        }
+        return d.notes.navigate(c, d.cols, false)
+    }
+    if c == terminal.KEY_ESCAPE && key.mods == 0 && fresh {
+        if d.notes.work is .Loading || d.notes.mode is .Cards {
+            d.mode = .Read
+        } else {
+            if d.notes.mode is .Queue { d.notes.marked.clear() }
+            d.notes.mode = if d.notes.mode is .Draft { NoteMode.Queue } else { .Cards }
+            d.notes.editor.clear()
+            d.notes.target = .None
+            d.notes.clamp()
+            d.notes.notice = ""
+        }
+        return .Stay
+    }
+    if d.notes.work is .Loading { return .Stay }
+    if d.notes.editing() { return d.notes.edit_key(key) }
+    if key.mods != 0 && key.mods != terminal.MOD_SHIFT { return .Stay }
+    let shifted = key.mods == terminal.MOD_SHIFT || (c >= 'A' && c <= 'Z')
+    if c == 'r' && fresh { return .Notes(.Load) }
+    if !d.notes.loaded { return .Stay }
+    if (c == 'N' || c == 'n') && fresh {
+        d.notes.mode = if shifted { NoteMode.Queue } else { .Cards }
+        d.notes.marked.clear()
+        d.notes.clamp()
+        return .Stay
+    }
+    if d.notes.mode is .Cards && fresh && shifted && (c == 'D' || c == 'd') {
+        d.notes.show_done = !d.notes.show_done
+        d.notes.clamp()
+        return .Stay
+    }
+    if d.notes.stale && (c == 'a' || c == 'e') { d.notes.notice = "Notes changed · r reload"; return .Stay }
+    if d.notes.mode is .Cards && c == 'a' && fresh {
+        d.notes.mode = .Add
+        d.notes.editor.clear()
+        d.notes.tone = .Mint
+        d.notes.notice = ""
+        return .Stay
+    }
+    let i = d.notes.cursor
+    if !d.notes.visible_at(i) { return .Stay }
+    if fresh && d.notes.mode is .Cards {
+        if c == 'e' {
+            d.notes.editor.set_text(d.notes.book.items[i].text.clone())
+            d.notes.tone = d.notes.book.items[i].tone
+            d.notes.mode = .Edit
+            d.notes.notice = ""
+            return .Stay
+        }
+        if c == 't' || c == 'T' { return if shifted { .Notes(.FillLabels) } else { .Notes(.Label) } }
+        if c == 'd' { return .Notes(.Toggle) }
+        if c == 'c' { return .Notes(.Color) }
+    }
+    if fresh && d.notes.mode is .Queue {
+        if c == ' ' {
+            if d.notes.marked.contains(i) { d.notes.marked.retain { x => x != i } }
+            else { d.notes.marked.push(i) }
+            return .Stay
+        }
+        if c == terminal.KEY_ENTER {
+            if d.notes.stale { d.notes.notice = "Notes changed · r reload"; return .Stay }
+            let target = try { d.note_target()? } catch {
+                Problem { reason } => { d.notes.notice = reason; return .Stay },
+            }
+            d.notes.editor.set_text(note_quote(d.notes.book, d.notes.marked, i))
+            d.notes.target = .Some(move target)
+            d.notes.mode = .Draft
+            d.notes.notice = ""
+            return .Stay
+        }
+    }
+    if shifted && !fresh { return .Stay }
+    d.notes.navigate(c, d.cols, shifted)
+}

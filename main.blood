@@ -4,6 +4,7 @@ fn main() -> u8 {
     provide {
         std.sys.Host,
         Cant.Live,
+        ProjectRunner.Live,
         UsageSources.Live,
         kea_host.Wasm,
         VoiceIO,
@@ -18,13 +19,15 @@ fn main() -> u8 {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "claude-statusline" { return claude_statusline() }
         if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
-            std.sys.Stdio.eprintln("usage: blood-kea [attach [channel-name-or-id] | claude-statusline]")
+            std.sys.Stdio.eprintln("usage: bkea [attach [channel-name-or-id] | claude-statusline]")
             return if args.len() == 1 && args[0] == "--help" { 0u8 } else { 2u8 }
         }
         let client = local_client()
         try {
             let room: Option<Room> = if args.len() == 2 { .Some(client.read(args[1])?) } else { .None }
+
             let desk = Desk.new(move room, client.cwd)
+            desk.ask.profile = AskProfile.load() ?? AskProfile {}
             run(client, mut desk)?
             0u8
         } catch {
@@ -34,7 +37,7 @@ fn main() -> u8 {
 }
 
 fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, UsageSources, ProjectRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     loop {
         let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed => break }
         execute_command(client, move cmd, out_ch, waker)
@@ -51,13 +54,15 @@ fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
 }
 
 fn run(client: Client, mut desk: Desk)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-            std.tasks.Tasks, Cant, UsageSources, kea_host.Wasm, Voice } fails { Problem } {
+            std.tasks.Tasks, Cant, UsageSources, ProjectRunner, kea_host.Wasm, Voice } fails { Problem } {
     let config = tui.RunConfig { title: "Blood Kea" }
     let host = tui.open_host(config)
-    defer { let _ = terminal.Host.close(move host) }
-    if !host.is_tty() { fail Problem { reason: "Attach needs an interactive terminal" } }
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        fail Problem { reason: "Attach needs an interactive terminal" }
+    }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let waker = wake.waker()
@@ -68,6 +73,9 @@ fn run(client: Client, mut desk: Desk)
     defer std.sync.Channel.release(move cmd_ch)
     let out_ch = std.sync.Channel.unbounded<Outcome>()
     defer std.sync.Channel.release(move out_ch)
+    // Closing the answer channel also wakes the adapter on shutdown.
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
 
     // Run 3 background RPC workers inside a structured scope so slow Cant calls
     // (waking/spawning agents, switching models, searching, skills) never block
@@ -76,8 +84,16 @@ fn run(client: Client, mut desk: Desk)
         let t1 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
         let t2 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
         let t3 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
-        run_loop(mut screen, mut host, wake, mut desk, client, cmd_ch, out_ch)
+        let adapter = fork { project_loop(client, out_ch, waker, answers) }
+        run_loop(mut screen, mut host, wake, mut desk, client, cmd_ch, out_ch, answers)
+        std.sync.Channel.close(answers)
         std.sync.Channel.close(cmd_ch)
+        // Restore the terminal before waiting for a long-running project command.
+        let _ = terminal.Host.close(move host)
+        if desk.projects.current is .Some(r) && r.receipt.status == "running" {
+            std.sys.Stdio.eprintln("Waiting for Blood ${r.kind.title()} to finish before exiting…")
+        }
+        std.tasks.Task.join_ok(move adapter)
         std.tasks.Task.join_ok(move t1)
         std.tasks.Task.join_ok(move t2)
         std.tasks.Task.join_ok(move t3)
@@ -86,7 +102,8 @@ fn run(client: Client, mut desk: Desk)
 
 priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                  mut desk: Desk, client: Client,
-                 cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>)
+                 cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
+                 answers: std.sync.Channel<ProjectAnswer>)
     needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
     let runtime = ExtensionRuntime { plugin: .None }
@@ -100,21 +117,24 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             let feed = client.subscribe()?
             defer std.os.close_quiet(move feed)
             let pending = std.bytes.Bytes.new()
-            while screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, .Feed(feed.borrow())) {
+            while screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Feed(feed.borrow())) {
                 let changes = changed(feed, mut pending, mut desk, client.session, std.sys.Clock.now())?
                 if changes.resync || (changes.history && !desk.online) {
                     desk.online = true
-                    dispatch(cmd_ch, .Sync {
-                        active_room: desk.id(),
-                        load_activities: desk.ctx.shown(screen.rt.cols),
-                    })
+                    dispatch(cmd_ch, .Sync { active_room: desk.id() })
                 } else if changes.history {
                     if desk.room is .Some(room) {
-                        dispatch(cmd_ch, .ReadRoom { id: room.id.clone(), open: false, load_activities: false })
+                        dispatch(cmd_ch, .ReadRoom { id: room.id.clone(), open: false })
+                    }
+                }
+                // Don't replace a revision underneath a marked queue or editor.
+                if desk.mode is .Notes && (changes.notes || changes.resync) && desk.notes.work is .Idle {
+                    if !desk.notes.editing() && desk.notes.marked.is_empty() {
+                        if desk.plan_notes(.Load) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                     }
                 }
                 if changes.live { desk.stream.live_dirty = true }
-                if changes.history || changes.rail || changes.live || changes.resync {
+                if changes.history || changes.rail || changes.live || changes.resync || changes.notes {
                     screen.rt.mark_dirty()
                 }
             }
@@ -129,25 +149,59 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             },
         }
         let retry = std.sys.Clock.now() + 1_500_000_000
-        if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, .Retry(retry)) { return }
+        if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Retry(retry)) { return }
     }
+}
+
+// A session can reset without changing its ID. Only its latest request can
+// fill the card, even when an older read returns after a fresh one starts.
+priv fn Live.request_history(mut live: Live, idx: u64, announce: bool) -> Option<Command> {
+    live.history_ticket += 1
+    let ticket = live.history_ticket
+    live.agents[idx].history = .Loading(ticket)
+    .Some(.LoadActivities { session_id: live.agents[idx].session.id.clone(), ticket, announce })
+}
+
+// The panel nominates a visible card during layout. Consume that index before
+// any feed or worker event can reorder agents. One background read at a time;
+// its outcome schedules a fresh frame, which may show a different set of cards.
+fn Desk.card_history(mut d: Desk) -> Option<Command> {
+    let .Some(idx) = d.ctx.next_history else { return .None }
+    d.ctx.next_history = .None
+    if !d.online { return .None }
+    for a in d.live.agents { if a.history is .Loading(_) { return .None } }
+    d.live.request_history(idx, false)
+}
+
+fn Desk.load_skills(mut d: Desk) -> Option<Command> {
+    let .Some(scope) = d.cfg.active_scope(d) else {
+        d.cfg.notice = "Open a room or attach a folder to list skills"
+        return .None
+    }
+    d.cfg.notice = "Loading skills…"
+    .Some(.LoadSkills { revision: d.cfg.skill_revision, scope: move scope, cwd: d.project_dir() })
 }
 
 // Convert a user Intent into an optional background Command plus immediate
 // non-blocking UI feedback (status line, in-flight guard, local jumps).
-fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<Command> {
+fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
     match intent {
         .Quit | .Stay => .None,
         .Reload => .Some(.ReloadChannels),
+        .SubmitAsk => d.plan_ask(),
+        .CompleteFolder => d.request_folders(),
+        .Project(action) => d.plan_project(action),
+        .SyncRoom => .Some(.Sync { active_room: d.id() }),
+        .Notes(action) => d.plan_notes(action),
         .Open(index) => {
             if index >= d.nav.channels.len() { return .None }
             let id = d.nav.channels[index].id.clone()
-            .Some(.ReadRoom { id, open: true, load_activities: d.ctx.shown(cols) })
+            .Some(.ReadRoom { id, open: true })
         },
         .CreateRoom => {
             let name = d.nav.new_name.text().trim()
             let ws = d.nav.new_ws.text().trim()
-            d.nav.notice = "Creating #$name…"
+            d.nav.notice = "Opening #$name…"
             .Some(.CreateRoom { name, workspace: ws })
         },
         .SpawnAgent => {
@@ -155,9 +209,13 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             let driver = spawn_driver_name(d.ctx.spawn_driver)
             let role = spawn_role_name(d.ctx.spawn_role)
             let handle = d.ctx.spawn_handle.text().trim()
-            let cwd = if !room.workspaces.is_empty() { room.workspaces[0].path.clone() } else { client.cwd.clone() }
+            let cwd = d.project_dir()
+            // Cant's managed adapter dispatch currently requires a Pi launch.
+            let system_prompt: Option<str> = if driver == "pi" { project_agent_hint(room) } else { .None }
             d.ctx.notice = "Starting $role ($driver)…"
-            .Some(.SpawnAgent { room_id: room.id.clone(), spec: SpawnSpec { driver, cwd, channel: room.id.clone(), handle, role } })
+            .Some(.SpawnAgent { room_id: room.id.clone(), spec: SpawnSpec {
+                driver, cwd, channel: room.id.clone(), handle, role, system_prompt,
+            } })
         },
         .LoadOlder => {
             let .Some(room) = d.room else { return .None }
@@ -186,13 +244,13 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
                 target_channel,
                 current_channel: d.id(),
                 target_seq,
-                load_activities: d.ctx.shown(cols),
             })
         },
-        .LoadActivities => d.want_activities_cmd(false),
         .RefreshActivities => {
+            let .Some(idx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
+            if d.live.agents[idx].history is .Loading(_) { return .None }
             d.ctx.notice = "Refreshing activity…"
-            d.want_activities_cmd(true)
+            d.live.request_history(idx, true)
         },
         .ResumeAgent => {
             let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
@@ -283,14 +341,14 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             let path = d.cfg.editor.text().trim()
             d.cfg.edit = .None
             if path.is_empty() { return .None }
-            d.cfg.notice = "Adding workspace…"
+            d.cfg.notice = "Attaching project…"
             .Some(.AddWorkspace { room_id: room.id.clone(), path })
         },
         .RemoveWorkspace(idx) => {
             let .Some(room) = d.room else { return .None }
             if idx >= room.workspaces.len() { return .None }
             let path = room.workspaces[idx].path.clone()
-            d.cfg.notice = "Removing workspace…"
+            d.cfg.notice = "Detaching project…"
             .Some(.RemoveWorkspace { room_id: room.id.clone(), path })
         },
         .SavePrompt => {
@@ -312,14 +370,7 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
                 prompts: if prompts_all_empty(next) { .None } else { .Some(move next) },
             })
         },
-        .LoadSkills => {
-            let .Some(scope) = d.cfg.active_scope(d) else {
-                d.cfg.notice = "Open a room or mount a workspace to list skills"
-                return .None
-            }
-            d.cfg.notice = "Loading skills…"
-            .Some(.LoadSkills { room_id: d.id(), scope: move scope, cwd: d.cfg.active_cwd(d) })
-        },
+        .LoadSkills => d.load_skills(),
         .ToggleSkill(idx) => {
             if idx >= d.cfg.skills.len() { return .None }
             let .Some(scope) = d.cfg.active_scope(d) else { return .None }
@@ -328,9 +379,9 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             let verb = if next_enabled { "Enabling" } else { "Disabling" }
             d.cfg.notice = "$verb ${entry.name}…"
             .Some(.ToggleSkill {
-                room_id: d.id(),
+                revision: d.cfg.skill_revision,
                 scope: move scope,
-                cwd: d.cfg.active_cwd(d),
+                cwd: d.project_dir(),
                 name: entry.name.clone(),
                 enabled: .Some(next_enabled),
             })
@@ -341,8 +392,9 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             let entry = d.cfg.skills[idx]
             d.cfg.notice = "Opening ${entry.name}…"
             .Some(.ReadSkill {
+                revision: d.cfg.skill_revision,
                 scope: move scope,
-                cwd: d.cfg.active_cwd(d),
+                cwd: d.project_dir(),
                 name: entry.name.clone(),
                 digest: entry.digest.clone(),
             })
@@ -351,6 +403,7 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             if d.sending { return .None }
             let .Some(room) = d.room else { return .None }
             let body = d.draft.text()
+            d.stream.acknowledge()
             d.sending = true
             d.status = "Sending…"
             .Some(.Send { room_id: room.id.clone(), body })
@@ -360,6 +413,7 @@ fn Desk.plan(mut d: Desk, intent: Intent, client: Client, cols: u16) -> Option<C
             let .Some(room) = d.room else { return .None }
             let body = d.draft.text()
             let targets = d.live.room_busy_targets(room.id, body)
+            d.stream.acknowledge()
             d.sending = true
             d.status = if targets.is_empty() { "Sending…" } else { "Interrupting & sending…" }
             .Some(.InterruptAndSend { room_id: room.id.clone(), body, targets: move targets })
@@ -396,6 +450,9 @@ struct Screen {
     rt: tui.Runtime<Intent>,
     events: Vec<terminal.Event>,
     frame_due: u64 = 0,
+    finish_due: u64 = 0,
+    host_size: terminal.Winsize,
+    size_due: u64 = 0,
 }
 
 fn Screen.new(cols: u16, rows: u16, caps: terminal.Caps, config: tui.RunConfig) -> Screen {
@@ -404,40 +461,57 @@ fn Screen.new(cols: u16, rows: u16, caps: terminal.Caps, config: tui.RunConfig) 
     // to row 1 (outside a 2..bottom timeline band), and Zellij drops CSI T (SD)
     // when the cursor is outside the scroll region, freezing upward arrow scrolls.
     rt.enc.hard_scroll = false
-    Screen { rt, events: [] }
+    Screen { rt, events: [], host_size: terminal.winsize_cells(cols, rows) }
 }
 
 @derive(Copy)
 enum Until { Feed(std.os.BorrowedFd), Retry(u64) }
 
 const PULSE_NS: u64 = 160_000_000
+const SIZE_CHECK_NS: u64 = 500_000_000
 
 // The monotonic clock drives wakeups; wall time only ages the data. Tick
 // only while a spinner, elapsed timer or quota reading is visible.
 fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
-    if stage is .ConfigPage { return 0 }
+    if stage is .ConfigPage | .NotesPage | .AskPage { return 0 }
+    let now = std.sys.Clock.now()
+    // Reclaim the last finished pane even when no spinner or input remains.
+    if screen.finish_due != 0 && now >= screen.finish_due { screen.rt.mark_dirty() }
+    screen.finish_due = if stage is .Channels | .UsagePage { 0u64 } else { d.live.next_finish(d.id(), now) }
     let rail_anim = (stage is .Channels | .SplitLeft | .ThreeCol) && !d.nav.working.is_empty()
     let room_anim = !(stage is .Channels) && d.room is .Some(room) && d.live.has_busy(room.id)
     let usage_anim = stage is .UsagePage && !d.nav.working.is_empty()
     // Age quota readings without polling the providers again.
     let overview = stage is .UsagePage && d.usage.dashboard.page is .Overview
     let animate = rail_anim || room_anim || usage_anim
-    if !animate && !overview { return 0 }
-    let now = std.sys.Clock.now()
+    if !animate && !overview { return screen.finish_due }
     let interval = if animate { PULSE_NS } else { 30_000_000_000u64 }
     if now >= screen.frame_due || screen.frame_due > now + interval {
         screen.rt.mark_dirty()
         screen.frame_due = now + interval
     }
-    screen.frame_due
+    if screen.finish_due == 0 { screen.frame_due } else { std.num.min(screen.frame_due, screen.finish_due) }
 }
 
 fn drain_outcomes(mut screen: Screen, mut d: Desk,
-                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>) needs { std.sys.Clock } {
+                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
+                  answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock } {
     loop {
         match out_ch.try_recv() {
+            .Ok(.ProjectCall { call_id, query, deadline }) => {
+                if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
+                let reply: Result<ProjectReceipt, Problem> = match d.projects.query(call_id, move query) {
+                    .Ok((receipt, command)) => {
+                        if move command is .Some(cmd) { dispatch(cmd_ch, move cmd) }
+                        .Ok(move receipt)
+                    },
+                    .Err(problem) => .Err(move problem),
+                }
+                let _ = answers.try_send(ProjectAnswer { call_id, reply: move reply })
+                screen.rt.mark_dirty()
+            },
             .Ok(outcome) => {
                 screen.rt.mark_dirty()
                 if d.apply(move outcome, std.sys.Clock.now()) is .Some(follow) {
@@ -449,11 +523,21 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk,
     }
 }
 
+// A phone keyboard can change the PTY size without a final SIGWINCH.
+// Compare with the last PTY sample, not the grid: an unchanged PTY must
+// not undo a newer size reported directly in the terminal input stream.
+priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: bool) {
+    if !signaled && size.ws_col == screen.host_size.ws_col && size.ws_row == screen.host_size.ws_row { return }
+    screen.host_size = size
+    screen.rt.note_host_size(size)
+    screen.rt.resize(size.ws_col, size.ws_row)
+}
+
 // Wait on the terminal, background workers (WAIT_WAKE), and Cant feed together.
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                mut d: Desk, mut runtime: ExtensionRuntime, client: Client,
                cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
-               until: Until) -> bool
+               answers: std.sync.Channel<ProjectAnswer>, until: Until) -> bool
     needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
             std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
     let (extra, deadline) = match until {
@@ -462,7 +546,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     }
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
-        drain_outcomes(mut screen, mut d, cmd_ch, out_ch)
+        drain_outcomes(mut screen, mut d, cmd_ch, out_ch, answers)
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
         if d.voice.job.is_some() {
             if d.poll_voice(mut runtime) { screen.rt.mark_dirty() }
@@ -476,34 +560,44 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             }
             let _ = screen.rt.render(std.sys.Clock.now()) { mut v => draw(mut v, mut d, client.session) }
             if !screen.rt.flush(mut host) { return false }
+            if d.card_history() is .Some(cmd) { dispatch(cmd_ch, move cmd) }
         }
         let now = std.sys.Clock.now()
         if deadline != 0 && now >= deadline { return true }
+        if screen.size_due == 0 { screen.size_due = now + SIZE_CHECK_NS }
+        if wake_at == 0 || screen.size_due < wake_at { wake_at = screen.size_due }
         let due = screen.rt.keys.wait_deadline(wake_at)
-        let ns = if due == 0 { -1i64 } else { due.saturating_sub(now).to_i64() }
+        let ns = due.saturating_sub(now).to_i64()
         host.sync_input_deadline(screen.rt.keys.deadline)
         let ready = wake.wait_host(mut host, extra, ns)
         if ready < 0 { return false }
-        if ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0 {
-            let size = host.size()
-            screen.rt.resize(size.ws_col, size.ws_row)
+        let signaled = ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0
+        let woke = std.sys.Clock.now()
+        if signaled || woke >= screen.size_due {
+            screen.sync_size(host.size(), signaled)
+            screen.size_due = woke + SIZE_CHECK_NS
         }
         let n = if ready & terminal.WAIT_INPUT != 0 { host.read(host.now(), mut scratch) } else { 0i64 }
         if n < 0 { return false }
         screen.events.clear()
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), std.sys.Clock.now(), mut screen.events)
         for event in screen.events {
+            if event is .Resize { cols, rows, inband, .. } {
+                if !inband { screen.host_size = terminal.winsize_cells(cols.to_u16(), rows.to_u16()) }
+                let _ = screen.rt.route_event(event)
+                continue
+            }
             screen.rt.mark_dirty()
             let input = d.input(event, screen.rt.rx.view_of())
             let size = kea_ext.Viewport { columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64() }
             let resolved = d.resolve_voice(mut runtime, input, size)
             let intent = d.resolve_usage(mut runtime, resolved, size)
             if intent is .Quit { return false }
-            if d.plan(intent, client, screen.rt.cols) is .Some(cmd) {
+            if d.plan(intent) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)
             }
         }
-        drain_outcomes(mut screen, mut d, cmd_ch, out_ch)
+        drain_outcomes(mut screen, mut d, cmd_ch, out_ch, answers)
         if ready & terminal.WAIT_EXTRA != 0 { return true }
     }
     false

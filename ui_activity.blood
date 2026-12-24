@@ -1,0 +1,140 @@
+namespace blood_kea
+
+priv fn agent_tint(a: AgentState) -> tui.Color {
+    match a.session.id.hash() % 5 { 0 => lavender(), 1 => sky(), 2 => mint(), 3 => amber(), _ => rose() }
+}
+
+priv struct ActivityFace {
+    icon: str, label: str, color: tui.Color, elapsed: str = "",
+}
+
+priv fn activity_face(a: AgentState, now: u64) -> ActivityFace {
+    let status = a.session.status
+    if status == "waiting_permission" {
+        return ActivityFace { icon: "⚠", label: "Waiting for permission", color: amber() }
+    }
+    if busy_status(status) {
+        let label = if a.replying { "Replying" } else if !a.activity.is_empty() { a.activity.clone() }
+                    else if status == "starting" { "Starting" } else { "Working" }
+        return ActivityFace { icon: pulse_glyph(now), label, color: agent_tint(a), elapsed: elapsed_label(now, a.started_ns) }
+    }
+    if status == "interrupted" || (status == "idle" && a.session.interrupted_turn_seq.is_some()) {
+        return ActivityFace { icon: "⊘", label: "Interrupted", color: amber() }
+    }
+    if status == "error" || (status == "idle" && a.session.last_error.is_some()) {
+        return ActivityFace { icon: "✗", label: "Error", color: rose() }
+    }
+    if status == "idle" && now < a.finished_until { return ActivityFace { icon: "✓", label: "Finished", color: mint() } }
+    let label = match status { "idle" => "Idle", "hibernated" => "Hibernated", "stopped" => "Stopped", _ => "Unknown" }
+    ActivityFace { icon: "○", label, color: soft() }
+}
+
+priv fn activity_more(more: u64, width: u64) -> str {
+    if more == 0 { return "" }
+    let count = " +$more"
+    if width >= count.len() + 13 { "$count more" } else if width >= count.len() + 3 { move count } else { "" }
+}
+
+priv fn activity_row(mut v: tui.View<Intent>, width: u64, edge: tui.Color, mark: str, text: str, color: tui.Color) {
+    let line = make_preview("$mark $text", width.saturating_sub(4))
+    let pad = std.text.repeat(" ", width.saturating_sub(3 + line.str_width()))
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span("│ ", tinted(edge))
+        v.span(line, tinted(color))
+        v.span("$pad│", tinted(edge))
+    }
+}
+
+priv fn prior_action(a: AgentState, before: u64) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i -= 1
+        let item = a.items[i]
+        if item.active || item.summary.trim().is_empty() || thought_activity(item.tool_name, item.call_id) { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn action_row(mut v: tui.View<Intent>, width: u64, edge: tui.Color, step: ActivityItem, completed: bool) {
+    // History may be interrupted; a completed REPL eval doesn't prove command success.
+    let mark = if step.is_error { "✗" } else if completed && !step.inferred { "✓" } else { "·" }
+    activity_row(mut v, width, edge, mark, step.summary, if step.is_error { rose() } else { soft() })
+}
+
+// A four-row unit in both the room strip and the agent list. Only summaries
+// cross this boundary; the inspector owns code and output.
+fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0) {
+    let tint = agent_tint(a)
+    let edge = if selected { tint } else { tint.tint(base(), 110) }
+    let face = activity_face(a, v.now())
+    let lead = if selected { "╭› " } else { "╭─ " }
+    let busy = busy_status(a.session.status)
+    let tag = if busy { face.elapsed.clone() } else { " · ${face.label}" }
+    // The status identifies an inactive card; shorten the count before losing it.
+    let reserved = if busy { 9u64 } else { 9 + tag.str_width() }
+    let badge = activity_more(more, width.saturating_sub(reserved))
+    if !badge.is_empty() { badge.push(" ") }
+    let space = width.saturating_sub(lead.str_width() + face.icon.str_width() + badge.str_width() + 4)
+    if space < tag.str_width() + 3 { tag = "" }
+    let name = make_preview("@${agent_handle(a.session)}", space.saturating_sub(tag.str_width()))
+    let rule = std.text.repeat("─", space.saturating_sub(name.str_width() + tag.str_width()))
+    v.col(tui.Box {
+        width: .Fixed(width.to_u16()), height: .Fixed(PANE_ROWS.to_u16()), clip: true,
+        background: panel().tint(tint, if selected { 48u8 } else { 18u8 }),
+    }) { mut v =>
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.span(lead, tinted(edge))
+            v.span(face.icon, tinted(face.color))
+            v.span(" $name", tui.Style { foreground: tint, bold: true })
+            v.span(tag, tinted(if busy { soft() } else { face.color }))
+            v.span(" $rule", tinted(edge))
+            if !badge.is_empty() { v.span(badge, tinted(ink())) }
+            v.span("─╮", tinted(edge))
+        }
+        let latest: Option<u64> = if busy { .None } else { prior_action(a, a.items.len()) }
+        let previous = if busy { a.last_step() } else { prior_action(a, latest ?? 0) }
+        if previous is .Some(i) {
+            action_row(mut v, width, edge, a.items[i], busy)
+        } else {
+            let session = a.session
+            let role = if session.role.is_empty() { "agent" } else { session.role.clone() }
+            let model = session.model ?? session.driver
+            let meta = if model.is_empty() { move role } else { "$role · $model" }
+            activity_row(mut v, width, edge, "·", meta, soft())
+        }
+        if busy {
+            if width < 28 && a.session.status == "waiting_permission" { face.label = "Permission" }
+            activity_row(mut v, width, edge, "›", face.label, face.color)
+        } else if latest is .Some(i) {
+            action_row(mut v, width, edge, a.items[i], false)
+        } else {
+            let empty = match a.history {
+                .Loading(_) => "Loading activity…", .Failed => "Activity unavailable", .Cold | .Ready => "No recent activity",
+            }
+            activity_row(mut v, width, edge, "·", empty, soft())
+        }
+        v.text("╰${std.text.repeat("─", width.saturating_sub(2))}╯", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: edge })
+    }
+}
+
+fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64) {
+    let face = activity_face(a, v.now())
+    let prefix = if width >= 30 { "  ${face.icon} " } else { "${face.icon} " }
+    let available = width.saturating_sub(prefix.str_width())
+    let badge = activity_more(more, available)
+    let space = available.saturating_sub(badge.str_width())
+    let waiting = a.session.status == "waiting_permission"
+    let label = if waiting && space < 34 { " · Permission" }
+                else if a.replying && a.session.status == "running" { " is replying" }
+                else { " · ${face.label}" }
+    let name = make_preview("@${agent_handle(a.session)}", space * 2 / 5)
+    let body = "$name$label"
+    let dur = if space >= name.str_width() + face.elapsed.str_width() + 10 { face.elapsed.clone() } else { "" }
+    let line = make_preview(body, space.saturating_sub(dur.str_width()))
+    v.rich(tui.TextOptions { width: .Fixed(width.to_u16()), height: .Fixed(1) }) { mut v =>
+        v.span(prefix, tinted(face.color))
+        v.span("$line$dur", tinted(if waiting { amber() } else { ink() }))
+        v.span(badge, tinted(soft()))
+    }
+}

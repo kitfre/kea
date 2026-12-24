@@ -1,0 +1,43 @@
+namespace blood_kea
+
+test "project paths trim on submit and expand only the launch directory and home" {
+    assert project_path("  ", "/work", "/me") == ""
+    assert project_path(" /abs/../a  ", "/work", "/me") == "/abs/../a"
+    assert project_path("  notes ", "/work/", "/me") == "/work/notes"
+    assert project_path("./link/../a", "/work", "/me") == "/work/./link/../a"
+    assert project_path("../a", "/work", "/me") == "/work/../a"
+    assert project_path("~", "/work", "/me") == "/me"
+    assert project_path("~/My docs/", "/work", "/me/") == "/me/My docs/"
+    assert project_path("~other/*", "/work", "/me") == "/work/~other/*"
+}
+
+test "folder completion lists direct safe directories, keeping the typed spelling" {
+    provide { std.sys.MemFs } {
+        for name in ["zed", "My docs/東京", "Myriad", "my docs", ".git", "bad\nline"] {
+            std.sys.Fs.make_dir_all("/work/$name")?
+        }
+        std.sys.write_text("/work/My file", "")?
+        let all = complete_folders("", "/work", "/me")
+        assert all.notice.is_empty() && all.paths == ["My docs/", "Myriad/", "my docs/", "zed/"]
+        assert complete_folders("My ", "/work", "/me").paths == ["My docs/"]
+        assert complete_folders(".", "/work", "/me").paths == [".git/"]
+        assert complete_folders("./M", "/work", "/me").paths == ["./My docs/", "./Myriad/"]
+        assert complete_folders("../z", "/work/My docs", "/me").paths == ["../zed/"]
+        assert complete_folders("/work/My docs/東", "/", "/me").paths == ["/work/My docs/東京/"]
+        assert complete_folders("~/東", "/", "/work/My docs").paths == ["~/東京/"]
+        assert complete_folders("~", "/", "/work/My docs").paths == ["~/東京/"]
+        for raw in ["M*", "absent/", "bad\nline/"] {
+            let none = complete_folders(raw, "/work", "/me")
+            assert none.paths.is_empty() && !none.notice.is_empty()
+        }
+    }
+}
+
+test "folder completion caps sorted suggestions and signals truncation" {
+    provide { std.sys.MemFs } {
+        for i in 0..101u64 { std.sys.Fs.make_dir_all("/work/dir$i")? }
+        let result = complete_folders("dir", "/work", "/me")
+        assert result.paths.len() == 100 && !result.notice.is_empty()
+        assert result.paths[0] == "dir0/" && result.paths[99] == "dir98/"
+    }
+}

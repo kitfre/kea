@@ -1,0 +1,231 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+enum ProjectIntent { Inspect, Next, Previous, Run, Refresh }
+
+@derive(Copy, Eq)
+enum ProjectMount { Offline, Standby, Ready }
+
+enum ProjectQuery {
+    Request { caller: ProjectCaller, offer: ProjectActions, kind: ProjectKind },
+    Result { caller: ProjectCaller, run_id: str },
+}
+
+struct ProjectAnswer { call_id: str, reply: Result<ProjectReceipt, Problem> }
+
+@derive(std.Json)
+struct ProjectReceipt { run_id: str, status: str, action: str = "blood.check", report: Option<ProjectReport> = .None }
+
+struct ProjectRun {
+    room: str,
+    path: str,
+    caller: Option<ProjectCaller>,
+    receipt: ProjectReceipt,
+    kind: ProjectKind = .Check,
+    rev: u64 = 0,
+    detached: bool = false,
+}
+
+struct ProjectDetail {
+    room: str,
+    path: str,
+    kind: ProjectKind = .Check,
+    offer: Option<ProjectActions> = .None,
+    error: str = "",
+    fresh: bool = false,
+    detached: bool = false,
+    rev: u64 = 0,
+}
+
+struct Projects {
+    mount: ProjectMount = .Offline,
+    ticket: u64 = 0,
+    detail: Option<ProjectDetail> = .None,
+    current: Option<ProjectRun> = .None,
+    previous: Option<ProjectRun> = .None,
+}
+
+fn Projects.busy(p: Projects) -> bool {
+    p.current is .Some(r) && r.receipt.status == "running"
+}
+
+fn Projects.running(p: Projects, room: str) -> bool {
+    p.busy() && p.current is .Some(r) && r.room == room
+}
+
+fn Projects.run_for(p: Projects, room: str, path: str, rev: u64) -> Option<view ProjectRun> {
+    if p.detail is .Some(d) && d.fresh && d.room == room && d.path == path && d.rev == rev { return .None }
+    if p.current is .Some(r) && r.room == room && r.path == path && r.rev == rev { return .Some(r) }
+    if p.previous is .Some(r) && r.room == room && r.path == path && r.rev == rev { return .Some(r) }
+    .None
+}
+
+// Consume the old plan and invalidate in-flight inspections. The fallback is
+// visible only after the receipt leaves the two-run cache.
+priv fn Projects.show_receipt(mut p: Projects, room: str, path: str, rev: u64, kind: ProjectKind) {
+    p.ticket += 1
+    p.detail = .Some(ProjectDetail {
+        room: room.clone(), path: path.clone(), rev, kind, error: "Result expired · Esc to reopen",
+    })
+}
+
+// The command and the receipt refer to the same plan, root and requester.
+priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
+                       move caller: Option<ProjectCaller>, move plan: ProjectPlan) -> (ProjectReceipt, Command) {
+    let receipt = ProjectReceipt { run_id: id.clone(), status: "running", action: plan.kind.id() }
+    let run = ProjectRun {
+        room: room.clone(), path: path.clone(), rev, caller: caller.clone(), kind: plan.kind, receipt: receipt.clone(),
+    }
+    p.previous = std.mem.replace(mut p.current, .Some(move run))
+    if p.detail is .Some(d) && d.room == room && d.path == path && d.rev == rev && !d.detached {
+        p.show_receipt(room, path, rev, plan.kind)
+    }
+    let command = Command.RunProject { run_id: id.clone(), room: room.clone(), path: path.clone(), rev, caller, plan }
+    (move receipt, move command)
+}
+
+// Only a request starts work. Polling never dispatches or retries a command.
+fn Projects.query(mut p: Projects, id: str, move query: ProjectQuery) -> Result<(ProjectReceipt, Option<Command>), Problem> {
+    let unavailable = Problem { reason: "Project request unavailable" }
+    if p.mount != .Ready { return .Err(move unavailable) }
+    match move query {
+        .Result { caller, run_id } => {
+            if p.current is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.receipt.clone(), .None)) }
+            if p.previous is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.receipt.clone(), .None)) }
+            .Err(move unavailable)
+        },
+        .Request { caller, offer, kind } => {
+            if p.busy() { return .Err(Problem { reason: "A project action is already running" }) }
+            let .Some(plan) = offer.plan(kind) else { return .Err(move unavailable) }
+            let (receipt, command) = p.start(id, caller.room, offer.cwd, caller.rev, .Some(caller.clone()), move plan)
+            .Ok((move receipt, .Some(move command)))
+        },
+    }
+}
+
+priv fn ProjectRun.owned_by(r: ProjectRun, caller: ProjectCaller, id: str) -> bool {
+    r.receipt.run_id == id && r.room == caller.room && r.caller is .Some(owner) && owner.id == caller.id && (r.rev == caller.rev || r.receipt.status == "stale")
+}
+
+priv fn attached(folders: Vec<ChannelWorkspace>, path: str) -> bool {
+    for ws in folders { if ws.path == path { return true } }
+    false
+}
+
+fn Projects.watching(p: Projects, id: str) -> bool {
+    (p.detail is .Some(d) && d.room == id) || p.running(id)
+}
+
+fn Projects.observe(mut p: Projects, ch: Channel) {
+    if ch.closed || ch.ephemeral || ch.archived_at.is_some() { p.reconcile(ch.id, []); return }
+    p.reconcile(ch.id, ch.workspaces, ch.workspaces_rev)
+}
+
+fn Projects.sync_channels(mut p: Projects, channels: Vec<Channel>) {
+    if !p.busy() && p.detail.is_none() { return }
+    let found = false
+    for ch in channels {
+        if p.current is .Some(r) && r.room == ch.id { found = true }
+        if p.watching(ch.id) { p.observe(ch) }
+    }
+    if !found && p.busy() && p.current is .Some(r) { p.reconcile(r.room.clone(), []) }
+}
+
+// Inactive rooms can change too. Never let a detach + reattach revive a review.
+fn Projects.reconcile(mut p: Projects, room: str, folders: Vec<ChannelWorkspace>, rev: u64 = 0) {
+    if p.detail is .Some(d) && d.room == room && (d.rev != rev || !attached(folders, d.path)) {
+        // Keep the modal until Esc so a key can't target an unseen folder.
+        p.ticket += 1
+        p.detail = .Some(ProjectDetail { room: d.room.clone(), path: d.path.clone(), kind: d.kind, rev: d.rev,
+            fresh: true, detached: true, error: "Attachment changed · Esc to return" })
+    }
+    if p.busy() && p.current is .Some(r) && r.room == room && (r.rev != rev || !attached(folders, r.path)) {
+        let r = r.clone()
+        r.detached = true
+        p.current = .Some(move r)
+    }
+}
+
+priv fn ProjectKind.adjacent(kind: ProjectKind, forward: bool) -> ProjectKind {
+    match kind {
+        .Check => if forward { .Test } else { .Build },
+        .Test => if forward { .Build } else { .Check },
+        .Build => if forward { .Check } else { .Test },
+    }
+}
+
+fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
+    let .Some(room) = d.room else { return .None }
+    if room.ephemeral || !(d.mode is .Config) || !(d.cfg.tab is .Room) { return .None }
+    if intent is .Inspect | .Refresh {
+        let kind = ProjectKind.Check
+        let path = if intent is .Inspect {
+            if d.cfg.room_cursor < 2 || d.cfg.room_cursor >= room.attach_row() { return .None }
+            room.workspaces[d.cfg.room_cursor - 2].path.clone()
+        } else {
+            let .Some(detail) = d.projects.detail else { return .None }
+            if detail.room != room.id || !attached(room.workspaces, detail.path) || d.projects.busy() { return .None }
+            kind = detail.kind
+            detail.path.clone()
+        }
+        d.cfg.scroll = ConfigScroll {}
+        d.cfg.project_shown = .None
+        d.cfg.notice = ""
+        if intent is .Inspect {
+            if d.projects.run_for(room.id, path, room.workspaces_rev) is .Some(r) {
+                kind = r.kind
+                d.projects.show_receipt(room.id, path, room.workspaces_rev, kind)
+                return .None
+            }
+        }
+        d.projects.ticket += 1
+        d.projects.detail = .Some(ProjectDetail { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), kind, fresh: intent is .Refresh })
+        return .Some(.InspectProject { ticket: d.projects.ticket, path })
+    }
+    let .Some(detail) = d.projects.detail else { return .None }
+    if detail.room != room.id || detail.rev != room.workspaces_rev || !attached(room.workspaces, detail.path) { return .None }
+    if intent is .Next | .Previous {
+        if d.projects.run_for(room.id, detail.path, detail.rev).is_some() { return .None }
+        let .Some(offer) = detail.offer else { return .None }
+        let kind = detail.kind.adjacent(intent is .Next)
+        if offer.cwd != detail.path || offer.plan(kind).is_none() { return .None }
+        let detail = detail.clone()
+        detail.kind = kind
+        d.projects.detail = .Some(move detail)
+        d.cfg.scroll = ConfigScroll {}
+        d.cfg.project_shown = .None
+        return .None
+    }
+    if !(intent is .Run) || d.projects.busy() || d.projects.run_for(room.id, detail.path, detail.rev).is_some() { return .None }
+    let .Some(offer) = detail.offer else { return .None }
+    if offer.cwd != detail.path { return .None }
+    let .Some(plan) = offer.plan(detail.kind) else { return .None }
+    let path = detail.path.clone()
+    let id = "local-${d.projects.ticket}"
+    let (_, command) = d.projects.start(id, room.id, path, room.workspaces_rev, .None, move plan)
+    .Some(move command)
+}
+
+fn Projects.inspected(mut p: Projects, ticket: u64, move response: Result<ProjectActions, Problem>) {
+    if ticket != p.ticket { return }
+    // The first response fixes the reviewed plan (including the unique Build output).
+    if p.detail is .Some(d) && (d.offer.is_some() || !d.error.is_empty()) { return }
+    let .Some(d) = std.mem.replace(mut p.detail, .None) else { return }
+    match move response {
+        .Ok(offer) => if offer.cwd == d.path { d.offer = .Some(move offer) },
+        .Err(e) => d.error = e.reason,
+    }
+    p.detail = .Some(move d)
+}
+
+fn Projects.finished(mut p: Projects, id: str, move response: Result<ProjectReport, Problem>) {
+    let .Some(r) = p.current else { return }
+    if r.receipt.run_id != id || r.receipt.status != "running" { return }
+    let r = r.clone()
+    if r.detached || response is .Err(_) { r.receipt.status = "stale" }
+    else if move response is .Ok(report) {
+        r.receipt.status = report.status.clone()
+        r.receipt.report = .Some(move report)
+    }
+    p.current = .Some(move r)
+}

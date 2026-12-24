@@ -2,9 +2,14 @@ namespace blood_kea
 
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
-    Sync { active_room: str, load_activities: bool },
+    InspectProject { ticket: u64, path: str },
+    RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller> },
+    CompleteFolder { ticket: u64, raw: str },
+    Ask { ticket: u64, job: AskJob },
+    Notes { room: str, ticket: u64, task: NoteTask },
+    Sync { active_room: str },
     ReloadChannels,
-    ReadRoom { id: str, open: bool, load_activities: bool },
+    ReadRoom { id: str, open: bool },
     Send { room_id: str, body: str },
     InterruptAndSend { room_id: str, body: str, targets: Vec<QueuedTarget> },
     CancelTargets { room_id: str, targets: Vec<QueuedTarget>, for_queued: bool, in_context: bool },
@@ -12,10 +17,10 @@ enum Command {
     SpawnAgent { room_id: str, spec: SpawnSpec },
     ResumeAgent { room_id: str, session_id: str, handle: str, retry_interrupted: bool },
     SetModel { room_id: str, session_id: str, handle: str, model_id: str, label: str },
-    LoadActivities { session_id: str, announce: bool },
+    LoadActivities { session_id: str, ticket: u64, announce: bool },
     LoadOlder { room_id: str, before_seq: u64 },
     RunSearch { room_id: str, query: str },
-    JumpHit { target_channel: str, current_channel: str, target_seq: u64, load_activities: bool },
+    JumpHit { target_channel: str, current_channel: str, target_seq: u64 },
     LoadStatus,
     Backup(BackupRequest),
     RefreshUsage(u64),
@@ -24,9 +29,9 @@ enum Command {
     AddWorkspace { room_id: str, path: str },
     RemoveWorkspace { room_id: str, path: str },
     SavePrompts { room_id: str, prompts: Option<RoomPrompts> },
-    LoadSkills { room_id: str, scope: SkillScope, cwd: str },
-    ToggleSkill { room_id: str, scope: SkillScope, cwd: str, name: str, enabled: Option<bool> },
-    ReadSkill { scope: SkillScope, cwd: str, name: str, digest: str },
+    LoadSkills { revision: u64, scope: SkillScope, cwd: str },
+    ToggleSkill { revision: u64, scope: SkillScope, cwd: str, name: str, enabled: Option<bool> },
+    ReadSkill { revision: u64, scope: SkillScope, cwd: str, name: str, digest: str },
 }
 
 // Every part of a Usage refresh belongs to the same loaded instance.
@@ -34,6 +39,13 @@ enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), 
 
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
+    ProjectMount(ProjectMount),
+    ProjectCall { call_id: str, query: ProjectQuery, deadline: u64 },
+    ProjectInspected { ticket: u64, response: Result<ProjectActions, Problem> },
+    ProjectFinished { run_id: str, response: Result<ProjectReport, Problem> },
+    FoldersCompleted { ticket: u64, matches: FolderMatches },
+    Ask { ticket: u64, reply: AskReply },
+    Notes { room: str, ticket: u64, reply: NoteReply },
     ChannelsLoaded { channels: Vec<Channel> },
     ChannelsFailed { reason: str },
     SessionsLoaded { sessions: Vec<Session> },
@@ -43,7 +55,7 @@ enum Outcome {
     BackupLoaded(Backups),
     BackupFailed(str),
     StatusFailed { reason: str },
-    RoomOpened { room: Room, load_activities: bool },
+    RoomOpened { room: Room },
     RoomOpenFailed { id: str, reason: str },
     RoomRefreshed { room: Room },
     RoomMetaUpdated { channel: Channel, notice: str },
@@ -60,18 +72,18 @@ enum Outcome {
     AgentResumeFailed { room_id: str, reason: str },
     ModelSwitched { room_id: str, session: Session, notice: str },
     ModelSwitchFailed { room_id: str, reason: str },
-    ActivitiesLoaded { session_id: str, records: Vec<ActivityRecord>, announce: bool },
-    ActivitiesFailed { reason: str },
+    ActivitiesLoaded { session_id: str, ticket: u64, records: Vec<ActivityRecord>, announce: bool },
+    ActivitiesFailed { session_id: str, ticket: u64, reason: str },
     OlderLoaded { room_id: str, page: HistoryPage },
     OlderFailed { room_id: str, reason: str },
     SearchDone { room_id: str, query: str, hits: Vec<SearchHit> },
     SearchFailed { reason: str },
-    HitJumped { room: Option<Room>, older_pages: Vec<HistoryPage>, target_channel: str, target_seq: u64, load_activities: bool },
+    HitJumped { room: Option<Room>, older_pages: Vec<HistoryPage>, target_channel: str, target_seq: u64 },
     HitJumpFailed { reason: str },
-    SkillsLoaded { room_id: str, entries: Vec<SkillEntry>, notice: str },
-    SkillsFailed { reason: str },
-    SkillDocLoaded { doc: SkillDoc },
-    SkillDocFailed { reason: str },
+    SkillsLoaded { revision: u64, entries: Vec<SkillEntry>, notice: str },
+    SkillsFailed { revision: u64, reason: str },
+    SkillDocLoaded { revision: u64, doc: SkillDoc },
+    SkillDocFailed { revision: u64, reason: str },
 }
 
 fn format_handles(targets: Vec<QueuedTarget>) -> str {
@@ -103,32 +115,42 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, UsageSources, ProjectRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     match cmd {
-        .Sync { active_room, load_activities } => {
+        .InspectProject { ticket, path } => {
+            let response: Result<ProjectActions, Problem> = try { .Ok(inspect_project(path)?) } catch {
+                Problem { reason } => .Err(Problem { reason: move reason }),
+            }
+            emit_outcome(sink, waker, .ProjectInspected { ticket, response: move response })
+        },
+        .RunProject { plan, run_id, room, path, rev, caller } => {
+            let response: Result<ProjectReport, Problem> = try {
+                client.validate_project(room, path, caller, plan.kind, rev)?
+                .Ok(run_project(path, plan))
+            } catch {
+                Problem { reason } => .Err(Problem { reason: move reason }),
+            }
+            emit_outcome(sink, waker, .ProjectFinished { run_id, response: move response })
+        },
+        .CompleteFolder { ticket, raw } => {
+            let matches = complete_folders(raw, client.cwd, client.home)
+            emit_outcome(sink, waker, .FoldersCompleted { ticket, matches: move matches })
+        },
+        .Ask { ticket, job } => {
+            let reply = client.run_ask(move job)
+            emit_outcome(sink, waker, .Ask { ticket, reply: move reply })
+        },
+        .Notes { room, ticket, task } => {
+            let reply = try { client.run_notes(room, move task)? } catch { Problem { reason } => .Failed(reason) }
+            emit_outcome(sink, waker, .Notes { room, ticket, reply: move reply })
+        },
+        .Sync { active_room } => {
             try {
                 let channels = client.channels()?
                 emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
             } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
             let sessions = client.sessions() ?? []
-            let first_sid = ""
-            if load_activities && !active_room.is_empty() {
-                for s in sessions {
-                    if s.channel is .Some(cid) && cid == active_room {
-                        if s.role == "steward" || first_sid.is_empty() {
-                            first_sid = s.id.clone()
-                            if s.role == "steward" { break }
-                        }
-                    }
-                }
-            }
             emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions })
-            if !first_sid.is_empty() {
-                try {
-                    let records = client.activities(first_sid, 20)?
-                    emit_outcome(sink, waker, .ActivitiesLoaded { session_id: move first_sid, records: move records, announce: false })
-                } catch { Problem { reason } => emit_outcome(sink, waker, .ActivitiesFailed { reason }) }
-            }
             if !active_room.is_empty() {
                 try {
                     let room = client.read(active_room)?
@@ -142,12 +164,12 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
             } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
         },
-        .ReadRoom { id, open, load_activities } => {
+        .ReadRoom { id, open } => {
             try {
                 let room = client.read(id)?
                 if open {
                     if room.id != id { fail Problem { reason: "Unexpected channel" } }
-                    emit_outcome(sink, waker, .RoomOpened { room: move room, load_activities })
+                    emit_outcome(sink, waker, .RoomOpened { room: move room })
                 } else {
                     emit_outcome(sink, waker, .RoomRefreshed { room: move room })
                 }
@@ -185,7 +207,8 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         },
         .CreateRoom { name, workspace } => {
             try {
-                let ch = client.open_channel(name, workspace)?
+                let path = project_path(workspace, client.cwd, client.home)
+                let ch = client.open_channel(name, path)?
                 let label = ch.label().to_owned()
                 let room = client.read(ch.id)?
                 emit_outcome(sink, waker, .RoomCreated { room: move room, label })
@@ -219,11 +242,11 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 emit_outcome(sink, waker, .ModelSwitched { room_id, session: move session, notice: "@$handle → $label" })
             } catch { Problem { reason } => emit_outcome(sink, waker, .ModelSwitchFailed { room_id, reason: "Model switch failed: $reason" }) }
         },
-        .LoadActivities { session_id, announce } => {
+        .LoadActivities { session_id, ticket, announce } => {
             try {
                 let records = client.activities(session_id, 20)?
-                emit_outcome(sink, waker, .ActivitiesLoaded { session_id, records: move records, announce })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .ActivitiesFailed { reason }) }
+                emit_outcome(sink, waker, .ActivitiesLoaded { session_id, ticket, records: move records, announce })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .ActivitiesFailed { session_id, ticket, reason }) }
         },
         .LoadOlder { room_id, before_seq } => {
             try {
@@ -237,7 +260,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 emit_outcome(sink, waker, .SearchDone { room_id, query, hits: move hits })
             } catch { Problem { reason } => emit_outcome(sink, waker, .SearchFailed { reason }) }
         },
-        .JumpHit { target_channel, current_channel, target_seq, load_activities } => {
+        .JumpHit { target_channel, current_channel, target_seq } => {
             try {
                 let opened: Option<Room> = if target_channel != current_channel {
                     .Some(client.read(target_channel)?)
@@ -258,7 +281,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 }
                 emit_outcome(sink, waker, .HitJumped {
                     room: move opened, older_pages: move older_pages,
-                    target_channel, target_seq, load_activities,
+                    target_channel, target_seq,
                 })
             } catch { Problem { reason } => emit_outcome(sink, waker, .HitJumpFailed { reason }) }
         },
@@ -301,14 +324,15 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         },
         .AddWorkspace { room_id, path } => {
             try {
-                let ch = client.add_workspace(room_id, path)?
-                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Workspace added" })
+                let folder = project_path(path, client.cwd, client.home)
+                let ch = client.add_workspace(room_id, folder)?
+                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Project attached" })
             } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
         },
         .RemoveWorkspace { room_id, path } => {
             try {
                 let ch = client.remove_workspace(room_id, path)?
-                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Workspace removed" })
+                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Project detached" })
             } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
         },
         .SavePrompts { room_id, prompts } => {
@@ -317,26 +341,26 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Prompt saved" })
             } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
         },
-        .LoadSkills { room_id, scope, cwd } => {
+        .LoadSkills { revision, scope, cwd } => {
             try {
                 let entries = client.list_skills(move scope, cwd)?
-                emit_outcome(sink, waker, .SkillsLoaded { room_id, entries: move entries, notice: "" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillsFailed { reason }) }
+                emit_outcome(sink, waker, .SkillsLoaded { revision, entries: move entries, notice: "" })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillsFailed { revision, reason }) }
         },
-        .ToggleSkill { room_id, scope, cwd, name, enabled } => {
+        .ToggleSkill { revision, scope, cwd, name, enabled } => {
             let scope_reload = scope.clone()
             try {
                 client.set_skill_enabled(move scope, name.clone(), enabled)?
                 let entries = client.list_skills(move scope_reload, cwd)?
                 let state_lbl = if enabled == .Some(true) { "enabled" } else { "disabled" }
-                emit_outcome(sink, waker, .SkillsLoaded { room_id, entries: move entries, notice: "$name $state_lbl" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillsFailed { reason }) }
+                emit_outcome(sink, waker, .SkillsLoaded { revision, entries: move entries, notice: "$name $state_lbl" })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillsFailed { revision, reason }) }
         },
-        .ReadSkill { scope, cwd, name, digest } => {
+        .ReadSkill { revision, scope, cwd, name, digest } => {
             try {
                 let doc = client.read_skill(move scope, name, cwd, digest)?
-                emit_outcome(sink, waker, .SkillDocLoaded { doc: move doc })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillDocFailed { reason }) }
+                emit_outcome(sink, waker, .SkillDocLoaded { revision, doc: move doc })
+            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillDocFailed { revision, reason }) }
         },
     }
 }
@@ -348,14 +372,35 @@ priv fn Desk.seed_sessions(mut d: Desk, move sessions: Vec<Session>, now_ns: u64
 }
 
 // Reconcile one background Outcome on the single-owned UI loop.
-// Returns an optional follow-up Command (e.g. fetching activities after opening a room).
+// Returns an optional follow-up Command.
 fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command> {
+    // Opening Notes supersedes earlier navigation. A late reply must not
+    // switch rooms beneath an editor or a pending conditional write.
+    if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
+    if d.ask.active() {
+        if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
+        if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
+    }
+    let skill_revision = d.cfg.skill_revision
     match outcome {
+        .ProjectMount(mount) => d.projects.mount = mount,
+        .ProjectCall { .. } => (), // handled with its reply channel in drain_outcomes
+        .ProjectInspected { ticket, response } => d.projects.inspected(ticket, move response),
+        .ProjectFinished { run_id, response } => d.projects.finished(run_id, move response),
+        .FoldersCompleted { ticket, matches } => d.finish_folders(ticket, move matches),
+        .Ask { ticket, reply } => return d.finish_ask(ticket, move reply, now_ns),
+        .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
         .ChannelsLoaded { channels } => {
+            d.projects.sync_channels(channels)
+            d.ask.update(channels)
             d.nav.update(move channels, d.id())
             let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
         },
-        .ChannelsFailed { reason } => d.nav.notice = "Channels: $reason",
+        .ChannelsFailed { reason } => {
+            d.nav.notice = "Channels: $reason"
+            // The reload following a partial start must not erase a send warning.
+            if d.mode is .Ask && d.ask.notice.is_empty() { d.ask.notice = d.nav.notice.clone() }
+        },
         .SessionsLoaded { sessions } => d.seed_sessions(move sessions, now_ns),
         .QuotaLoaded { revision, kind, quota } => {
             if !d.extensions.enabled || revision != d.usage.revision { return .None }
@@ -394,10 +439,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             if d.mode is .Usage { d.usage.notice = "Status: $reason" }
             else if d.mode is .Config { d.cfg.notice = "Status: $reason" }
         },
-        .RoomOpened { room, load_activities } => {
-            d.open(move room)
-            if load_activities { return d.want_activities_cmd(false) }
-        },
+        .RoomOpened { room } => d.open(move room),
         .RoomOpenFailed { id, reason } => {
             if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
             d.nav.notice = "Could not open: $reason"
@@ -411,23 +453,23 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         },
         .RoomMetaFailed { reason } => d.cfg.notice = "Update failed: $reason",
         .RoomCreated { room, label } => {
-            d.open(move room)
-            d.status = "Created #$label"
+            if !(d.mode is .Notes) { d.open(move room) }
+            d.status = "Opened #$label"
         },
-        .RoomCreateFailed { reason } => d.nav.notice = "Create failed: $reason",
+        .RoomCreateFailed { reason } => d.nav.notice = "Open failed: $reason",
         .SentOk { room_id, body, sent, interrupted } => {
             let queued = d.live.record_sent(room_id, body, sent)
+            // Input continues while sending, even across an Ask detour.
+            // Acknowledgements own only the text actually submitted.
+            d.sending = false
             if d.id() == room_id {
-                d.sent()
+                if d.draft.text() == body { d.sent() }
                 if interrupted && !queued { d.status = "Interrupted & sent" }
-            } else {
-                d.sending = false
-                if d.saved.remove(room_id) is .Some(place) {
-                    let next = place
-                    next.draft.clear()
-                    next.status = ""
-                    d.saved.insert(room_id, move next)
-                }
+            } else if d.saved.remove(room_id) is .Some(place) {
+                let next = place
+                if next.draft.text() == body { next.draft.clear() }
+                next.status = ""
+                d.saved.insert(room_id, move next)
             }
         },
         .SendFailed { room_id, reason } => {
@@ -451,7 +493,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             let who = agent_handle(session)
             let _ = d.live.upsert_session(move session, now_ns)
             let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
-            if d.id() == room_id {
+            if d.id() == room_id && d.mode is .Context && !d.ctx.in_history {
                 d.ctx.agent_id = move sid
                 d.ctx.cursor = 0
                 d.ctx.expanded = ""
@@ -476,11 +518,18 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .ModelSwitchFailed { room_id, reason } => {
             if d.id() == room_id { d.ctx.notice = reason }
         },
-        .ActivitiesLoaded { session_id, records, announce } => {
-            d.live.load_activities(session_id, records)
-            if announce { d.ctx.notice = "Activity refreshed" }
+        .ActivitiesLoaded { session_id, ticket, records, announce } => {
+            if d.live.find_agent(session_id) is .Some(i) && d.live.agents[i].history == .Loading(ticket) {
+                d.live.load_activities(session_id, records)
+                if announce && d.ctx.agent_id == session_id { d.ctx.notice = "Activity refreshed" }
+            }
         },
-        .ActivitiesFailed { reason } => d.ctx.notice = "Activity: $reason",
+        .ActivitiesFailed { session_id, ticket, reason } => {
+            if d.live.find_agent(session_id) is .Some(i) && d.live.agents[i].history == .Loading(ticket) {
+                d.live.agents[i].history = .Failed
+                if d.ctx.agent_id == session_id { d.ctx.notice = "Activity: $reason" }
+            }
+        },
         .OlderLoaded { room_id, page } => {
             if d.id() == room_id {
                 let added = d.prepend_older(move page)
@@ -491,10 +540,17 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             if d.id() == room_id { d.status = "History: $reason" }
         },
         .SearchDone { room_id, query, hits } => {
-            if d.id() == room_id { d.search.apply(query, move hits, room_id) }
+            if d.id() != room_id { return .None }
+            // Global Cant hits include ephemeral rooms and have no visibility metadata.
+            // Discard their snippets before they can be displayed or selected for JumpHit.
+            hits.retain { hit =>
+                if hit.channel_id == room_id { return true }
+                for ch in d.nav.channels { if ch.id == hit.channel_id { break true } } else { false }
+            }
+            d.search.apply(query, move hits, room_id)
         },
         .SearchFailed { reason } => d.search.notice = "Search: $reason",
-        .HitJumped { room, older_pages, target_channel, target_seq, load_activities } => {
+        .HitJumped { room, older_pages, target_channel, target_seq } => {
             if room is .Some(opened) { d.open(move opened) }
             if d.id() == target_channel {
                 for page in older_pages { let _ = d.prepend_older(page.clone()) }
@@ -503,12 +559,11 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
                 }
                 d.seek_seq(target_seq)
                 d.status = "Jumped to #$target_seq"
-                if load_activities { return d.want_activities_cmd(false) }
             }
         },
         .HitJumpFailed { reason } => d.status = "Jump failed: $reason",
-        .SkillsLoaded { room_id, entries, notice } => {
-            if room_id == d.id() || room_id.is_empty() {
+        .SkillsLoaded { revision, entries, notice } => {
+            if revision == skill_revision {
                 d.cfg.skills = move entries
                 d.cfg.skills_loaded = true
                 if !d.cfg.skills.is_empty() && d.cfg.skill_cursor >= d.cfg.skills.len() {
@@ -517,22 +572,17 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
                 d.cfg.notice = notice
             }
         },
-        .SkillsFailed { reason } => d.cfg.notice = "Skills: $reason",
-        .SkillDocLoaded { doc } => {
+        .SkillsFailed { revision, reason } => { if revision == skill_revision { d.cfg.notice = "Skills: $reason" } },
+        .SkillDocLoaded { revision, doc } => {
+            if revision != skill_revision { return .None }
             d.cfg.skill_doc = .Some(move doc)
             d.cfg.scroll = ConfigScroll {}
             d.cfg.notice = ""
         },
-        .SkillDocFailed { reason } => d.cfg.notice = "Skill read: $reason",
+        .SkillDocFailed { revision, reason } => { if revision == skill_revision { d.cfg.notice = "Skill read: $reason" } },
+    }
+    if skill_revision != d.cfg.skill_revision && d.mode is .Config && d.cfg.tab is .Skills {
+        return d.load_skills()
     }
     .None
-}
-
-fn Desk.want_activities_cmd(mut d: Desk, force: bool) -> Option<Command> {
-    let rid = d.id()
-    if rid.is_empty() { return .None }
-    d.ctx.clamp(d.live, rid)
-    let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .None }
-    if !force && d.live.agents[aidx].activities_loaded { return .None }
-    .Some(.LoadActivities { session_id: d.live.agents[aidx].session.id.clone(), announce: force })
 }

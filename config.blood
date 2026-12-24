@@ -33,9 +33,11 @@ struct ConfigState {
     skill_cursor: u64 = 0,
     voice_selected: bool = false,
     review_shown: Option<kea_ext.SetupStage> = .None,
+    project_shown: Option<ProjectReview> = .None,
     skill_workspace_scope: bool = false,
     skills: Vec<SkillEntry> = [],
     skills_loaded: bool = false,
+    skill_revision: u64 = 0,
     skill_doc: Option<SkillDoc> = .None,
     scroll: ConfigScroll = ConfigScroll {},
     editor: tui.TextInputState,
@@ -68,11 +70,18 @@ fn prompts_all_empty(p: RoomPrompts) -> bool {
     p.common.is_none() && p.steward.is_none() && p.peer.is_none()
 }
 
-// Room settings rows: 0 = Visibility, 1 = Topic, 2..2+workspaces.len() = Workspaces.
-fn ConfigState.room_row_count(cfg: ConfigState, d: Desk) -> u64 {
-    let _ = cfg
-    let ws = if d.room is .Some(r) { r.workspaces.len() } else { 0u64 }
-    2 + ws
+// Visibility, Topic, one row per project, then Attach folder.
+fn Room.attach_row(room: Room) -> u64 { 2 + room.workspaces.len() }
+
+// A list (including a toggle's reload) belongs to the scope and primary folder
+// it was requested for. Switching away and back must not revive an old reply.
+fn ConfigState.invalidate_skills(mut cfg: ConfigState) {
+    cfg.skill_revision += 1
+    cfg.skills.clear()
+    cfg.skills_loaded = false
+    cfg.skill_cursor = 0
+    cfg.skill_doc = .None
+    if cfg.tab is .Skills { cfg.scroll = ConfigScroll {} }
 }
 
 fn ConfigState.skill_order(cfg: ConfigState) -> Vec<u64> {
@@ -95,19 +104,13 @@ fn ConfigState.selected_skill(cfg: ConfigState) -> Option<u64> {
 
 fn ConfigState.active_scope(cfg: ConfigState, d: Desk) -> Option<SkillScope> {
     if cfg.skill_workspace_scope {
-        let dir = if d.room is .Some(r) && !r.workspaces.is_empty() { r.workspaces[0].path.clone() } else { d.default_cwd.clone() }
+        let dir = d.project_dir()
         if dir.is_empty() { return .None }
         return .Some(.Workspace(dir))
     }
     let rid = d.id()
     if rid.is_empty() { return .None }
     .Some(.Room(rid))
-}
-
-fn ConfigState.active_cwd(cfg: ConfigState, d: Desk) -> str {
-    let _ = cfg
-    if d.room is .Some(r) && !r.workspaces.is_empty() { return r.workspaces[0].path.clone() }
-    d.default_cwd.clone()
 }
 
 fn ConfigState.select_tab(mut cfg: ConfigState, tab: ConfigTab) -> Intent {
@@ -173,6 +176,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if !(d.cfg.edit is .None) {
         d.cfg.scroll.follow = true
+        if d.cfg.edit is .AddWorkspace && d.folder_key(key) is .Some(intent) { return intent }
         if c == terminal.KEY_ESCAPE {
             d.cfg.edit = .None
             d.cfg.notice = ""
@@ -220,6 +224,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.scroll.by(c == terminal.KEY_PAGE_DOWN, step)
         return .Stay
     }
+    if d.projects.detail.is_some() { return d.project_key(key) }
     if d.voice_setup_open() { return d.setup_key(key) }
     if d.cfg.skill_doc.is_some() {
         if c == terminal.KEY_ESCAPE || (key.mods == 0 && (c == 'q' || c == 'h')) {
@@ -235,9 +240,10 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.mode = .Read
         return .Stay
     }
-    if key.mods != 0 { return .Stay }
-    if c == 'q' { return .Quit }
     let tab = d.cfg.tab
+    let shifted_plus = tab is .Room && key.mods == terminal.MOD_SHIFT && (c == '+' || c == '=')
+    if key.mods != 0 && !shifted_plus { return .Stay }
+    if c == 'q' { return .Quit }
     if c == '1' { return d.cfg.select_tab(.Room) }
     if c == '2' { return d.cfg.select_tab(.Prompts) }
     if c == '3' { return d.cfg.select_tab(.Skills) }
@@ -257,31 +263,40 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     match d.cfg.tab {
         .Room => {
-            let count = d.cfg.room_row_count(d)
+            let .Some(room) = d.room else { return .Stay }
+            let attach = room.attach_row()
             if c == terminal.KEY_UP || c == 'k' { d.cfg.room_cursor = d.cfg.room_cursor.saturating_sub(1) }
             if c == terminal.KEY_DOWN || c == 'j' {
-                if count > 0 { d.cfg.room_cursor = std.num.min(d.cfg.room_cursor + 1, count - 1) }
+                d.cfg.room_cursor = std.num.min(d.cfg.room_cursor + 1, attach)
             }
+            if key.kind != terminal.KEY_PRESS { return .Stay }
             if c == 'v' || ((c == terminal.KEY_ENTER || c == ' ') && d.cfg.room_cursor == 0) {
                 return .ToggleVisibility
             }
             if c == 't' || (c == terminal.KEY_ENTER && d.cfg.room_cursor == 1) {
-                let cur = if d.room is .Some(r) { r.topic.clone() } else { "" }
                 d.cfg.editor = tui.TextInputState.single_line()
-                d.cfg.editor.set_text(move cur)
+                d.cfg.editor.set_text(room.topic.clone())
                 d.cfg.edit = .Topic
                 d.cfg.notice = ""
                 return .Stay
             }
-            if c == '+' || c == 'n' {
+            if c == '+' || shifted_plus || c == 'n' || (c == terminal.KEY_ENTER && d.cfg.room_cursor == attach) {
+                d.cfg.room_cursor = attach
                 d.cfg.editor = tui.TextInputState.single_line()
-                if !d.default_cwd.is_empty() { d.cfg.editor.set_text(d.default_cwd.clone()) }
+                d.folders.dismiss()
+                if room.workspaces.is_empty() && !d.default_cwd.is_empty() { d.cfg.editor.set_text(d.default_cwd.clone()) }
                 d.cfg.edit = .AddWorkspace
                 d.cfg.notice = ""
                 return .Stay
             }
-            if (c == 'd' || c == 'x') && d.cfg.room_cursor >= 2 {
-                return .RemoveWorkspace(d.cfg.room_cursor - 2)
+            if d.cfg.room_cursor >= 2 && d.cfg.room_cursor < attach {
+                if c == terminal.KEY_ENTER {
+                    d.cfg.scroll = ConfigScroll {}
+                    d.cfg.project_shown = .None
+                    d.cfg.notice = ""
+                    return .Project(.Inspect)
+                }
+                if c == 'd' || c == 'x' { return .RemoveWorkspace(d.cfg.room_cursor - 2) }
             }
             if c == 'r' { return .LoadStatus }
         },
@@ -321,10 +336,8 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
                 if count > 0 { d.cfg.skill_cursor = std.num.min(d.cfg.skill_cursor + 1, count - 1) }
             }
             if c == 's' {
-                d.cfg.scroll = ConfigScroll {}
                 d.cfg.skill_workspace_scope = !d.cfg.skill_workspace_scope
-                d.cfg.skill_cursor = 0
-                d.cfg.skills_loaded = false
+                d.cfg.invalidate_skills()
                 d.cfg.notice = ""
                 return .LoadSkills
             }

@@ -56,7 +56,14 @@ fn clock_label(ms: u64) -> str needs { std.sys.Clock } {
     "${two(clock.hour)}:${two(clock.minute)}"
 }
 
-fn header(mut v: tui.View<Intent>, d: Desk, room: Room, docked: bool) {
+priv fn project_hint(room: Room) -> str {
+    let count = room.workspaces.len()
+    if count == 0 { return "f Projects" }
+    let more = if count > 1 { " +${count - 1}" } else { "" }
+    "f ◆ ${room.workspaces[0].project_name()}$more"
+}
+
+fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool) {
     let paused = d.stream.reading.is_some()
     let count = d.nav.unread(room.id, room.unread)
     let tint = if !d.online { amber() } else if count > 0 { sky() } else if paused { amber() } else { mint() }
@@ -66,86 +73,104 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, docked: bool) {
                 else if count > 1 { "↓ $count new messages · t" }
                 else if paused { "↑ paused" } else { "● live" }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
-        if !docked { v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true }) }
-        v.text_untrusted("#${room.name} · ${room.visibility}", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+        if d.quick_chat() {
+            v.text("Ask  ", tui.TextOptions { foreground: mint(), bold: true })
+            let scope = if room.visibility != "private" { "Not private" } else if room.ephemeral { "Private · 24h default" } else { "Private" }
+            if v.cols >= 52 {
+                v.text_untrusted(clean_one_line(room.name), tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+            }
+            v.text("$scope  ", tui.TextOptions { width: if v.cols >= 52 { .Hug } else { .Fill },
+                foreground: if room.visibility == "private" { soft() } else { amber() } })
+        } else {
+            let visibility = " · ${clean_one_line(room.visibility)}"
+            let available = cols.saturating_sub(4 + label.str_width() + visibility.str_width())
+            let name = make_preview(room.name, available)
+            let spare = available.saturating_sub(name.str_width())
+            let project = project_hint(room)
+            let needed = project.str_width() + 5 // three spaces on either side, one already reserved
+            let show_project = spare >= needed
+            let brand_space = if show_project { spare - needed } else { spare }
+            if !docked && brand_space >= 6 { v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true }) }
+            v.text_untrusted("#$name$visibility", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+            if show_project { v.text_untrusted("$project   ", tui.TextOptions { foreground: sky() }) }
+        }
         v.text(label, tui.TextOptions { foreground: tint })
     }
 }
 
-fn byline(mut v: tui.View<Intent>, msg: Message, session: str) needs { std.sys.Clock } {
-    let mine = msg.sender == session
-    let tint = if mine { mint() } else { sky() }
-    let time = clock_label(msg.ms)
-    let who = if mine { "you" } else { terminal.sanitize(msg.author) }
+priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, tint: tui.Color, meta: tui.Color, fresh: bool) {
+    let badge = if fresh { " ● NEW" } else { "" }
+    let width = cols.saturating_sub(5 + badge.str_width())
+    let suffix = if width >= detail.str_width() + 4 { " · $detail" } else { "" }
+    let who = make_preview(author, width.saturating_sub(suffix.str_width()))
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.span("  @$who", tui.Style { foreground: tint, bold: true })
-        v.span(" · $time", tui.Style { foreground: soft() })
+        v.span(suffix, tinted(meta))
+        if fresh { v.span(badge, tui.Style { foreground: mint(), bold: true }) }
     }
 }
 
-fn live_byline(mut v: tui.View<Intent>, reply: LiveReply) {
-    let pulse = pulse_glyph(v.now())
-    let who = terminal.sanitize(reply.author)
-    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-        v.span("  @$who", tui.Style { foreground: sky(), bold: true })
-        v.span(" · replying $pulse", tui.Style { foreground: lavender() })
-    }
-}
-
-fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str) needs { std.sys.Clock } {
-    let start = d.stream.top()
+fn timeline(mut v: tui.View<Intent>, d: Desk, room: Room, session: str, cols: u64) needs { std.sys.Clock } {
+    let start = d.stream.painted_top
     let limit = std.num.min(d.stream.len(), start + d.stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if limit == 0 {
             v.text("  No messages yet. Press i to write, or a → n to start an agent.", tui.TextOptions { foreground: soft() })
         }
         for i in start..limit {
+            let lead = d.stream.lead(i)
+            let mine = lead is .Some(first) && room.messages[first.index].sender == session
+            let fresh = !mine && lead is .Some(first) && first.tail && d.stream.is_new(room.messages[first.index].seq)
             match d.stream.row(i).content {
-                .Byline(index) => byline(mut v, room.messages[index], session),
-                .LiveByline(index) => live_byline(mut v, d.live.replies[index]),
+                .Byline(index) => {
+                    let msg = room.messages[index]
+                    let author = if mine { "you" } else { msg.author.clone() }
+                    byline(mut v, cols, author, clock_label(msg.ms), if mine { mint() } else { sky() },
+                        soft(), fresh)
+                },
+                .LiveByline(index) => {
+                    let pulse = pulse_glyph(v.now())
+                    byline(mut v, cols, d.live.replies[index].author, "replying $pulse", sky(), lavender(), false)
+                },
                 .Body(line) => v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
-                    v.span("    ")
+                    let accent = tui.Style { foreground: mint(), bold: true }
+                    if lead is .Some(head) && head.kind is .You {
+                        v.span("  you  ", accent)
+                    } else if lead is .Some(part) && part.kind is .Yours {
+                        v.span("       ")
+                    } else if !mine && lead is .Some(next) && next.kind is .Followup {
+                        if fresh { v.span("  ● ", accent) } else { v.span("  · ", tinted(soft())) }
+                    } else {
+                        v.span("    ")
+                    }
                     for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
+                    if fresh && 4 + line.text.str_width() + 5 <= cols { v.span("  NEW", accent) }
                 },
             }
         }
     }
 }
 
-fn activity_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) {
-    let now = v.now()
-    let pulse = pulse_glyph(now)
-    let parts = Vec.new<str>()
-    let waiting = false
-    for a in d.live.agents {
-        if a.session.channel is .Some(cid) && cid == room_id && busy_status(a.session.status) {
-            let who = agent_handle(a.session)
-            let dur = elapsed_label(now, a.started_ns)
-            if a.session.status == "waiting_permission" {
-                waiting = true
-                parts.push("@$who waiting for permission")
-            } else if a.replying {
-                parts.push("@$who is replying$dur")
-            } else if !a.activity.is_empty() {
-                let op = make_preview(a.activity, std.num.max(12u64, cols.saturating_sub(who.str_width() + dur.str_width() + 10)))
-                parts.push("@$who · $op$dur")
-            } else {
-                parts.push("@$who is thinking$dur")
-            }
-        }
+const PANE_ROWS: u64 = 4
+
+// A visible right rail already owns the live panes. Otherwise show the same
+// agents, in the same order as the inspector, directly above the composer.
+priv fn Desk.chat_agents(d: Desk, room: str, now: u64) -> Vec<u64> {
+    if room.is_empty() || d.stage(d.cols) is .ThreeCol | .SplitRight { return [] }
+    let agents = d.ctx.room_agents(d.live, room)
+    agents.retain { i =>
+        let a = d.live.agents[i]
+        busy_status(a.session.status) || now < a.finished_until
     }
-    if parts.is_empty() { return }
-    let text = ""
-    for i in 0..parts.len() {
-        if i > 0 { text.push("  ·  ") }
-        text.push(parts[i])
-    }
-    let icon = if waiting { "⚠" } else { pulse }
-    let color = if waiting { amber() } else { lavender() }
-    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-        v.span("  $icon ", tui.Style { foreground: color })
-        v.span(text, tui.Style { foreground: if waiting { amber() } else { soft() } })
-    }
+    move agents
+}
+
+// Budget after the editor, queue and search rows. Never crowd out the chat
+// for a second pane; short terminals keep just a single activity line.
+priv fn Desk.activity_height(d: Desk, available: u64, cols: u64, count: u64) -> u64 {
+    if count == 0 || available < 2 { return 0 }
+    if available < 16 || cols < 28 || d.ctx.dock is .Closed || d.browsing() || d.mode is .Search || d.voice.recording() { return 1 }
+    if count > 1 && available >= 22 { 2 * PANE_ROWS } else { PANE_ROWS }
 }
 
 fn queued_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) {
@@ -232,6 +257,9 @@ fn hints(d: Desk, narrow: bool) -> str {
     }
     if !d.status.is_empty() { return d.status.clone() }
     let rid = d.id()
+    if d.mode is .Read && d.room is .Some(room) && d.projects.visible_run(rid, room.workspaces_rev) is .Some(run) {
+        return "${run.label()}  f view  i write"
+    }
     let busy = !rid.is_empty() && d.live.has_interruptible(rid)
     let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()
     let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
@@ -246,14 +274,16 @@ fn hints(d: Desk, narrow: bool) -> str {
             else { "Ctrl+X interrupt & run queued    Esc back" }
         } else if narrow { "Enter send   Esc keep" }
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
+    } else if d.quick_chat() {
+        "? new   P keep   Esc back"
     } else if queued {
-        if narrow { "x run queued   a context   , cfg" }
-        else { "x / Ctrl+X run queued   a context   , config$usage_hint   / search   q quit" }
+        if narrow { "x run queued  ? Ask  a live  , cfg" }
+        else { "x / Ctrl+X run queued   ? Ask   a live   n notes   , config$usage_hint   / search   q quit" }
     } else if busy {
-        if narrow { "x interrupt   a context   , cfg" }
-        else { "x interrupt   a context   , config$usage_hint   / search   i write   q quit" }
-    } else if narrow { "c ch   a ctx   , cfg$usage_hint   q" }
-    else { "c channels   a context   , config$usage_hint   / search   q quit" }
+        if narrow { "x interrupt  ? Ask  a live  , cfg" }
+        else { "x interrupt   ? Ask   a live   n notes   , config$usage_hint   / search   i write   q quit" }
+    } else if narrow { "c ch  ? Ask  a live  n notes  , cfg$usage_hint  q" }
+    else { "c channels   ? Ask   a live   n notes   , config$usage_hint   / search   q quit" }
 }
 
 priv fn voice_composer(mut v: tui.View<Intent>, s: VoiceState, height: u64, cols: u64) {
@@ -284,6 +314,7 @@ priv fn voice_composer(mut v: tui.View<Intent>, s: VoiceState, height: u64, cols
 }
 
 fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
+    if d.mode is .Promote { promote_composer(mut v, mut d, cols); return }
     if d.voice.recording() { voice_composer(mut v, d.voice, input_h, cols); return }
     let writing = d.mode is .Write
     let tint = if writing || d.browsing() || d.mode is .Search { mint() } else { soft() }
@@ -297,6 +328,10 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     } else if d.mode is .Search {
         let destination = if d.room is .Some(room) { "#${room.name}" } else { "Rooms" }
         " ── Search · $destination "
+    } else if d.quick_chat() {
+        let mode = if writing { "Reply" } else if d.draft.is_empty() { "i reply" } else { "i resume reply" }
+        let interrupt = if !writing && d.live.has_interruptible(d.id()) { "   x interrupt" } else { "" }
+        " ── $mode$interrupt "
     } else {
         let mode = if writing { "INSERT" } else if d.draft.is_empty() { "i Write" } else { "i Resume draft" }
         let destination = if d.room is .Some(room) { "#${room.name}" } else { "Room" }
@@ -323,43 +358,56 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
 fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, docked: bool) needs { std.sys.Clock } {
     let rows = v.rows.to_u64()
     let editor_w = std.num.max(8u64, cols.saturating_sub(4))
-    let input_h = if d.voice.recording() { std.num.clamp(rows / 6, 1u64, 4u64) } else if d.mode is .Write {
+    let input_h = if d.mode is .Promote { 1u64 }
+        else if d.voice.recording() { std.num.clamp(rows / 6, 1u64, 4u64) } else if d.mode is .Write {
         let lines = wrapped_line_count(d.draft.text(), editor_w)
         std.num.clamp(lines, 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
     } else { 0u64 }
     let rid = d.id()
-    let show_activity = !rid.is_empty() && d.live.has_busy(rid)
     let show_queued = !rid.is_empty() && d.live.has_queued(rid)
     let search_h = search_panel_height(d)
     let show_older = d.has_older() && d.stream.reading.is_some() && d.stream.top() == 0
-    let extra_h = (if show_activity { 1u64 } else { 0u64 })
-        + (if show_queued { 1u64 } else { 0u64 })
+    let extra_h = (if show_queued { 1u64 } else { 0u64 })
         + (if show_older { 1u64 } else { 0u64 })
         + search_h
     let width = std.num.max(1u64, cols.saturating_sub(6))
-    let height = std.num.max(1u64, rows.saturating_sub(3 + input_h + extra_h))
-    d.layout(width, height)
+    let available = rows.saturating_sub(3 + input_h + extra_h)
+    let agents = d.chat_agents(rid, v.now())
+    let activity_h = d.activity_height(available, cols, agents.len())
+    let height = std.num.max(1u64, available.saturating_sub(activity_h))
+    d.layout(width, height, session)
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
         if d.room is .Some(room) {
-            header(mut v, d, room, docked)
+            header(mut v, d, room, cols, docked)
             if show_older {
                 v.text("  ↑ Older messages above · press ↑ or p to load", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: sky() })
             }
-            timeline(mut v, d, room, session)
+            timeline(mut v, d, room, session, cols)
             if search_h > 0 { search_panel(mut v, mut d, cols) }
             if show_queued { queued_line(mut v, d, room.id, cols) }
-            if show_activity { activity_line(mut v, d, room.id, cols) }
+            if activity_h == 1 {
+                activity_compact(mut v, d.live.agents[agents[0]], cols, agents.len() - 1)
+            } else {
+                let count = activity_h / PANE_ROWS
+                for i in 0..count {
+                    let more = if i + 1 == count { agents.len() - count } else { 0u64 }
+                    activity_pane(mut v, d.live.agents[agents[i]], cols, false, more)
+                }
+            }
         }
         composer(mut v, mut d, input_h, cols)
     }
 }
 
 @derive(Copy)
-enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage }
+enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, AskPage }
 
 fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.mode is .Config { return .ConfigPage }
     if d.mode is .Usage { return .UsagePage }
+    if d.mode is .Notes { return .NotesPage }
+    if d.mode is .Ask { return .AskPage }
+    if d.quick_chat() { return .Conversation }
     if d.room.is_none() { return .Channels }
     if cols >= 132 {
         if d.ctx.shown(cols) { return .ThreeCol }
@@ -381,6 +429,14 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
     let stage = d.stage(cols)
     if stage is .ConfigPage {
         draw_config(mut v, mut d)
+        return
+    }
+    if stage is .AskPage {
+        draw_ask(mut v, d)
+        return
+    }
+    if stage is .NotesPage {
+        draw_notes(mut v, mut d)
         return
     }
     if stage is .UsagePage {

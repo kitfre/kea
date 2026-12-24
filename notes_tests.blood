@@ -1,0 +1,199 @@
+namespace blood_kea
+
+test "Notes filtered moves use book indices and completing a card selects next then previous" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.mode = .Notes
+    d.cols = 100
+    let raw = r#"[{"text":"done","status":"done"},{"text":"busy","status":"assigned"},"one",{"text":"closed","status":"done"},"two"]"#
+    d.finish_notes("ch-7", 0, .Loaded(NoteBook.parse(move raw, 1, .None)?))
+    assert d.notes.visible() == [1u64, 2, 4] && d.notes.cursor == 1
+    assert d.key(tui.KeyEvent { code: 'J' }) == .Notes(.Move(4))
+    assert d.key(tui.KeyEvent { code: 'L' }) == .Notes(.Move(2))
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.notes.cursor == 4
+    assert d.key(tui.KeyEvent { code: 'K' }) == .Notes(.Move(1))
+    assert d.key(tui.KeyEvent { code: 'H' }) == .Notes(.Move(2))
+    let _ = d.key(tui.KeyEvent { code: 'h' })
+    for next in [4u64, 1u64] {
+        assert d.key(tui.KeyEvent { code: 'd' }) == .Notes(.Toggle)
+        let .Some(.Notes { ticket, task: .Write { raw: saved, expected, cursor, .. }, .. }) = d.plan_notes(.Toggle) else { assert false; return }
+        assert cursor == d.notes.cursor
+        d.finish_notes("ch-7", ticket, .Saved(NoteBook.parse(move saved, expected + 1, .None)?, cursor))
+        assert d.notes.cursor == next && d.notes.book.items[cursor].status is .Done
+    }
+    assert d.notes.visible() == [1u64]
+}
+
+test "Notes all hidden: D is local, only fresh presses toggle, and hidden cards cannot be changed" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_notes(false)
+    let raw = r#"[{"text":"finished","status":"done"}]"#
+    d.finish_notes("ch-7", 0, .Loaded(NoteBook.parse(raw.clone(), 5, .None)?))
+    assert d.notes.visible().is_empty()
+    let target_keys: Vec<u32> = ['e', 'c', 'd', 't', 'T', 'J', 'L']
+    for c in target_keys {
+        assert d.key(tui.KeyEvent { code: c }) == .Stay && d.notes.mode is .Cards
+    }
+    assert d.key(tui.KeyEvent { code: 'r' }) == .Notes(.Load)
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    assert d.notes.mode is .Add
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'D', kind: terminal.KEY_REPEAT })
+    assert !d.notes.show_done
+    assert d.key(tui.KeyEvent { code: 'd', mods: terminal.MOD_SHIFT }) == .Stay
+    assert d.notes.show_done && d.notes.visible() == [0u64]
+    assert d.notes.book.raw == raw && d.notes.book.rev == 5
+    assert d.key(tui.KeyEvent { code: 'd' }) == .Notes(.Toggle)
+    let _ = d.key(tui.KeyEvent { code: 'e' })
+    assert d.notes.mode is .Edit
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let .Some(.Notes { ticket, .. }) = d.plan_notes(.Load) else { assert false; return }
+    d.finish_notes("ch-7", ticket, .Loaded(NoteBook.parse(move raw, 6, .None)?))
+    assert d.notes.show_done && d.notes.visible() == [0u64]
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    assert !d.notes.show_done
+}
+
+test "Notes empty queue Esc restores a visible card without changing the done filter" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.open_notes(false)
+    let raw = r#"[{"text":"finished","status":"done"},{"text":"work","status":"assigned"}]"#
+    d.finish_notes("ch-7", 0, .Loaded(NoteBook.parse(move raw, 3, .None)?))
+    for show in [false, true] {
+        let _ = d.key(tui.KeyEvent { code: 'N' })
+        assert d.notes.mode is .Queue && d.notes.visible().is_empty()
+        let keys: Vec<u32> = ['D', ' ', terminal.KEY_ENTER]
+        for c in keys { assert d.key(tui.KeyEvent { code: c }) == .Stay }
+        assert d.notes.marked.is_empty() && d.notes.mode is .Queue
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.notes.mode is .Cards && d.notes.show_done == show && d.notes.visible().contains(d.notes.cursor)
+        assert d.key(tui.KeyEvent { code: 'D' }) == .Stay && d.notes.show_done != show
+    }
+    assert d.notes.cursor == 1
+}
+
+test "Notes pins each read and in-flight edit to one room and revision" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.draft.paste("chat draft")
+    let open = d.key(tui.KeyEvent { code: 'n' })
+    let .Some(.Notes { ticket: old, .. }) = d.plan(open) else { assert false; return }
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let again = d.key(tui.KeyEvent { code: 'n' })
+    let .Some(.Notes { ticket, .. }) = d.plan(again) else { assert false; return }
+    d.finish_notes("ch-7", old, .Failed("late"))
+    d.finish_notes("other", ticket, .Failed("wrong room"))
+    assert d.notes.work is .Loading && d.notes.notice.is_empty()
+    d.finish_notes("ch-7", ticket, .Loaded(NoteBook.parse("[\"before\"]", 5, .None)?))
+    assert d.key(tui.KeyEvent { code: 'e' }) == .Stay
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"after")
+    let save = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let .Some(.Notes { ticket: write, task: .Write { expected, raw, .. }, .. }) = d.plan(save) else { assert false; return }
+    assert expected == 5 && raw == "[\"before\\nafter\"]"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.notes.book.items[0].text == "before"
+    let changes = Changes {}
+    changes.frame(b"{\"type\":\"event\",\"event\":\"room_env_updated\",\"channel_id\":\"ch-7\",\"change\":{\"key\":\"room/notes\",\"rev\":8}}", mut d, "kea-you", 0)?
+    assert changes.notes && d.notes.stale
+    d.finish_notes("ch-7", write, .Failed("Conflict"))
+    assert d.notes.editor.text() == "before\nafter" && d.notes.mode is .Edit
+    assert d.plan(.Notes(.Save)).is_none()
+    assert d.draft.text() == "chat draft"
+
+    // Older navigation and a send acknowledgement do not dismiss Notes.
+    let other = fixture(1)
+    other.id = "ch-8"
+    let _ = d.apply(.RoomOpened { room: move other }, 0)
+    let _ = d.apply(.RoomOpenFailed { id: "ch-8", reason: "late" }, 0)
+    let _ = d.apply(.SentOk { room_id: "ch-7", body: "chat draft", sent: Sent {}, interrupted: false }, 0)
+    assert d.id() == "ch-7" && d.mode is .Notes && d.notes.editor.text() == "before\nafter"
+
+    let recover = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+    let .Some(.Notes { ticket: retry, task: .Read, .. }) = d.plan(recover) else { assert false; return }
+    d.finish_notes("ch-7", retry, .Loaded(NoteBook.parse("[\"theirs\"]", 8, .None)?))
+    assert d.notes.mode is .Add && d.notes.editor.text() == "before\nafter"
+    assert d.notes.book.items[0].text == "theirs" && d.notes.work is .Idle
+}
+
+test "Notes queue keeps marks across review but never sends on Enter or after a stale change" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.draft.paste("unrelated")
+    d.nav.channels = [Channel { id: "ch-7", name: .None, visibility: "public", members: ["one"] }]
+    d.live.seed([Session { id: "one", status: "idle", role: "steward", handle: .Some("fern"), channel: .Some("ch-7") }], 0)
+    let open = d.key(tui.KeyEvent { code: 'N' })
+    let .Some(.Notes { ticket, .. }) = d.plan(open) else { assert false; return }
+    let raw = r#"[{"text":"skip","status":"done"},"first","second"]"#
+    d.finish_notes("ch-7", ticket, .Loaded(NoteBook.parse(move raw, 5, .None)?))
+    assert d.notes.mode is .Queue && d.notes.cursor == 1
+    let _ = d.key(tui.KeyEvent { code: ' ' })
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.notes.cursor == 2
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.notes.mode is .Draft && d.notes.editor.text().contains("first") && !d.notes.editor.text().contains("second")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    let send = d.key(tui.KeyEvent { code: 's', mods: terminal.MOD_CTRL })
+    assert send == .Notes(.Send)
+    d.notes.stale = true
+    assert d.plan(send).is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.notes.mode is .Queue && d.notes.marked.contains(1)
+    assert d.draft.text() == "unrelated" && !d.sending
+}
+
+test "Notes labels: Esc, failed model calls and remote edits never commit a late label" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.mode = .Notes
+    d.notes.loaded = true
+    d.notes.book = NoteBook.parse(r#"["first","second"]"#, 5, .None)?
+    assert d.key(tui.KeyEvent { code: 't' }) == .Notes(.Label)
+    let .Some(.Notes { ticket, task: .Generate(batch, text), .. }) = d.plan_notes(.Label) else { assert false; return }
+    assert text == "first" && !batch.fill && batch.targets == [0u64]
+    assert d.key(tui.KeyEvent { code: 'l' }) == .Stay && d.notes.cursor == 1
+    assert d.key(tui.KeyEvent { code: 't' }) == .Stay
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.mode is .Notes && d.notes.work is .Idle
+    let .Some(.Notes { ticket: retry, .. }) = d.plan_notes(.Label) else { assert false; return }
+    assert d.finish_notes("ch-7", ticket, .Generated(move batch)).is_none()
+    assert d.notes.work is .Labeling
+    assert d.finish_notes("ch-7", retry, .Failed("No model")).is_none()
+    assert !d.notes.stale && d.notes.notice == "No model"
+    let .Some(.Notes { ticket: latest, task: .Generate(pending, _), .. }) = d.plan_notes(.Label) else { assert false; return }
+    pending.patches.push(NotePatch { index: 1, label: NoteLabel { title: "New", tags: ["tag"] } })
+    d.notes.stale = true
+    assert d.finish_notes("ch-7", latest, .Generated(move pending)).is_none()
+    assert d.notes.work is .Idle && d.notes.stale && d.notes.book.items[1].title.is_empty()
+}
+
+test "Notes T stages missing labels, skips done and complete cards, then saves once at the original revision" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = Desk.new(.Some(fixture(1)))
+        d.mode = .Notes
+        d.notes.loaded = true
+        let raw = r#"[{"text":"closed","status":"done"},{"text":"one","title":"Keep"},{"text":"ready","title":"Ready","tags":["ok"]},"two"]"#
+        d.notes.book = NoteBook.parse(move raw, 5, .Some("Shared"))?
+        d.notes.clamp()
+        let action = d.key(tui.KeyEvent { code: 'T' })
+        let next = d.plan(action)
+        for text in ["one", "two"] {
+            let .Some(.Notes { room, ticket, task }) = move next else { assert false; return }
+            assert d.notes.work is .Labeling && d.notes.book.items[1].tags.is_empty()
+            assert replies.try_send(r#"{"type":"repl","text":"print: KEA_NOTE_TITLE:Generated\nKEA_NOTE_TAG:card\n","status":"ok","isError":false}"#) is .Ok(_)
+            let reply = client.run_notes(room, move task)?
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            assert std.json.Cursor.new(call.line).field("request")?.field("inputs")?.field("note")?.as_str()? == text
+            next = d.apply(.Notes { room, ticket, reply }, 0)
+        }
+        let .Some(.Notes { task: .Write { expected, raw: updated, doc, cursor }, .. }) = move next else { assert false; return }
+        assert expected == 5 && doc is .Some("Shared") && cursor == 1
+        let book = NoteBook.parse(move updated, 6, .None)?
+        assert book.items[1].title == "Keep" && book.items[1].tags == ["card"]
+        assert book.items[3].title == "Generated" && book.items[3].text == "two"
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}

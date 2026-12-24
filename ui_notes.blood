@@ -1,0 +1,222 @@
+namespace blood_kea
+
+priv fn NoteTone.ink(t: NoteTone) -> tui.Color {
+    match t { .Amber => amber(), .Lavender => lavender(), .Mint => mint(), .Sky => sky(), .Soft => soft() }
+}
+
+priv fn NoteTone.label(t: NoteTone) -> str {
+    match t { .Amber => "Amber", .Lavender => "Lavender", .Mint => "Mint", .Sky => "Sky", .Soft => "Soft" }
+}
+
+priv fn cards_badge(n: Notes, visible: Vec<u64>, cols: u64) -> str {
+    let queued = 0u64
+    let done = 0u64
+    for card in n.book.items {
+        if card.status is .Queued | .Pending { queued += 1 }
+        if card.status is .Done { done += 1 }
+    }
+    let i = visible.index_of(n.cursor) ?? visible.len()
+    let pos = if i < visible.len() { "${i + 1}/${visible.len()} · " } else { "" }
+    if done == 0 { return "$pos$queued queued" }
+    let badge = "$pos$done done"
+    let queue = " · $queued queued"
+    // Keep room for the Notes label and a short room name on phones.
+    if badge.str_width() + queue.str_width() + 17 <= cols { "$badge$queue" } else { move badge }
+}
+
+priv fn note_header(mut v: tui.View<Intent>, d: Desk, visible: Vec<u64>) {
+    let n = d.notes
+    let room = if d.room is .Some(r) { "#${r.name}" } else { "" }
+    let label = match n.mode {
+        .Cards => "Notes", .Queue => "Queue", .Add => "Add note", .Edit => "Edit note",
+        .Draft => if n.target is .Some(target) { "Draft to @${target.handle}" } else { "Draft" },
+    }
+    let badge = match n.mode {
+        .Cards => cards_badge(n, visible, v.cols.to_u64()),
+        .Queue => "${n.marked.len()} marked",
+        .Add | .Edit => n.tone.label(), .Draft => "",
+    }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
+        v.text_untrusted("$label  ", tui.TextOptions { foreground: mint(), bold: true })
+        v.text_untrusted(room, tui.TextOptions { width: .Fill, foreground: ink() })
+        v.text(" $badge", tui.TextOptions { foreground: if n.mode is .Add | .Edit { n.tone.ink() } else { sky() }, bold: true })
+    }
+}
+
+priv fn note_card(mut v: tui.View<Intent>, card: NoteCard, selected: bool, width: u64, height: u64) {
+    let tone = card.tone.ink()
+    let status = match card.status { .Queued => "queued", .Pending => "pending", .Assigned => "assigned", .Done => "done" }
+    let meta = if card.owner.is_empty() { "" } else { " @${card.owner}" }
+    let has_title = !card.title.is_empty() && card.title != card.text
+    let border = height >= 4 && (!has_title || height >= 5)
+    let w = width.saturating_sub(if border { 4u64 } else { 2u64 })
+    let room = height.saturating_sub(if border { 3u64 } else { 1u64 })
+    let tags = ""
+    for tag in card.tags {
+        if !tags.is_empty() { tags.push(" ") }
+        tags.push("#$tag")
+    }
+    let lines = wrap_editor_lines(card.text, w)
+    // If the body needs every line, let tags share the header instead.
+    let tag_row = !tags.is_empty() && room > lines.len() + (if has_title { 1u64 } else { 0u64 })
+    if tag_row { room -= 1 } else if !tags.is_empty() { meta.push(" $tags") }
+    v.col(tui.Box {
+        width: .Fixed(width.to_u16()), height: .Fixed(height.to_u16()), padding: tui.Insets.x(1), clip: true,
+        border: if border { .Rounded } else { .None }, border_color: if selected { tone } else { tone.tint(base(), 115) },
+        background: panel().tint(tone, if selected { 45u8 } else { 20u8 }),
+    }) { mut v =>
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            let id = if selected { "› ${card.id}" } else { card.id.clone() }
+            v.text_untrusted(make_preview(id, w.saturating_sub(status.len() + 1)), tui.TextOptions { foreground: tone, bold: true })
+            v.text_untrusted(meta, tui.TextOptions { width: .Fill, foreground: soft() })
+            v.text(" $status", tui.TextOptions { foreground: if selected { tone } else { soft() } })
+        }
+        if room > 1 && has_title {
+            v.text_untrusted(card.title, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tone, bold: true })
+            room -= 1
+        }
+        for detail in [false, true] {
+            if room == 0 { break }
+            let text = if detail { card.details } else { card.text }
+            if text.is_empty() { continue }
+            if detail { lines = wrap_editor_lines(text, w) }
+            for i in 0..std.num.min(room, lines.len()) {
+                let line = text[lines[i].start..lines[i].end]
+                let more = room == 1 && (i + 1 < lines.len() || (!detail && !card.details.is_empty()))
+                v.text_untrusted(if more { make_preview("$line…", w) } else { line.clone() }, tui.TextOptions {
+                    width: .Fill, height: .Fixed(1), foreground: if detail || card.status is .Done { soft() } else { ink() },
+                })
+                room -= 1
+            }
+        }
+        if tag_row {
+            v.text_untrusted(make_preview(tags, w), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tone })
+        }
+    }
+}
+
+priv fn queue_row(mut v: tui.View<Intent>, n: Notes, idx: u64, width: u64) {
+    let card = n.book.items[idx]
+    let selected = n.cursor == idx
+    let mark = if n.marked.contains(idx) { "✓" } else { "·" }
+    let lead = if selected { "›" } else { " " }
+    let text = if card.title.is_empty() || card.title == card.text { card.text.clone() } else { "${card.title} · ${card.text}" }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
+        v.text("$lead $mark ", tui.TextOptions { foreground: mint(), bold: selected })
+        v.text_untrusted("${make_preview(card.id, width / 4)}  ", tui.TextOptions { foreground: card.tone.ink(), bold: true })
+        v.text_untrusted(make_preview(text, width), tui.TextOptions { width: .Fill, foreground: ink(), bold: selected })
+    }
+}
+
+// Window the visible indices, never the book. Marking and actions keep using the
+// original book index, including in a filtered queue or a half-filled last row.
+priv fn note_list(mut v: tui.View<Intent>, n: Notes, rows: Vec<u64>, width: u64, height: u64) {
+    let queue = n.mode is .Queue
+    if rows.is_empty() {
+        let text = if !n.loaded { "" } else if queue { "No queued notes." }
+            else if n.book.items.is_empty() { "No notes yet. Press a to add one." } else { "All done." }
+        v.text(text, tui.TextOptions { width: .Fill, foreground: soft(), wrap: true })
+        return
+    }
+    let cols = if queue { 1u64 } else { note_columns(v.cols) }
+    let total = (rows.len() + cols - 1) / cols
+    let count = if queue { height } else { std.num.max(1u64, std.num.min(total, (height + 1) / 8)) }
+    let focus = (rows.index_of(n.cursor) ?? 0) / cols
+    let top = std.num.min(focus.saturating_sub(count / 2), total.saturating_sub(count))
+    let w = width.saturating_sub(cols - 1) / cols
+    let h = std.num.min(12u64, height.saturating_sub(count.saturating_sub(1)) / count)
+    for row in top..std.num.min(total, top + count) {
+        if queue { queue_row(mut v, n, rows[row], width); continue }
+        if row > top { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+        v.row(tui.Box { width: .Fill, height: .Fixed(h.to_u16()), gap: 1 }) { mut v =>
+            for pos in row * cols..std.num.min(rows.len(), (row + 1) * cols) {
+                let idx = rows[pos]
+                note_card(mut v, n.book.items[idx], n.cursor == idx, w, h)
+            }
+        }
+    }
+}
+
+priv fn note_editor(mut v: tui.View<Intent>, n: Notes, width: u64, height: u64) {
+    let draft = n.mode is .Draft
+    let tone = if draft { sky() } else { n.tone.ink() }
+    let edge = if height >= 4 { 2u64 } else { 0u64 }
+    v.col(tui.Box {
+        width: .Fill, height: .Fill, padding: tui.Insets.x(1), border_color: tone,
+        border: if edge > 0 { .Rounded } else { .None }, background: panel().tint(tone, 20),
+    }) { mut v =>
+        draw_wrapped_editor(mut v, n.editor, if draft { "Review your message…" } else { "Write a note…" },
+            width.saturating_sub(edge + 2), height.saturating_sub(edge), n.work is .Idle)
+    }
+}
+
+// Never wrap a key away from its label.
+priv fn note_hints(n: Notes, visible: Vec<u64>, width: u64) -> Vec<str> {
+    let actions = if n.work is .Saving | .Sending { "" }
+        else if n.work is .Labeling { "Esc cancel|hjkl move" }
+        else if n.work is .Loading { if n.editing() { "" } else { "Esc back" } }
+        else if n.stale && n.mode is .Add | .Edit { "Ctrl+R keep as new|Esc discard" }
+        else if n.stale { if n.editing() { "Esc then r reload" } else { "r reload|Esc back" } }
+        else if !n.loaded { "r reload|Esc back" }
+        else { match n.mode {
+            .Cards => {
+                if n.book.items.is_empty() { "a add|r reload|Esc back" }
+                else if visible.is_empty() { "D show done|a add|r reload|Esc back" }
+                else {
+                    let toggle = if n.cursor < n.book.items.len() && n.book.items[n.cursor].status is .Done { "d reopen" } else { "d done" }
+                    let filter = if n.show_done { "D hide done" } else { "D show done" }
+                    "hjkl move|HJKL reorder|a add|$toggle|$filter|c colour|e edit|t label|T fill missing|N queue|r reload|Esc back"
+                }
+            },
+            .Queue => "j/k move|Space mark|Enter draft|Esc cards",
+            .Add | .Edit => "Enter save|Tab tone|Alt+Enter newline|Esc back",
+            .Draft => "Ctrl+S send to room|Other @mentions quoted|Enter newline|Esc back",
+        } }
+    let lines = Vec.new<str>()
+    let line = ""
+    let gap = if width < 50 { " " } else { "  " }
+    for action in actions.split("|") {
+        if !line.is_empty() && line.len() + gap.len() + action.len() > width {
+            lines.push(move line)
+            line = ""
+        }
+        if !line.is_empty() { line.push(gap) }
+        line.push(action)
+    }
+    if !line.is_empty() { lines.push(move line) }
+    move lines
+}
+
+fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) {
+    let n = d.notes
+    let width = v.cols.to_u64().saturating_sub(2)
+    let rows = v.rows.to_u64()
+    let status = match n.work {
+        .Loading => "Loading notes…", .Saving => "Saving…", .Sending => "Sending…",
+        .Labeling => n.notice.clone(),
+        .Idle => if n.stale && n.notice.is_empty() { "Notes may be stale" } else { n.notice.clone() },
+    }
+    let extra = if status.is_empty() { 0u64 } else if rows >= 8 && status.str_width() > width { 2u64 } else { 1u64 }
+    let visible = if n.editing() { Vec.new<u64>() } else { n.visible() }
+    let hints = note_hints(n, visible, width)
+    let footer = std.num.min(hints.len(), std.num.max(1u64, rows.saturating_sub(extra + 5)))
+    let height = rows.saturating_sub(1 + extra + footer)
+    let inset = if height >= 10 { 1u64 } else { 0u64 }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
+        note_header(mut v, d, visible)
+        if height > 0 {
+            v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1, inset.to_u8()), clip: true }) { mut v =>
+                if n.editing() { note_editor(mut v, n, width, height - 2 * inset) }
+                else { note_list(mut v, n, visible, width, height - 2 * inset) }
+            }
+        }
+        if extra > 0 {
+            v.text_untrusted(" $status", tui.TextOptions {
+                width: .Fill, height: .Fixed(extra.to_u16()), wrap: extra > 1, foreground: amber(), bold: true,
+            })
+        }
+        for i in 0..footer {
+            v.text(" ${hints[i]}", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: if n.stale { amber() } else { soft() } })
+        }
+    }
+}

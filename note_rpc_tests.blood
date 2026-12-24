@@ -1,0 +1,89 @@
+namespace blood_kea
+
+priv fn notes_frame(bindings: str) -> str {
+    "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-7\",\"rev\":90,\"bindings\":[$bindings]}}\n"
+}
+
+test "notes RPC: binding revision guards a shared write; returned snapshot is authoritative" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let other = r#"{"key":"user/notes","kind":"fn","rev":70,"source":"unrelated"}"#
+        let notes = r#"{"key":"room/notes","kind":"value","rev":5,"doc":"Shared","value":["before"]}"#
+        assert replies.try_send(notes_frame("$other,$notes")) is .Ok(_)
+        let book = client.read_notes("ch-7")?
+        assert book.rev == 5 && book.items[0].text == "before" && book.doc is .Some("Shared")
+        let .Ok(get) = calls.try_recv() else { assert false; return }
+        let request = std.json.Cursor.new(get.line)
+        assert request.field("type")?.as_str()? == "room_env_snapshot"
+        assert request.field("channel")?.as_str()? == "ch-7" && request.field("session_id")?.as_str()? == "kea-you"
+
+        let saved = r#"{"key":"room/notes","kind":"value","rev":12,"doc":"Shared","value":["after"]}"#
+        assert replies.try_send(notes_frame(saved)) is .Ok(_)
+        let next = client.save_notes("ch-7", book.rev, book.doc, "[\n \"after\"\n]")?
+        assert next.rev == 12 && next.raw == r#"["after"]"# && next.items[0].text == "after"
+        let .Ok(set) = calls.try_recv() else { assert false; return }
+        assert set.line.ends_with("\n") && !set.line.trim().contains("\n")
+        let cas = std.json.Cursor.new(set.line)
+        assert cas.field("type")?.as_str()? == "room_env_compare_and_set"
+        assert cas.field("channel")?.as_str()? == "ch-7" && cas.field("session_id")?.as_str()? == "kea-you"
+        assert cas.field("shared")?.as_bool()? && cas.field("name")?.as_str()? == "notes"
+        assert cas.field("doc")?.as_str()? == "Shared" && cas.field("expected_rev")?.as_u64()? == 5
+        assert cas.field("value")?.index(0)?.as_str()? == "after"
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "notes RPC: create only if absent, never retry a conflict" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        assert replies.try_send(r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":9}}"#) is .Ok(_)
+        let empty = client.read_notes("ch-7")?
+        assert empty.rev == 0 && empty.raw == "[]" && empty.items.is_empty()
+        assert calls.try_recv() is .Ok(_)
+        assert replies.try_send(r#"{"type":"error","message":"Conflict writing 'room/notes': expected absent, current is r11."}"#) is .Ok(_)
+        try {
+            let _ = client.save_notes("ch-7", empty.rev, .None, "[]")?
+            assert false
+        } catch { Problem { reason } => assert reason.contains("refresh") && reason.contains("r11") }
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let cas = std.json.Cursor.new(call.line)
+        assert cas.field("type")?.as_str()? == "room_env_compare_and_set"
+        assert cas.opt_u64("expected_rev")? is .None
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "notes RPC: malformed or wrong room snapshots fail, missing or stale binding cannot confirm a save" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let binding = r#"{"key":"room/notes","kind":"value","rev":5,"value":[]}"#
+        for bad in [
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-8","rev":90}}"#,
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":90,"bindings":null}}"#,
+            notes_frame(r#"{"key":"room/notes","kind":"fn","rev":8}"#),
+            notes_frame(r#"{"key":"room/notes","kind":"value","rev":0,"value":[]}"#),
+            notes_frame("$binding,$binding"), "${notes_frame(binding)}{}",
+        ] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let _ = client.read_notes("ch-7") ?? continue
+            assert false
+        }
+        for missing in ["", binding] {
+            assert replies.try_send(notes_frame(missing)) is .Ok(_)
+            let _ = client.save_notes("ch-7", 5, .None, "[]") ?? continue
+            assert false
+        }
+    }
+}

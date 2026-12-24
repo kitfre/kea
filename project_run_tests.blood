@@ -1,0 +1,110 @@
+namespace blood_kea
+
+layer ProjectRunner.Scripted(capture: ProjectCapture): ProjectRunner {
+    fn run(cwd: str, plan: ProjectPlan) -> ProjectCapture { capture.clone() }
+}
+
+priv fn project_fixture(temp: std.r#test.TempDir, plan: ProjectPlan, script: str) -> std.sys.Command
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let program = temp.join("fixture")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), .CreateNew, 0o700)?
+    try { std.sys.Fs.write_all(fd, "#!/bin/sh\nset -eu\n$script\n")? } catch {
+        err => { std.sys.Fs.close_quiet(move fd); fail err },
+    }
+    std.sys.Fs.close(move fd)?
+    let cmd = project_command(temp.path(), plan)
+    cmd.program = move program
+    move cmd
+}
+
+priv fn check_fixture(script: str, timeout_ns: u64) -> ProjectCapture
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("kea-check")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let cmd = project_fixture(temp, ProjectPlan { kind: .Check }, script)?
+    cmd.timeout_ns = timeout_ns
+    capture_project(cmd)
+}
+
+test "project runner: check arguments, cwd, null stdin and separate pipes larger than a pipe buffer" {
+    provide { std.sys.Host } {
+        assert project_command("/example", ProjectPlan { kind: .Check }).timeout_ns == 4_000_000_000
+        let script = r#"[ "$#" = 2 ] && [ "$1" = check ] && [ "$2" = --json ] || exit 1
+[ "$0" -ef ./fixture ] && [ /dev/null -ef /proc/self/fd/0 ] || exit 2
+printf '%131072s' out
+printf '%131072s' err >&2
+exit 7"#
+        let .Exited { code, stdout, stderr } = check_fixture(script, 2_000_000_000)? else { assert false; return }
+        assert code == 7 && stdout.len() == 131072 && stdout.ends_with("out")
+        assert stderr.len() == 131072 && stderr.ends_with("err")
+    }
+}
+
+test "project runner: timeout during capture and after EOF, reject over-limit output" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        for script in ["exec /bin/sleep 5", "exec 1>&- 2>&-; exec /bin/sleep 5"] {
+            assert check_fixture(script, 150_000_000)? is .Error(reason) && reason.contains("timed out")
+        }
+        assert std.sys.Clock.now() - start < 3_000_000_000
+        assert check_fixture("printf '%1048577s' x >&2", 2_000_000_000)? is .Error(reason) && reason.contains("1 MiB")
+    }
+}
+
+test "project runner: Test launches only at the reviewed root and parses test counts" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("kea-test")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let plan = ProjectPlan { kind: .Test }
+        let script = r#"[ "$#" = 2 ] && [ "$1" = test ] && [ "$2" = --json ] && [ "$0" -ef ./fixture ] || exit 1
+printf '%s' '{"ok":true,"exit_code":0,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[],"refusals":[]}'"#
+        let cmd = project_fixture(temp, plan, script)?
+        assert cmd.timeout_ns == 120_000_000_000
+        let capture = run_project_command(plan, cmd)
+        let report = provide { ProjectRunner.Scripted(capture) } { run_project(temp.path(), plan) }
+        assert report.status == "passed" && report.passed == .Some(1)
+        cmd.cwd = ""
+        assert run_project_command(plan, cmd) is .Error(_)
+    }
+}
+
+test "project runner: Build reserves the reviewed output once, never overwriting it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("kea-build")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let plan = ProjectPlan { kind: .Build, build_dir: temp.join("private output")? }
+        let script = r#"[ "$#" = 5 ] && [ "$1" = build ] && [ "$2" = --release ] && [ "$3" = --json ] && [ "$4" = -o ] || exit 1
+printf 'built' >> "$5"
+printf '%s' '{"ok":true,"stage":"check","diagnostics":[]}'"#
+        let cmd = project_fixture(temp, plan, script)?
+        assert cmd.timeout_ns == 180_000_000_000
+        let capture = run_project_command(plan, cmd)
+        let report = provide { ProjectRunner.Scripted(capture) } { run_project(temp.path(), plan) }
+        assert report.status == "passed" && report.artifact == .Some(plan.output())
+        assert std.sys.Fs.lstat(plan.build_dir)?.mode & 0o777 == 0o700
+        assert run_project_command(plan, cmd) is .Error(_)
+        assert std.sys.Fs.read_text(plan.output())? == "built"
+    }
+}
+
+test "project runner: a successful build reply alone cannot attest to an artifact" {
+    provide { std.sys.Host } {
+        for write in [":", r#": > "$5""#, r#"ln -s "$0" "$5""#] {
+            let temp = std.r#test.TempDir.with_prefix("kea-build")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let plan = ProjectPlan { kind: .Build, build_dir: temp.join("out")? }
+            let script = "$write\nprintf '%s' '{\"ok\":true,\"stage\":\"check\",\"diagnostics\":[]}'"
+            let cmd = project_fixture(temp, plan, script)?
+            assert run_project_command(plan, cmd) is .Error(_)
+        }
+    }
+}
+
+test "project runner: a zero exit with a malformed reply never reports an artifact" {
+    let plan = ProjectPlan { kind: .Build, build_dir: "/tmp/fixture" }
+    let capture = ProjectCapture.Exited { code: 0, stdout: "{}", stderr: "" }
+    provide { ProjectRunner.Scripted(capture) } {
+        let report = run_project("/example", plan)
+        assert report.status == "error" && report.artifact.is_none()
+    }
+}

@@ -1,0 +1,54 @@
+namespace blood_kea
+
+enum AskJob {
+    Start { body: str, workspace: str, driver: str, model: Option<str> },
+    Open(str),
+    Promote { id: str, name: str },
+}
+
+enum AskReply {
+    Started { room: Room, session: Session, sent: Sent },
+    Opened(Room),
+    Promoted(Channel),
+    Failed(str),
+}
+
+// Stop at the first uncertain step. In particular, a lost send acknowledgement
+// must never turn into a second post, or a read that looks like confirmation.
+fn Client.run_ask(client: Client, move job: AskJob) -> AskReply needs { Cant } {
+    match move job {
+        .Start { body, workspace, driver, model } => {
+            let channel = try { client.open_ask(body, workspace)? } catch {
+                Problem { reason } => return .Failed("No message sent · ${clean_one_line(reason)}"),
+            }
+            let session = try { client.start_ask(channel.id, workspace, driver, model)? } catch {
+                Problem { reason } => return .Failed("Room created · no message sent · ${clean_one_line(reason)}"),
+            }
+            let unconfirmed = "Agent started · send unconfirmed · check Recent before retrying"
+            let sent = try { client.send(channel.id, body.clone())? } catch {
+                Problem { .. } => return .Failed(unconfirmed),
+            }
+            let .Some(msg) = sent.message.clone() else { return .Failed(unconfirmed) }
+            if msg.sender != client.session || msg.body != body { return .Failed(unconfirmed) }
+            let name = channel.name ?? channel.id.clone()
+            let room = Room {
+                id: channel.id, name, visibility: channel.visibility, ephemeral: channel.ephemeral,
+                topic: channel.topic ?? "", messages: [move msg], unread: channel.unread,
+                workspaces: channel.workspaces, prompts: channel.prompts ?? RoomPrompts {},
+            }
+            .Started { room, session, sent }
+        },
+        .Open(id) => {
+            let room = try { client.read(id)? } catch {
+                Problem { reason } => return .Failed(clean_one_line(reason)),
+            }
+            if room.id != id || room.visibility != "private" || !room.ephemeral {
+                return .Failed("Quick chat changed · refresh Recent")
+            }
+            .Opened(move room)
+        },
+        .Promote { id, name } => try { .Promoted(client.promote_ask(id, name)?) } catch {
+            Problem { reason } => .Failed(clean_one_line(reason)),
+        },
+    }
+}

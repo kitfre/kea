@@ -1,0 +1,217 @@
+namespace blood_kea
+
+// A scalar schema gives Janet one string argument, not a map of named fields.
+priv const PROJECT_CAPABILITIES: str = r#"[{
+    "toolName":"project/actions", "apiPath":["project","actions"],
+    "description":"Kea read-only. Pass one string: a unique attached folder name, not a path. Returns evidence, cwd and action argv. Does not run commands.",
+    "paramsSchema":{"type":"string"},
+    "resultSchema":{"type":"object","additionalProperties":false,"required":["project","cwd","evidence","actions"],
+        "properties":{"project":{"type":"string"},"cwd":{"type":"string"},
+            "evidence":{"type":"array","items":{"type":"string"}},
+            "actions":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","argv"],
+                "properties":{"id":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}}}}}}}
+}, {
+    "toolName":"project/check", "apiPath":["project","check"],
+    "description":"Start one Blood check immediately. Pass a unique attached folder name, not a path or flags. Returns running status and run_id. Poll project/result instead of starting again.",
+    "paramsSchema":{"type":"string"},
+    "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
+}, {
+    "toolName":"project/test", "apiPath":["project","test"],
+    "description":"Start Blood tests immediately. Pass a unique attached folder name, not a path or flags. Runs repository code. Poll project/result with the returned run_id instead of starting again.",
+    "paramsSchema":{"type":"string"},
+    "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
+}, {
+    "toolName":"project/build", "apiPath":["project","build"],
+    "description":"Start a Blood release build immediately. Pass a unique attached folder name, not a path or flags. Poll project/result with the returned run_id for the new artifact path. Does not run or install it.",
+    "paramsSchema":{"type":"string"},
+    "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
+}, {
+    "toolName":"project/result", "apiPath":["project","result"],
+    "description":"Read one run_id requested by this session in this room. Returns action, status and any diagnostics, test counts or artifact path. Does not run commands.",
+    "paramsSchema":{"type":"string"},
+    "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"},
+        "report":{"type":["object","null"],"properties":{"status":{"type":"string"},"exit_code":{"type":["integer","null"]},
+            "passed":{"type":["integer","null"]},"failed":{"type":["integer","null"]},"failures":{"type":"array","items":{"type":"string"}},
+            "artifact":{"type":["string","null"]},"message":{"type":"string"},"diagnostics":{"type":"array","items":{"type":"object","properties":{
+                "text":{"type":"string"},"file":{"type":["string","null"]},"line":{"type":["integer","null"]},"column":{"type":["integer","null"]}}}}}}}}
+}]"#
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum ProjectWire<T: std.Json> {
+    AttachAdapter { adapter_id: str, session_id: str, scope: str = "global", capabilities: Vec<T> },
+    AdapterResult { call_id: str, ok: bool, value: Option<T> = .None, error: Option<str> = .None },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum ProjectFrame {
+    AdapterAttached { adapter_id: str, rejected_capabilities: Vec<std.json.Value> = [] },
+    InvokeCapability { call_id: str, tool_name: str, caller_session_id: Option<str> = .None, args: std.json.Value },
+    Error,
+}
+
+// The adapter task borrows the UI endpoints for its lifetime. Closing answers
+// interrupts a retry or receipt wait and stops even an idle socket on the next poll.
+@derive(Copy)
+struct ProjectAdapter {
+    client: view Client, sink: view std.sync.Channel<Outcome>, waker: view terminal.Waker,
+    answers: view std.sync.Channel<ProjectAnswer>,
+}
+
+fn project_loop(client: Client, sink: std.sync.Channel<Outcome>, waker: terminal.Waker,
+                answers: std.sync.Channel<ProjectAnswer>)
+    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+    let adapter = ProjectAdapter { client, sink, waker, answers }
+    let mount = ProjectMount.Offline
+    while !answers.is_closed() {
+        let next = adapter.serve(mut mount) ?? ProjectMount.Offline
+        adapter.publish(mut mount, next)
+        // A late receipt is obsolete after disconnect. Never retry a guest call.
+        let _ = answers.recv_timeout(1_000_000_000)
+    }
+}
+
+priv fn ProjectAdapter.publish(a: ProjectAdapter, mut mount: ProjectMount, next: ProjectMount)
+    needs { terminal.TermWakeSys } {
+    if mount == next { return }
+    mount = next
+    emit_outcome(a.sink, a.waker, .ProjectMount(next))
+}
+
+// One live connection. Cant replaces equal IDs and queues duplicate global names;
+// hold the resolved socket's lock until close and never unlink the lock inode.
+priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount) -> ProjectMount
+    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, terminal.TermWakeSys }
+    fails { Problem, std.sys.IoError, std.os.Errno } {
+    let socket = std.sys.Fs.resolve(a.client.socket)?
+    let lock = try { std.os.lock_file("$socket.bkea-projects.lock")? } catch {
+        std.os.Errno { code } => return if code == std.os.EAGAIN { .Standby } else { .Offline },
+    }
+    defer std.os.close_quiet(move lock)
+    // Unix.connect can block on a full backlog. Don't wait on connect or a stalled writer.
+    let fd = std.os.unix_connect_nonblocking(a.client.socket)?
+    defer std.os.close_quiet(move fd)
+    let (pid, nonce) = std.sys.Fs.temp_seed(socket)
+    let id = "bkea-projects-$pid-$nonce"
+    let capabilities = std.json.decode<Vec<std.json.Value>>(PROJECT_CAPABILITIES) ?? return .Offline
+    std.sys.Net.send(fd, json_line(ProjectWire.AttachAdapter {
+        adapter_id: id.clone(), session_id: id.clone(), capabilities: move capabilities,
+    }))?
+    let pending = std.bytes.Bytes.new()
+    let ack = a.frame(fd, mut pending, true)?
+    if !(ack is .AdapterAttached { adapter_id, rejected_capabilities } && adapter_id == id && rejected_capabilities.is_empty()) {
+        return .Offline
+    }
+    a.publish(mut mount, .Ready)
+    while !a.answers.is_closed() {
+        let frame = a.frame(fd, mut pending, false)?
+        std.sys.Net.send(fd, a.response(move frame)?)?
+    }
+    .Offline
+}
+
+fn ProjectAdapter.frame(a: ProjectAdapter, fd: std.os.Fd, mut pending: std.bytes.Bytes, registering: bool)
+    -> ProjectFrame needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    // Unlimited idle time, bounded handshake and partial frames. read_fd_within
+    // lends the worker slot while waiting. Preserve pipelined calls after the newline.
+    let start = std.sys.Clock.now()
+    while !a.answers.is_closed() {
+        let end = std.bytes.find_byte_opt(pending.view_of(), '\n') ?? pending.len()
+        if end > 65536 { fail Problem { reason: "Oversized Cant project frame" } }
+        if end < pending.len() {
+            let frame = std.json.decode_bytes<ProjectFrame>(pending.view_of()[0..end]) ?? {
+                fail Problem { reason: "Malformed Cant project frame" }
+            }
+            pending.consume(end + 1)
+            return move frame
+        }
+        if !registering && pending.is_empty() { start = std.sys.Clock.now() }
+        if std.sys.Clock.now() - start >= FAST_RPC_NS { break }
+        let n = try {
+            std.sys.read_fd_within(fd.borrow().raw_fd(), "projects", mut pending, 150_000_000, false)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { break }
+    }
+    fail Problem { reason: "Cant project adapter disconnected" }
+}
+
+// Desk owns launch and receipt visibility. Only wait for the
+// immediate routing answer; a late answer cannot satisfy a subsequent call.
+priv fn ProjectAdapter.query(a: ProjectAdapter, id: str, move query: ProjectQuery) -> ProjectReceipt
+    needs { std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
+    if a.answers.is_closed() { fail Problem { reason: "Kea closing" } }
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    emit_outcome(a.sink, a.waker, .ProjectCall { call_id: id.clone(), query: move query, deadline })
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let .Ok(answer) = a.answers.recv_timeout(deadline - now) else { break }
+        if answer.call_id != id { continue }
+        match move answer.reply {
+            .Ok(receipt) => return move receipt,
+            .Err(problem) => fail problem,
+        }
+    }
+    fail Problem { reason: "Kea did not confirm this request" }
+}
+
+@derive(std.Json)
+priv struct WireProjectAction { id: str, argv: Vec<str> }
+
+@derive(std.Json)
+priv struct WireProjectActions { project: str, cwd: str, evidence: Vec<str>, actions: Vec<WireProjectAction> }
+
+priv fn project_value<T: std.Json>(id: str, move value: T) -> str {
+    let result: ProjectWire<T> = .AdapterResult { call_id: id.clone(), ok: true, value: .Some(move value) }
+    json_line(result)
+}
+
+priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option<str>, args: std.json.Value)
+    -> str needs { Cant, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
+    let .Some(session) = sid else { fail Problem { reason: "Missing project caller" } }
+    let arg = args.as_str() ?? fail Problem { reason: "Expected one string" }
+    if tool == "project/result" {
+        let caller = a.client.project_caller(session)?
+        return project_value(id, a.query(id, .Result { caller, run_id: move arg })?)
+    }
+    let request: Option<ProjectKind> = match tool {
+        "project/actions" => .None,
+        "project/check" => .Some(.Check),
+        "project/test" => .Some(.Test),
+        "project/build" => .Some(.Build),
+        _ => fail Problem { reason: "Unknown project tool" },
+    }
+    if arg.is_empty() || arg == "." || arg == ".." || arg.contains("/") {
+        fail Problem { reason: "Expected an attached folder name, not a path" }
+    }
+    let caller = a.client.project_caller(session)?
+    let offer = a.client.project_actions(caller, arg)?
+    let .Some(kind) = request else {
+        let ProjectActions { project, cwd, evidence, actions } = move offer
+        let wire = Vec.new<WireProjectAction>()
+        for plan in actions { wire.push(WireProjectAction { id: plan.kind.id(), argv: plan.argv() }) }
+        return project_value(id, WireProjectActions { project, cwd, evidence, actions: wire })
+    }
+    if offer.plan(kind).is_none() { fail Problem { reason: "${kind.title()} unavailable" } }
+    let receipt = a.query(id, .Request { caller, offer, kind })?
+    if receipt.action != kind.id() { fail Problem { reason: "Unexpected project action" } }
+    project_value(id, move receipt)
+}
+
+fn ProjectAdapter.response(a: ProjectAdapter, move frame: ProjectFrame) -> str
+    needs { Cant, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
+    let .InvokeCapability { call_id, tool_name, caller_session_id, args } = move frame else {
+        fail Problem { reason: "Unexpected Cant project adapter message" }
+    }
+    if call_id.is_empty() { fail Problem { reason: "Missing Cant project call ID" } }
+    try { a.invoke(call_id, tool_name, caller_session_id, args)? } catch {
+        Problem { reason } => {
+            let error: ProjectWire<str> = .AdapterResult { call_id, ok: false, error: .Some(move reason) }
+            json_line(error)
+        },
+    }
+}

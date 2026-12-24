@@ -1,0 +1,111 @@
+namespace blood_kea
+
+test "activity pane shows the selected agent and only completed and current summaries" {
+    let live = Live {}
+    live.seed([Session { id: "a", handle: .Some("fern"), status: "running", channel: .Some("test") }], 1_000_000_000)
+    let _ = live.push_activity("a", ActivityItem { call_id: "1", tool_name: "read", active: true, summary: "Reading" }, 2_000_000_000)
+    let _ = live.push_activity("a", ActivityItem {
+        call_id: "1", tool_name: "read", summary: "Read\nnotes", code: "private code", output: "private output",
+    }, 3_000_000_000)
+    let _ = live.push_activity("a", ActivityItem { tool_name: "thought", summary: "private thought" }, 4_000_000_000)
+    let _ = live.push_activity("a", ActivityItem { call_id: "2", tool_name: "test", active: true, summary: "Testing" }, 5_000_000_000)
+    let app = tui.TestApp.new<Intent>(35, 4)
+    app.tick(9_000_000_000)
+    let _ = app.draw { mut v => activity_pane(mut v, live.agents[0], 35, true, 3) }
+    assert app.row(0).starts_with("╭› ") && app.row(0).contains("@fern · 8s") && app.row(0).ends_with("+3 more ─╮")
+    assert app.row(1).contains("✓ Read notes") && app.row(2).contains("› Testing") && !app.contains("private")
+    assert app.row(3).ends_with("╯")
+    for i in 0..4 { assert app.row(i).str_width() == 35 }
+    live.agents[0].items[0].inferred = true
+    let _ = app.draw { mut v => activity_pane(mut v, live.agents[0], 35, true, 3) }
+    assert app.row(1).contains("· Read notes") && !app.row(1).contains("✓")
+}
+
+test "activity permission and finished states are static and supersede stale activity" {
+    let a = AgentState {
+        session: Session { id: "a", status: "waiting_permission", role: "peer", model: .Some("demo") },
+        activity: "Old tool", replying: true,
+    }
+    let app = tui.TestApp.new<Intent>(30, 4)
+    let _ = app.draw { mut v => activity_pane(mut v, a, 30, false) }
+    assert app.row(0).starts_with("╭─ ⚠") && app.row(1).contains("peer · demo")
+    assert app.row(2).contains("Waiting for permission") && !app.contains("Old tool")
+    let before = app.text()
+    app.tick(PULSE_NS)
+    let _ = app.draw { mut v => activity_pane(mut v, a, 30, false) }
+    assert app.text() == before
+    a.session.status = "idle"
+    a.finished_until = 2 * PULSE_NS
+    let _ = app.draw { mut v => activity_pane(mut v, a, 30, false) }
+    assert app.row(0).starts_with("╭─ ✓") && app.row(0).contains("· Finished")
+    app.tick(PULSE_NS)
+    let _ = app.draw { mut v => activity_pane(mut v, a, 30, false) }
+    assert app.row(0).contains("· Idle") && app.row(1).contains("peer · demo")
+    assert app.row(2).contains("No recent activity") && !app.contains("Old tool")
+    a.history = .Failed
+    let _ = app.draw { mut v => activity_pane(mut v, a, 30, false) }
+    assert app.row(2).contains("Activity unavailable")
+}
+
+test "activity idle card retains two safe actions after the finish deadline, not on the next turn" {
+    let live = Live {}
+    let session = Session { id: "fern", status: "running", role: "peer" }
+    live.seed([session.clone()], 1)
+    live.load_activities("fern", [
+        ActivityRecord { summary: "Too old" },
+        ActivityRecord { summary: "Read notes", code: .Some("private code") },
+    ])
+    let _ = live.push_activity("fern", ActivityItem { summary: "Check failed", is_error: true, output: "private output" }, 2)
+    session.status = "idle"
+    let _ = live.upsert_session(session.clone(), 3)
+    let a = live.agents[0].clone()
+    a.items.push(ActivityItem { tool_name: "Thought", summary: "private thought" })
+    a.items.push(ActivityItem { call_id: "thought-1", summary: "private text" })
+    a.items.push(ActivityItem { code: "private code" })
+    a.items.push(ActivityItem { active: true, summary: "unfinished" })
+    let app = tui.TestApp.new<Intent>(34, 4)
+    app.tick(3)
+    let _ = app.draw { mut v => activity_pane(mut v, a, 34, false) }
+    assert app.row(0).contains("@fern · Finished") && app.row(1).contains("Read notes") && app.row(2).contains("✗ Check failed")
+    app.tick(a.finished_until - 3)
+    let _ = app.draw { mut v => activity_pane(mut v, a, 34, false) }
+    assert app.row(0).contains("@fern · Idle") && app.row(1).contains("Read notes") && app.row(2).contains("✗ Check failed")
+    assert !app.contains("private") && !app.contains("unfinished") && !app.contains("Too old")
+    for i in 0..4 { assert app.row(i).str_width() == 34 }
+    session.status = "running"
+    let _ = live.upsert_session(move session, a.finished_until)
+    let _ = app.draw { mut v => activity_pane(mut v, live.agents[0], 34, false) }
+    assert app.row(1).contains("peer") && app.row(2).contains("Working") && !app.contains("Check failed")
+}
+
+test "activity interrupted and failed cards show a single prior action without claiming success" {
+    let a = AgentState {
+        session: Session { id: "fern", status: "interrupted", role: "peer" },
+        items: [ActivityItem { summary: "Running tests" }],
+    }
+    let app = tui.TestApp.new<Intent>(34, 4)
+    let _ = app.draw { mut v => activity_pane(mut v, a, 34, true) }
+    assert app.row(0).contains("· Interrupted") && app.row(1).contains("peer") && app.row(2).contains("Running tests")
+    assert !app.contains("✓")
+    a.session.status = "idle"
+    a.session.last_error = .Some("private failure")
+    let _ = app.draw { mut v => activity_pane(mut v, a, 34, true) }
+    assert app.row(0).contains("· Error") && !app.contains("✓") && !app.contains("private")
+}
+
+test "activity narrow rows reserve overflow count and fit wide characters" {
+    let a = AgentState {
+        session: Session { id: "a", status: "running", handle: .Some("fern\n雲雲雲雲雲") },
+        activity: "Reading\nnotes.blood",
+    }
+    let app = tui.TestApp.new<Intent>(26, 5)
+    let _ = app.draw { mut v =>
+        v.col(tui.Box.fill()) { mut v =>
+            activity_pane(mut v, a, 26, false, 12)
+            activity_compact(mut v, a, 26, 12)
+        }
+    }
+    assert app.row(0).contains("+12 more") && app.row(2).contains("Reading notes.blood")
+    assert app.row(4).contains("+12 more") && app.row(4).contains("@fern")
+    for i in 0..5 { assert app.row(i).str_width() <= 26 }
+}

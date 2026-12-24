@@ -5,21 +5,27 @@ A terminal chat client for a running local Cant daemon. It's a Blood experiment,
 ```sh
 blood pkg fetch                # first checkout
 ./extensions/build.sh          # first build and after guest/SDK/runtime changes
-blood build --release -o blood_kea
-./blood_kea                    # browse channels (also: ./blood_kea attach)
-./blood_kea attach blood-kea   # open by name or ID
+blood build --release -o bkea
+./bkea                         # browse channels (also: ./bkea attach)
+./bkea attach blood-kea        # open by name or ID
 ```
 
-Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and both bundled guests are linked into the executable; only `blood_kea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
+Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and both bundled guests are linked into the executable; only `bkea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
 
 The channel list docks at 100 columns and opens full-screen in narrower panes. `c` focuses it and refreshes the list. Move with `j`/`k` or ↑/↓, `/` filters by name or ID, `r` refreshes, and `Enter` opens the selection. `Esc` clears the filter, then returns to the conversation. The highlight is only a selection: `●` marks the open room, `✎` marks an unsent draft. Each room keeps its own draft and reading position for this session.
+
+Consecutive messages from the same sender share a heading until a five-minute gap. Short messages from you sit inline beside `you`. Only the last incoming message in each group gets a mint `● NEW` (just `●` if space is tight). Scroll, start a reply or send one to clear visible marks. Typing in an existing draft and resizing leave them alone. `j` and `k` still move one message at a time.
 
 Blue counts start from Cant's unread totals. Following the latest messages clears them locally for this session, without changing what other clients see. Scroll up to pause; the header counts new messages until you catch up with `t`. A rotating lavender circle marks a room with an agent starting or running. Agent status refreshes every two seconds while the channel list is visible; message counts come from live events.
 
 | In the room | Action |
 | --- | --- |
+| `?` | Ask a fresh question or reopen a quick chat |
 | `c` | Browse channels |
+| `f` | Jump to Projects in channel settings |
+| `a` / `A` | Inspect live agents / toggle the sidebar or compact activity |
 | `,` | Configure room, prompts, skills, agents, or extensions |
+| `n` / `N` | Open room Notes / review the queue |
 | `u` | Open Usage (bundled, enabled by default) |
 | `v` | Dictate locally (opt in under `,` → `5` → `v`) |
 | `Tab` | Toggle between the two most recently visited rooms |
@@ -31,6 +37,46 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | `g` / `t` | Oldest loaded row / follow latest |
 | `q` in read mode / `Ctrl+C` | Detach; unsent drafts are not saved to disk |
 
+**Projects:** A project is a folder attached to a channel. In the channel list, `n` opens the new public room form. Leave Project blank for a conversation without a folder, or press `Tab` to move from Name to Project. An existing public name with a blank Project joins that channel and keeps its folders.
+
+While reading, press `f` to see the folders. `+` opens Attach folder, `j`/`k` selects a project, and `d` detaches it without deleting files. The header shows `◆` with the first (primary) folder and `+N` for any others when space allows.
+
+In either folder field, type an absolute path, `~/…`, or a path relative to where you launched `bkea`. Press `Tab` to complete a directory. For multiple matches, use `↑`/`↓` and `Tab` or `Enter` to fill the field. `Esc` dismisses the list. With the list closed, `Enter` submits the form. In New Room, `↑` or `Shift+Tab` returns to Name.
+
+Cant lists the attached paths in the agents’ room context. It doesn’t send the contents of every file. New agents launched from Blood Kea start in the primary folder, or in the launch directory if none is attached. Changing projects doesn’t move running agents or restrict which files they can access.
+
+**Blood projects:** `f` → select a folder → `Enter` inspects it. At a `package.blood` or `workspace.blood` root, use `←`/`→` to choose a local action. Check the folder and exact command. Scroll with `PgDn` if needed, then `r` runs **once**. `Esc` goes back without cancelling. On a result, `r` opens a fresh local review; change actions there or press `r` again to rerun.
+
+| Action | What happens |
+| --- | --- |
+| Check | `blood check --json` returns compiler diagnostics. |
+| Test | `blood test --json` runs project code. See totals, cached passes and individual failures. |
+| Build | `blood build --release --json -o …` writes to a new private directory under `/tmp`. The report gives the path. Nothing installs or launches the binary. |
+
+Use trusted checkouts. These commands run as you, on the current files, and can change local state. Quit waits for running work; limits are 4 seconds for Check, 2 minutes for Test and 3 minutes for Build. Reports are bounded summaries, not raw logs.
+
+**From an agent:** Just open `bkea` normally. No separate `projects` command. The Projects list shows `REPL Ready` in the window handling requests. Other windows show `Standby` and can take over when it closes. `Offline` retries automatically. Local actions don't require the agent adapter. In a managed Pi agent's Janet REPL:
+
+```janet
+(capabilities/search "project.actions")
+(tools/project/actions "blood-kea")       # inspect, no execution
+(def req (tools/project/check "blood-kea"))  # or project/test or project/build
+(def id (req "run_id"))                  # running
+# Poll this ID later in the same session; don't resubmit:
+(def receipt (tools/project/result id))
+(receipt "status")
+```
+
+**Agents don’t need a confirmation.** Check, Test and Build start as soon as Kea accepts the call, even when you’re viewing a different room. Only attach checkouts you trust and invite agents you trust to run code as you. `project/actions` only inspects; `project/result` only reads. The agent cannot supply a command, flags or an output path.
+
+Use `f` in the run's room and `Enter` on the folder to see the caller and result. No need to press `r`. Rerunning from the keyboard starts a separate local run. `d` on the folder list detaches the folder; it doesn’t stop a running command. Nothing posts to chat.
+
+Use a unique attached basename, not a path. Each call follows the agent's own room, not the foreground tab. The tool names are visible daemon-wide, but Kea checks direct Pi session membership and excludes quick chats. New Pi agents in regular rooms with folders get a discovery hint. There is one running project action per window; the latest two receipts are in memory only, and don't migrate on takeover. See [PROJECTS.md](PROJECTS.md) for the wire format and limits.
+
+**Ask:** Press `?` from the channel list or while reading. Inside an editor, `?` is still punctuation. Type a question and press `Enter` to start a fresh private chat using the driver and model from Kea’s `defaultSteward` (default: `agy`). Ask starts with **Include project** off. Press `Ctrl+R` to include the primary folder (or the launch directory if there’s no project). Check the displayed path before sending. This controls which folder is attached, not sandboxing.
+
+`Tab` switches between the question and Recent. Use `↑`/`↓` and `Enter` to reopen a chat. In a chat, `i` replies, `?` starts fresh and `Esc` returns to your previous screen with its draft and reading position intact. Leaving an in-flight request doesn’t cancel it. Cant normally expires inactive quick chats after 24 hours; its settings control retention. Quick chats stay outside the regular channel list and search. Press `P`, enter a name and confirm with `Enter` to keep the same conversation and agent as a permanent private room.
+
 In Config, scroll long sections with the mouse wheel or `PgUp`/`PgDn`. Navigation and help stay visible. `j`/`k` moves the selection back into view.
 
 **Quota rollover:** Press `,` then `4` for Agents. `j`/`k` selects Main agents (stewards and peers) or Small agents (`llm/ask` and `llm/map`). `Enter` edits, `Tab` cycles drivers and Off, `Enter` saves, `Esc` cancels, and `r` reloads. Small agents support `agy` and `pi`; leave the model blank for the driver default or enter a full `provider/model` ID for Pi. Main agents also support `codex` and require a model.
@@ -41,13 +87,31 @@ Bracketed paste inserts text without submitting it. On a disconnect the client k
 
 **Try it beside Rust Kea:** open `kea attach blood-kea` in another terminal. Send a short line from Blood, reply in Rust, then scroll up in Blood while another message arrives. `t` should bring you back to the conversation.
 
+With a Cant daemon that supports Pi progress messages, each update before a tool call stays where it started. An intervening peer reply appears before the next update or final answer, including after reconnect. Older daemons send one combined reply; upgrading the client alone won't split it.
+
 Posted messages render as Markdown. Headings, emphasis, task lists, quotes and alerts use Kea's Frappé palette. Named links get numbered destinations at the end of each message. Tables switch to labeled records on narrow terminals. Fenced code keeps its indentation and language label, without syntax highlighting or folding. The editor and the text sent to Cant stay literal.
 
-Scope: the latest 80 posted messages in the active room, fetched afresh on switch. No token-by-token previews, automatic steward startup, agent controls, REPL, or room management. Use Rust Kea for those.
+The active room loads its latest 80 messages on switch. Use Rust Kea for the REPL and private previews.
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 
 For an example of testing without a daemon or provider CLIs, see [the worker test](worker_tests.blood). It runs a real background worker with `Cant.Scripted`, `UsageSources.Scripted` and `std.sys.Clock.Test`. Only the RPC transport and local data sources are simulated; the client still encodes requests, decodes replies and reconciles results. Advancing the clock tests quota expiry without sleeping.
+
+## Live agents
+
+Up to two small panes above the composer show who’s working, their latest completed action and what they’re doing now. Permission requests come first. Short screens collapse to one line; `A` toggles compact mode below 100 columns. At 100 columns or more `A` toggles the right sidebar instead. It opens by default at 132 columns and replaces the inline panes.
+
+In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Enter` opens its history and context usage; `Enter` on a call toggles code and output. `Esc` returns to the cards, then to chat. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. `n` adds an agent and `m` picks a model.
+
+## Notes
+
+`n` opens the current room’s shared `room/notes` cards with completed notes hidden. Press `D` to show or hide them locally. Lowercase `d` marks the selected note done or reopens it. Use `hjkl` or the arrows to move and `HJKL` to reorder. `a` adds a note, `e` edits and `c` cycles colour. Assigned notes stay under steward control. In the editor, `Tab` changes colour, `Alt+Enter` adds a line and **Enter saves to the room**. `Esc` cancels the edit. The chat draft is separate.
+
+In Cards, `t` generates or replaces the selected note’s title and tags. `T` fills only missing titles or tags on unfinished notes. Both send note text to Cant’s configured small model via Janet, one note at a time. Saving a note never calls the model. You can move around while labeling; `Esc` discards the batch before saving (an in-flight request may still finish). All labels save together against the original revision, without replacing note text.
+
+`N` opens the queued and pending notes. `Space` marks cards. `Enter` drafts the marked notes (or the highlighted one) in room order. Review and edit before **Ctrl+S posts to the room, addressed to the steward**. Enter only adds a line in this draft. Other `@` mentions are neutralized. Sending does not mark notes done.
+
+Writes require the exact binding revision, never an unconditional overwrite. If someone changes the notes while you're editing, `Ctrl+R` reloads the room and keeps your text as an **unsaved new note**, or `Esc` discards the edit and `r` reloads. Check the room before retrying an unconfirmed save or post.
 
 ## Usage and extensions
 
@@ -60,10 +124,10 @@ In a room press `u`, then `1` Overview, `2` Models or `3` Sessions. `t` cycles 1
 - **Claude Code:** [status line data](https://code.claude.com/docs/en/statusline) is opt-in. To try it for one Claude session without editing settings, start it with:
 
   ```sh
-  claude --settings '{"statusLine":{"type":"command","command":"blood-kea claude-statusline"}}'
+  claude --settings '{"statusLine":{"type":"command","command":"bkea claude-statusline"}}'
   ```
 
-  After a normal reply on a supported plan, press `r` in Usage. The command prints a status line and saves only remaining percentages and timestamps in `~/.cache/blood-kea/claude-quota.json` (0600). These readings are **cached**, not live queries. With an existing status line, pass the same JSON to `blood-kea claude-statusline >/dev/null` from your script instead of replacing it.
+  After a normal reply on a supported plan, press `r` in Usage. The command prints a status line and saves only remaining percentages and timestamps in `~/.cache/blood-kea/claude-quota.json` (0600). These readings are **cached**, not live queries. With an existing status line, pass the same JSON to `bkea claude-statusline >/dev/null` from your script instead of replacing it.
 
 History is a **partial local sample**, not a billing report. Kea reads bounded tails of recent JSONL logs for Pi, Cant Pi, Antigravity, Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`). Missing prices stay unknown. Cant's live context gauges show current occupancy, not historical spend. Quota replies, logs and session data stay outside Wasm.
 

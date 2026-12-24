@@ -1,0 +1,276 @@
+namespace blood_kea
+
+priv fn project_desk() -> Desk {
+    let room = fixture(1)
+    room.workspaces.push(ChannelWorkspace { path: "/code/blood-kea" })
+    room.workspaces.push(ChannelWorkspace { path: "/fork/blood-kea" })
+    Desk.new(.Some(move room))
+}
+
+test "chat project hint yields to room, visibility and status on a phone" {
+    provide { std.sys.Clock.Fixed } {
+        let d = project_desk()
+        d.online = true
+        let app = tui.TestApp.new<Intent>(90, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(0).contains("#garden · private") && app.row(0).contains("f ◆ blood-kea +1")
+        assert app.row(0).ends_with("● live") && !app.row(0).contains("/code/")
+        d.online = false
+        app.resize(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(0).contains("#garden · private") && app.row(0).ends_with("reconnecting")
+        assert !app.row(0).contains("◆")
+    }
+}
+
+test "an empty room offers Attach folder as the first Projects selection" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        let app = tui.TestApp.new<Intent>(90, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(0).contains("f Projects")
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        app.resize(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("No folders attached") && app.contains("› + Attach folder")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("/path/to/folder") && app.contains("Enter attach")
+    }
+}
+
+test "Projects shows distinct paths, the primary folder and the trailing attach action" {
+    provide { std.sys.Clock.Fixed } {
+        let d = project_desk()
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        d.daemon = .Some(DaemonStatus { version: "test" })
+        let app = tui.TestApp.new<Intent>(100, 20)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Projects (2)") && app.contains("› ◆ blood-kea · Primary")
+        assert app.contains("New agents start here") && app.contains("files stay on disk") && app.contains("0 REPLs")
+        for _ in 0..2u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
+        app.resize(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("/code/blood-kea") && app.contains("/fork/blood-kea")
+        assert app.contains("› + Attach folder") && app.row(13).contains("d Detach")
+    }
+}
+test "a phone keeps the folder editor and the selected completion in view together" {
+    provide { std.sys.Clock.Fixed } {
+        let d = project_desk()
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.key(tui.KeyEvent { code: '+' })
+        d.cfg.editor.set_text("~/Ra")
+        let app = tui.TestApp.new<Intent>(36, 14)
+        d.folders.notice = "No matching folders"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("No matching folders") && app.row(13).contains("Tab complete")
+        d.folders.notice = ""
+        d.folders.paths = ["~/Rain/", "~/Raisin/", "~/Ramp/", "~/Rapid/", "~/Rare Books/"]
+        d.folders.cursor = 4
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("+ Folder ~/Ra") && app.contains("› Rare Books/")
+        assert app.contains("Ramp/") && !app.contains("Rain/") && !app.contains("~/Rare")
+        assert app.row(13).contains("Tab/Enter fill") && app.row(13).contains("Esc dismiss")
+        assert !app.contains("Enter attach") && !d.cfg.scroll.selection_hidden
+    }
+}
+
+test "New Room shows folder picks in the 24-column dock and on a phone" {
+    provide { std.sys.Clock.Fixed } {
+        let d = project_desk()
+        d.mode = .NewRoom
+        d.nav.new_field = 1
+        d.nav.new_ws.set_text("~/")
+        let app = tui.TestApp.new<Intent>(110, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Tab complete") && app.contains("↑↓ name")
+        d.folders.paths = ["~/zero/", "~/one/", "~/two/", "~/three/"]
+        d.folders.cursor = 3
+        for width in [110u16, 36u16] {
+            app.resize(width, 14)
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert app.contains("› project") && app.contains("› three/") && !app.contains("zero/")
+            assert app.contains("↑↓ pick") && app.contains("Esc dismiss")
+            assert app.contains("Tab/Enter fill") && !app.contains("Enter create")
+        }
+    }
+}
+
+priv fn ui_project_offer() -> ProjectActions {
+    ProjectActions { project: "probe", cwd: "/code/probe", evidence: ["package.blood"],
+        actions: [
+            ProjectPlan { kind: .Check },
+            ProjectPlan { kind: .Test },
+            ProjectPlan { kind: .Build, build_dir: "/tmp/bkea-build-12-34" },
+        ] }
+}
+
+priv fn ui_check_desk() -> Desk {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/code/probe" }]
+    let d = Desk.new(.Some(move room))
+    d.projects.mount = .Ready
+    move d
+}
+
+test "Check needs a painted review and a fresh press, including after a failed run" {
+    provide { std.sys.Clock.Fixed } {
+        let d = ui_check_desk()
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let r = tui.KeyEvent { code: 'r' }
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let inspect = d.key(enter)
+        assert inspect == .Project(.Inspect) && d.plan(inspect) is .Some(.InspectProject { .. })
+        let ticket = d.projects.ticket
+        d.projects.inspected(ticket, .Ok(ui_project_offer()))
+        assert d.projects.detail is .Some(detail) && detail.offer.is_some()
+        assert d.key(r) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Local review") && app.contains("/code/probe") && app.contains("package.blood")
+        assert app.contains("blood check --json") && app.contains("may update state") && app.contains("r Run once")
+        assert d.key(enter) == .Stay && d.key(tui.KeyEvent { code: 'd' }) == .Stay
+        assert d.key(tui.KeyEvent { code: 'r', kind: terminal.KEY_REPEAT }) == .Stay
+        let start = d.key(r)
+        assert start == .Project(.Run) && d.key(r) == .Stay
+        let .Some(.RunProject { run_id, .. }) = d.plan(start) else { assert false; return }
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Running") && !app.contains("Run once") && d.key(r) == .Stay
+        d.projects.finished(run_id, .Ok(ProjectReport { status: "failed", exit_code: .Some(1), diagnostics: [
+            CheckDiagnostic { file: .Some("lib.blood"), line: .Some(4), column: .Some(5), text: "expected str, found bool" },
+        ] }))
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Failed") && app.contains("lib.blood:4:5") && app.contains("expected str, found bool")
+        app.resize(36, 8)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("r Review again") && d.cfg.scroll.limit > 0
+        let again = d.key(r)
+        assert again == .Project(.Refresh) && d.plan(again) is .Some(.InspectProject { .. })
+        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
+        assert d.key(r) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Run once") && d.key(r) == .Project(.Run)
+    }
+}
+
+test "a running agent Check points f to the exact folder, with no manual action on its receipt" {
+    provide { std.sys.Clock.Fixed } {
+        let d = project_desk()
+        d.projects.mount = .Ready
+        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern" }
+        let offer = ui_project_offer()
+        offer.cwd = "/fork/blood-kea"
+        let _ = d.projects.query("check-1", .Request { caller, offer, kind: .Check })
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Check · Running…  f view") && !app.contains("check-1")
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.cfg.room_cursor == 3 && app.contains("Check · Running…  Enter")
+        let inspect = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = d.plan(inspect)
+        app.resize(36, 9)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Check · Running") && app.contains("Requested by @fern")
+        assert app.contains("/fork/blood-kea") && !app.contains("Run once") && !app.contains("Decline")
+        let detach = tui.KeyEvent { code: 'd' }
+        assert d.key(tui.KeyEvent { code: 'r' }) == .Stay && d.key(detach) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.key(detach) == .Stay
+        d.projects.finished("check-1", .Ok(ProjectReport { status: "passed" }))
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Check · Passed") && !app.contains("Running")
+        let .Some(next) = d.room.clone() else { assert false; return }
+        next.workspaces_rev += 1
+        d.refresh(move next)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("/fork/blood-kea") && !app.contains("Check · Passed")
+    }
+}
+
+test "when a project disappears, d cannot detach the next folder until Esc and repaint" {
+    provide { std.sys.Clock.Fixed } {
+        let d = project_desk()
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let inspect = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = d.plan(inspect)
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let room = fixture(1)
+        room.workspaces = [ChannelWorkspace { path: "/fork/blood-kea" }]
+        d.refresh(move room)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let detach = tui.KeyEvent { code: 'd' }
+        assert app.contains("Attachment changed") && d.key(detach) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("/fork/blood-kea") && d.key(detach) == .RemoveWorkspace(0)
+    }
+}
+
+
+test "project arrows on a phone require the new action and build output to be painted before a local run" {
+    provide { std.sys.Clock.Fixed } {
+        let d = ui_check_desk()
+        let app = tui.TestApp.new<Intent>(36, 9)
+        let right = tui.KeyEvent { code: terminal.KEY_RIGHT }
+        let r = tui.KeyEvent { code: 'r' }
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.plan(.Project(.Inspect))
+        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("←→ action") && app.contains("blood check --json")
+        let next = d.key(right)
+        assert next == .Project(.Next) && d.key(r) == .Stay
+        let _ = d.plan(next)
+        assert d.key(r) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("blood test --json") && app.contains("Runs test code; may write files")
+        let build = d.key(right)
+        let _ = d.plan(build)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Build · Local review") && app.contains("Runs build code")
+        assert d.key(r) == .Stay && app.contains("PgDn")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("blood build --release --json -o") && app.contains("/tmp/bkea-build-12-34/app")
+        let start = d.key(r)
+        let .Some(.RunProject { plan, path, run_id, .. }) = d.plan(start) else { assert false; return }
+        assert plan.kind is .Build && plan.output() == "/tmp/bkea-build-12-34/app" && path == "/code/probe"
+        assert d.key(right) == .Stay
+        d.projects.finished(run_id, .Ok(ProjectReport { status: "passed", exit_code: .Some(0), artifact: .Some(plan.output()) }))
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Build · Passed") && app.contains("Artifact") && app.contains(plan.output())
+        assert d.key(right) == .Stay
+    }
+}
+
+test "a fast agent Test replaces a painted local Check without accepting a stale r" {
+    provide { std.sys.Clock.Fixed } {
+        let d = ui_check_desk()
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern" }
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.plan(.Project(.Inspect))
+        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Check · Local review") && app.contains("r Run once")
+        let left = tui.KeyEvent { code: terminal.KEY_LEFT }
+        let r = tui.KeyEvent { code: 'r' }
+        let _ = d.projects.query("test-1", .Request { caller, offer: ui_project_offer(), kind: .Test })
+        assert d.key(left) == .Stay
+        d.projects.finished("test-1", .Ok(ProjectReport { status: "failed", exit_code: .Some(1),
+            message: "1 passed, 1 failed", failures: ["probe.greet: expected hello"] }))
+        assert d.key(r) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Test · Failed") && app.contains("1 passed, 1 failed") && app.contains("probe.greet")
+        let refresh = d.key(r)
+        assert refresh == .Project(.Refresh) && d.plan(refresh).is_some()
+        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Test · Local review") && !app.contains("@fern")
+        let previous = d.key(left)
+        assert previous == .Project(.Previous) && d.plan(previous).is_none() && d.key(r) == .Stay
+    }
+}

@@ -1,0 +1,117 @@
+namespace blood_kea
+
+test "project adapter: pipelined ack and calls keep their IDs; missing caller and extra inputs never reach Cant" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.os.close_quiet(move fd)
+        defer std.os.close_quiet(move peer)
+        let pending = std.bytes.Bytes.new()
+        let frames = r#"{"type":"adapter_attached","adapter_id":"fixture"}
+{"type":"invoke_capability","call_id":"a","tool_name":"project/actions","args":"api"}
+{"type":"invoke_capability","call_id":"b","tool_name":"project/actions","caller_session_id":"agent","args":{"project":"api","cwd":"/"}}
+{"type":"invoke_capability","call_id":"c","tool_name":"project/actions","caller_session_id":"agent","args":"../api"}
+{"type":"invoke_capability","call_id":"d","tool_name":"project/run","caller_session_id":"agent","args":"api"}
+{"type":"invoke_capability","call_id":"e","tool_name":"project/test","caller_session_id":"agent","args":{"project":"api","action":"blood.build"}}
+{"type":"invoke_capability","call_id":"f","tool_name":"project/build","caller_session_id":"agent","args":{"project":"api","argv":["-o","elsewhere"]}}"#
+        std.sys.Net.send(peer, "$frames\n")?
+        let ack = adapter.frame(fd, mut pending, true)?
+        assert ack is .AdapterAttached { adapter_id, rejected_capabilities } && adapter_id == "fixture" && rejected_capabilities.is_empty()
+        for expected in ["a", "b", "c", "d", "e", "f"] {
+            let frame = adapter.frame(fd, mut pending, false)?
+            let response = adapter.response(move frame)?
+            let reply = std.json.Cursor.new(response)
+            assert reply.field("type")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == expected
+            assert !reply.field("ok")?.as_bool()? && !reply.field("error")?.as_str()?.is_empty()
+        }
+        assert calls.try_recv() is .Err(.Empty)
+        assert sink.try_recv() is .Err(.Empty)
+
+        // No more traffic and the peer stays open. Quitting must still join.
+        scope {
+            let stop = fork {
+                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                std.sync.Channel.close(answers)
+            }
+            try { let _ = adapter.frame(fd, mut pending, false)?; assert false } catch {
+                Problem { .. } => assert answers.is_closed(),
+                std.sys.IoError { .. } => assert false,
+            }
+            std.tasks.Task.join_ok(move stop)
+        }
+    }
+}
+
+test "project adapter: one start per named action; polling rechecks caller without starting again" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let sessions = r#"{"type":"sessions","sessions":[{"id":"agent","status":"idle","driver":"pi","channelId":"ch-7"}]}"#
+        let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room" }
+        room.members = ["agent"]
+        room.workspaces = [ChannelWorkspace { path: "/code/api" }]
+        let metadata = std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })
+        std.sys.Fs.make_dir_all("/code/api")?
+        std.sys.write_text("/code/api/package.blood", "")?
+        assert answers.try_send(ProjectAnswer { call_id: "old", reply: .Err(Problem { reason: "late" }) }) is .Ok(_)
+        for expected in [ProjectKind.Check, .Test, .Build] {
+            let tool = match expected { .Check => "project/check", .Test => "project/test", .Build => "project/build" }
+            let id = "ask-${expected.title()}"
+            assert replies.try_send(sessions.clone()) is .Ok(_)
+            assert replies.try_send(metadata.clone()) is .Ok(_)
+            assert replies.try_send(metadata.clone()) is .Ok(_)
+            let started = ProjectReceipt { run_id: id.clone(), action: expected.id(), status: "running" }
+            assert answers.try_send(ProjectAnswer { call_id: id.clone(), reply: .Ok(move started) }) is .Ok(_)
+            let result = adapter.response(.InvokeCapability {
+                call_id: id.clone(), tool_name: move tool, caller_session_id: .Some("agent"), args: .Str("api"),
+            })?
+            let receipt = std.json.Cursor.new(result).field("value")?
+            assert receipt.field("run_id")?.as_str()? == id && receipt.field("status")?.as_str()? == "running"
+            assert receipt.field("action")?.as_str()? == expected.id()
+            let .Ok(.ProjectCall { call_id, query: .Request { caller, offer, kind }, deadline }) = sink.try_recv() else {
+                assert false; return
+            }
+            assert deadline == std.sys.Clock.now() + 1_000_000_000
+            assert call_id == id && caller.room == "ch-7" && caller.id == "agent" && offer.cwd == "/code/api"
+            assert kind == expected && offer.plan(kind).is_some()
+            assert sink.try_recv() is .Err(.Empty)
+        }
+
+        assert replies.try_send(move sessions) is .Ok(_)
+        assert replies.try_send(move metadata) is .Ok(_)
+        let running = ProjectReceipt { run_id: "ask-Build", action: "blood.build", status: "running" }
+        assert answers.try_send(ProjectAnswer { call_id: "poll", reply: .Ok(move running) }) is .Ok(_)
+        let poll = adapter.response(.InvokeCapability {
+            call_id: "poll", tool_name: "project/result", caller_session_id: .Some("agent"), args: .Str("ask-Build"),
+        })?
+        let value = std.json.Cursor.new(poll).field("value")?
+        assert value.field("status")?.as_str()? == "running" && value.field("action")?.as_str()? == "blood.build"
+        let .Ok(.ProjectCall { call_id: key, query: .Result { caller, run_id }, .. }) = sink.try_recv() else { assert false; return }
+        assert key == "poll" && caller.id == "agent" && caller.room == "ch-7" && run_id == "ask-Build"
+        assert sink.try_recv() is .Err(.Empty)
+        assert replies.try_recv() is .Err(.Empty)
+    }
+}

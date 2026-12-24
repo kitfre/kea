@@ -1,0 +1,58 @@
+namespace blood_kea
+
+test "Ask notebook keeps a multiline question and tracks a recent chat across resize" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)), "/project")
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("? Ask")
+        let _ = d.key(tui.KeyEvent { code: '?' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("kea / Ask") && app.contains("Private") && app.contains("24h")
+        assert app.contains("[ ] Include project") && !app.contains("/project") && !app.contains("line 5")
+        assert app.contains("Enter ask") && app.contains("Alt+Enter newline") && app.contains("Esc back")
+        d.ask.editor.set_text("First line\nAnother question?")
+        assert app.contains("Ctrl+R")
+        let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+        for i in 0u64..20u64 {
+            d.ask.recent.push(Channel { id: "ch-$i", name: .Some("Idea $i"), visibility: "private", ephemeral: true })
+        }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        for _ in 0u64..19u64 { let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN }) }
+        for cols in [132u16, 36u16] {
+            app.resize(cols, 14)
+            let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+            assert app.contains("Another question?") && app.contains("[x] /project")
+            assert app.contains("Recent chats") && app.contains("20/20") && app.contains("› Idea 19")
+            assert app.contains("Enter open") && app.contains("Tab edit") && !app.contains("Idea 0")
+        }
+        d.ask.busy = true
+        d.ask.notice = "Opening…"
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("Opening…") && !app.contains("Enter open")
+    }
+}
+
+test "Ask chat uses one pane even on wide screens and keeps the conversation behind the name field" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(1)
+        room.ephemeral = true
+        let d = Desk.new(.Some(move room))
+        d.online = true
+        d.ask.origin = .Some(.Channels)
+        d.live.seed([Session { id: "agent", channel: .Some("ch-7"), status: "running" }], 1)
+        let app = tui.TestApp.new<Intent>(140, 22)
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert d.stage(140) is .Conversation && !app.contains("AGENTS") && !app.contains("kea / channels")
+        assert app.contains("i reply") && app.contains("x interrupt") && app.contains("? new") && app.contains("P keep")
+        let _ = d.key(tui.KeyEvent { code: 'P' })
+        d.ask.name.set_text("garden-plan")
+        app.resize(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("line 5") && app.contains("garden-plan")
+        assert app.contains("Enter keep private") && app.contains("Esc cancel")
+        d.ask.notice = "Room name taken"
+        let _ = app.draw { mut v => draw(mut v, mut d, "you") }
+        assert app.contains("Room name taken") && app.contains("garden-plan")
+    }
+}

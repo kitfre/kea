@@ -1,0 +1,110 @@
+namespace blood_kea
+
+// Recognize a small Janet prefix, never evaluate it. Only the call head,
+// a plain file basename or a known command can cross onto a passive card.
+priv fn action_word_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (is_handle_char(s.byte(i)) || s.byte(i) == '/') { i += 1 }
+    i
+}
+
+priv fn file_action(verb: str, args: str) -> str {
+    let fallback = "$verb file"
+    if !args.starts_with("\"") && !args.starts_with("`") { return fallback }
+    let start = 1u64
+    for i in 1..args.len() {
+        let c = args.byte(i)
+        if c == args.byte(0) {
+            if i == start || i - start > 64 || args.byte(start) == '.' { return fallback }
+            return "$verb ${args[start..i]}"
+        }
+        if c == '/' { start = i + 1 }
+        else if c != '.' && !is_handle_char(c) { return fallback }
+    }
+    fallback
+}
+
+priv fn command_word(args: str, mut i: u64) -> str {
+    while i < args.len() {
+        let b = args.byte(i)
+        if b != ' ' && b != '\n' && b != '\t' && b != '"' && b != '`' { break }
+        i += 1
+    }
+    let start = i
+    i = action_word_end(args, start)
+    args[start..i].clone()
+}
+
+priv fn command_action(args: str) -> str {
+    // Read just the start of a literal argv or shell command. Never print
+    // an arbitrary executable, search pattern, argument or shell string.
+    if !args.starts_with("[") { return "Run command" }
+    let i = 1u64
+    let cmd = command_word(args, mut i)
+    let sub = command_word(args, mut i)
+    if (cmd == "bash" || cmd == "sh") && (sub == "-c" || sub == "-lc") {
+        cmd = command_word(args, mut i)
+        sub = command_word(args, mut i)
+    }
+    if cmd == "blood" || cmd == "cargo" {
+        match sub {
+            "check" | "test" | "lint" | "build" | "run" | "guide" | "fmt" => return "Run $cmd $sub",
+            _ => return "Run $cmd",
+        }
+    }
+    if cmd == "jj" || cmd == "git" {
+        match sub {
+            "diff" => return "Review changes", "status" | "st" => return "Check workspace",
+            "log" => return "Read commit history", _ => return "Run $cmd",
+        }
+    }
+    if cmd == "rg" || cmd == "grep" { return "Search code" }
+    "Run command"
+}
+
+fn repl_action(code: str, language: str) -> Option<str> {
+    if !language.is_empty() && !std.text.eq_ignore_ascii_case(language, "janet") { return .None }
+    let src = code[0..code.floor_char_boundary(std.num.min(code.len(), 512u64))].trim()
+    // Peel only common wrappers. Don't scan past strings, comments, quoted
+    // examples or arbitrary forms looking for something that looks like a call.
+    for _ in 0..8 {
+        if src.starts_with("[") { src = src[1..src.len()].trim(); continue }
+        if !src.starts_with("(") { return .None }
+        let end = action_word_end(src, 1)
+        if end <= 1 || end > 32 || end == src.len() { return .None }
+        let c = src.byte(end)
+        if c != ' ' && c != '\n' && c != '\t' && c != ')' { return .None }
+        let head = src[1..end]
+        if head.byte(0) < 'a' || head.byte(0) > 'z' { return .None }
+        let args = src[end..src.len()].trim()
+        match head {
+            "get" | "do" | "protect" | "print" => { src = move args; continue },
+            "def" | "var" | "let" => {
+                let start = if args.starts_with("[") { 1u64 } else { 0u64 }
+                src = args[action_word_end(args, start)..args.len()].trim()
+                continue
+            },
+            _ => {},
+        }
+        let label = match head {
+            "files/read" => file_action("Read", args),
+            "files/edit" | "files/replace" => file_action("Edit", args),
+            "files/write" => file_action("Write", args),
+            "files/grep" => "Search code",
+            "files/list" | "files/find" | "files/find-many" => "Find files",
+            "files/read-many" => "Read files",
+            "system/run" | "jobs/start" => command_action(args),
+            "jobs/tail" | "jobs/output" => "Check job output",
+            "jobs/status" => "Check job status",
+            "sessions/prompt" => "Prompt agent",
+            "sessions/list" | "peers/list" => "Check agents",
+            "room/put" => "Update room data",
+            "room/get" => "Read room data",
+            "defn" => "Define helper",
+            "doc" => "Read docs",
+            _ => "($head …)",
+        }
+        return .Some(move label)
+    }
+    .None
+}

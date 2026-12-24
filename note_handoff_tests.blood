@@ -1,0 +1,87 @@
+namespace blood_kea
+
+test "note handoff quotes queued cards in book order, including full details but no mentions" {
+    let book = NoteBook { rev: 7, items: [
+        NoteCard { id: "@id", title: "@title", text: "@one\r@two", details: "more\r\n\n@tail" },
+        NoteCard { id: "N2", text: "assigned", status: .Assigned },
+        NoteCard { id: "N3", title: "next", text: "next", status: .Pending },
+        NoteCard { id: "N4", text: "done", status: .Done },
+    ] }
+    let header = "Please review these queued notes from room/notes r7:\n"
+    assert note_quote(book, [2, 1, 3, 0], 1) == "${header}> ＠id: ＠title · ＠one\n> ＠two\n> more\n> \n> ＠tail\n> N3: next\n"
+    assert note_quote(book, [], 2) == "${header}> N3: next\n"
+    assert note_quote(book, [1], 2).is_empty() && note_quote(book, [], 3).is_empty()
+}
+
+priv fn no_target(d: Desk) -> bool {
+    try { let _ = d.note_target()?; false } catch { Problem { .. } => true }
+}
+
+test "note handoff requires an unambiguous live member and a safe steward handle" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.channels = [Channel { id: "ch-7", name: .None, visibility: "public", members: ["a", "b"] }]
+    d.live.seed([
+        Session { id: "a", status: "idle", role: "steward", handle: .Some("lead-1"), channel: .Some("ch-7") },
+        Session { id: "b", status: "running", role: "peer", handle: .Some("LEAD-1"), channel: .Some("ch-7") },
+    ], 0)
+    assert no_target(d)
+    d.live.agents[1].session.handle = .Some("second")
+    d.live.agents[1].session.role = "steward"
+    assert no_target(d)
+    d.live.agents[1].session.status = "stopped"
+    assert d.note_target()?.session == "a"
+    d.nav.channels[0].member_handles = ["other", "LEAD-1"]
+    assert no_target(d)
+    d.nav.channels[0].member_handles = []
+    d.live.agents[0].session.handle = .Some("lead @peer")
+    assert no_target(d)
+    d.live.agents[0].session.handle = .None
+    assert no_target(d)
+}
+
+test "note handoff rechecks the steward, membership and binding revision before one room post" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let target = NoteTarget { session: "a", handle: "lead" }
+        let sessions = r#"{"type":"sessions","sessions":[{"id":"a","channelId":"ch-7","role":"steward","status":"idle","handle":"lead"}]}"#
+        let channels = r#"{"type":"channels","channels":[{"id":"ch-7","name":"garden","visibility":"private","memberIds":["a","kea-you"],"members":["lead","you"]}]}"#
+        let snapshot = r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":90,"bindings":[{"key":"room/notes","kind":"value","rev":7,"value":["note"]}]}}"#
+        assert replies.try_send(sessions.clone()) is .Ok(_)
+        assert replies.try_send(channels.clone()) is .Ok(_)
+        assert replies.try_send(snapshot.clone()) is .Ok(_)
+        assert replies.try_send(r#"{"type":"channel_sent","channel_id":"ch-7","deliveries":[{"peer":"a","handle":"lead","status":"enqueued"}]}"#) is .Ok(_)
+        let sent = client.send_notes("ch-7", 7, target, "Please review\n> @edited")?
+        assert sent.deliveries[0].peer == "a"
+        for kind in ["list_sessions", "list_channels", "room_env_snapshot", "channel_send"] {
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            let req = std.json.Cursor.new(call.line)
+            assert req.field("type")?.as_str()? == kind
+            if kind == "channel_send" {
+                assert req.field("target")?.as_str()? == "ch-7" && req.field("handle")?.as_str()? == "you"
+                assert req.field("session_id")?.as_str()? == "kea-you"
+                assert req.field("body")?.as_str()? == "@lead Please review\n> ＠edited"
+            }
+        }
+        assert calls.try_recv() is .Err(.Empty)
+
+        for change in ["steward", "membership", "collision", "revision"] {
+            let id = if change == "steward" { "b" } else { "a" }
+            let member = if change == "membership" { "gone" } else { id.clone() }
+            assert replies.try_send(sessions.replace("\"a\"", "\"$id\"")) is .Ok(_)
+            // A second member can claim the same handle without being a managed session.
+            let peer = if change == "collision" { "LEAD" } else { "you" }
+            assert replies.try_send(channels.replace("\"a\"", "\"$member\"").replace("\"you\"", "\"$peer\"")) is .Ok(_)
+            if change == "revision" { assert replies.try_send(snapshot.clone()) is .Ok(_) }
+            let rev = if change == "revision" { 6u64 } else { 7u64 }
+            let failed = try { let _ = client.send_notes("ch-7", rev, target, "draft")?; false } catch { Problem { .. } => true }
+            assert failed && replies.try_recv() is .Err(.Empty)
+            assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_)
+            if change == "revision" { assert calls.try_recv() is .Ok(_) }
+            assert calls.try_recv() is .Err(.Empty)
+        }
+    }
+}

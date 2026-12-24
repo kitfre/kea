@@ -1,0 +1,153 @@
+namespace blood_kea
+
+@derive(Copy, Eq)
+enum ProjectKind { Check, Test, Build }
+
+fn ProjectKind.id(k: ProjectKind) -> str {
+    match k { .Check => "blood.check", .Test => "blood.test", .Build => "blood.build" }
+}
+
+fn ProjectKind.title(k: ProjectKind) -> str {
+    match k { .Check => "Check", .Test => "Test", .Build => "Build" }
+}
+
+@derive(Eq)
+struct ProjectPlan { kind: ProjectKind, build_dir: str = "" }
+
+fn ProjectPlan.output(plan: ProjectPlan) -> str { "${plan.build_dir}/app" }
+
+fn ProjectPlan.argv(plan: ProjectPlan) -> Vec<str> {
+    match plan.kind {
+        .Check => ["blood", "check", "--json"],
+        .Test => ["blood", "test", "--json"],
+        .Build => ["blood", "build", "--release", "--json", "-o", plan.output()],
+    }
+}
+
+struct ProjectActions { project: str, cwd: str, evidence: Vec<str>, actions: Vec<ProjectPlan> }
+
+fn ProjectActions.plan(offer: ProjectActions, kind: ProjectKind) -> Option<ProjectPlan> {
+    for plan in offer.actions {
+        if plan.kind == kind { return .Some(plan.clone()) }
+    }
+    .None
+}
+
+@derive(Eq)
+struct ProjectCaller { id: str, room: str, handle: str, rev: u64 = 0 }
+
+priv fn Client.project_session(client: Client, sid: str) -> ProjectCaller needs { Cant } fails { Problem } {
+    if sid.trim().is_empty() { fail Problem { reason: "Missing project caller" } }
+    let sessions = client.sessions() ?? fail Problem { reason: "Cannot verify project caller" }
+    let found: Option<ProjectCaller> = .None
+    for session in sessions {
+        if session.id != sid { continue }
+        let active = session.status == "idle" || busy_status(session.status)
+        if found.is_some() || !active || session.driver != "pi" {
+            fail Problem { reason: "Invalid project caller" }
+        }
+        let .Some(room) = session.channel else { fail Problem { reason: "Unbound project caller" } }
+        let handle = if session.handle is .Some(h) && !h.trim().is_empty() { h.clone() } else { sid.clone() }
+        found = .Some(ProjectCaller { id: sid.clone(), room: room.clone(), handle })
+    }
+    let .Some(caller) = move found else { fail Problem { reason: "Unknown project caller" } }
+    move caller
+}
+
+// ChannelRead is a peek, not proof of membership. Ask for the minimum history
+// and keep the metadata (including memberIds) that Client.read projects away.
+priv fn Client.project_room(client: Client, id: str, member: str) -> Channel needs { Cant } fails { Problem } {
+    if id.trim().is_empty() { fail Problem { reason: "Missing project room" } }
+    let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: id.clone(), limit: 1 })
+        ?? fail Problem { reason: "Cannot verify project room" }
+    let .ChannelMessages { channel, .. } = move reply else { fail Problem { reason: "Expected project room" } }
+    if channel.id != id || channel.kind != "room" || channel.closed || channel.archived_at.is_some() || channel.ephemeral
+        || (!member.is_empty() && !channel.members.contains(member)) {
+        fail Problem { reason: "Project room unavailable" }
+    }
+    move channel
+}
+
+fn Client.project_caller(client: Client, sid: str) -> ProjectCaller needs { Cant } fails { Problem } {
+    let caller = client.project_session(sid)?
+    // Result queries also require current membership, even without discovery.
+    let room = client.project_room(caller.room, caller.id)?
+    caller.rev = room.workspaces_rev
+    move caller
+}
+
+priv fn Channel.project_root(channel: Channel, project: str) -> str fails { Problem } {
+    let root = ""
+    for folder in channel.workspaces {
+        let name = std.path.file_name(folder.path) ?? continue
+        if name != project { continue }
+        if !root.is_empty() { fail Problem { reason: "Ambiguous project name" } }
+        root = folder.path.clone()
+    }
+    if root.is_empty() { fail Problem { reason: "Project not attached" } }
+    move root
+}
+
+fn Client.project_actions(client: Client, caller: ProjectCaller, project: str) -> ProjectActions
+    needs { Cant, std.sys.Fs } fails { Problem } {
+    if caller.id.is_empty() { fail Problem { reason: "Missing project caller" } }
+    let room = client.project_room(caller.room, caller.id)?
+    if room.workspaces_rev != caller.rev { fail Problem { reason: "Project attachment changed" } }
+    inspect_project(room.project_root(project)?)?
+}
+
+fn Client.validate_project(client: Client, room_id: str, path: str, caller: Option<ProjectCaller>, kind: ProjectKind, rev: u64 = 0)
+    needs { Cant, std.sys.Fs } fails { Problem } {
+    let member = ""
+    if caller is .Some(requester) {
+        if requester.rev != rev { fail Problem { reason: "Project attachment changed" } }
+        let fresh = client.project_session(requester.id)?
+        if requester.room != room_id || fresh.room != room_id || fresh.handle != requester.handle {
+            fail Problem { reason: "Project caller changed" }
+        }
+        member = requester.id.clone()
+    }
+    let room = client.project_room(room_id, member)?
+    if room.workspaces_rev != rev { fail Problem { reason: "Project attachment changed" } }
+    // Guest requests select by name; a local review already identifies the exact path.
+    if caller.is_some() {
+        let name = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
+        if room.project_root(name)? != path { fail Problem { reason: "Project attachment changed" } }
+    } else if !attached(room.workspaces, path) {
+        fail Problem { reason: "Project attachment changed" }
+    }
+    let offer = inspect_project(path)?
+    // Inspection generates fresh names. Revalidate the recipe, not a new output path.
+    if offer.plan(kind).is_none() { fail Problem { reason: "${kind.title()} no longer available" } }
+}
+
+fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Problem } {
+    let project = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
+    if !path.starts_with("/") || std.path.normalize(path) != path { fail Problem { reason: "Invalid project root" } }
+    // Cant stores canonical roots, but an ancestor may since have become a link.
+    let prefix = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        prefix.push("/$part")
+        let dir = std.sys.Fs.lstat(prefix) ?? fail Problem { reason: "Project root unavailable" }
+        if !(dir.kind is .Dir) { fail Problem { reason: "Project root unavailable" } }
+    }
+    let evidence = Vec.new<str>()
+    for marker in ["package.blood", "workspace.blood"] {
+        let meta = try { std.sys.Fs.lstat(std.path.join(path, marker))? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail Problem { reason: "Cannot inspect project markers" },
+        }
+        if meta.kind is .Symlink { fail Problem { reason: "Linked project marker" } }
+        if meta.kind is .File { evidence.push(marker.clone()) }
+    }
+    let actions = Vec.new<ProjectPlan>()
+    if !evidence.is_empty() {
+        // Choose a name without touching disk. The runner must create it exclusively at launch.
+        let (pid, nonce) = std.sys.Fs.temp_seed(path)
+        actions.push(ProjectPlan { kind: .Check })
+        actions.push(ProjectPlan { kind: .Test })
+        actions.push(ProjectPlan { kind: .Build, build_dir: "/tmp/bkea-build-$pid-$nonce" })
+    }
+    ProjectActions { project, cwd: path.clone(), evidence, actions }
+}

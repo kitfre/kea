@@ -13,10 +13,9 @@ test "bundled Usage updates its chart query, reflows without another read and fe
         let small = kea_ext.Viewport { columns: 48, rows: 10 }
         let input = d.key(tui.KeyEvent { code: 'u' })
         let refresh = d.resolve_usage(mut runtime, input, wide)
-        let client = Client { socket: "", handle: "you", session: "kea-you" }
-        let .Some(.RefreshUsage(revision)) = d.plan(refresh, client, 120) else { assert false; return }
+        let .Some(.RefreshUsage(revision)) = d.plan(refresh) else { assert false; return }
         assert d.usage.dashboard.split && d.usage.loading
-        assert d.plan(refresh, client, 120).is_none()
+        assert d.plan(refresh).is_none()
         let controls: Vec<u32> = ['t', 'm', 'g']
         for code in controls {
             let event = d.key(tui.KeyEvent { code })
@@ -35,7 +34,7 @@ test "bundled Usage updates its chart query, reflows without another read and fe
         let reopen = d.key(tui.KeyEvent { code: 'u' })
         assert d.resolve_usage(mut runtime, reopen, small) == .RefreshUsage
         assert d.usage.dashboard.metric is .Tokens && d.usage.dashboard.grouping is .Harness
-        let _ = d.plan(.RefreshUsage, client, 48)
+        let _ = d.plan(.RefreshUsage)
         let stale: Vec<UsageUpdate> = [
             .Status(DaemonStatus { version: "old", pid: 1 }), .Failed("old error"),
             .Sessions([Session { id: "old", status: "idle" }]), .History(UsageHistory { note: "old logs" }),

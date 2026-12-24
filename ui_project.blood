@@ -1,0 +1,138 @@
+namespace blood_kea
+
+// A key acts only on the local plan or completed run that was painted.
+@derive(Eq)
+enum ProjectReview {
+    Run { ticket: u64, path: str, plan: ProjectPlan },
+    Refresh { ticket: u64, path: str, run_id: str, kind: ProjectKind },
+}
+
+priv fn ProjectDetail.review_plan(detail: ProjectDetail) -> Option<ProjectPlan> {
+    let .Some(offer) = detail.offer else { return .None }
+    if offer.cwd != detail.path { return .None }
+    offer.plan(detail.kind)
+}
+
+fn Desk.project_review(d: Desk) -> Option<ProjectReview> {
+    let .Some(detail) = d.projects.detail else { return .None }
+    if detail.room != d.id() || d.projects.busy() { return .None }
+    let ticket = d.projects.ticket
+    if d.projects.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
+        if run.kind != detail.kind { return .None }
+        return .Some(.Refresh { ticket, path: detail.path.clone(), run_id: run.receipt.run_id.clone(), kind: run.kind })
+    }
+    if d.cfg.scroll.top != d.cfg.scroll.limit { return .None }
+    let .Some(plan) = detail.review_plan() else { return .None }
+    .Some(.Run { ticket, path: detail.path.clone(), plan })
+}
+
+fn Desk.project_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    if key.mods != 0 { return .Stay }
+    if c == terminal.KEY_DOWN || c == 'j' { d.cfg.scroll.by(true, 1) }
+    if c == terminal.KEY_UP || c == 'k' { d.cfg.scroll.by(false, 1) }
+    if key.kind != terminal.KEY_PRESS { return .Stay }
+    if c == terminal.KEY_ESCAPE {
+        d.projects.detail = .None
+        d.cfg.project_shown = .None
+        // A second key in the same input batch must not detach an unseen row.
+        d.cfg.scroll = ConfigScroll { selection_hidden: true }
+        d.cfg.notice = ""
+        return .Stay
+    }
+    if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT {
+        let .Some(detail) = d.projects.detail else { return .Stay }
+        if d.projects.run_for(detail.room, detail.path, detail.rev).is_some() { return .Stay }
+        let .Some(offer) = detail.offer else { return .Stay }
+        if offer.actions.is_empty() { return .Stay }
+        // Disarm now, before any subsequent key in the same input batch.
+        d.cfg.project_shown = .None
+        return .Project(if c == terminal.KEY_LEFT { .Previous } else { .Next })
+    }
+    if c != 'r' { return .Stay }
+    let .Some(shown) = d.cfg.project_shown else { return .Stay }
+    if d.cfg.project_shown != d.project_review() { return .Stay }
+    let intent = if shown is .Refresh { .. } { ProjectIntent.Refresh } else { ProjectIntent.Run }
+    d.cfg.project_shown = .None
+    d.cfg.scroll = ConfigScroll {}
+    .Project(intent)
+}
+
+fn project_help(d: Desk, cols: u64) -> str {
+    if cols < 22 || d.cfg.scroll.height < 3 { return "Enlarge window" }
+    let .Some(shown) = d.cfg.project_shown else {
+        return if d.cfg.scroll.top < d.cfg.scroll.limit { "PgDn more  Esc back" } else { "Esc back" }
+    }
+    if shown is .Refresh { .. } {
+        return if d.cfg.scroll.limit > 0 { "r Review again  PgUp/PgDn  Esc" } else { "r Review again  Esc back" }
+    }
+    if cols < 33 { "←→  r Run once  Esc" } else { "←→ action  r Run once  Esc back" }
+}
+
+priv fn project_report(mut v: tui.View<Intent>, report: ProjectReport, width: u64) {
+    if report.exit_code is .Some(code) { extension_text(mut v, width, "Exit $code", soft()) }
+    if !report.message.is_empty() { extension_text(mut v, width, terminal.sanitize(report.message), ink()) }
+    if report.status == "passed" && report.artifact is .Some(path) {
+        extension_text(mut v, width, "Artifact · ${terminal.sanitize_visible(path)}", sky())
+    }
+    for failure in report.failures { extension_text(mut v, width, terminal.sanitize(failure), rose()) }
+    for diag in report.diagnostics {
+        if diag.file is .Some(file) {
+            let location = terminal.sanitize_visible(file)
+            if diag.line is .Some(line) { location.push(":$line") }
+            if diag.column is .Some(col) { location.push(":$col") }
+            extension_text(mut v, width, location, sky())
+        }
+        extension_text(mut v, width, terminal.sanitize(diag.text), ink())
+    }
+}
+
+fn ProjectRun.label(run: ProjectRun) -> str {
+    let status = match run.receipt.status {
+        "running" => "Running…", "passed" => "Passed", "failed" => "Failed", "stale" => "Stale", _ => "Error",
+    }
+    "${run.kind.title()} · $status"
+}
+
+fn ProjectRun.tint(run: ProjectRun) -> tui.Color {
+    match run.receipt.status { "running" => sky(), "passed" => mint(), _ => rose() }
+}
+
+fn draw_project(mut v: tui.View<Intent>, p: Projects, detail: ProjectDetail, width: u64) {
+    if p.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
+        extension_text(mut v, width, run.label(), run.tint())
+        if run.caller is .Some(caller) {
+            extension_text(mut v, width, "Requested by @${terminal.sanitize_visible(caller.handle)}", lavender())
+        }
+        extension_text(mut v, width, terminal.sanitize_visible(detail.path), ink())
+        extension_text(mut v, width, "Run ${terminal.sanitize_visible(run.receipt.run_id)}", soft())
+        if run.receipt.report is .Some(report) { project_report(mut v, report, width) }
+        return
+    }
+    let arrows = if detail.offer is .Some(o) && o.actions.len() > 1 { "   ←→ action" } else { "" }
+    extension_text(mut v, width, "${detail.kind.title()} · Local review$arrows", sky())
+    extension_text(mut v, width, terminal.sanitize_visible(detail.path), ink())
+    let .Some(offer) = detail.offer else {
+        if detail.error.is_empty() { extension_text(mut v, width, "Inspecting folder…", soft()) }
+        else { extension_text(mut v, width, terminal.sanitize(detail.error), rose()) }
+        return
+    }
+    let .Some(plan) = detail.review_plan() else {
+        extension_text(mut v, width, "No Blood ${detail.kind.title()} available", soft())
+        return
+    }
+    for marker in offer.evidence { extension_text(mut v, width, "Found ${terminal.sanitize_visible(marker)}", soft()) }
+    let effect = match plan.kind {
+        .Check => "Local tool · may update state",
+        .Test => "Runs test code; may write files",
+        .Build => "Runs build code; writes a new binary. No install or launch.",
+    }
+    extension_text(mut v, width, effect, amber())
+    let command = ""
+    for arg in plan.argv() {
+        if !command.is_empty() { command.push(" ") }
+        command.push(terminal.sanitize_visible(arg))
+    }
+    extension_text(mut v, width, command, mint())
+    if p.busy() { extension_text(mut v, width, "Another action is active", soft()) }
+}

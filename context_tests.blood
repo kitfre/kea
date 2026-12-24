@@ -1,0 +1,95 @@
+namespace blood_kea
+
+priv fn context_agent(id: str, status: str, role: str = "peer") -> AgentState {
+    AgentState { session: Session { id: id.clone(), status: status.clone(), role: role.clone(), channel: .Some("ch-7") } }
+}
+
+test "context focus: permission and busy groups outrank idle stewards; selection follows session ID" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [
+        context_agent("idle", "idle", "steward"),
+        context_agent("a", "starting"),
+        context_agent("z", "running", "steward"),
+        context_agent("gate", "waiting_permission"),
+        context_agent("other", "waiting_permission", "steward"),
+    ]
+    d.live.agents[4].session.channel = .Some("ch-8")
+    d.ctx.agent_id = "idle"
+    assert d.ctx.room_agents(d.live, d.id()) == [3u64, 2, 1, 0]
+    assert d.key(tui.KeyEvent { code: 'a' }) == .Stay
+    assert d.ctx.agent_id == "gate" && d.ctx.cursor == 0
+    assert d.key(tui.KeyEvent { code: 'j' }) == .Stay
+    assert d.ctx.agent_id == "z" && d.ctx.cursor == 1
+    d.ctx.focus_live(d.live, d.id())
+    assert d.ctx.agent_id == "z" && d.ctx.cursor == 1
+
+    // A status change moves the highlighted row, never the interrupt target.
+    d.live.agents[2].session.status = "idle"
+    assert d.key(tui.KeyEvent { code: 'x' }) == .CancelAgent
+    assert d.ctx.cursor == 3 && d.ctx.selected_agent(d.live, d.id()) == .Some(2)
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay
+    assert d.ctx.agent_id == "gate" && d.ctx.cursor == 0
+}
+
+test "context focus: arrows stay in one level, Enter inspects and Esc backs out a level" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [context_agent("first", "running"), context_agent("second", "idle")]
+    d.live.agents[1].items = [ActivityItem { call_id: "old" }, ActivityItem { call_id: "new" }]
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    assert d.key(tui.KeyEvent { code: terminal.KEY_DOWN }) == .Stay
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert !d.ctx.in_history && d.ctx.cursor == 1 && d.ctx.agent_id == "second"
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(enter)
+    assert d.ctx.in_history && d.ctx.cursor == 0 && d.ctx.expanded == "new"
+    let _ = d.key(tui.KeyEvent { code: 'k' })
+    assert d.ctx.cursor == 0 && d.ctx.in_history
+    let _ = d.key(enter)
+    assert d.ctx.expanded.is_empty()
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    let _ = d.key(enter)
+    assert d.ctx.cursor == 1 && d.ctx.expanded == "old"
+    d.live.agents[1].session.status = "waiting_permission"
+    d.live.agents[1].items.push(ActivityItem { call_id: "latest" })
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.cursor == 2 && d.ctx.expanded == "old"
+    let _ = d.key(esc)
+    assert d.mode is .Context && !d.ctx.in_history && d.ctx.expanded.is_empty()
+    assert d.ctx.agent_id == "second" && d.ctx.cursor == 0
+    let _ = d.key(esc)
+    assert d.mode is .Read
+}
+
+test "context focus: enter while loading keeps history open and Tab returns to agents" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [context_agent("a", "running"), context_agent("b", "idle")]
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.ctx.in_history && d.ctx.cursor == 0 && d.ctx.expanded.is_empty()
+    d.live.load_activities("a", [ActivityRecord { call_id: .Some("late"), kind: "repl" }])
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert d.ctx.expanded == "late"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay
+    assert d.ctx.agent_id == "b" && d.ctx.cursor == 1 && !d.ctx.in_history && d.ctx.expanded.is_empty()
+}
+
+test "context focus: model picker never switches a replacement or newly busy session" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.agents = [context_agent("a", "idle"), context_agent("b", "idle")]
+    for i in 0..2 { d.live.agents[i].session.available_models = [ModelOption { id: "x", label: "X" }] }
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: 'm' })
+    assert d.mode is .PickModel
+    let _ = d.live.remove_session("a")
+    d.ctx.clamp(d.live, d.id())
+    assert d.ctx.agent_id == "b"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.mode is .Context
+    let _ = d.key(tui.KeyEvent { code: 'm' })
+    assert d.mode is .PickModel
+    d.live.agents[0].session.status = "running"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.mode is .Context
+}

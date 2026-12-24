@@ -1,0 +1,102 @@
+namespace blood_kea
+
+test "Blood check: probe rejection and fix" {
+    // Blood 0.0.19, omitting unrelated build metadata and counters.
+    let red = r#"{"stage":"check","ok":false,"diagnostics":["[check] rejected type_mismatch: expected `str`, found `bool` (probe.greet) at lib.blood:4:5 (expr 0)\n --> lib.blood:4:5\n  |\n4 |     true"]}"#
+    let r = parse_check(.Exited { code: 1, stdout: red, stderr: "" })
+    assert r.status == "failed" && r.exit_code == .Some(1) && r.diagnostics.len() == 1
+    let d = r.diagnostics[0]
+    assert d.file == .Some("lib.blood") && d.line == .Some(4) && d.column == .Some(5)
+    assert d.text.contains("expected `str`, found `bool`") && d.text.ends_with("\n  |\n4 |     true")
+    let green = r#"{"stage":"check","ok":true,"diagnostics":[],"defs":1}"#
+    let pass = parse_check(.Exited { code: 0, stdout: green, stderr: "" })
+    assert pass.status == "passed" && pass.exit_code == .Some(0) && pass.diagnostics.is_empty()
+}
+
+test "Blood check: no pass on drift, contradictory exit, extra document or injected output" {
+    for raw in ["", "{}", r#"{"ok":true}"#, r#"{"diagnostics":[]}"#, r#"{"ok":true,"diagnostics":null}"#,
+                r#"{"ok":true,"diagnostics":[]"#, r#"{"ok":false,"diagnostics":[]}"#,
+                r#"{"ok":true,"diagnostics":[{}]}"#, r#"{"ok":true,"diagnostics":["bad"]}"#,
+                r#"{"ok":false,"ok":true,"diagnostics":[]}"#, r#"{"ok":true,"diagnostics":[]}{}"#,
+                r#"{"ok":true,"diagnostics":[],"stage":"test"}"#] {
+        let r = parse_check(.Exited { code: 0, stdout: raw.clone(), stderr: "" })
+        assert r.status == "error" && !r.message.is_empty()
+    }
+    let green = r#"{"ok":true,"diagnostics":[]}"#
+    assert parse_check(.Exited { code: 1, stdout: green.clone(), stderr: "" }).status == "error"
+    assert parse_check(.Exited { code: 0, stdout: "", stderr: green }).status == "error"
+    let timeout = parse_check(.Error("Blood check timed out"))
+    assert timeout.status == "error" && timeout.exit_code.is_none() && timeout.message.contains("timed out")
+}
+
+test "Blood check: bound terminal-safe wire data without inventing spans" {
+    let rows = Vec.new<str>()
+    rows.push("unknown format\n --> path:with spaces/lib.blood:42:1")
+    rows.push(" --> bad:0:2\n --> bad:7:18446744073709551616")
+    for _ in 0..10 { rows.push("\x1b[2J${std.text.repeat("界", 800)}") }
+    let raw = "{\"ok\":false,\"diagnostics\":${std.json.encode(rows)}}"
+    let r = parse_check(.Exited { code: 1, stdout: raw, stderr: "" })
+    assert r.diagnostics.len() == 8 && r.message.contains("8 of 12")
+    assert r.diagnostics[0].file == .Some("path:with spaces/lib.blood") && r.diagnostics[0].line == .Some(42)
+    assert r.diagnostics[1].file.is_none() && r.diagnostics[1].line.is_none()
+    assert r.diagnostics[2].text.len() <= 2048 && !terminal.has_term_hazard(r.diagnostics[2].text)
+    let bad = parse_check(.Exited { code: 2, stdout: "not JSON", stderr: "\x1b[2Joops" })
+    assert bad.status == "error" && bad.message.contains("oops") && !terminal.has_term_hazard(bad.message)
+}
+
+test "Blood test: cached passes count, assert details survive but test logs stay private" {
+    let green = r#"{"ok":true,"exit_code":0,"picked":1,"executed":0,"cached":1,"passed":1,"failed":0,"skipped":0,"refused":0,"refusals":[],
+        "choices":[{"name":"demo.one","cached":true,"observation":{"stop":"Complete"}}]}"#
+    let pass = parse_test(.Exited { code: 0, stdout: green.clone(), stderr: "" })
+    assert pass.status == "passed" && pass.passed == .Some(1) && pass.failed == .Some(0)
+    assert pass.message.contains("1 cached") && pass.failures.is_empty()
+    assert parse_test(.Exited { code: 1, stdout: green, stderr: "" }).status == "error"
+    let red = r#"{"ok":false,"exit_code":1,"picked":2,"executed":1,"cached":1,"passed":1,"failed":1,"skipped":0,"refused":0,"refusals":[],
+        "choices":[{"name":"demo.one","observation":{"stop":"Complete"}},
+                   {"name":"demo.two","observation":{"stop":"Failed","detail":"\u001b[2Jassert failed\n0 != 1","stdout":"PRIVATE"}}]}"#
+    let failed = parse_test(.Exited { code: 1, stdout: red, stderr: "PRIVATE" })
+    assert failed.status == "failed" && failed.passed == .Some(1) && failed.failed == .Some(1)
+    assert failed.failures == ["demo.two: assert failed\n0 != 1"] && !std.json.encode(failed).contains("PRIVATE")
+}
+
+test "Blood test: bound the count and size of forwarded assertion details" {
+    let detail = std.json.encode(std.text.repeat("界", 900))
+    let row = "{\"name\":\"demo\",\"observation\":{\"stop\":\"Failed\",\"detail\":$detail}}"
+    let head = r#"{"ok":false,"exit_code":1,"picked":9,"executed":9,"cached":0,"passed":0,"failed":9,"skipped":0,"refused":0,"refusals":[],"choices":["#
+    let raw = "$head${std.text.repeat("$row,", 8)}$row]}"
+    let r = parse_test(.Exited { code: 1, stdout: raw, stderr: "" })
+    assert r.failed == .Some(9) && r.failures.len() == 8 && r.failures[0].len() <= 2048
+}
+
+test "Blood test: no matching tests and compiler refusals are errors, not failed assertions" {
+    let zero = r#"{"ok":false,"exit_code":2,"picked":0,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":1,
+        "choices":[],"refusals":[{"name":"","why":"no matching tests"}]}"#
+    let empty = parse_test(.Exited { code: 2, stdout: zero, stderr: "" })
+    assert empty.status == "error" && empty.passed == .Some(0) && empty.diagnostics[0].text == "no matching tests"
+    let bad = r#"{"ok":false,"exit_code":2,"picked":1,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":1,
+        "choices":[{"name":"demo.two","observation":null}],"refusals":[{"name":"demo.two","why":"rejected\n --> lib.blood:2:9"}]}"#
+    let rejected = parse_test(.Exited { code: 2, stdout: bad, stderr: "" })
+    assert rejected.status == "error" && rejected.failed == .Some(0) && rejected.diagnostics[0].line == .Some(2)
+}
+
+test "Blood test: reject false greens, incomplete JSON and counter drift" {
+    for raw in ["", r#"{"ok":true,"exit_code":0}"#,
+        r#"{"ok":true,"exit_code":0,"picked":0,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":0,"refusals":[],"choices":[]}"#,
+        r#"{"ok":true,"exit_code":0,"picked":1,"executed":0,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"refusals":[],"choices":[]}"#,
+        r#"{"ok":true,"exit_code":0,"picked":1,"executed":1,"cached":0,"passed":0,"failed":1,"skipped":0,"refused":0,"refusals":[],"choices":[]}"#] {
+        let r = parse_test(.Exited { code: 0, stdout: raw.clone(), stderr: "" })
+        assert r.status == "error" && !r.message.is_empty()
+    }
+}
+
+test "Blood build: check-stage JSON, no compiler-supplied artifact, distinguish tool errors" {
+    let green = r#"{"stage":"check","ok":true,"diagnostics":[],"artifact":"/ignored"}"#
+    let pass = parse_build(.Exited { code: 0, stdout: green.clone(), stderr: "" })
+    assert pass.status == "passed" && pass.artifact.is_none()
+    assert parse_build(.Exited { code: 1, stdout: green, stderr: "" }).status == "error"
+    let red = r#"{"stage":"check","ok":false,"diagnostics":["rejected\n --> main.blood:2:19"]}"#
+    let rejected = parse_build(.Exited { code: 1, stdout: red, stderr: "" })
+    assert rejected.status == "failed" && rejected.diagnostics[0].file == .Some("main.blood")
+    let tool = parse_build(.Exited { code: 2, stdout: r#"{"ok":false,"error":"no entry"}"#, stderr: "" })
+    assert tool.status == "error" && tool.message == "no entry"
+}

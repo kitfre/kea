@@ -1,0 +1,145 @@
+namespace blood_kea
+
+priv fn live_session(status: str, id: str = "a", room: str = "one") -> Session {
+    Session { id: id.clone(), channel: .Some(room.clone()), status: status.clone() }
+}
+
+test "live: finish deadlines are room-local, future only and independent of real busy state" {
+    let live = Live {}
+    live.seed([live_session("running"), live_session("starting", "b"), live_session("running", "c", "two")], 1)
+    let _ = live.upsert_session(live_session("idle", "c", "two"), 5)
+    let _ = live.upsert_session(live_session("idle"), 10)
+    live.seed([live_session("idle", "b"), live_session("idle", "c", "two"), live_session("idle")], 20)
+    let _ = live.upsert_session(live_session("idle", "b"), 30)
+    assert live.next_finish("one", 31) == 2_500_000_010
+    assert live.next_finish("one", 2_500_000_010) == 2_500_000_020
+    assert live.next_finish("one", 2_500_000_020) == 0
+    assert live.next_finish("two", 31) == 2_500_000_005
+    assert !live.has_busy("one") && live.room_busy_targets("one", "").is_empty()
+    live.seed([live_session("running"), live_session("idle", "b")], 40)
+    assert live.agents[0].finished_until == 0 && live.has_busy("one")
+    assert live.remove_session("b") && live.next_finish("one", 41) == 0
+    assert live.next_finish("two", 41) == 0
+}
+
+test "live: only clean running or starting to idle is a finish" {
+    let live = Live {}
+    live.seed([live_session("idle")], 1)
+    assert live.next_finish("one", 1) == 0
+    for status in ["interrupted", "error", "hibernated", "stopped", "waiting_permission"] {
+        live.seed([live_session("running")], 2)
+        let _ = live.upsert_session(live_session(status), 3)
+        assert live.next_finish("one", 3) == 0
+        live.seed([live_session("idle")], 4)
+        assert live.next_finish("one", 4) == 0
+    }
+    live.seed([live_session("running")], 5)
+    let interrupted = live_session("idle")
+    interrupted.interrupted_turn_seq = .Some(7)
+    let _ = live.upsert_session(move interrupted, 6)
+    assert live.next_finish("one", 6) == 0
+    live.seed([live_session("running")], 7)
+    let failed = live_session("idle")
+    failed.last_error = .Some("failed")
+    live.seed([move failed], 8)
+    assert live.next_finish("one", 8) == 0
+    live.seed([live_session("running")], 9)
+    let _ = live.upsert_session(live_session("idle", "a", "two"), 10)
+    assert live.next_finish("two", 10) == 0
+}
+
+test "live: real completion wins over later starts, forced finishes, thoughts and prior history" {
+    let live = Live {}
+    live.seed([live_session("running")], 1)
+    live.load_activities("a", [ActivityRecord { kind: "read", summary: "old" }, ActivityRecord { call_id: .Some("thought-0") }])
+    assert live.agents[0].items.len() == 1 && live.agents[0].last_step() is .None
+    let _ = live.push_activity("a", ActivityItem { call_id: "x", active: true, summary: "read" }, 2)
+    let _ = live.push_activity("a", ActivityItem { call_id: "y", active: true, summary: "pending" }, 3)
+    let _ = live.push_activity("a", ActivityItem { call_id: "x", output: "private" }, 4)
+    let _ = live.push_activity("a", ActivityItem { call_id: "thought-1", summary: "private" }, 5)
+    let _ = live.push_activity("a", ActivityItem { tool_name: "Thought", summary: "private" }, 6)
+    let _ = live.push_activity("a", ActivityItem {}, 7)
+    assert live.agents[0].items.len() == 3 && live.agents[0].last_step() == .Some(1)
+    assert live.agents[0].items[1].summary == "read" && !live.agents[0].items[2].active
+    live.seed([live_session("waiting_permission")], 8)
+    let _ = live.upsert_session(live_session("running"), 9)
+    let _ = live.push_activity("a", ActivityItem { call_id: "z", active: true, summary: "unfinished" }, 10)
+    live.seed([live_session("idle")], 11)
+    assert !live.agents[0].items[3].active && live.agents[0].last_step() == .Some(1)
+    let _ = live.upsert_session(live_session("running"), 12)
+    assert live.agents[0].last_step() is .None && live.agents[0].finished_until == 0
+    let _ = live.push_activity("a", ActivityItem { call_id: "x", output: "raw only" }, 13)
+    assert live.agents[0].last_step() is .None
+}
+
+test "live: busy snapshot spanning a missed idle clears old-turn activity" {
+    let live = Live {}
+    let sess = live_session("running")
+    sess.last_turn_metrics = .Some(TurnMetrics { turn_seq: 4 })
+    live.seed([sess.clone()], 1)
+    let _ = live.push_activity("a", ActivityItem { summary: "step" }, 2)
+    live.seed([sess.clone()], 3)
+    assert live.agents[0].last_step() == .Some(0)
+    sess.last_turn_metrics = .Some(TurnMetrics { turn_seq: 5 })
+    live.seed([move sess], 4)
+    assert live.agents[0].last_step() is .None && live.agents[0].started_ns == 4
+    assert live.has_busy("one") && live.next_finish("one", 4) == 0
+}
+
+test "live: refresh remaps live completion and trimming cannot point into unrelated history" {
+    let live = Live {}
+    live.seed([live_session("running")], 1)
+    let _ = live.push_activity("a", ActivityItem { call_id: "x", summary: "fresh" }, 2)
+    let old = ActivityRecord { call_id: .Some("old"), summary: "old" }
+    live.load_activities("a", [old.clone()])
+    assert live.agents[0].last_step() == .Some(1) && live.agents[0].items[1].summary == "fresh"
+    live.load_activities("a", [old, ActivityRecord { call_id: .Some("x"), summary: "fresh" }])
+    assert live.agents[0].last_step() == .Some(1) && live.agents[0].items.len() == 2
+    for i in 0..MAX_ACTIVITIES - 1 {
+        let _ = live.push_activity("a", ActivityItem { call_id: "c$i", active: true, summary: "pending" }, 3)
+    }
+    assert live.agents[0].items.len() == MAX_ACTIVITIES && live.agents[0].last_step() == .Some(0)
+    let _ = live.push_activity("a", ActivityItem { active: true, summary: "next" }, 4)
+    assert live.agents[0].last_step() is .None
+    let _ = live.push_activity("a", ActivityItem { summary: "done" }, 5)
+    live.seed([live_session("running", "a", "two")], 6)
+    assert live.agents[0].items.is_empty() && live.agents[0].last_step() is .None
+}
+
+test "live: generic REPL cards label the action and keep failure and inspection details across refresh" {
+    let live = Live {}
+    live.seed([live_session("running")], 1)
+    let code = "(files/read \"src/fern.blood\")"
+    let _ = live.push_activity("a", ActivityItem {
+        call_id: "x", summary: "repl eval (running)", active: true, code: code.clone(), language: "janet",
+    }, 2)
+    assert live.agents[0].activity == "Read fern.blood" && live.agents[0].items[0].summary == "Read fern.blood"
+    let _ = live.push_activity("a", ActivityItem {
+        call_id: "x", summary: "repl eval (error)", output: "private diagnostic",
+    }, 3)
+    assert live.agents[0].activity.is_empty() && live.agents[0].last_step() == .Some(0)
+    assert live.agents[0].items[0].is_error && live.agents[0].items[0].summary == "Read fern.blood"
+    live.load_activities("a", [
+        ActivityRecord { kind: "repl eval", code: .Some(code.clone()) },
+        ActivityRecord { call_id: .Some("x"), summary: "repl eval" },
+    ])
+    assert live.agents[0].items[0].summary == "Read fern.blood" && live.agents[0].last_step() == .Some(1)
+    let step = live.agents[0].items[1]
+    assert step.summary == "Read fern.blood" && step.inferred && step.is_error
+    assert step.code == code && step.language == "janet" && step.output == "private diagnostic"
+}
+
+test "live: descriptive REPL summaries win and persisted errors survive a generic live completion" {
+    let live = Live {}
+    live.seed([live_session("running")], 1)
+    let code = "(files/read \"src/fern.blood\")"
+    let _ = live.push_activity("a", ActivityItem {
+        call_id: "x", active: true, tool_name: "repl eval", summary: "Review the renderer", code: code.clone(),
+    }, 2)
+    assert live.agents[0].activity == "Review the renderer" && live.agents[0].items[0].summary == "Review the renderer"
+    let _ = live.push_activity("a", ActivityItem { call_id: "y", summary: "repl eval (ok)" }, 3)
+    live.load_activities("a", [ActivityRecord {
+        call_id: .Some("y"), summary: "repl eval (error)", code: .Some(code),
+    }])
+    assert live.agents[0].items[0].summary == "Read fern.blood" && live.agents[0].items[0].is_error
+}

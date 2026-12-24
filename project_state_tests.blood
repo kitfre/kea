@@ -1,0 +1,165 @@
+namespace blood_kea
+
+priv fn routing_desk() -> Desk {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/repo/cant" }, ChannelWorkspace { path: "/repo/demo" }]
+    let d = Desk.new(.Some(move room))
+    d.projects.mount = .Ready
+    move d
+}
+
+priv fn check_offer() -> ProjectActions {
+    ProjectActions { project: "demo", cwd: "/repo/demo", evidence: ["package.blood"],
+        actions: [ProjectPlan { kind: .Check }] }
+}
+
+priv fn check_agent() -> ProjectCaller { ProjectCaller { room: "ch-7", id: "agent", handle: "fern" } }
+
+priv fn request_check() -> ProjectQuery { .Request { caller: check_agent(), offer: check_offer(), kind: .Check } }
+
+test "agent Check starts once, only its owner can poll and local reruns stay private" {
+    let d = routing_desk()
+    d.projects.mount = .Offline
+    assert d.projects.query("offline", request_check()) is .Err(_)
+    d.projects.mount = .Ready
+    let .Ok((receipt, .Some(.RunProject { run_id, room, path, plan, caller: .Some(owner), .. }))) =
+        d.projects.query("one", request_check()) else { assert false; return }
+    assert run_id == "one" && receipt.run_id == run_id && receipt.status == "running" && receipt.action == "blood.check"
+    assert room == "ch-7" && path == "/repo/demo" && plan.kind == .Check && owner == check_agent()
+    assert d.projects.query("two", request_check()) is .Err(_)
+    d.projects.finished("two", .Ok(ProjectReport { status: "failed" }))
+    assert d.projects.query("poll", .Result { caller: check_agent(), run_id: "one" }) is .Ok((r, .None)) && r.status == "running"
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    assert d.cfg.room_cursor == 3
+    assert d.plan(.Project(.Inspect)).is_none()
+    assert d.projects.detail is .Some(detail) && detail.path == "/repo/demo"
+    assert d.plan(.Project(.Run)).is_none()
+    d.projects.finished("one", .Ok(ProjectReport { status: "passed" }))
+    assert !d.projects.busy() && d.plan(.Project(.Run)).is_none()
+    assert d.projects.run_for("ch-7", "/repo/demo", 2).is_none()
+    let other = check_agent()
+    other.id = "another"
+    assert d.projects.query("poll", .Result { caller: other.clone(), run_id: "one" }) is .Err(_)
+    other = check_agent()
+    other.room = "ch-8"
+    assert d.projects.query("poll", .Result { caller: other.clone(), run_id: "one" }) is .Err(_)
+    other = check_agent()
+    other.rev = 2
+    assert d.projects.query("poll", .Result { caller: move other, run_id: "one" }) is .Err(_)
+    assert d.plan(.Project(.Refresh)) is .Some(.InspectProject { .. })
+    d.projects.inspected(d.projects.ticket, .Ok(check_offer()))
+    let .Some(.RunProject { run_id: local, caller: .None, .. }) = d.plan(.Project(.Run)) else { assert false; return }
+    assert d.projects.query("poll", .Result { caller: check_agent(), run_id: move local }) is .Err(_)
+    assert d.projects.query("poll", .Result { caller: check_agent(), run_id: "one" }) is .Ok((r, .None)) && r.status == "passed"
+}
+
+test "agent Build targets its own room even while viewing another; reattach discards late output" {
+    let d = routing_desk()
+    let other = fixture(1)
+    other.id = "ch-8"
+    other.workspaces = [ChannelWorkspace { path: "/repo/demo" }]
+    d.open(move other)
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    let _ = d.plan(.Project(.Inspect))
+    let caller = check_agent()
+    caller.rev = 1
+    let request = ProjectQuery.Request { caller: caller.clone(), offer: action_offer("/tmp/bkea-build-3-1"), kind: .Build }
+    let .Ok((receipt, .Some(.RunProject { plan, room, path, rev, .. }))) = d.projects.query("build", move request) else { assert false; return }
+    assert receipt.action == "blood.build" && plan.output() == "/tmp/bkea-build-3-1/app"
+    assert room == "ch-7" && rev == 1 && path == "/repo/demo" && d.projects.running("ch-7") && !d.projects.running("ch-8")
+    assert d.projects.detail is .Some(detail) && detail.kind == .Check && d.projects.run_for("ch-8", path, 0).is_none()
+    let changes = Changes {}
+    let updated = r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7","visibility":"private","workspacesRev":2,"workspaces":[{"path":"/repo/demo"}]}}"#
+    changes.frame(updated, mut d, "kea-you", 0)?
+    assert changes.rail && d.projects.busy()
+    d.projects.finished("build", .Ok(ProjectReport { status: "passed", message: "late" }))
+    caller.rev = 2
+    assert d.projects.query("poll", .Result { caller: move caller, run_id: "build" }) is .Ok((r, .None)) && r.status == "stale" && r.report.is_none()
+}
+
+
+priv fn action_offer(dir: str) -> ProjectActions {
+    let offer = check_offer()
+    offer.actions.push(ProjectPlan { kind: .Test })
+    offer.actions.push(ProjectPlan { kind: .Build, build_dir: dir.clone() })
+    move offer
+}
+
+test "local Build keeps the reviewed output, locks selection and gets a new path on Review again" {
+    let d = routing_desk()
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    d.cfg.room_cursor = 3
+    let _ = d.plan(.Project(.Inspect))
+    let ticket = d.projects.ticket
+    d.projects.inspected(ticket, .Ok(action_offer("/tmp/bkea-build-1-1")))
+    d.cfg.project_shown = d.project_review()
+    assert d.cfg.project_shown.is_some()
+    d.cfg.scroll.top = 3
+    let _ = d.plan(.Project(.Previous))
+    assert d.cfg.project_shown.is_none() && d.cfg.scroll.top == 0
+    d.projects.inspected(ticket, .Ok(action_offer("/tmp/bkea-build-1-2")))
+    let .Some(.RunProject { run_id, plan, path, caller: .None, .. }) = d.plan(.Project(.Run)) else { assert false; return }
+    assert path == "/repo/demo" && plan.kind == .Build && plan.output() == "/tmp/bkea-build-1-1/app"
+    assert d.projects.current is .Some(r) && r.receipt.action == "blood.build"
+    let _ = d.plan(.Project(.Next))
+    assert d.projects.detail is .Some(detail) && detail.kind == .Build
+    d.projects.finished(run_id, .Ok(ProjectReport { status: "error" }))
+    assert d.projects.current is .Some(r) && r.receipt.status == "error"
+    let _ = d.plan(.Project(.Next))
+    assert d.projects.detail is .Some(detail) && detail.kind == .Build
+    let _ = d.plan(.Project(.Refresh))
+    d.projects.inspected(ticket, .Ok(action_offer("/tmp/bkea-build-1-1")))
+    assert d.plan(.Project(.Run)).is_none()
+    d.projects.inspected(d.projects.ticket, .Ok(action_offer("/tmp/bkea-build-1-3")))
+    assert d.plan(.Project(.Run)) is .Some(.RunProject { plan: fresh, .. }) && fresh.output() == "/tmp/bkea-build-1-3/app"
+}
+
+test "agent Test replaces a fresh local selection, never falls back to Check or revives a detached detail" {
+    let d = routing_desk()
+    let missing = ProjectQuery.Request { caller: check_agent(), offer: check_offer(), kind: .Test }
+    assert d.projects.query("missing", move missing) is .Err(_)
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    d.cfg.room_cursor = 3
+    let _ = d.plan(.Project(.Inspect))
+    let offer = action_offer("/tmp/bkea-build-2-1")
+    d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
+    let _ = d.plan(.Project(.Run))
+    let .Some(local) = d.projects.current else { assert false; return }
+    d.projects.finished(local.receipt.run_id.clone(), .Ok(ProjectReport { status: "passed" }))
+    let _ = d.plan(.Project(.Refresh))
+    d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
+    let request = ProjectQuery.Request { caller: check_agent(), offer, kind: .Test }
+    assert d.projects.query("test", move request) is .Ok((r, .Some(.RunProject { plan, .. }))) && r.action == "blood.test" && plan.kind == .Test
+    assert d.projects.detail is .Some(detail) && !detail.fresh && detail.kind == .Test
+    assert d.projects.run_for("ch-7", "/repo/demo", 0) is .Some(run) && run.receipt.run_id == "test"
+    d.refresh(fixture(1))
+    d.projects.finished("test", .Ok(ProjectReport { status: "failed", message: "late" }))
+    assert d.projects.query("poll", .Result { caller: check_agent(), run_id: "test" }) is .Ok((r, .None)) && r.status == "stale" && r.report.is_none()
+    assert d.projects.query("new", request_check()) is .Ok(_)
+    assert d.projects.detail is .Some(detail) && detail.kind == .Test && detail.offer.is_none() && !detail.error.is_empty()
+    assert d.projects.run_for("ch-7", "/repo/demo", 0).is_none()
+}
+
+test "receipt eviction never uncovers the original Build plan or a late inspection" {
+    let d = routing_desk()
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    d.cfg.room_cursor = 3
+    let _ = d.plan(.Project(.Inspect))
+    let ticket = d.projects.ticket
+    let offer = action_offer("/tmp/bkea-build-4-1")
+    d.projects.inspected(ticket, .Ok(offer.clone()))
+    let _ = d.plan(.Project(.Previous))
+    let .Some(.RunProject { run_id, plan, .. }) = d.plan(.Project(.Run)) else { assert false; return }
+    assert plan.kind == .Build && plan.output() == "/tmp/bkea-build-4-1/app" && d.projects.ticket != ticket
+    d.projects.finished(run_id, .Ok(ProjectReport { status: "passed" }))
+    let other = check_agent()
+    other.room = "ch-8"
+    for id in ["agent-1", "agent-2"] {
+        let request = ProjectQuery.Request { caller: other.clone(), offer: check_offer(), kind: .Check }
+        assert d.projects.query(id, move request) is .Ok(_)
+        d.projects.finished(id, .Ok(ProjectReport { status: "passed" }))
+    }
+    d.projects.inspected(ticket, .Ok(move offer))
+    assert d.projects.detail is .Some(detail) && detail.kind == .Build && detail.offer.is_none() && detail.error == "Result expired · Esc to reopen"
+    assert d.project_review().is_none() && d.plan(.Project(.Run)).is_none()
+}

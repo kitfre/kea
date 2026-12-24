@@ -3,7 +3,8 @@ namespace blood_kea
 fn fixture(first: u64) -> Room {
     let messages = Vec.new<Message>()
     for seq in first..first + 5 {
-        messages.push(Message { seq, author: "fern", sender: "kea-fern", body: "line $seq", ms: 0 })
+        // Separate bursts so scrolling fixtures keep one heading per message.
+        messages.push(Message { seq, author: "fern", sender: "kea-fern", body: "line $seq", ms: seq * 300_000 })
     }
     Room { id: "ch-7", name: "garden", visibility: "private", messages }
 }
@@ -128,6 +129,79 @@ test "only a visible following timeline clears new messages; a paused room stays
     }
 }
 
+test "new bylines survive a detour and typing; only a chat interaction acknowledges displayed history" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.layout(30, 4)
+    let _ = d.key(tui.KeyEvent { code: 'g' })
+    d.refresh(fixture(2))
+    d.layout(30, 4)
+    let _ = d.key(tui.KeyEvent { code: 't' })
+    assert d.stream.is_new(6) && !d.stream.is_new(5)
+    d.layout(30, 4)
+    let other = fixture(20)
+    other.id = "ch-8"
+    d.open(move other)
+    assert !d.stream.is_new(24)
+    d.open(fixture(2))
+    d.layout(30, 4)
+    assert d.stream.is_new(6)
+    let _ = d.key(tui.KeyEvent { code: 'i' })
+    assert !d.stream.is_new(6)
+    d.refresh(fixture(3))
+    d.layout(30, 4)
+    let _ = d.key(tui.KeyEvent { code: 'y' })
+    assert d.stream.is_new(7)
+    // A history response may arrive between the last paint and submission.
+    d.refresh(fixture(4))
+    let _ = d.plan(.Send)
+    assert !d.stream.is_new(7) && d.stream.is_new(8)
+}
+
+test "acknowledging an earlier-positioned reply leaves its offscreen follow-up new" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.seek_seq(5)
+    let room = fixture(1)
+    room.messages.push(Message { seq: 6, sender: "oak", author: "oak", ms: 0, body: "Follow-up" })
+    room.messages.push(Message { seq: 7, sender: "fern", author: "fern", ms: 0, body: "Reply",
+        reply_position: .Some(ReplyPosition { after_seq: 5, ordinal: 1 }) })
+    d.refresh(move room)
+    d.layout(30, 4)
+    assert d.stream.row(d.stream.top() + 2).at.seq == 7
+    let _ = d.key(tui.KeyEvent { code: 't' })
+    let _ = d.key(tui.KeyEvent { code: 'i' }) // same input batch; bottom not painted yet
+    assert !d.stream.is_new(7) && d.stream.is_new(6)
+}
+
+test "grouped messages remain individual jump targets across a live insertion and a five-minute break" {
+    let room = fixture(1)
+    room.messages[0].ms = 0
+    room.messages[1].ms = 299_999
+    room.messages[2].ms = 599_999
+    let d = Desk.new(.Some(move room))
+    d.layout(30, 2)
+    assert d.stream.lead(0) is .Some(a) && !a.tail
+    assert d.stream.lead(2) is .Some(b) && b.kind is .Followup && b.tail
+    assert d.stream.row(3).content is .Byline(2)
+    d.seek_seq(2)
+    assert d.stream.top() == 2
+    d.stream.jump(true)
+    assert d.stream.row(d.stream.top()).at.seq == 3
+    d.stream.jump(false)
+    assert d.stream.row(d.stream.top()).at.seq == 2
+    d.live.replies.push(LiveReply { session: "oak", author: "oak", channel: "ch-7", text: "Hi",
+        position: .Some(ReplyPosition { after_seq: 1, ordinal: 1 }) })
+    d.stream.live_dirty = true
+    d.layout(30, 2)
+    assert d.stream.lead(0) is .Some(first) && first.tail
+    assert d.stream.row(2).content is .LiveByline(_)
+    assert d.stream.row(4).content is .Byline(1)
+    assert d.stream.row(d.stream.top()).at.seq == 2
+    d.live.replies.clear()
+    d.stream.live_dirty = true
+    d.layout(30, 2)
+    assert d.stream.top() == 2 && d.stream.lead(2) is .Some(last) && last.kind is .Followup
+}
+
 test "activity requires a working member and never moves the selection" {
     let d = Desk.new()
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
@@ -221,7 +295,7 @@ test "streaming replies render markdown inline, keep a paused reader anchored, a
         let follow_idx = 0u64
         for i in 0..d.stream.len() {
             if d.stream.row(i).content is .LiveByline(_) { live_idx = i }
-            if d.stream.row(i).at.seq == 15 && d.stream.row(i).content is .Byline(_) { follow_idx = i }
+            if d.stream.row(i).at.seq == 15 && d.stream.lead(i).is_some() { follow_idx = i }
         }
         assert live_idx > 0 && live_idx < follow_idx
 
@@ -234,14 +308,14 @@ test "streaming replies render markdown inline, keep a paused reader anchored, a
         })
         d.refresh(move committed)
         assert d.live.replies.is_empty()
-        d.layout(64, 10)
+        d.layout(64, 10, "kea-you")
         let msg16_idx = 0u64
         let msg15_idx = 0u64
         for i in 0..d.stream.len() {
             let r = d.stream.row(i)
             assert !(r.content is .LiveByline(_))
             if r.at.seq == 16 && r.content is .Byline(_) { msg16_idx = i }
-            if r.at.seq == 15 && r.content is .Byline(_) { msg15_idx = i }
+            if r.at.seq == 15 && d.stream.lead(i).is_some() { msg15_idx = i }
         }
         assert msg16_idx > 0 && msg16_idx < msg15_idx
     }
@@ -323,6 +397,58 @@ test "SessionCancel encodes cleanly on the wire" {
     assert json.field("session_id")?.as_str()? == "sess-1"
 }
 
+test "live panes reflow around a draft and collapse on a short screen without losing a paused anchor" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(1)
+        for seq in 6..36 { room.messages.push(Message { seq, author: "fern", sender: "fern", body: "line $seq", ms: 0 }) }
+        let d = Desk.new(.Some(move room))
+        d.online = true
+        d.live.seed([
+            Session { id: "fern", status: "running", channel: .Some("ch-7") },
+            Session { id: "pine", status: "running", channel: .Some("ch-7") },
+            Session { id: "ask", status: "waiting_permission", channel: .Some("ch-7") },
+            Session { id: "other", status: "waiting_permission", channel: .Some("ch-8") },
+        ], 1)
+        d.seek_seq(4)
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = d.draft.paste("save this draft")
+        let app = tui.TestApp.new<Intent>(42, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert app.contains("Waiting for permission") && app.contains("+1 more") && !app.contains("@other")
+        assert d.stream.height == 22 && app.contains("save this draft")
+        app.resize(42, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert d.stream.height == 11 && app.contains("@ask") && app.contains("+2 more")
+        assert app.contains("save this draft") && d.stream.row(d.stream.top()).at.seq == 4
+        app.resize(140, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert d.stream.height == 30 && app.contains("Waiting for permission") && !app.contains("+1 more")
+        assert app.contains("save this draft") && d.stream.row(d.stream.top()).at.seq == 4
+    }
+}
+
+test "a quiet room repaints once when its final completion pane expires" {
+    provide { std.sys.Clock.Test } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        let agent = Session { id: "fern", status: "running", channel: .Some("ch-7") }
+        d.live.seed([agent.clone()], 0)
+        agent.status = "idle"
+        let _ = d.live.upsert_session(move agent, std.sys.Clock.now())
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(42, 34, caps, tui.RunConfig {})
+        let due = screen.pulse(d)
+        assert due > std.sys.Clock.now()
+        let _ = screen.rt.render(std.sys.Clock.now()) { mut v => draw(mut v, mut d, "kea-you") }
+        assert screen.rt.capture_text().contains("Finished") && !screen.rt.is_dirty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: (due - std.sys.Clock.now()).to_i64() })
+        assert screen.pulse(d) == 0 && screen.rt.is_dirty()
+        let _ = screen.rt.render(std.sys.Clock.now()) { mut v => draw(mut v, mut d, "kea-you") }
+        assert !screen.rt.capture_text().contains("Finished") && d.stream.height == 31
+        assert screen.pulse(d) == 0 && !screen.rt.is_dirty()
+    }
+}
+
 test "context panel shows agents, context bar, live tool activity with inline inspect, and responsive stages" {
     provide { std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
@@ -339,29 +465,33 @@ test "context panel shows agents, context bar, live tool activity with inline in
         // Open by default on wide terminals (>=132); preserves Channels rail on medium (100-131).
         assert d.stage(140) is .ThreeCol && d.stage(112) is .SplitLeft && d.stage(80) is .Conversation
 
-        // Press 'a' to open & focus Context at any width; triggers lazy LoadActivities.
-        assert d.key(tui.KeyEvent { code: 'a' }) == .LoadActivities
+        // 'a' focuses Context; the visible panel requests history on draw.
+        assert d.key(tui.KeyEvent { code: 'a' }) == .Stay
         assert d.ctx.dock == .Open && d.inspecting()
         assert d.stage(80) is .ContextOnly
         assert d.stage(112) is .SplitRight
         assert d.stage(140) is .ThreeCol
 
-        // Render wide 3-column layout: shows agent card, 22% context bar, and tool call.
+        // The wide sidebar shows cards only until the selected agent is inspected.
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(140, 18, caps, tui.RunConfig { title: "Blood Kea" })
         let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
-        let f1 = screen.rt.out.to_str()?
-        assert f1.contains("AGENTS (1)") && f1.contains("22%") && f1.contains("220k/1.0M")
-        assert f1.contains("Check protocol") && !f1.contains("secret thought")
+        let f1 = screen.rt.capture_text()
+        assert f1.contains("AGENTS (1)") && f1.contains("@steward") && !f1.contains("ACTIVITY")
+        assert !f1.contains("22%") && !f1.contains("220k/1.0M") && !f1.contains("secret thought")
+        assert f1.contains("Check protocol") && !f1.contains("files/grep") && !f1.contains("3 matches")
 
-        // Press Enter on agent row -> jumps to latest activity and expands code + output inline!
         assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
         assert d.ctx.expanded == "c1"
         let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
-        let f2 = screen.rt.out.to_str()?
+        let f2 = screen.rt.capture_text()
+        assert f2.contains("ACTIVITY · @steward") && f2.contains("22%") && f2.contains("220k/1.0M")
+        assert f2.contains("Check protocol") && !f2.contains("secret thought")
         assert f2.contains("janet") && f2.contains("3 matches")
 
-        // Esc returns focus to Conversation while keeping panel docked on wide terminals; 'a' in Context hides it.
+        // First Esc backs out of tool history, then back to the conversation.
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.mode is .Context && !d.ctx.in_history && d.ctx.expanded.is_empty()
         assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
         assert d.mode is .Read && d.ctx.dock == .Open && d.stage(140) is .ThreeCol && d.stage(80) is .Conversation
         let _ = d.key(tui.KeyEvent { code: 'a' })
@@ -403,18 +533,25 @@ test "context panel guards model switch when busy, picks models when idle, and r
     assert d.key(tui.KeyEvent { code: 'r' }) == .ResumeAgent
 }
 
-test "new room and spawn agent forms pre-fill defaults and encode Cant RPCs cleanly" {
+test "new rooms start without a project; agent defaults and Cant RPCs stay intact" {
     let d = Desk.new(.Some(fixture(1)), "/repo/demo")
     d.nav.update([choice("ch-7", "garden")], "ch-7")
 
-    // Channels -> 'n' opens NewRoom pre-filled with default_cwd; rejects blank name; Enter creates.
+    // A project is opt-in even when the client has a working directory.
     let _ = d.key(tui.KeyEvent { code: 'c' })
     let _ = d.key(tui.KeyEvent { code: 'n' })
-    assert d.mode is .NewRoom && d.nav.new_ws.text() == "/repo/demo"
+    assert d.mode is .NewRoom && d.nav.new_ws.is_empty()
+    provide { std.sys.Clock.Fixed } {
+        let app = tui.TestApp.new<Intent>(36, 10)
+        let _ = app.draw { mut v => draw(mut v, mut d, "kea-you") }
+        assert app.contains("NEW ROOM · public") && app.contains("Enter create/join")
+        assert app.contains("project") && app.contains("optional folder")
+    }
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
     assert d.nav.notice.contains("name")
     let _ = d.nav.new_name.paste("feature-x")
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .CreateRoom
+    assert d.plan(.CreateRoom) is .Some(.CreateRoom { workspace: "", .. })
 
     // Context -> 'n' defaults to steward when room has no active steward, peer when one exists.
     let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
@@ -513,23 +650,22 @@ test "search toggles room vs all-room scope, selects hits, and seeks straight to
 }
 
 test "async command planning and outcome reconciliation protect drafts and ignore stale rooms" {
-    let client = Client { socket: "/tmp/unused.sock", handle: "you", session: "kea-you", cwd: "/repo" }
     let d = Desk.new(.Some(fixture(1)), "/repo")
     d.online = true
 
     // Planning Send marks in-flight, blocks duplicate sends, and keeps the draft until confirmed.
     let _ = d.key(tui.KeyEvent { code: 'i' })
     let _ = d.draft.paste("hello async")
-    assert d.plan(.Send, client, 140) is .Some(.Send { .. })
+    assert d.plan(.Send) is .Some(.Send { .. })
     assert d.sending && d.draft.text() == "hello async" && d.status == "Sending…"
-    assert d.plan(.Send, client, 140) is .None
+    assert d.plan(.Send) is .None
 
     // Failure keeps the draft and clears the in-flight lock.
     let _ = d.apply(.SendFailed { room_id: "ch-7", reason: "timeout" }, 1)
     assert !d.sending && d.draft.text() == "hello async" && d.status.contains("timeout")
 
     // Switch rooms while a send is in flight: SentOk clears the saved draft of the original room cleanly.
-    assert d.plan(.Send, client, 140) is .Some(.Send { .. })
+    assert d.plan(.Send) is .Some(.Send { .. })
     let woods = fixture(20)
     woods.id = "ch-8"
     woods.name = "woods"
@@ -544,12 +680,8 @@ test "async command planning and outcome reconciliation protect drafts and ignor
     let _ = d.apply(.SearchDone { room_id: "ch-7", query: "stale", hits: [] }, 4)
     assert d.search.last_query.is_empty()
 
-    // RoomOpened with load_activities emits a follow-up LoadActivities command for the room's agent.
-    let s1 = Session { id: "s-garden", status: "idle", channel: .Some("ch-7"), handle: .Some("steward"), role: "steward" }
-    let _ = d.apply(.SessionsLoaded { sessions: [move s1] }, 5)
-    let follow = d.apply(.RoomOpened { room: fixture(1), load_activities: true }, 6)
+    let _ = d.apply(.RoomOpened { room: fixture(1) }, 6)
     assert d.id() == "ch-7"
-    assert follow is .Some(.LoadActivities { session_id, announce: false }) && session_id == "s-garden"
 }
 
 test "composer soft-wraps long paragraphs at word boundaries and grows height automatically" {
@@ -573,9 +705,94 @@ test "composer soft-wraps long paragraphs at word boundaries and grows height au
     }
 }
 
+test "f opens Attach in an empty room but stays text in editors and leaves quick chats alone" {
+    let d = Desk.new(.Some(fixture(1)), "/repo")
+    let f = tui.KeyEvent { code: 'f' }
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: 'i' })
+    let _ = d.key(f)
+    assert d.mode is .Write && d.draft.text() == "f"
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    let _ = d.key(f)
+    assert d.mode is .Ask && d.ask.editor.text() == "f"
+    let _ = d.key(esc)
+    let quick = fixture(1)
+    quick.ephemeral = true
+    let chat = Desk.new(.Some(move quick))
+    assert chat.key(f) == .Stay && chat.mode is .Read
+
+    d.cfg.tab = .Skills
+    assert d.key(tui.KeyEvent { code: 'f', mods: terminal.MOD_CTRL }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'f', kind: terminal.KEY_REPEAT }) == .Stay && d.mode is .Read
+    assert d.key(f) == .LoadStatus && d.mode is .Config && d.cfg.tab is .Room
+    assert d.cfg.room_cursor == 2 && d.key(tui.KeyEvent { code: 'd' }) == .Stay
+    assert d.key(enter) == .Stay && d.cfg.edit is .AddWorkspace
+    assert d.key(enter) == .AddWorkspace
+    assert d.plan(.AddWorkspace) is .Some(.AddWorkspace { room_id: "ch-7", path: "/repo" })
+}
+
+test "project selection detaches only visible folders and clamps to Attach after a shrink" {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/first" }, ChannelWorkspace { path: "/second" }]
+    let d = Desk.new(.Some(move room))
+    let detach = tui.KeyEvent { code: 'd' }
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    assert d.cfg.room_cursor == 2 && d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Project(.Inspect)
+    assert d.cfg.edit is .None
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    d.cfg.scroll.selection_hidden = true
+    assert d.key(detach) == .Stay
+    d.cfg.scroll.selection_hidden = false
+    assert d.key(tui.KeyEvent { code: 'd', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(detach) == .RemoveWorkspace(1)
+    assert d.plan(.RemoveWorkspace(1)) is .Some(.RemoveWorkspace { room_id: "ch-7", path: "/second" })
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.cfg.room_cursor == 4 && d.key(detach) == .Stay
+    let ch = choice("ch-7", "garden")
+    ch.workspaces = [ChannelWorkspace { path: "/first" }]
+    let _ = d.apply(.RoomMetaUpdated { channel: move ch, notice: "Project detached" }, 0)
+    assert d.cfg.room_cursor == 3 && d.key(detach) == .Stay
+    let _ = d.key(tui.KeyEvent { code: 'k' })
+    assert d.key(tui.KeyEvent { code: '+' }) == .Stay && d.cfg.edit is .AddWorkspace && d.cfg.room_cursor == 3
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.key(tui.KeyEvent { code: '=', mods: terminal.MOD_SHIFT }) == .Stay && d.cfg.edit is .AddWorkspace
+}
+
+test "detaching the primary project retires its skill list and late replies" {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/a" }, ChannelWorkspace { path: "/b" }]
+    let d = Desk.new(.Some(move room), "/launch")
+    let space = tui.KeyEvent { code: ' ' }
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    let _ = d.key(tui.KeyEvent { code: '3' })
+    let switch_scope = d.key(tui.KeyEvent { code: 's' })
+    let .Some(.LoadSkills { revision: a, scope: .Workspace("/a"), .. }) = d.plan(switch_scope) else { assert false; return }
+    let _ = d.apply(.SkillsLoaded { revision: a, entries: [SkillEntry { name: "only-a", origin: .Workbench }], notice: "" }, 1)
+    let toggle = d.key(space)
+    assert d.plan(toggle) is .Some(.ToggleSkill { revision: rev, scope: .Workspace("/a"), .. }) && rev == a
+
+    let _ = d.key(tui.KeyEvent { code: '1' })
+    let ch = choice("ch-7", "garden")
+    ch.workspaces = [ChannelWorkspace { path: "/b" }]
+    let _ = d.apply(.RoomMetaUpdated { channel: move ch, notice: "Project detached" }, 2)
+    let reload = d.key(tui.KeyEvent { code: '3' })
+    let .Some(.LoadSkills { revision: b, scope: .Workspace("/b"), .. }) = d.plan(reload) else { assert false; return }
+    assert b != a && d.key(space) == .Stay
+    let _ = d.apply(.SkillsLoaded { revision: a, entries: [SkillEntry { name: "only-a", origin: .Workbench }], notice: "" }, 3)
+    assert !d.cfg.skills_loaded && d.key(space) == .Stay && d.plan(toggle).is_none()
+    let _ = d.apply(.SkillsLoaded { revision: b, entries: [SkillEntry { name: "only-b", origin: .Workbench }], notice: "" }, 4)
+    let fresh = d.key(space)
+    assert d.plan(fresh) is .Some(.ToggleSkill { scope: .Workspace("/b"), name: "only-b", .. })
+
+    // A remote detach while Skills is visible also requests the new catalog.
+    assert d.apply(.RoomRefreshed { room: fixture(1) }, 5) is .Some(.LoadSkills { scope: .Workspace("/launch"), .. })
+    assert d.key(space) == .Stay
+}
+
 test "config menu manages room settings, multiline prompts, skills toggle/read, and wire parity" {
     provide { std.sys.Clock.Fixed } {
-        let client = Client { socket: "/tmp/unused.sock", handle: "you", session: "kea-you", cwd: "/repo" }
         let d = Desk.new(.Some(fixture(1)), "/repo")
         d.online = true
 
@@ -583,7 +800,7 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         assert d.key(tui.KeyEvent { code: ',' }) == .LoadStatus
         assert d.mode is .Config && d.cfg.tab is .Room
         assert d.key(tui.KeyEvent { code: 'v' }) == .ToggleVisibility
-        assert d.plan(.ToggleVisibility, client, 120) is .Some(.UpdateRoom { visibility: .Some("public"), .. })
+        assert d.plan(.ToggleVisibility) is .Some(.UpdateRoom { visibility: .Some("public"), .. })
 
         // Switch to Prompts tab ('2'), edit Steward prompt, insert newline, save with Ctrl+S.
         let _ = d.key(tui.KeyEvent { code: '2' })
@@ -595,13 +812,13 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
         let _ = d.cfg.editor.paste("Ship lean slices.")
         assert d.key(tui.KeyEvent { code: 's', mods: terminal.MOD_CTRL }) == .SavePrompt
-        let cmd = d.plan(.SavePrompt, client, 120)
+        let cmd = d.plan(.SavePrompt)
         assert cmd is .Some(.SavePrompts { prompts: .Some(p), .. }) && p.steward == .Some("Be concise.\nShip lean slices.")
 
         // Switch to Skills tab ('3'), load catalog, toggle with Space, inspect doc with Enter.
         assert d.key(tui.KeyEvent { code: '3' }) == .LoadSkills
         let _ = d.apply(.SkillsLoaded {
-            room_id: "ch-7",
+            revision: 0,
             entries: [
                 SkillEntry { name: "kea-apps", description: .Some("UI prototypes"), origin: .Workbench, effective_enabled: true },
                 SkillEntry { name: "local-tool", description: .Some("Harness skill"), origin: .HarnessLocal { driver: "agy" }, effective_enabled: false },
@@ -610,7 +827,7 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         }, 1)
         assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleSkill(0)
         assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .ReadSkill(0)
-        let _ = d.apply(.SkillDocLoaded { doc: SkillDoc { name: "kea-apps", origin_label: "workbench", markdown: "# Kea Apps\n\nHello **world**." } }, 2)
+        let _ = d.apply(.SkillDocLoaded { revision: 0, doc: SkillDoc { name: "kea-apps", origin_label: "workbench", markdown: "# Kea Apps\n\nHello **world**." } }, 2)
 
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(100, 18, caps, tui.RunConfig { title: "Blood Kea" })
@@ -680,7 +897,6 @@ test "usage screen orders sessions by context occupancy, renders metrics, and ju
 }
 
 test "quota rollover stages the backup pair until Enter and keeps the saved pair on Esc" {
-    let client = Client { socket: "", handle: "you", session: "kea-you" }
     let d = Desk.new(.Some(fixture(1)))
     let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
     let tab = tui.KeyEvent { code: terminal.KEY_TAB }
@@ -691,16 +907,16 @@ test "quota rollover stages the backup pair until Enter and keeps the saved pair
     assert d.key(enter) == .Stay && d.cfg.editor.text() == "original"
     assert d.key(tab) == .Stay && d.cfg.editor.text().is_empty()
     assert d.key(enter) == .SaveBackup
-    assert d.plan(.SaveBackup, client, 40).is_none() && d.cfg.edit is .Backup(.Some(.Pi))
+    assert d.plan(.SaveBackup).is_none() && d.cfg.edit is .Backup(.Some(.Pi))
     let _ = d.cfg.editor.paste("provider/new")
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
     assert d.cfg.backup is .Ready(saved) && saved.main == .Some(fb.clone())
     let _ = d.key(enter)
     let _ = d.key(tab)
     let _ = d.cfg.editor.paste("provider/new")
-    let cmd = d.plan(.SaveBackup, client, 40)
+    let cmd = d.plan(.SaveBackup)
     assert cmd is .Some(.Backup(.Save { target: .Main, expected: .Some(old), next: .Some(next) })) && old == fb && next.driver is .Pi && next.model == "provider/new"
-    assert d.plan(.LoadBackup, client, 40).is_none()
+    assert d.plan(.LoadBackup).is_none()
 }
 
 test "short config panels show both rollover models without scrolling" {

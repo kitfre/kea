@@ -15,8 +15,11 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
         return
     }
+    if d.projects.detail is .Some(detail) {
+        if detail.room == room.id { draw_project(mut v, d.projects, detail, width) }
+        return
+    }
     v.text("  ROOM SETTINGS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
-    v.text("", tui.TextOptions { height: .Fixed(1) })
     let s0 = d.cfg.room_cursor == 0
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if s0 { highlight() } else { base() } }) { mut v =>
         v.text(if s0 { "  › Visibility   " } else { "    Visibility   " }, tui.TextOptions { foreground: if s0 { mint() } else { soft() } })
@@ -43,33 +46,62 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
     }
     if s1 || d.cfg.edit is .Topic { focus = v.last_node_index() }
     v.text("", tui.TextOptions { height: .Fixed(1) })
-    v.text("  MOUNTED WORKSPACES (${room.workspaces.len()})   (+ add · d remove)", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
-    if room.workspaces.is_empty() && !(d.cfg.edit is .AddWorkspace) {
-        v.text("    (none · press + to mount a workspace)", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+    let mount = match d.projects.mount { .Ready => "Ready", .Standby => "Standby", .Offline => "Offline" }
+    v.text("  Projects (${room.workspaces.len()})  · REPL $mount", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    if room.workspaces.is_empty() {
+        v.text("    No folders attached", tui.TextOptions { height: .Fixed(1), foreground: soft() })
     }
     for i in 0..room.workspaces.len() {
-        let sel = d.cfg.room_cursor == 2 + i
+        let sel = d.cfg.room_cursor == 2 + i && d.cfg.edit is .None
         let lead = if sel { "  › " } else { "    " }
-        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if sel { highlight() } else { base() } }) { mut v =>
-            v.text_untrusted("$lead${make_preview(room.workspaces[i].path, width.saturating_sub(8))}", tui.TextOptions {
-                width: .Fill, foreground: if sel { ink() } else { soft() }, bold: sel,
-            })
+        let marker = if i == 0 { "◆ " } else { "  " }
+        let tag = if i == 0 { " · Primary" } else { "" }
+        let w = width.saturating_sub(6)
+        let name = make_preview(room.workspaces[i].project_name(), w.saturating_sub(tag.str_width()))
+        // Keep the full path visible even when two folders share a basename.
+        let path = terminal.sanitize_visible(room.workspaces[i].path)
+        let lines = wrap_editor_lines(path, w)
+        let receipt = d.projects.run_for(room.id, room.workspaces[i].path, room.workspaces_rev)
+        let h = lines.len() + (if i == 0 { 2u64 } else { 1u64 }) + (if receipt.is_some() { 1u64 } else { 0u64 })
+        v.col(tui.Box { width: .Fill, height: .Fixed(h.to_u16()), background: if sel { highlight() } else { base() } }) { mut v =>
+            v.text("$lead$marker$name$tag", tui.TextOptions { height: .Fixed(1), foreground: if i == 0 { sky() } else { ink() }, bold: sel })
+            if receipt is .Some(run) {
+                let hint = if w >= 23 { "  Enter" } else { "" }
+                v.text("      ${run.label()}$hint", tui.TextOptions { height: .Fixed(1), foreground: run.tint(), bold: true })
+            }
+            for ln in lines {
+                v.text("      ${path[ln.start..ln.end]}", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+            }
+            if i == 0 { v.text("      New agents start here", tui.TextOptions { height: .Fixed(1), foreground: soft() }) }
         }
-        if sel && !(d.cfg.edit is .Topic) { focus = v.last_node_index() }
+        if sel { focus = v.last_node_index() }
     }
+    let attach = d.cfg.room_cursor == room.attach_row() && d.cfg.edit is .None
     if d.cfg.edit is .AddWorkspace {
-        let ew = std.num.max(12u64, width.saturating_sub(14))
-        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
-            v.text("  + path  ", tui.TextOptions { foreground: mint(), bold: true })
-            draw_wrapped_editor(mut v, d.cfg.editor, "/path/to/repo", ew, 1, true)
+        let ew = std.num.max(12u64, width.saturating_sub(12))
+        // Follow the editor and its choices together as a single scroll target.
+        let menu = d.folders.menu_rows(v.rows.to_u64().saturating_sub(4))
+        v.col(tui.Box { width: .Fill, height: .Fixed((1 + menu).to_u16()) }) { mut v =>
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
+                v.text("  + Folder ", tui.TextOptions { foreground: mint(), bold: true })
+                draw_wrapped_editor(mut v, d.cfg.editor, "/path/to/folder", ew, 1, true)
+            }
+            folder_menu(mut v, d.folders, width, menu)
         }
-        focus = v.last_node_index()
+    } else {
+        v.text(if attach { "  › + Attach folder  Enter" } else { "    + Attach folder" }, tui.TextOptions {
+            height: .Fixed(1), width: .Fill, foreground: mint(), bold: attach, background: if attach { highlight() } else { base() },
+        })
+    }
+    if attach || d.cfg.edit is .AddWorkspace { focus = v.last_node_index() }
+    if !room.workspaces.is_empty() {
+        v.text("    d Detach · files stay on disk", tui.TextOptions { height: .Fixed(1), foreground: soft() })
     }
     v.text("", tui.TextOptions { height: .Fixed(1) })
     v.text("  DAEMON", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
     if d.daemon is .Some(st) {
         let rot = if st.auto_rotate_percent is .Some(p) { "${p}%" } else { "off" }
-        v.text_untrusted("    Cant v${st.version} · pid ${st.pid} · auto-rotate: $rot · ${st.workspaces.len()} REPL workspaces", tui.TextOptions {
+        v.text_untrusted("    Cant v${st.version} · pid ${st.pid} · auto-rotate: $rot · ${st.workspaces.len()} REPLs", tui.TextOptions {
             height: .Fixed(1), foreground: soft(),
         })
     } else {
@@ -142,11 +174,14 @@ priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut foc
         }
         return
     }
-    let scope_lbl = if d.cfg.skill_workspace_scope { "Workspace" } else { "Room" }
+    let scope_lbl = if !d.cfg.skill_workspace_scope { "Room" }
+                    else if d.room is .Some(room) && !room.workspaces.is_empty() { "Project" }
+                    else { "Launch folder" }
     v.text("  SKILLS · Scope: [$scope_lbl]   (s switch scope · Space toggle · Enter inspect)", tui.TextOptions {
         height: .Fixed(1), foreground: soft(), bold: true,
     })
-    v.text("", tui.TextOptions { height: .Fixed(1) })
+    let path = if d.cfg.skill_workspace_scope { ui.tokens.fit(clean_one_line(d.project_dir()), width.saturating_sub(4), .Middle) } else { "" }
+    v.text_untrusted("    $path", tui.TextOptions { height: .Fixed(1), foreground: soft() })
     let order = d.cfg.skill_order()
     if order.is_empty() {
         let msg = if !d.cfg.skills_loaded { "    Loading skills…" } else { "    No skills found in this scope." }
@@ -287,9 +322,14 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
 }
 
 priv fn config_footer(d: Desk, cols: u64) -> str {
+    if d.projects.detail.is_some() { return project_help(d, cols) }
     if d.voice_setup_open() { return voice_setup_help(d, cols) }
+    if d.cfg.edit is .AddWorkspace && d.folders.menu_help() is .Some(help) { return help.clone() }
     if !d.cfg.notice.is_empty() { return d.cfg.notice.clone() }
     if d.cfg.edit is .Backup(_) { return "Tab driver   Enter save   Esc cancel" }
+    if d.cfg.edit is .AddWorkspace {
+        return if cols < 42 { "Tab complete  Enter attach  Esc" } else { "Tab complete   Enter attach   Esc cancel" }
+    }
     if d.cfg.edit is .Prompt { return "Ctrl+S save   Enter newline   Esc cancel" }
     if !(d.cfg.edit is .None) { return "Enter save   Esc cancel" }
     if d.cfg.skill_doc.is_some() { return "j/k scroll   Esc back to skills" }
@@ -300,7 +340,8 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
             else if cols < 53 || d.cfg.scroll.limit == 0 { "j/k select  Space toggle  r reload" }
             else { "j/k select  Space toggle  r reload  PgUp/PgDn scroll" },
         .Agents => "j/k select   Enter edit   r reload   Esc back",
-        .Room => "1–5 or Tab section   j/k select   v visibility   t topic   + add dir   d remove   Esc back",
+        .Room => if cols < 54 { "Enter inspect  + Attach  d Detach" }
+            else { "Enter inspect   + Attach folder   d Detach   j/k select   v visibility   t topic   Tab section" },
         .Prompts => "1–5 or Tab section   j/k select   Enter edit   c clear   Esc back",
         .Skills => "1–5 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
     }
@@ -353,6 +394,10 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
         }
     }
     d.cfg.scroll.place(mut v, slot, height, focus)
+    d.cfg.project_shown = .None
+    if d.projects.detail.is_some() && w >= 21 && height >= 3 {
+        d.cfg.project_shown = d.project_review()
+    }
     d.cfg.review_shown = .None
     if d.voice_setup_open() && !(d.voice.stage is .Working) && w >= 18 && height >= 2 && d.cfg.scroll.top == d.cfg.scroll.limit {
         d.cfg.review_shown = .Some(d.voice.stage)
@@ -394,8 +439,9 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
             config_body(mut v, mut d, cols, rows.saturating_sub(3))
         }
         let help = config_footer(d, cols)
-        if d.cfg.scroll.limit > 0 && !(d.cfg.tab is .Extensions) && d.cfg.edit is .None && d.cfg.notice.is_empty() {
-            help = if d.cfg.scroll.selection_hidden { "↕ PgUp/PgDn   Enter return to selection" } else { "↕ PgUp/PgDn   $help" }
+        if d.cfg.scroll.limit > 0 && d.projects.detail.is_none() && !(d.cfg.tab is .Extensions) && d.cfg.edit is .None && d.cfg.notice.is_empty() {
+            if d.cfg.scroll.selection_hidden { help = "↕ PgUp/PgDn   Enter return to selection" }
+            else if !(d.cfg.tab is .Room) || cols >= 48 { help = "↕ PgUp/PgDn   $help" }
         }
         v.text_untrusted(" $help", tui.TextOptions {
             width: .Fill, height: .Fixed(1), background: panel(),

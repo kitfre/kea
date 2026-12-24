@@ -1,0 +1,73 @@
+namespace blood_kea
+
+struct FolderInput {
+    paths: Vec<str> = [],
+    cursor: u64 = 0,
+    notice: str = "",
+    ticket: u64 = 0,
+    pending: bool = false,
+}
+
+// Keep the ticket across edits and form lifetimes, even for identical prefixes.
+fn FolderInput.dismiss(mut f: FolderInput) {
+    f.pending = false
+    f.paths.clear()
+    f.cursor = 0
+    f.notice = ""
+}
+
+fn Desk.editing_folder(d: Desk) -> bool {
+    (d.mode is .Config && d.cfg.edit is .AddWorkspace) || (d.mode is .NewRoom && d.nav.new_field == 1)
+}
+
+fn Desk.request_folders(mut d: Desk) -> Option<Command> {
+    if !d.editing_folder() || d.folders.pending || !d.folders.paths.is_empty() { return .None }
+    let raw = if d.mode is .NewRoom { d.nav.new_ws.text() } else { d.cfg.editor.text() }
+    d.folders.ticket += 1
+    d.folders.pending = true
+    d.folders.notice = "Finding folders…"
+    .Some(.CompleteFolder { ticket: d.folders.ticket, raw })
+}
+
+priv fn Desk.fill_folder(mut d: Desk, move path: str) {
+    if d.mode is .NewRoom { d.nav.new_ws.set_text(move path) }
+    else { d.cfg.editor.set_text(move path) }
+    d.folders.dismiss()
+}
+
+fn Desk.finish_folders(mut d: Desk, ticket: u64, move matches: FolderMatches) {
+    if !d.folders.pending || ticket != d.folders.ticket || !d.editing_folder() { return }
+    d.folders.pending = false
+    if matches.paths.len() == 1 { d.fill_folder(matches.paths[0].clone()); return }
+    d.folders.paths = move matches.paths
+    d.folders.notice = move matches.notice
+}
+
+// Only unhandled keys reach the form's editor, field navigation or submit.
+fn Desk.folder_key(mut d: Desk, key: tui.KeyEvent) -> Option<Intent> {
+    let c = key.code
+    let arrow = c == terminal.KEY_UP || c == terminal.KEY_DOWN
+    if c == terminal.KEY_TAB || c == terminal.KEY_ENTER || c == terminal.KEY_ESCAPE || arrow {
+        if key.kind != terminal.KEY_PRESS { return .Some(.Stay) }
+        if c == terminal.KEY_TAB && key.mods == terminal.MOD_SHIFT && d.mode is .NewRoom {
+            d.folders.dismiss()
+            return .None
+        }
+        if key.mods != 0 { return .Some(.Stay) }
+        if c == terminal.KEY_ESCAPE {
+            if d.folders.paths.is_empty() && d.folders.notice.is_empty() { return .None }
+            d.folders.dismiss()
+            return .Some(.Stay)
+        }
+        if !d.folders.paths.is_empty() {
+            if c == terminal.KEY_UP { d.folders.cursor = d.folders.cursor.saturating_sub(1) }
+            else if c == terminal.KEY_DOWN { d.folders.cursor = std.num.min(d.folders.cursor + 1, d.folders.paths.len() - 1) }
+            else { d.fill_folder(d.folders.paths[d.folders.cursor].clone()) }
+            return .Some(.Stay)
+        }
+        if !arrow && d.folders.pending { return .Some(.Stay) }
+        if c == terminal.KEY_TAB { return .Some(.CompleteFolder) }
+    }
+    d.folders.dismiss()
+    .None
+}

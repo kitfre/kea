@@ -95,6 +95,8 @@ fn Navigator.filter(mut n: Navigator, prefer: str) {
 
 fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) {
     let selected = n.selected()
+    // Adjacent, back and direct opens index channels, not just the visible rows.
+    channels.retain { ch => !ch.ephemeral }
     channels.sort_by { a, b =>
         let order = std.text.cmp(std.text.lower(a.label()), std.text.lower(b.label()))
         if order is .Equal { std.text.cmp(a.id, b.id) } else { order }
@@ -135,17 +137,20 @@ fn Desk.browsing(d: Desk) -> bool { d.mode is .Channels | .Filter | .NewRoom }
 fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if d.mode is .NewRoom {
+        if d.nav.new_field == 1 && d.folder_key(key) is .Some(intent) { return intent }
         if c == terminal.KEY_ESCAPE {
+            if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
             d.mode = .Channels
             d.nav.notice = ""
             return .Stay
         }
         if c == terminal.KEY_TAB || c == terminal.KEY_UP || c == terminal.KEY_DOWN {
+            if key.kind != terminal.KEY_PRESS || (key.mods != 0 && !(c == terminal.KEY_TAB && key.mods == terminal.MOD_SHIFT)) { return .Stay }
             d.nav.new_field = if d.nav.new_field == 0 { 1 } else { 0 }
             return .Stay
         }
         if c == terminal.KEY_ENTER {
-            if key.kind == terminal.KEY_PRESS {
+            if key.kind == terminal.KEY_PRESS && key.mods == 0 {
                 if d.nav.new_name.text().trim().is_empty() {
                     d.nav.notice = "Enter a room name"
                     d.nav.new_field = 0
@@ -179,9 +184,9 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == 'j' || c == 'k' { d.nav.step(c == 'j') }
         if c == '/' { d.mode = .Filter }
         if c == 'n' {
+            d.folders.dismiss()
             d.nav.new_name.clear()
             d.nav.new_ws.clear()
-            if !d.default_cwd.is_empty() { let _ = d.nav.new_ws.paste(d.default_cwd) }
             d.nav.new_field = 0
             d.nav.notice = ""
             d.mode = .NewRoom

@@ -1,0 +1,96 @@
+namespace blood_kea
+
+@derive(Eq)
+struct NoteTarget { session: str, handle: str }
+
+fn note_quote(book: NoteBook, marked: Vec<u64>, cursor: u64) -> str {
+    let out = ""
+    for i in 0..book.items.len() {
+        let card = book.items[i]
+        if !(card.status is .Queued | .Pending) { continue }
+        let selected = if marked.is_empty() { i == cursor } else { marked.contains(i) }
+        if !selected { continue }
+        if out.is_empty() { out.push("Please review these queued notes from room/notes r${book.rev}:\n") }
+        let body = "${card.id}: "
+        if !card.title.is_empty() && card.title != card.text { body.push("${card.title} · ") }
+        body.push(card.text)
+        if !card.details.is_empty() { body.push("\n${card.details}") }
+        // A bare carriage return becomes a new line in the draft editor too.
+        for line in body.replace("\r\n", "\n").replace("\r", "\n").replace("@", "＠").lines() {
+            out.push("> $line\n")
+        }
+    }
+    move out
+}
+
+priv fn steward_target(channel: Channel, agents: Vec<AgentState>) -> NoteTarget fails { Problem } {
+    let found: Option<u64> = .None
+    for i in 0..agents.len() {
+        let s = agents[i].session
+        if !(s.channel is .Some(id) && id == channel.id) || s.role != "steward" { continue }
+        if s.status == "stopped" || s.status == "error" || s.id.is_empty() || !channel.members.contains(s.id) { continue }
+        if found.is_some() { fail Problem { reason: "Multiple room stewards" } }
+        found = .Some(i)
+    }
+    let .Some(i) = found else { fail Problem { reason: "No live room steward" } }
+    let steward = agents[i].session
+    // Cant matches raw handles, not the UI fallback (a sanitized session ID).
+    let .Some(handle) = steward.handle else { fail Problem { reason: "Missing steward handle" } }
+    if handle.is_empty() || !std.text.is_ascii_alnum(handle.byte(0)) {
+        fail Problem { reason: "Invalid steward handle" }
+    }
+    for j in 0..handle.len() {
+        if !is_handle_char(handle.byte(j)) { fail Problem { reason: "Invalid steward handle" } }
+    }
+    let key = std.text.ascii_lower_str(handle)
+    for a in agents {
+        let s = a.session
+        if s.id == steward.id || s.status == "stopped" { continue }
+        if s.channel is .Some(id) && id == channel.id && s.handle is .Some(h) && std.text.ascii_lower_str(h.trim()) == key {
+            fail Problem { reason: "Ambiguous steward handle" }
+        }
+    }
+    // The channel's parallel handle/ID lists also include non-agent members.
+    if !channel.member_handles.is_empty() && channel.member_handles.len() != channel.members.len() {
+        fail Problem { reason: "Incomplete room membership" }
+    }
+    for j in 0..channel.member_handles.len() {
+        let same_handle = std.text.ascii_lower_str(channel.member_handles[j]) == key
+        if same_handle != (channel.members[j] == steward.id) {
+            fail Problem { reason: "Steward handle reassigned" }
+        }
+    }
+    NoteTarget { session: steward.id.clone(), handle: handle.clone() }
+}
+
+priv fn room_steward(room: str, channels: Vec<Channel>, agents: Vec<AgentState>, sender: str = "") -> NoteTarget fails { Problem } {
+    for channel in channels {
+        if channel.id != room { continue }
+        if !sender.is_empty() && channel.visibility == "private" && !channel.members.contains(sender) {
+            fail Problem { reason: "No longer a room member" }
+        }
+        return steward_target(channel, agents)?
+    }
+    fail Problem { reason: "Room unavailable" }
+}
+
+fn Desk.note_target(d: Desk) -> NoteTarget fails { Problem } {
+    room_steward(d.id(), d.nav.channels, d.live.agents)?
+}
+
+fn Client.send_notes(client: Client, room: str, rev: u64, target: NoteTarget, text: str) -> Sent needs { Cant } fails { Problem } {
+    if text.trim().is_empty() { fail Problem { reason: "Empty notes draft" } }
+    let agents = Vec.new<AgentState>()
+    let sessions = client.sessions()?
+    for session in move sessions { agents.push(AgentState { session: move session }) }
+    if room_steward(room, client.channels()?, agents, client.session)? != target {
+        fail Problem { reason: "Steward changed · review notes again" }
+    }
+    if rev == 0 || client.read_notes(room)?.rev != rev {
+        fail Problem { reason: "Notes changed · refresh and review" }
+    }
+    // ChannelSend.handle identifies the sender. Only this body prefix addresses
+    // the steward. Quote any new mentions added during review as well. Cant has
+    // no conditional send: post exactly once, never retry on an uncertain reply.
+    client.send(room, "@${target.handle} ${text.replace("@", "＠")}")?
+}

@@ -26,6 +26,17 @@ our reference for the experience, not a blueprint for the internals.
   sources and a controllable clock. Keep focused integration tests for the
   live adapters. Don't add a service where a plain function will do.
 
+## Kea Projects
+
+In a managed Cant Pi session with attached folders, search live REPL help for
+`project.actions`. Use the unique folder name (e.g. `blood-kea`), not a path.
+`project.actions` only inspects. Use `project.check`, `project.test` or
+`project.build` as needed; each starts immediately without a human prompt.
+Call once, then poll `project.result` with the returned `run_id`. Don't
+resubmit a running or unconfirmed job. Build does not install or run the
+artifact. Use the live guest's bindings; if unavailable, follow the
+repository instructions below.
+
 ## Blood tooling
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.

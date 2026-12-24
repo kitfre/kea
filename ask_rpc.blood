@@ -1,0 +1,107 @@
+namespace blood_kea
+
+// channel_open is public and may join an existing room. Only the create-only
+// private operation is safe here, and omitting workspaces would mount cwd.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum AskRpc {
+    ChannelOpenPrivate {
+        session_id: str, handle: str, cwd: str, name: Option<str>, prompts: RoomPrompts,
+        workspaces: Vec<ChannelWorkspace>, ephemeral: bool,
+    },
+    SessionStart { channel: str, cwd: str, driver: str, model: Option<str>, handle: str, role: str },
+    ChannelUpdate { channel: str, session_id: str, name: str, visibility: str, ephemeral: bool },
+}
+
+// Mirror Cant's normalize_room_name so a confirmed rename can be compared exactly.
+priv fn ask_slug(text: str) -> str {
+    let out = ""
+    let dash = false
+    for c in text.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) {
+            if dash { out.push("-") }
+            std.text.push_scalar(mut out, std.text.ascii_lower(c.to_u8()).to_u32())
+            dash = false
+        } else if c == '-' || c == '_' || c == ' ' || c == '.' || c == '/' {
+            dash = !out.is_empty()
+        }
+    }
+    move out
+}
+
+priv fn ask_cwd(workspace: str) -> str {
+    if workspace.is_empty() { "/" } else { workspace.clone() }
+}
+
+priv fn Channel.private_room(ch: Channel, owner: str) -> bool {
+    ch.kind == "room" && ch.visibility == "private" && !ch.closed && ch.archived_at.is_none()
+        && ch.id.starts_with("ch-") && ch.id.len() > 3 && ch.members.contains(owner)
+}
+
+fn Client.open_ask(client: Client, body: str, workspace: str) -> Channel needs { Cant } fails { Problem } {
+    let title = ask_slug(make_preview(body, 36))
+    if title.is_empty() { return client.create_ask(.None, workspace)? }
+    try { client.create_ask(.Some(move title), workspace)? } catch {
+        // Only this explicit refusal guarantees that no room was created.
+        Problem { reason } => {
+            if reason != "Room name is unavailable." { fail Problem { reason: reason.clone() } }
+            client.create_ask(.None, workspace)?
+        },
+    }
+}
+
+priv fn Client.create_ask(client: Client, move name: Option<str>, workspace: str) -> Channel needs { Cant } fails { Problem } {
+    let path = workspace.trim()
+    let mounts = Vec.new<ChannelWorkspace>()
+    if !path.is_empty() { mounts.push(ChannelWorkspace { path: path.clone() }) }
+    let reply = client.exchange_json(AskRpc.ChannelOpenPrivate {
+        session_id: client.session.clone(), handle: client.handle.clone(), cwd: ask_cwd(path),
+        name,
+        prompts: RoomPrompts { steward: .Some("Answer directly and concisely. Only inspect a project if mounted in this room.") },
+        workspaces: mounts.clone(), ephemeral: true,
+    }, SLOW_RPC_NS)?
+    if reply is .ChannelOpened { channel, message } && message.is_none() && channel.ephemeral
+        && channel.private_room(client.session) && channel.members.len() == 1 && channel.workspaces == mounts {
+        return channel.clone()
+    }
+    fail Problem { reason: "Private quick chat not confirmed" }
+}
+
+fn Client.start_ask(client: Client, id: str, workspace: str, driver: str, model: Option<str>) -> Session
+    needs { Cant } fails { Problem } {
+    if !id.starts_with("ch-") || id.len() <= 3 { fail Problem { reason: "Invalid quick chat ID" } }
+    let cwd = ask_cwd(workspace.trim())
+    let reply = client.exchange_json(AskRpc.SessionStart {
+        channel: id.clone(), cwd: cwd.clone(), driver: driver.clone(), model: model.clone(),
+        handle: "steward", role: "steward",
+    }, SLOW_RPC_NS)?
+    if reply is .SessionStarted { session } && session.channel is .Some(room) && room == id
+        && !session.id.trim().is_empty() && session.id != client.session && session.role == "steward"
+        && session.cwd == cwd && session.driver == driver && (model.is_none() || session.model == model)
+        && (session.status == "starting" || session.status == "idle" || session.status == "running") {
+        return session.clone()
+    }
+    fail Problem { reason: "Assistant not confirmed" }
+}
+
+fn Client.promote_ask(client: Client, id: str, name: str) -> Channel needs { Cant } fails { Problem } {
+    let slug = ask_slug(name)
+    if slug.is_empty() { fail Problem { reason: "Room name needs a letter or digit" } }
+    // ChannelUpdate is also an ordinary rename. Never issue one against a stale recent.
+    let channels = client.channels()?
+    for before in channels {
+        if before.id != id { continue }
+        if !before.ephemeral || !before.private_room(client.session) { break }
+        let reply = client.exchange_json(AskRpc.ChannelUpdate {
+            channel: id.clone(), session_id: client.session.clone(), name: slug.clone(),
+            visibility: "private", ephemeral: false,
+        })?
+        if reply is .ChannelUpdatedResp { channel } && channel.id == id && channel.private_room(client.session)
+            && !channel.ephemeral && channel.expires_at_ms.is_none() && channel.name is .Some(actual) && actual == slug
+            && channel.members == before.members && channel.workspaces == before.workspaces {
+            return channel.clone()
+        }
+        fail Problem { reason: "Promotion not confirmed · refresh before retrying" }
+    }
+    fail Problem { reason: "Private quick chat no longer available" }
+}

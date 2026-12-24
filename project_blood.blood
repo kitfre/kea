@@ -1,0 +1,166 @@
+namespace blood_kea
+
+@derive(std.Json)
+struct ProjectReport {
+    status: str,
+    exit_code: Option<i32> = .None,
+    diagnostics: Vec<CheckDiagnostic> = [],
+    message: str = "",
+    passed: Option<u64> = .None,
+    failed: Option<u64> = .None,
+    failures: Vec<str> = [],
+    artifact: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct CheckDiagnostic {
+    text: str,
+    file: Option<str> = .None,
+    line: Option<u64> = .None,
+    column: Option<u64> = .None,
+}
+
+// Json defaults a missing Vec to empty. Require an explicit array, even for a pass.
+@derive(std.Json)
+priv struct BloodCheck { ok: bool, diagnostics: Option<Vec<str>>, stage: str = "check", error: str = "" }
+
+priv fn check_excerpt(raw: str, limit: u64) -> str {
+    if raw.len() <= limit { return terminal.sanitize(raw) }
+    let end = raw.floor_char_boundary(limit - 3)
+    "${terminal.sanitize(raw[0..end].clone())}…"
+}
+
+priv fn check_diagnostic(raw: str) -> CheckDiagnostic {
+    let d = CheckDiagnostic { text: check_excerpt(raw, 2048) }
+    for row in d.text.lines() {
+        let location = row.trim().strip_prefix("--> ") ?? continue
+        // Split from the right: paths can contain colons. Never open them.
+        let c = std.text.rfind(location, ":") ?? continue
+        let l = std.text.rfind(location[0..c], ":") ?? continue
+        let line = std.num.parse_u64(location[l + 1..c]) ?? continue
+        let column = std.num.parse_u64(location[c + 1..location.len()]) ?? continue
+        let file = location[0..l].trim()
+        if file.is_empty() || line == 0 || column == 0 { continue }
+        d.file = .Some(move file)
+        d.line = .Some(line)
+        d.column = .Some(column)
+        break
+    }
+    move d
+}
+
+fn parse_check(move capture: ProjectCapture) -> ProjectReport { parse_compiler(move capture, "check") }
+
+// Release builds also emit stage "check". Only the runner can verify the
+// reviewed output and attach an artifact; never take its path from compiler JSON.
+fn parse_build(move capture: ProjectCapture) -> ProjectReport { parse_compiler(move capture, "build") }
+
+priv fn parse_compiler(move capture: ProjectCapture, verb: str) -> ProjectReport {
+    match capture {
+        .Error(reason) => ProjectReport { status: "error", message: check_excerpt(reason, 512) },
+        .Exited { code, stdout, stderr } => compiler_result(verb, code, stdout, stderr),
+    }
+}
+
+priv fn compiler_result(verb: str, code: i32, stdout: str, stderr: str) -> ProjectReport {
+    let report = ProjectReport { status: "error", exit_code: .Some(code) }
+    if (try std.json.decode<BloodCheck>(stdout)) is .Ok(reply) {
+        if !reply.error.is_empty() {
+            report.message = check_excerpt(reply.error, 512)
+            return move report
+        }
+        let .Some(rows) = reply.diagnostics else {
+            report.message = "Missing Blood $verb diagnostics"
+            return move report
+        }
+        if reply.stage != "check" { report.message = "Unexpected Blood $verb stage"; return move report }
+        if reply.ok && code == 0 && rows.is_empty() { report.status = "passed"; return move report }
+        if !reply.ok && code != 0 && (verb == "check" || code == 1) { report.status = "failed" }
+        else { report.message = "Inconsistent Blood $verb result" }
+        let shown = std.num.min(rows.len(), 8u64)
+        for i in 0..shown { report.diagnostics.push(check_diagnostic(rows[i])) }
+        if shown < rows.len() {
+            if !report.message.is_empty() { report.message.push(". ") }
+            report.message.push("Showing $shown of ${rows.len()} diagnostics")
+        }
+        if shown > 0 { return move report }
+    }
+    let detail = if stderr.trim().is_empty() { check_excerpt(stdout, 512) } else { check_excerpt(stderr, 512) }
+    if report.message.is_empty() { report.message = "No usable Blood $verb diagnostics" }
+    if !detail.is_empty() { report.message.push(": $detail") }
+    move report
+}
+
+// query-v2 counts cached passes in passed, but not in executed. Do not decode
+// or forward captured stdout, stderr, rerun commands, traces or test inputs.
+@derive(std.Json)
+priv struct BloodTests {
+    ok: bool, exit_code: i32,
+    picked: u64, executed: u64, cached: u64, passed: u64, failed: u64, skipped: u64, refused: u64,
+    choices: Vec<TestChoice>, refusals: Vec<TestRefusal>,
+}
+
+@derive(std.Json)
+priv struct TestChoice { name: str, observation: Option<TestObservation> }
+
+@derive(std.Json)
+priv struct TestObservation { stop: str, detail: str = "" }
+
+@derive(std.Json)
+priv struct TestRefusal { why: str }
+
+priv fn BloodTests.consistent(t: BloodTests, code: i32) -> bool {
+    if code != t.exit_code || t.ok != (code == 0) || t.cached > t.passed { return false }
+    let finished = t.passed.checked_add(t.failed) ?? return false
+    if finished != (t.executed.checked_add(t.cached) ?? return false) { return false }
+    // An invocation-level refusal (including no matching tests) can have picked = 0.
+    let expected = if t.failed > 0 { 1i32 } else if t.refused > 0 { 2i32 } else { 0i32 }
+    if expected != code || t.refusals.len() != t.refused { return false }
+    if t.refused > 0 && t.picked == 0 { return finished == 0 }
+    let picked = finished.checked_add(t.skipped) ?? return false
+    t.picked == (picked.checked_add(t.refused) ?? return false) && (finished > 0 || t.refused > 0)
+}
+
+fn parse_test(move capture: ProjectCapture) -> ProjectReport {
+    match capture {
+        .Error(reason) => ProjectReport { status: "error", message: check_excerpt(reason, 512) },
+        .Exited { code, stdout, stderr } => test_result(code, stdout, stderr),
+    }
+}
+
+priv fn test_result(code: i32, stdout: str, stderr: str) -> ProjectReport {
+    let report = ProjectReport { status: "error", exit_code: .Some(code) }
+    let .Ok(t) = try std.json.decode<BloodTests>(stdout) else {
+        report.message = "Invalid Blood test result"
+        if !stderr.is_empty() { report.message.push(": ${check_excerpt(stderr, 512)}") }
+        return move report
+    }
+    report.message = "Inconsistent Blood test result"
+    if !t.consistent(code) { return move report }
+    let passed = 0u64
+    let failed = 0u64
+    for choice in t.choices {
+        let .Some(obs) = choice.observation else { continue }
+        if obs.stop == "Complete" { passed += 1; continue }
+        failed += 1
+        if report.failures.len() < 8 {
+            let name = check_excerpt(choice.name, 256)
+            let detail = check_excerpt(obs.detail, 1536)
+            report.failures.push(if detail.is_empty() { name } else { "$name: $detail" })
+        }
+    }
+    if !t.choices.is_empty() && (passed != t.passed || failed != t.failed) { return move report }
+    if code == 0 { report.status = "passed" }
+    if code == 1 { report.status = "failed" }
+    report.passed = .Some(t.passed)
+    report.failed = .Some(t.failed)
+    report.message = "${t.passed} passed · ${t.failed} failed"
+    if t.cached > 0 { report.message.push(" · ${t.cached} cached") }
+    if t.skipped > 0 { report.message.push(" · ${t.skipped} skipped") }
+    if t.refused > 0 { report.message.push(" · ${t.refused} refused") }
+    for refusal in t.refusals {
+        if report.diagnostics.len() + report.failures.len() >= 8 { break }
+        report.diagnostics.push(check_diagnostic(refusal.why))
+    }
+    move report
+}

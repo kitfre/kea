@@ -11,6 +11,9 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
     defer std.sync.Channel.release(move commands)
     let outcomes = std.sync.Channel.unbounded<Outcome>()
     defer std.sync.Channel.release(move outcomes)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    let capture = ProjectCapture.Error("No project run expected")
     let script = UsageScript {
         codex: .Timeout,
         agy: .Data(r#"{"command":{"data":{"groups":[{"name":"Pro","buckets":[{"remaining_fraction":0.25}]}]}}}"#),
@@ -20,7 +23,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
         ] } },
     }
     provide {
-        Cant.Scripted(calls, replies), UsageSources.Scripted(script), std.sys.Clock.Test,
+        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), UsageSources.Scripted(script), std.sys.Clock.Test,
         std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()
@@ -34,7 +37,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
         std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000_000 })
         // Sessions succeed. The next RPC (daemon status) sees EOF.
         assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"s1","status":"idle"}]}"#) is .Ok(_)
-        let .Some(refresh) = d.plan(.RefreshUsage, client, 120) else { assert false; return }
+        let .Some(refresh) = d.plan(.RefreshUsage) else { assert false; return }
         dispatch(commands, move refresh)
         std.sync.Channel.close(commands)
         let waker = wake.waker()
@@ -42,7 +45,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
             let task = fork { worker_loop(client, commands, outcomes, waker) }
             std.tasks.Task.join_ok(move task)
         }
-        drain_outcomes(mut screen, mut d, commands, outcomes)
+        drain_outcomes(mut screen, mut d, commands, outcomes, answers)
         assert !d.usage.loading && d.live.agents.len() == 1
         assert d.usage.notice == "Status: Cant disconnected"
         assert d.usage.quotas.claude.status is .Unavailable("no snapshot")
@@ -54,10 +57,104 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
         std.sys.Clock.Test.advance(std.time.Duration { ns: 30_000_000_000 })
         assert screen.pulse(d) == 160_000_000_000
         execute_command(client, .Probe(d.usage.revision - 1, .Agy), outcomes, wake.waker())
-        drain_outcomes(mut screen, mut d, commands, outcomes)
+        drain_outcomes(mut screen, mut d, commands, outcomes, answers)
         assert d.usage.quotas.agy.at == 100
         std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
         d.usage.tick_quotas(quota_now())
         assert d.usage.quotas.codex.status is .Unavailable(_)
+    }
+}
+
+test "agent project call dispatches once without input; expired calls and polls do not launch" {
+    let commands = std.sync.Channel.unbounded<Command>()
+    defer std.sync.Channel.release(move commands)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.sys.Clock.Test } {
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(80, 24, caps, tui.RunConfig {})
+        let d = Desk.new(.None)
+        d.projects.mount = .Ready
+        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern", rev: 3 }
+        let offer = ProjectActions { project: "demo", cwd: "/code/demo", evidence: ["package.blood"],
+            actions: [ProjectPlan { kind: .Test }] }
+        let now = std.sys.Clock.now()
+        for id in ["expired", "start"] {
+            let deadline = if id == "expired" { now } else { now + 1_000_000_000 }
+            let query = ProjectQuery.Request { caller: caller.clone(), offer: offer.clone(), kind: .Test }
+            assert outcomes.try_send(.ProjectCall { call_id: id.clone(), query, deadline }) is .Ok(_)
+        }
+        let poll = ProjectQuery.Result { caller, run_id: "start" }
+        assert outcomes.try_send(.ProjectCall { call_id: "poll", query: poll, deadline: now + 1_000_000_000 }) is .Ok(_)
+        drain_outcomes(mut screen, mut d, commands, outcomes, answers)
+        assert commands.try_recv() is .Ok(.RunProject { plan, run_id: "start", room: "ch-7", path: "/code/demo", rev: 3, caller: .Some(_), .. }) && plan.kind == .Test
+        assert commands.try_recv() is .Err(.Empty)
+        for id in ["start", "poll"] {
+            assert answers.try_recv() is .Ok(answer) && answer.call_id == id && answer.reply is .Ok(r)
+                && r.run_id == "start" && r.status == "running" && r.action == "blood.test"
+        }
+    }
+}
+
+test "visible cards hydrate one at a time and a failed read never loops" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    for name in ["fern", "iris", "moss"] {
+        let _ = d.live.upsert_session(Session { id: name.clone(), status: "idle", channel: .Some("ch-7") }, 1)
+    }
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    let app = tui.TestApp.new<Intent>(34, 11)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    let .Some(.LoadActivities { session_id, ticket, .. }) = d.card_history() else { assert false; return }
+    assert session_id == "iris"
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    assert d.card_history().is_none()
+    let _ = d.apply(.ActivitiesLoaded { session_id, ticket, announce: false, records: [
+        ActivityRecord { summary: "Read notes", output: .Some("not on card") },
+    ] }, 2)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    assert app.contains("Read notes") && !app.contains("not on card")
+    let .Some(.LoadActivities { session_id, ticket, .. }) = d.card_history() else { assert false; return }
+    assert session_id == "fern"
+    let _ = d.apply(.ActivitiesFailed { session_id, ticket, reason: "unavailable" }, 3)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    assert d.card_history().is_none() && d.ctx.notice.is_empty()
+    app.resize(34, 15)
+    let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+    assert d.card_history() is .Some(.LoadActivities { session_id, .. }) && session_id == "moss"
+}
+
+test "reset cards reject pre-reset activity even when the session ID and call ID are reused" {
+    for reset in [
+        r#"{"type":"event","event":"session_reset","session":{"id":"f","status":"idle","channelId":"ch-7"}}"#,
+        r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#,
+    ] {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        d.live.seed([Session { id: "f", status: "idle", channel: .Some("ch-7") }], 1)
+        let _ = d.live.push_activity("f", ActivityItem { call_id: "1", summary: "old", output: "old detail" }, 2)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let app = tui.TestApp.new<Intent>(34, 12)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        let .Some(.LoadActivities { ticket: stale, .. }) = d.card_history() else { assert false; return }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert d.ctx.expanded == "1"
+        let pending = std.bytes.Bytes.new()
+        pending.push_str(reset)
+        pending.push_str("\n")
+        let _ = drain_frames(mut pending, mut d, "self", 3)
+        assert d.ctx.expanded.is_empty() && d.live.agents[0].items.is_empty()
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        let .Some(.LoadActivities { ticket, .. }) = d.card_history() else { assert false; return }
+        let _ = d.apply(.ActivitiesLoaded { session_id: "f", ticket: stale, announce: false,
+            records: [ActivityRecord { summary: "old" }] }, 4)
+        assert d.live.agents[0].items.is_empty() && d.live.agents[0].history == .Loading(ticket)
+        let _ = d.apply(.ActivitiesLoaded { session_id: "f", ticket, announce: false,
+            records: [ActivityRecord { call_id: .Some("1"), summary: "new", output: .Some("new detail") }] }, 5)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert app.contains("new") && !app.contains("detail") && !app.contains("old")
     }
 }

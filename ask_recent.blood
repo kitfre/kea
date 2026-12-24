@@ -1,0 +1,23 @@
+namespace blood_kea
+
+// Cant keeps busy chats past their GC deadline. Trust the current list,
+// not a local clock comparison with expires_at_ms.
+fn Ask.update(mut a: Ask, channels: Vec<Channel>) {
+    let recent = Vec.new<Channel>()
+    for ch in channels {
+        if ch.ephemeral && ch.visibility == "private" { recent.push(ch.clone()) }
+    }
+    recent.sort_by { x, y =>
+        if x.updated_ms != y.updated_ms { return if x.updated_ms > y.updated_ms { .Less } else { .Greater } }
+        std.text.cmp(x.id, y.id)
+    }
+    // A vanished chat returns focus to the composer, never its replacement row.
+    let cursor: Option<u64> = .None
+    if a.cursor is .Some(old) && old < a.recent.len() {
+        for i in 0..recent.len() {
+            if recent[i].id == a.recent[old].id { cursor = .Some(i); break }
+        }
+    }
+    a.recent = move recent
+    a.cursor = cursor
+}

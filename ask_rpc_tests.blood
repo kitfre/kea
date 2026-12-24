@@ -1,0 +1,123 @@
+namespace blood_kea
+
+test "Ask RPC: explicit empty mounts, neutral cwd, steward options and daemon timestamps" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/unrelated" }
+        assert replies.try_send(r#"{"type":"channel_opened","channel":{"id":"ch-7","name":"why-now","kind":"room","closed":false,"visibility":"private","memberIds":["kea-you"],"ephemeral":true,"lastActivityMs":101,"expiresAtMs":86400101}}"#) is .Ok(_)
+        let ch = client.open_ask("Why now?", "")?
+        assert ch.ephemeral && ch.updated_ms == 101 && ch.expires_at_ms == .Some(86400101)
+        let .Ok(opened) = calls.try_recv() else { assert false; return }
+        let req = std.json.Cursor.new(opened.line)
+        assert req.field("type")?.as_str()? == "channel_open_private" && req.field("ephemeral")?.as_bool()?
+        assert req.field("session_id")?.as_str()? == "kea-you" && req.field("handle")?.as_str()? == "you"
+        assert req.field("name")?.as_str()? == "why-now" && req.field("cwd")?.as_str()? == "/"
+        let mounts = req.field("workspaces")?
+        assert mounts.next_elem()?.is_none() && req.get_field("message")?.is_none()
+        assert !opened.line.contains("/unrelated")
+
+        assert replies.try_send(r#"{"type":"session_started","session":{"id":"s","status":"starting","channelId":"ch-7","driver":"pi","model":"small","handle":"steward","role":"steward","cwd":"/"}}"#) is .Ok(_)
+        let agent = client.start_ask(ch.id, "", "pi", .Some("small"))?
+        assert agent.id == "s" && agent.model is .Some("small")
+        let .Ok(started) = calls.try_recv() else { assert false; return }
+        let start = std.json.Cursor.new(started.line)
+        assert start.field("type")?.as_str()? == "session_start" && start.field("channel")?.as_str()? == "ch-7"
+        assert start.field("cwd")?.as_str()? == "/" && start.field("role")?.as_str()? == "steward"
+        assert start.field("model")?.as_str()? == "small" && start.field("driver")?.as_str()? == "pi"
+        assert calls.try_recv() is .Err(.Empty)
+
+        assert replies.try_send(r#"{"type":"error","message":"Room name is unavailable."}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"channel_opened","channel":{"id":"ch-8","name":"room-8","kind":"room","visibility":"private","memberIds":["kea-you"],"ephemeral":true}}"#) is .Ok(_)
+        assert client.open_ask("Why now?", "")?.id == "ch-8"
+        assert calls.try_recv() is .Ok(_)
+        let .Ok(fallback) = calls.try_recv() else { assert false; return }
+        let retry = std.json.Cursor.new(fallback.line)
+        assert retry.field("type")?.as_str()? == "channel_open_private" && retry.opt_str("name")?.is_none()
+        let disconnected = try { let _ = client.open_ask("Why now?", "")?; false } catch { Problem { .. } => true }
+        assert disconnected && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Ask RPC: reject foreign membership, unexpected mounts and a misdirected assistant" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let room = Channel { id: "ch-7", kind: "room", name: .Some("test"), visibility: "private", ephemeral: true,
+            members: ["kea-you"], workspaces: [ChannelWorkspace { path: "/repo" }] }
+        assert replies.try_send(std.json.encode(Reply.ChannelOpened { channel: room.clone() })) is .Ok(_)
+        let mounted = client.open_ask("test", "/repo")?
+        assert mounted.workspaces[0].path == "/repo"
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let req = std.json.Cursor.new(call.line)
+        assert req.field("workspaces")?.index(0)?.field("path")?.as_str()? == "/repo"
+        assert req.field("cwd")?.as_str()? == "/repo"
+        for bad in ["mount", "members", "public", "persistent", "archived"] {
+            let other = room.clone()
+            if bad == "mount" { other.workspaces[0].path = "/wrong" }
+            if bad == "members" { other.members = ["kea-you", "stranger"] }
+            if bad == "public" { other.visibility = "public" }
+            if bad == "persistent" { other.ephemeral = false }
+            if bad == "archived" { other.archived_at = .Some(7) }
+            assert replies.try_send(std.json.encode(Reply.ChannelOpened { channel: move other })) is .Ok(_)
+            let _ = client.open_ask("test", "/repo") ?? continue
+            assert false
+        }
+        for bad in ["room", "role", "status", "model", "cwd"] {
+            let s = Session { id: "s", channel: .Some("ch-7"), status: "idle", driver: "pi", cwd: "/repo",
+                model: .Some("small"), role: "steward", handle: .Some("steward") }
+            if bad == "room" { s.channel = .Some("ch-8") }
+            if bad == "role" { s.role = "peer" }
+            if bad == "status" { s.status = "error" }
+            if bad == "model" { s.model = .None }
+            if bad == "cwd" { s.cwd = "/wrong" }
+            assert replies.try_send(std.json.encode(Reply.SessionStarted { session: move s })) is .Ok(_)
+            let _ = client.start_ask("ch-7", "/repo", "pi", .Some("small")) ?? continue
+            assert false
+        }
+    }
+}
+
+test "Ask RPC: promote only a current private chat and confirm the in-place update" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let current = r#"{"type":"channels","channels":[{"id":"ch-7","name":"question","kind":"room","visibility":"private","ephemeral":true,"memberIds":["kea-you","s"]}]}"#
+        let saved = Channel { id: "ch-7", name: .Some("keep-this"), kind: "room", visibility: "private", members: ["kea-you", "s"] }
+        assert replies.try_send(std.json.encode(Reply.Channels { channels: [saved.clone()] })) is .Ok(_)
+        try { let _ = client.promote_ask("ch-7", "Keep this")?; assert false } catch {
+            Problem { reason } => assert reason == "Private quick chat no longer available",
+        }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        assert replies.try_send(current.clone()) is .Ok(_)
+        assert replies.try_send(std.json.encode(Reply.ChannelUpdatedResp { channel: saved.clone() })) is .Ok(_)
+        let kept = client.promote_ask("ch-7", "Keep this")?
+        assert !kept.ephemeral && kept.id == "ch-7"
+        assert calls.try_recv() is .Ok(_)
+        let .Ok(update) = calls.try_recv() else { assert false; return }
+        let req = std.json.Cursor.new(update.line)
+        assert req.field("type")?.as_str()? == "channel_update" && req.field("channel")?.as_str()? == "ch-7"
+        assert req.field("visibility")?.as_str()? == "private" && !req.field("ephemeral")?.as_bool()?
+        assert req.field("name")?.as_str()? == "keep-this"
+        for bad in ["ephemeral", "expiry", "name", "id", "private"] {
+            let other = saved.clone()
+            if bad == "ephemeral" { other.ephemeral = true }
+            if bad == "expiry" { other.expires_at_ms = .Some(123) }
+            if bad == "name" { other.name = .Some("other") }
+            if bad == "id" { other.id = "ch-8" }
+            if bad == "private" { other.visibility = "public" }
+            assert replies.try_send(current.clone()) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.ChannelUpdatedResp { channel: move other })) is .Ok(_)
+            let _ = client.promote_ask("ch-7", "Keep this") ?? continue
+            assert false
+        }
+    }
+}

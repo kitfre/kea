@@ -1,0 +1,116 @@
+namespace blood_kea
+
+priv fn quick_room() -> Room {
+    Room { id: "ch-9", name: "why", ephemeral: true, visibility: "private", messages: [] }
+}
+
+test "Ask: question marks stay punctuation in editors, Esc returns to the room draft" {
+    let d = Desk.new(.Some(fixture(1)), "/project")
+    let q = tui.KeyEvent { code: '?' }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: 'i' })
+    let _ = d.key(q)
+    assert d.mode is .Write && d.draft.text() == "?"
+    let _ = d.key(esc)
+    assert d.key(q) == .Reload && d.mode is .Ask && d.ask.workspace.is_empty()
+    let _ = d.key(q)
+    assert d.ask.editor.text() == "?" && d.draft.text() == "?"
+    let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+    assert d.ask.workspace == "/project"
+    let _ = d.key(esc)
+    assert d.mode is .Read && d.draft.text() == "?" && d.id() == "ch-7"
+    let _ = d.key(q)
+    assert d.ask.editor.is_empty() && d.ask.workspace.is_empty()
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: '/' })
+    let _ = d.key(q)
+    assert d.mode is .Search && d.search.query.text() == "?"
+}
+
+test "Ask: confirmed chat parks the room, a follow-up draft and scroll position survive both ways" {
+    let d = Desk.new(.Some(fixture(10)))
+    d.layout(60, 4)
+    d.stream.jump(false)
+    let _ = d.draft.paste("garden draft")
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    let _ = d.ask.editor.paste("why?")
+    let submit = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    let .Some(.Ask { ticket, job: .Start { body, workspace, .. } }) = d.plan(submit) else { assert false; return }
+    assert body == "why?" && workspace.is_empty() && d.plan(submit).is_none()
+    let session = Session { id: "agent", status: "idle", channel: .Some("ch-9") }
+    let sent = Sent { deliveries: [DeliveryReport { peer: "agent", status: "failed" }] }
+    let _ = d.apply(.Ask { ticket, reply: .Started { room: quick_room(), session, sent } }, 1)
+    assert d.status.contains("delivery failed")
+    assert d.mode is .Read && d.id() == "ch-9" && d.draft.is_empty() && d.ask.editor.is_empty()
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"more?")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.mode is .Read && d.ask.active()
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .SyncRoom
+    assert !d.ask.active() && d.id() == "ch-7" && d.draft.text() == "garden draft"
+    d.layout(5, 4)
+    assert d.stream.row(d.stream.top()).at.seq == 12
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    d.ask.update([Channel { id: "ch-9", name: .Some("why"), visibility: "private", ephemeral: true }])
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let .Some(.Ask { ticket: read, job: .Open(id) }) = d.plan_ask() else { assert false; return }
+    assert id == "ch-9"
+    let _ = d.finish_ask(read, .Opened(quick_room()), 2)
+    assert d.draft.text() == "more?"
+    d.cfg.skills_loaded = true
+    let _ = d.key(tui.KeyEvent { code: 'P' })
+    let _ = d.ask.name.paste("kept")
+    let .Some(.Ask { ticket: keep, job: .Promote { id: target, .. } }) = d.plan_ask() else { assert false; return }
+    assert target == "ch-9"
+    let _ = d.finish_ask(keep, .Promoted(choice(target, "kept")), 3)
+    assert d.mode is .Read && !d.ask.active() && d.room is .Some(r) && !r.ephemeral && r.name == "kept"
+    assert !d.cfg.skills_loaded
+    assert d.draft.text() == "more?" && d.nav.previous == .Some("ch-7")
+}
+
+test "Ask: Esc detaches a pending start; a late success cannot take over a newer edit" {
+    let d = Desk.new()
+    let q = tui.KeyEvent { code: '?' }
+    let _ = d.key(q)
+    let _ = d.ask.editor.paste("first")
+    let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.mode is .Channels && d.room.is_none()
+    let _ = d.key(q)
+    let _ = d.ask.editor.paste("new")
+    let .Some(.Ask { ticket: next, .. }) = d.plan_ask() else { assert false; return }
+    let session = Session { id: "agent", status: "idle" }
+    let _ = d.finish_ask(ticket, .Started { room: quick_room(), session, sent: Sent {} }, 1)
+    let _ = d.apply(.RoomOpened { room: fixture(1) }, 2)
+    assert d.ask.busy && d.mode is .Ask && d.room.is_none() && d.ask.editor.text() == "new"
+    let _ = d.finish_ask(next, .Failed("unconfirmed"), 3)
+    assert !d.ask.busy && d.ask.notice == "unconfirmed" && d.ask.editor.text() == "new"
+}
+
+test "Ask: late follow-up confirmation keeps a newer draft even if already parked" {
+    for park in [false, true] {
+        let d = Desk.new(.Some(quick_room()))
+        assert d.ask.active()
+        d.sending = true
+        d.mode = .Write
+        let _ = d.draft.paste("newer")
+        if park {
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+            assert d.mode is .Channels && d.room.is_none()
+        }
+        let _ = d.apply(.SentOk { room_id: "ch-9", body: "old", sent: Sent {}, interrupted: false }, 1)
+        assert !d.sending
+        if park { assert d.saved.remove("ch-9") is .Some(p) && p.draft.text() == "newer" }
+        else { assert d.mode is .Write && d.draft.text() == "newer" }
+    }
+}
+
+test "Ask: reads just the default steward driver and model from Kea" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/kea")?
+        std.sys.write_text("/config/kea/config.json", r#"{"defaultSteward":{"driver":"pi","model":"pinned","handle":"other"},"theme":{}}"#)?
+        let p = AskProfile.load()?
+        assert p.driver == "pi" && p.model == .Some("pinned")
+    }
+}

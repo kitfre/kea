@@ -1,0 +1,76 @@
+namespace blood_kea
+
+// Distinct wire tag: an older daemon must reject this, not silently ignore a guard.
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum NoteRpc {
+    RoomEnvSnapshot { channel: str, session_id: str },
+    RoomEnvCompareAndSet {
+        channel: str, session_id: str, name: str, shared: bool,
+        expected_rev: Option<u64>, doc: Option<str>, value: std.json.Value,
+    },
+}
+
+fn Client.read_notes(client: Client, room: str) -> NoteBook needs { Cant } fails { Problem } {
+    client.note_rpc(room, .RoomEnvSnapshot { channel: room.clone(), session_id: client.session.clone() })?
+}
+
+fn Client.save_notes(client: Client, room: str, expected: u64, doc: Option<str>, raw: str) -> NoteBook
+    needs { Cant } fails { Problem } {
+    // Encode a JSON value (not quoted text) in one line, retaining exact numbers.
+    let value = std.json.Value.parse(raw) ?? fail Problem { reason: "Invalid notes JSON" }
+    if !value.is_array() && !value.is_object() { fail Problem { reason: "Invalid notes value" } }
+    let book = client.note_rpc(room, .RoomEnvCompareAndSet {
+        channel: room.clone(), session_id: client.session.clone(), name: "notes", shared: true,
+        expected_rev: if expected == 0 { .None } else { .Some(expected) }, doc: doc.clone(), value: move value,
+    })?
+    // A missing binding (rev zero) is valid only on read. Other bindings can advance the room rev.
+    if book.rev <= expected { fail Problem { reason: "Notes unconfirmed · refresh and review" } }
+    move book
+}
+
+priv fn Client.note_rpc(client: Client, room: str, move request: NoteRpc) -> NoteBook
+    needs { Cant } fails { Problem } {
+    let line = std.json.encode(request)
+    line.push("\n")
+    let bytes = Cant.exchange(client.socket, line, FAST_RPC_NS) ?? {
+        fail Problem { reason: "Cant unavailable at ${client.socket}" }
+    }
+    if bytes.is_empty() { fail Problem { reason: "Cant disconnected" } }
+    try { note_snapshot(bytes.view_of(), room)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => fail Problem { reason: "Malformed Cant response" },
+        _ => ?,
+    }
+}
+
+// Validate the whole frame, but materialize only room/notes, not other potentially large values.
+priv fn note_snapshot(bytes: [u8], room: str) -> NoteBook fails { Problem, std.json.Bad, std.Malformed } {
+    let cursor = std.json.Cursor.new(bytes)
+    let .Some(reply) = cursor.next_doc()? else { fail Problem { reason: "Empty Cant response" } }
+    if reply.raw()?.len() != std.bytes.trim_ascii(bytes).len() { fail Problem { reason: "Malformed Cant response" } }
+    let tag = reply.field("type")?.as_str()?
+    if tag == "error" {
+        let message = reply.field("message")?.as_str()?
+        if message.starts_with("Conflict writing") {
+            fail Problem { reason: "Notes changed · refresh and review · $message" }
+        }
+        fail Problem { reason: move message }
+    }
+    if tag != "room_env" { fail Problem { reason: "Expected Cant room snapshot" } }
+    let snapshot = reply.field("snapshot")?
+    if snapshot.field("channelId")?.as_str()? != room { fail Problem { reason: "Wrong room in notes response" } }
+    let room_rev = snapshot.field("rev")?.as_u64()?
+    let .Some(bindings) = snapshot.get_field("bindings")? else { return NoteBook {} }
+    let book = NoteBook {}
+    loop {
+        let .Some(binding) = bindings.next_elem()? else { break }
+        if binding.field("key")?.as_str()? != "room/notes" { continue }
+        let rev = binding.field("rev")?.as_u64()?
+        if book.rev != 0 || rev == 0 || rev > room_rev || binding.field("kind")?.as_str()? != "value" {
+            fail Problem { reason: "Invalid room/notes binding" }
+        }
+        let raw = std.bytes.to_str(binding.field("value")?.raw()?)?
+        book = NoteBook.parse(move raw, rev, binding.opt_str("doc")?)?
+    }
+    move book
+}

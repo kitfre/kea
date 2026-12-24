@@ -1,0 +1,17 @@
+namespace blood_kea
+
+// Read only Kea's model preference, never its prompts or project context.
+@derive(std.Json)
+struct AskProfile { driver: str = "agy", model: Option<str> = .None }
+
+@derive(std.Json)
+struct AskConfig { @std.Json(rename: "defaultSteward") steward: AskProfile = AskProfile {} }
+
+fn AskProfile.load() -> AskProfile needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let dir = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(root) && root.starts_with("/") { root.clone() }
+              else if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { "$home/.config" }
+              else { return AskProfile {} }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/kea/config.json", MAX_CONFIG_BYTES)?
+    let config = std.json.decode_bytes<AskConfig>(bytes.view_of())?
+    config.steward
+}

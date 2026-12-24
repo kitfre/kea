@@ -1,8 +1,51 @@
 namespace blood_kea
 
+fn FolderInput.menu_rows(f: FolderInput, available: u64) -> u64 {
+    let notice = if f.notice.is_empty() { 0u64 } else { 1u64 }
+    std.num.min(available, std.num.min(3u64, f.paths.len()) + notice)
+}
+
+fn folder_menu(mut v: tui.View<Intent>, f: FolderInput, width: u64, rows: u64) {
+    if rows == 0 { return }
+    let count = f.paths.len()
+    let show_notice = !f.notice.is_empty() && (rows > 1 || count == 0)
+    if show_notice {
+        v.text_untrusted("  ${make_preview(f.notice, width.saturating_sub(2))}", tui.TextOptions {
+            width: .Fill, height: .Fixed(1), foreground: soft(),
+        })
+    }
+    let visible = if show_notice { rows - 1 } else { rows }
+    let start = std.num.min(f.cursor.saturating_sub(visible / 2), count.saturating_sub(visible))
+    for i in start..start + visible {
+        let selected = i == f.cursor
+        let lead = if selected { "  › " } else { "    " }
+        let path = f.paths[i]
+        let leaf = std.path.file_name(path) ?? ""
+        let name = terminal.sanitize_visible(leaf)
+        let label = if name.str_width() + 5 > width { make_preview(name, width.saturating_sub(5)) } else { move name }
+        v.text("$lead$label/", tui.TextOptions {
+            width: .Fill, height: .Fixed(1), foreground: if selected { mint() } else { ink() },
+            background: if selected { highlight() } else { panel() }, bold: selected,
+        })
+    }
+}
+
+fn FolderInput.menu_help(f: FolderInput) -> Option<str> {
+    if f.pending { return .Some("Esc dismiss") }
+    if !f.paths.is_empty() { return .Some("↑↓ pick Tab/Enter fill Esc dismiss") }
+    .None
+}
+
 fn channel_help(d: Desk, narrow: bool) -> str {
+    if d.editing_folder() && d.folders.menu_help() is .Some(help) { return help.clone() }
     if !d.nav.notice.is_empty() { return d.nav.notice.clone() }
-    if d.mode is .NewRoom { return "Tab field   Enter create   Esc cancel" }
+    if d.mode is .NewRoom {
+        if d.nav.new_field == 0 {
+            return if narrow { "Tab project  Enter create/join" } else { "Tab project   Enter create/join   Esc cancel" }
+        }
+        return if narrow { "Tab complete  ↑↓ name  Enter create" }
+            else { "Tab complete   Shift+Tab name   Enter create/join   Esc cancel" }
+    }
     if d.mode is .Filter { return "↑↓ select   Enter open   Esc clear" }
     let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
     if narrow { "↑↓  Enter  / filter  n new  $leave" }
@@ -20,6 +63,9 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
     let bg = if selected { highlight() } else { panel() }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
         v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
+        if d.projects.visible_run(ch.id, ch.workspaces_rev).is_some() {
+            v.text(" Running ", tui.TextOptions { foreground: sky(), bold: true })
+        }
         if draft { v.text(" ✎ ", tui.TextOptions { foreground: amber() }) }
         if d.nav.working.contains(ch.id) {
             let pulse = pulse_glyph(v.now())
@@ -36,7 +82,9 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
 fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
     let focused = d.browsing()
     let count = d.nav.visible.len()
-    let form_h = if d.mode is .NewRoom { 3u64 } else { 0u64 }
+    let compact = d.mode is .NewRoom && width < 36
+    let menu = if d.mode is .NewRoom && d.nav.new_field == 1 { d.folders.menu_rows(v.rows.to_u64().saturating_sub(7)) } else { 0u64 }
+    let form_h = if d.mode is .NewRoom { (if compact { 4u64 } else { 3u64 }) + menu } else { 0u64 }
     let height = v.rows.to_u64().saturating_sub(3 + form_h)
     let start = std.num.min(d.nav.cursor.saturating_sub(height / 2), count.saturating_sub(height))
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
@@ -47,8 +95,9 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
         if d.mode is .NewRoom {
             let iw = width.to_u64().saturating_sub(7).to_u16()
             d.nav.new_name.sync_scroll(iw, 1)
-            d.nav.new_ws.sync_scroll(iw, 1)
-            v.text(" NEW ROOM", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+            let fw = width.to_u64().saturating_sub(10)
+            d.nav.new_ws.sync_scroll(fw.to_u16(), 1)
+            v.text(if width >= 18 { " NEW ROOM · public" } else { " NEW ROOM" }, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
             let n_act = d.nav.new_field == 0
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if n_act { highlight() } else { panel() } }) { mut v =>
                 v.text(if n_act { "› name " } else { "  name " }, tui.TextOptions { foreground: if n_act { mint() } else { soft() } })
@@ -62,14 +111,22 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
             }
             let w_act = d.nav.new_field == 1
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if w_act { highlight() } else { panel() } }) { mut v =>
-                v.text(if w_act { "› dir  " } else { "  dir  " }, tui.TextOptions { foreground: if w_act { mint() } else { soft() } })
+                v.text(if w_act { "› project " } else { "  project " }, tui.TextOptions { foreground: if w_act { mint() } else { soft() } })
+                let hint = if fw >= 15 { "optional folder" } else { "optional" }
                 if w_act {
-                    tui.text_input(mut v, "new-ws", mut d.nav.new_ws, "optional path", tui.TextInputOptions {
+                    tui.text_input(mut v, "new-ws", mut d.nav.new_ws, hint, tui.TextInputOptions {
                         height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
                     })
                 } else {
-                    v.text_untrusted(make_preview(d.nav.new_ws.text(), iw.to_u64()), tui.TextOptions { width: .Fill, foreground: soft() })
+                    let folder = if d.nav.new_ws.is_empty() { move hint } else { make_preview(d.nav.new_ws.text(), fw) }
+                    v.text_untrusted(folder, tui.TextOptions { width: .Fill, foreground: soft() })
                 }
+            }
+            folder_menu(mut v, d.folders, width.to_u64(), menu)
+            if compact {
+                let action = if n_act { "Tab project" } else if d.folders.pending { "↑↓ name" }
+                    else if d.folders.paths.is_empty() { "Tab complete  ↑↓ name" } else { "↑↓ pick  Esc dismiss" }
+                v.text(" $action", tui.TextOptions { height: .Fixed(1), foreground: soft() })
             }
         } else if d.mode is .Filter {
             d.nav.query.sync_scroll(width.to_u64().saturating_sub(3).to_u16(), 1)
@@ -80,7 +137,7 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
                 })
             }
         } else {
-            v.text(if focused { " / Filter  n New" } else { " c Browse" }, tui.TextOptions { height: .Fixed(1), foreground: soft() })
+            v.text(if focused { " ? Ask  / Filter  n New" } else { " c Browse" }, tui.TextOptions { height: .Fixed(1), foreground: soft() })
         }
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
             if count == 0 {
@@ -91,8 +148,9 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
                 channel_row(mut v, d, d.nav.channels[d.nav.visible[i]], focused && !(d.mode is .NewRoom) && i == d.nav.cursor, !docked && width >= 46)
             }
         }
-        let help = if !docked { channel_help(d, width < 60) }
-                   else if d.mode is .NewRoom { if !d.nav.notice.is_empty() { d.nav.notice.clone() } else { "Tab field  Enter create" } }
+        let help = if compact && !d.folders.paths.is_empty() { "Tab/Enter fill" }
+                   else if compact && !d.folders.pending && d.nav.notice.is_empty() { "Enter create/join  Esc" }
+                   else if !docked || d.mode is .NewRoom { channel_help(d, width < 60) }
                    else if !focused { "[] cycle  Tab last room" }
                    else if count == 0 { "n new" } else { "${d.nav.selected()} · n new" }
         v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),

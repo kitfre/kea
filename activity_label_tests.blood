@@ -1,0 +1,20 @@
+namespace blood_kea
+
+test "REPL labels follow the first wrapped action, never trailing code or arguments" {
+    assert repl_action(r#"[(get (files/read "src/fern.blood") :text) (files/edit "other" patch)]"#, "janet") == .Some("Read fern.blood")
+    assert repl_action(r#"(let [x (files/edit "/private/ui.blood" edits)] x)"#, "janet") == .Some("Edit ui.blood")
+    assert repl_action(r#"(def job (jobs/start ["blood" "test"]))"#, "") == .Some("Run blood test")
+    assert repl_action(r#"(get (system/run ["bash" "-c" `jj diff --git`]) :stdout)"#, "janet") == .Some("Review changes")
+    assert repl_action("(jobs/tail job)", "janet") == .Some("Check job output")
+    assert repl_action(r#"(room/watch "private-key" :equals "private-value")"#, "janet") == .Some("(room/watch …)")
+}
+
+test "REPL labels leave ambiguous code alone and withhold arbitrary shell arguments and paths" {
+    assert repl_action(r#"(print "(files/read secret)")"#, "janet").is_none()
+    assert repl_action(r#"(files/read "demo")"#, "python").is_none()
+    assert repl_action(r#"(files/read (get inputs "file"))"#, "janet") == .Some("Read file")
+    assert repl_action(r#"(files/read "src/.env")"#, "janet") == .Some("Read file")
+    assert repl_action(r#"(system/run ["bash" "-c" `echo hidden`])"#, "janet") == .Some("Run command")
+    let path = std.text.repeat("界", 200)
+    assert repl_action("(files/read \"$path\")", "janet") == .Some("Read file")
+}

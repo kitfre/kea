@@ -1,0 +1,176 @@
+namespace blood_kea
+
+priv const PROJECT_SESSIONS: str = r#"{"type":"sessions","sessions":[{"id":"agent","status":"running","driver":"pi","handle":"fern","channelId":"ch-7"}]}"#
+
+priv fn project_channel() -> Channel {
+    Channel { id: "ch-7", name: .Some("demo"), kind: "room", visibility: "private", members: ["kea-you", "agent"],
+        workspaces: [ChannelWorkspace { path: "/code/cant" }, ChannelWorkspace { path: "/code/blood-kea" }] }
+}
+
+priv fn project_metadata(channel: Channel) -> str {
+    std.json.encode(Reply.ChannelMessages { channel: channel.clone(), messages: [] })
+}
+
+test "project actions: fresh Pi room membership, exact project, one set of recipes for both root markers" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/code/blood-kea" }
+        let room = project_metadata(project_channel())
+        std.sys.Fs.make_dir_all("/code/blood-kea")?
+        std.sys.write_text("/code/blood-kea/package.blood", "")?
+        std.sys.write_text("/code/blood-kea/workspace.blood", "")?
+        std.sys.Fs.make_dir_all("/code/cant/extensions")?
+        std.sys.write_text("/code/cant/extensions/package.blood", "")?
+        std.sys.Fs.make_dir_all("/code/cant/package.blood")?
+
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(room.clone()) is .Ok(_)
+        let caller = client.project_caller("agent")?
+        assert caller.id == "agent" && caller.handle == "fern" && caller.room == "ch-7"
+        assert replies.try_send(room.clone()) is .Ok(_)
+        let found = client.project_actions(caller, "blood-kea")?
+        assert found.project == "blood-kea" && found.cwd == "/code/blood-kea"
+        assert found.evidence == ["package.blood", "workspace.blood"]
+        assert found.actions.len() == 3 && found.actions[0].kind == .Check
+        assert found.actions[0].build_dir.is_empty() && found.actions[0].argv() == ["blood", "check", "--json"]
+        assert found.plan(.Test) is .Some(t) && t.build_dir.is_empty() && t.argv() == ["blood", "test", "--json"]
+        let .Some(build) = found.plan(.Build) else { assert false; return }
+        assert build.output().starts_with("/tmp/bkea-build-") && build.output().ends_with("/app")
+        assert build.argv() == ["blood", "build", "--release", "--json", "-o", build.output()]
+        assert (try std.sys.Fs.lstat(build.build_dir)) is .Err(_)
+        assert replies.try_send(room.clone()) is .Ok(_)
+        let other = client.project_actions(caller, "cant")?
+        assert other.cwd == "/code/cant" && other.evidence.is_empty() && other.actions.is_empty()
+
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(move room) is .Ok(_)
+        client.validate_project("ch-7", found.cwd, .Some(move caller), .Test)?
+        for kind in ["list_sessions", "channel_read", "channel_read", "channel_read", "list_sessions", "channel_read"] {
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            let request = std.json.Cursor.new(call.line)
+            assert request.field("type")?.as_str()? == kind
+            if kind == "channel_read" {
+                assert request.field("channel")?.as_str()? == "ch-7" && request.field("limit")?.as_u64()? == 1
+            }
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "project caller denies inactive, unbound, duplicate or unsupported sessions and inaccessible rooms" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        for bad in ["missing", "unbound", "duplicate", "stopped", "driver"] {
+            let agent = Session { id: "agent", driver: "pi", status: "idle", channel: .Some("ch-7") }
+            if bad == "unbound" { agent.channel = .None }
+            if bad == "stopped" { agent.status = "stopped" }
+            if bad == "driver" { agent.driver = "agy" }
+            let sessions = Vec.new<Session>()
+            if bad == "duplicate" { sessions.push(agent.clone()) }
+            if bad != "missing" { sessions.push(move agent) }
+            assert replies.try_send(std.json.encode(Reply.Sessions { sessions })) is .Ok(_)
+            let denied = try { let _ = client.project_caller("agent")?; false } catch { Problem { .. } => true }
+            assert denied && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        }
+        for bad in ["changed", "closed", "archived", "ephemeral", "removed"] {
+            let ch = project_channel()
+            if bad == "changed" { ch.id = "ch-8" }
+            if bad == "closed" { ch.closed = true }
+            if bad == "archived" { ch.archived_at = .Some(7) }
+            if bad == "ephemeral" { ch.ephemeral = true }
+            if bad == "removed" { ch.members = ["kea-you"] }
+            assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+            assert replies.try_send(project_metadata(ch)) is .Ok(_)
+            let denied = try { let _ = client.project_caller("agent")?; false } catch { Problem { .. } => true }
+            assert denied
+        }
+    }
+}
+
+test "Project launch revalidates the requesting session, exact attachment and regular markers" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern" }
+        let root = "/code/blood-kea"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/package.blood", "")?
+        let ch = project_channel()
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        client.validate_project("ch-7", root, .None, .Check)?
+        assert replies.try_send(r#"{"type":"sessions","sessions":[]}"#) is .Ok(_)
+        let stale = try { client.validate_project("ch-7", root, .Some(caller.clone()), .Build)?; false } catch { Problem { .. } => true }
+        assert stale
+
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let absolute = try { let _ = client.project_actions(caller, root)?; false } catch { Problem { .. } => true }
+        assert absolute
+        let changed = ch.clone()
+        changed.workspaces[1].path = "/other/blood-kea"
+        assert replies.try_send(project_metadata(changed)) is .Ok(_)
+        let swapped = try { client.validate_project("ch-7", root, .None, .Check)?; false } catch { Problem { .. } => true }
+        assert swapped
+        changed.workspaces.push(ChannelWorkspace { path: root.clone() })
+        assert replies.try_send(project_metadata(changed)) is .Ok(_)
+        let ambiguous = try { let _ = client.project_actions(caller, "blood-kea")?; false } catch { Problem { .. } => true }
+        assert ambiguous
+        assert replies.try_send(project_metadata(changed)) is .Ok(_)
+        client.validate_project("ch-7", root, .None, .Check)?
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(changed)) is .Ok(_)
+        let duplicate = try { client.validate_project("ch-7", root, .Some(move caller), .Test)?; false } catch { Problem { .. } => true }
+        assert duplicate
+
+        std.sys.Fs.symlink(root, "/alias")?
+        let linked = try { let _ = inspect_project("/alias")?; false } catch { Problem { .. } => true }
+        assert linked
+        std.sys.Fs.symlink("$root/package.blood", "$root/workspace.blood")?
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let symlinked = try { client.validate_project("ch-7", root, .None, .Check)?; false } catch { Problem { .. } => true }
+        assert symlinked
+    }
+}
+
+test "Project actions bind discovery and launch to the attachment revision even after same-path reattach" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let root = "/code/blood-kea"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/package.blood", "")?
+        let ch = project_channel()
+        ch.workspaces_rev = 5
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let caller = client.project_caller("agent")?
+        assert caller.rev == 5
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        client.validate_project("ch-7", root, .Some(caller.clone()), .Build, 5)?
+
+        ch.workspaces_rev = 7
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let discovery = try { let _ = client.project_actions(caller, "blood-kea")?; false } catch { Problem { .. } => true }
+        assert discovery
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let local = try { client.validate_project("ch-7", root, .None, .Build, 5)?; false } catch { Problem { .. } => true }
+        assert local
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let guest = try { client.validate_project("ch-7", root, .Some(move caller), .Test, 7)?; false } catch { Problem { .. } => true }
+        assert guest
+    }
+}
