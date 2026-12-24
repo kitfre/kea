@@ -1,0 +1,78 @@
+namespace blood_kea
+
+priv const BOUNCE_ROOM: str = r#"{"type":"channels","channels":[{"id":"ch-7","name":"demo","kind":"room","visibility":"private","memberIds":["a","b","c"]}]}"#
+priv const BOUNCE_PREVIEW: str = r#"{"type":"channel_bounce_plan","channel_id":"ch-7","revision":" opaque ","agents":[
+    {"session_id":"a","handle":"ash","role":"steward","action":{"kind":"restart"}},
+    {"session_id":"b","handle":null,"role":"peer","action":{"kind":"on_wake"}},
+    {"session_id":"c","handle":"fir","role":"peer","action":{"kind":"restart"}},
+    {"session_id":"d","role":"peer","action":{"kind":"skip","reason":"not a room member"}}
+]}"#
+
+test "Bounce: only confirmation sends the exact revision and both source documents; stale never retries" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let target = ColonTarget { room: "ch-7" }
+        assert replies.try_send(BOUNCE_ROOM.clone()) is .Ok(_)
+        assert replies.try_send(BOUNCE_PREVIEW.clone()) is .Ok(_)
+        let review = client.run_colon(target, .Bounce)?
+        assert review.body.contains("restart 2 of 4") && review.body.contains("Keeps stored prompts")
+        assert review.body.contains("@ash · steward · Restart") && review.body.contains("b · peer · On wake")
+        assert review.body.contains("Skip: not a room member")
+        let .Ok(list) = calls.try_recv() else { assert false; return }
+        assert list.line.contains("list_channels")
+        let .Ok(read) = calls.try_recv() else { assert false; return }
+        assert read.line == "{\"type\":\"channel_bounce_preview\",\"channel_id\":\"ch-7\"}\n"
+        assert calls.try_recv() is .Err(.Empty)
+
+        let .Some(write) = move review.apply else { assert false; return }
+        assert replies.try_send(BOUNCE_ROOM.clone()) is .Ok(_)
+        assert replies.try_send(r#"{"type":"error","message":"Room or agents changed; review again"}"#) is .Ok(_)
+        let rejected = client.run_colon(target, .Apply(move write))?
+        assert rejected.apply.is_none() && rejected.body.contains("Room or agents changed")
+        let .Ok(recheck) = calls.try_recv() else { assert false; return }
+        assert recheck.line == list.line
+        let .Ok(sent) = calls.try_recv() else { assert false; return }
+        let wire = std.json.Cursor.new(sent.line)
+        assert wire.field("type")?.as_str()? == "channel_bounce"
+        assert wire.field("channel_id")?.as_str()? == "ch-7" && wire.field("revision")?.as_str()? == " opaque "
+        let docs = wire.field("documents")?.decode<Vec<str>>()?
+        assert docs == workbench_skills() && docs.len() == 2
+        assert docs[0].len() == 42755 && docs[1].len() == 6245
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Bounce: report partial failures and reject receipts for another room or roster" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let room = Channel { id: "ch-7", name: .None, visibility: "private", members: ["a", "b", "c"] }
+        let target = ColonTarget { room: "ch-7" }
+        assert replies.try_send(BOUNCE_PREVIEW.replace("ch-7", "ch-8")) is .Ok(_)
+        assert (try client.bounce_page(room)) is .Err(_)
+        assert replies.try_send(BOUNCE_PREVIEW.clone()) is .Ok(_)
+        let page = client.bounce_page(room)?
+        let .Some(.Bounce(plan)) = move page.apply else { assert false; return }
+        let result = r#"{"type":"channel_bounced","channel_id":"ch-7","agents":[
+            {"session_id":"c","handle":"fir","role":"peer","action":{"kind":"failed","reason":"writer exited"}},
+            {"session_id":"a","handle":"ash","role":"steward","action":{"kind":"restarting"}},
+            {"session_id":"b","role":"peer","action":{"kind":"on_wake"}},
+            {"session_id":"d","role":"peer","action":{"kind":"skip","reason":"not a room member"}}
+        ]}"#
+        assert replies.try_send(result.replace("ch-7", "ch-8")) is .Ok(_)
+        assert (try client.apply_bounce(target, plan)) is .Err(_)
+        assert replies.try_send(result.replace("\"c\"", "\"x\"")) is .Ok(_)
+        assert (try client.apply_bounce(target, plan)) is .Err(_)
+        assert replies.try_send(move result) is .Ok(_)
+        let report = client.apply_bounce(target, plan)?
+        assert report.apply.is_none() && report.body.contains("Room skills refreshed · 1 failed")
+        assert report.body.contains("Failed: writer exited") && report.body.contains("@ash · steward · Restarting")
+    }
+}

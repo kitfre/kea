@@ -1,0 +1,170 @@
+namespace blood_kea
+
+// A review owns both its exact target and the only payload it can confirm.
+// Home is deliberately unscoped, even when the channel browser has a cursor.
+@derive(Eq)
+struct ColonTarget { room: str, epoch: Option<str> = .None }
+
+enum ColonTask { Bounce, RefreshPrompts, Lang(str), Apply(ColonApply) }
+enum ColonApply { Bounce(BouncePlan), RefreshPrompts(RoomPrompts), Lang(LangChange) }
+struct LangChoice { key: u32, label: str, args: str }
+struct ColonPage {
+    title: str, body: str, detail: str = "",
+    apply: Option<ColonApply> = .None,
+    choices: Vec<LangChoice> = [],
+}
+
+enum ColonState { Queued(ColonTask), Waiting(u64), Page(ColonPage) }
+struct Colon {
+    target: ColonTarget,
+    state: ColonState,
+    detail: bool = false,
+    shown: bool = false,
+    scroll: u64 = 0,
+    page: u64 = 1,
+    max_scroll: u64 = 0,
+}
+
+fn Client.colon_room(client: Client, target: ColonTarget) -> Channel needs { Cant } fails { Problem } {
+    let channels = client.channels()?
+    for ch in move channels {
+        if ch.id != target.room { continue }
+        if ch.closed || ch.archived_at.is_some() || ch.ephemeral || ch.kind != "room" || ch.repl_epoch != target.epoch { break }
+        return move ch
+    }
+    fail Problem { reason: "Room changed or unavailable · reopen the command" }
+}
+
+fn Client.run_colon(client: Client, target: ColonTarget, move task: ColonTask) -> ColonPage needs { Cant } fails { Problem } {
+    match move task {
+        .Bounce => client.bounce_page(client.colon_room(target)?)?,
+        .RefreshPrompts => client.prompt_page(target)?,
+        .Lang(args) => {
+            if !target.room.is_empty() { let _ = client.colon_room(target)? }
+            client.lang_page(target, args)?
+        },
+        .Apply(.RefreshPrompts(expected)) => client.apply_prompts(target, move expected)?,
+        .Apply(.Bounce(plan)) => {
+            let _ = client.colon_room(target)?
+            client.apply_bounce(target, plan)?
+        },
+        .Apply(.Lang(change)) => {
+            if !target.room.is_empty() { let _ = client.colon_room(target)? }
+            client.apply_lang(target, move change)?
+        },
+    }
+}
+
+priv fn Desk.colon_target(d: Desk) -> ColonTarget {
+    if d.mode is .Read && d.room is .Some(room) {
+        return ColonTarget { room: room.id.clone(), epoch: room.repl_epoch.clone() }
+    }
+    ColonTarget { room: "" }
+}
+
+fn Desk.start_colon(mut d: Desk, move task: ColonTask) -> Intent {
+    if task is .Apply(_) || d.colon.is_some() { return .Stay }
+    d.line = .None
+    let target = d.colon_target()
+    let error = if !d.online { "Cant is offline" }
+        else if d.colon_pending != 0 { "Waiting for the previous command" }
+        else if target.room.is_empty() && !(task is .Lang(_)) { "Open a room first" }
+        else { "" }
+    if !error.is_empty() {
+        d.colon = .Some(Colon { target, state: .Page(ColonPage { title: "Command unavailable", body: error }) })
+        return .Stay
+    }
+    d.colon = .Some(Colon { target, state: .Queued(move task) })
+    .Colon
+}
+
+fn Desk.check_colon(mut d: Desk) {
+    let .Some(review) = d.colon else { return }
+    // A confirmed change can itself replace the route. Keep its receipt.
+    if review.state is .Waiting(ticket) && ticket == d.colon_pending { return }
+    if review.state is .Page(p) && p.apply.is_none() && p.choices.is_empty() { return }
+    if !d.online || d.colon_target() != review.target {
+        d.colon = .None
+        d.status = "Room or connection changed · reopen the command"
+    }
+}
+
+fn Desk.colon_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.mods != 0 { return .Stay }
+    d.check_colon()
+    let .Some(r) = std.mem.replace(mut d.colon, .None) else { return .Stay }
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS
+    if press && c == terminal.KEY_ESCAPE && !r.detail { return .Stay }
+    let intent = Intent.Stay
+    if r.state is .Page(p) {
+        if press && c == terminal.KEY_ESCAPE {
+            r.detail = false
+            r.scroll = 0
+        } else if press && c == terminal.KEY_ENTER && !p.detail.is_empty() {
+            r.detail = !r.detail
+            r.scroll = 0
+        } else if c == terminal.KEY_PAGE_DOWN || c == terminal.KEY_DOWN || c == 'j' {
+            r.scroll = std.num.min(r.max_scroll, r.scroll.saturating_add(if c == terminal.KEY_PAGE_DOWN { r.page } else { 1 }))
+        } else if c == terminal.KEY_PAGE_UP || c == terminal.KEY_UP || c == 'k' {
+            r.scroll = r.scroll.saturating_sub(if c == terminal.KEY_PAGE_UP { r.page } else { 1 })
+        } else if c == terminal.KEY_HOME { r.scroll = 0 }
+        else if c == terminal.KEY_END { r.scroll = r.max_scroll }
+        else if press && r.shown && !r.detail {
+            if c == 'y' && p.apply.is_some() {
+                let .Page(page) = move r.state else { return .Stay }
+                let .Some(write) = move page.apply else { return .Stay }
+                r.state = .Queued(.Apply(move write))
+                intent = .Colon
+            } else {
+                let pick = for choice in p.choices { if choice.key == c { break Option.Some(choice.args.clone()) } } else { .None }
+                if move pick is .Some(args) {
+                    r.state = .Queued(.Lang(move args))
+                    intent = .Colon
+                }
+            }
+        }
+        r.shown = false
+    }
+    d.colon = .Some(move r)
+    intent
+}
+
+fn Desk.plan_colon(mut d: Desk) -> Option<Command> {
+    d.check_colon()
+    if d.colon_pending != 0 || !(d.colon is .Some(active) && active.state is .Queued(_)) { return .None }
+    let .Some(r) = std.mem.replace(mut d.colon, .None) else { return .None }
+    let .Queued(task) = move r.state else { return .None }
+    d.colon_ticket += 1
+    let ticket = d.colon_ticket
+    if task is .Apply(_) { d.colon_pending = ticket }
+    let target = r.target.clone()
+    d.colon = .Some(Colon { target: r.target, state: .Waiting(ticket) })
+    .Some(.Colon { ticket, target, task: move task })
+}
+
+fn Desk.finish_colon(mut d: Desk, ticket: u64, move reply: Result<ColonPage, Problem>) -> Option<Command> {
+    d.check_colon()
+    let writing = ticket != 0 && d.colon_pending == ticket
+    let follow: Option<Command> = .None
+    if writing {
+        d.colon_pending = 0
+        d.cfg.invalidate_skills()
+        if d.online { follow = .Some(.Sync { active_room: d.id() }) }
+    }
+    let page = match move reply {
+        .Ok(p) => move p,
+        .Err(problem) => ColonPage {
+            title: if writing { "Change not confirmed · check before retrying" } else { "Cannot review command" },
+            body: problem.reason,
+        },
+    }
+    if d.colon is .Some(r) && r.state is .Waiting(t) && t == ticket {
+        let target = r.target.clone()
+        d.colon = .Some(Colon { target, state: .Page(move page) })
+    } else if writing {
+        // Esc hides a submitted request, never cancels or retries it.
+        d.status = clean_one_line(page.title)
+    }
+    move follow
+}

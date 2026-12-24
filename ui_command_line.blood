@@ -1,0 +1,47 @@
+namespace blood_kea
+
+fn draw_command_line(mut v: tui.View<Intent>, mut d: Desk) {
+    let .Some(line) = std.mem.replace(mut d.line, .None) else { return }
+    let query = line.query()
+    let room = d.mode is .Read
+    let items = command_choices(query, room)
+    let count = items.len()
+    let cursor = line.selected ?? 0
+    let width = v.cols
+    let visible = std.num.min(count, std.num.min(11u64, v.rows.to_u64().saturating_sub(2)))
+    let first = std.num.min(cursor.saturating_sub(visible / 2), count - visible)
+    let height = std.num.min(v.rows, visible.to_u16() + 2)
+    let keys = if width >= 50 { "↑↓ select   Tab complete   Enter run   Esc cancel" }
+        else if width >= 32 { "↑↓ pick  Tab fill  Enter  Esc" } else { "↑↓ Tab Enter Esc" }
+    let hint = if !line.notice.is_empty() { line.notice.clone() }
+        else if count > 0 { keys.clone() }
+        else if !room { "Home: :lang default · :help · :quit" }
+        else if query.starts_with("lang ") { "Try :lang then Tab for options" }
+        else { "Unknown command · try :help" }
+    line.editor.sync_scroll(if width > 2 { width - 2 } else { 1u16 }, 1)
+    v.overlay("command-line", tui.Overlay {
+        anchor: .Absolute, offset_y: std.num.min(v.rows - height, 32767u16).to_i16(),
+        width: .Fixed(width), height: .Fixed(height), background: panel(), backdrop_alpha: 72,
+    }) { mut v =>
+        for i in first..first + visible {
+            let item = items[i]
+            let active = line.selected == .Some(i) || (line.selected.is_none() && item.name == query)
+            let lead = if active { "›" } else { " " }
+            let bg = if active { highlight() } else { panel() }
+            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+                v.text("$lead :${item.name}", tui.TextOptions { foreground: if active { mint() } else { sky() }, bold: active })
+                v.text("  ${item.hint}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if active { ink() } else { soft() } })
+            }
+        }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: base() }) { mut v =>
+            v.text(" :", tui.TextOptions { foreground: mint(), bold: true })
+            tui.text_input(mut v, "command", mut line.editor, if room { "Room command" } else { "Home command" }, tui.TextInputOptions {
+                height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+            })
+        }
+        if height > 1 {
+            v.text(" $hint", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if count == 0 { amber() } else { soft() } })
+        }
+    }
+    d.line = .Some(move line)
+}

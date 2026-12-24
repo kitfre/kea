@@ -1,0 +1,102 @@
+namespace blood_kea
+
+priv fn colon_desk() -> Desk {
+    let room = fixture(1)
+    room.repl_epoch = .Some("route-A")
+    let d = Desk.new(.Some(move room))
+    d.online = true
+    d.draft.set_text("unsent chat")
+    move d
+}
+
+priv fn load_colon_review(mut d: Desk) -> u64 {
+    assert d.start_colon(ColonTask.RefreshPrompts) == .Colon
+    let .Some(.Colon { ticket, target, task: .RefreshPrompts }) = d.plan_colon() else { assert false; return 0 }
+    assert target.room == "ch-7" && target.epoch == .Some("route-A")
+    ticket
+}
+
+priv fn colon_review() -> ColonPage {
+    ColonPage {
+        title: "Refresh prompts", body: "Replace garden prompts", detail: "New common prompt",
+        apply: .Some(.RefreshPrompts(RoomPrompts { common: .Some("New common prompt") })),
+    }
+}
+
+test "Colon: only a fresh y on the painted summary submits the reviewed prompts once" {
+    provide { std.sys.Clock.Fixed } {
+        let d = colon_desk()
+        let ticket = load_colon_review(mut d)
+        assert d.finish_colon(ticket, .Ok(colon_review())).is_none()
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let yes = tui.KeyEvent { code: 'y' }
+        assert d.key(yes) == .Stay && d.plan_colon().is_none()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("#garden · ch-7") && app.contains("Replace garden prompts") && app.contains("y confirm")
+        let _ = d.key(enter)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("New common prompt") && !app.contains("y confirm")
+        assert d.key(yes) == .Stay && d.plan_colon().is_none()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.key(yes) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"y") == .Stay
+        assert d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+        assert d.plan_colon().is_none() && d.draft.text() == "unsent chat"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.key(yes) == .Colon
+        let .Some(.Colon { ticket: sent, target, task: .Apply(.RefreshPrompts(prompts)) }) = d.plan_colon() else { assert false; return }
+        assert sent != ticket && target.room == "ch-7" && target.epoch == .Some("route-A")
+        assert prompts.common == .Some("New common prompt")
+        assert d.key(yes) == .Stay && d.plan_colon().is_none()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.colon.is_none() && d.colon_pending == sent
+        let receipt = ColonPage { title: "Prompts refreshed", body: "Done" }
+        assert d.finish_colon(sent, .Ok(move receipt)) is .Some(.Sync { active_room }) && active_room == "ch-7"
+        assert d.status == "Prompts refreshed" && d.draft.text() == "unsent chat"
+    }
+}
+
+test "Colon: Escape cancels loading or review without losing chat or accepting a late reply" {
+    provide { std.sys.Clock.Fixed } {
+        let d = colon_desk()
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let stale = load_colon_review(mut d)
+        let _ = d.key(esc)
+        let fresh = load_colon_review(mut d)
+        assert fresh != stale && d.finish_colon(stale, .Ok(colon_review())).is_none()
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("Replace garden prompts") && d.key(tui.KeyEvent { code: 'y' }) == .Stay
+        assert d.finish_colon(fresh, .Ok(colon_review())).is_none()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("y confirm")
+        let _ = d.key(esc)
+        assert d.colon.is_none() && d.plan_colon().is_none()
+        assert d.mode is .Read && d.draft.text() == "unsent chat" && !d.sending
+    }
+}
+
+test "Colon: a different room or route epoch between confirmation and dispatch cancels the write" {
+    provide { std.sys.Clock.Fixed } {
+        for change in ["room", "epoch"] {
+            let d = colon_desk()
+            let ticket = load_colon_review(mut d)
+            assert d.finish_colon(ticket, .Ok(colon_review())).is_none()
+            let app = tui.TestApp.new<Intent>(47, 18)
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert d.key(tui.KeyEvent { code: 'y' }) == .Colon
+            let next = fixture(2)
+            if change == "room" {
+                next.id = "ch-9"
+                next.repl_epoch = .Some("route-A")
+                d.open(move next)
+            } else {
+                next.repl_epoch = .Some("route-B")
+                d.refresh(move next)
+            }
+            assert d.plan_colon().is_none()
+        }
+    }
+}

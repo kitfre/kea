@@ -102,3 +102,73 @@ test "room REPL: no unbound fallback for a missing epoch or invalid primary moun
     d.open_repl()
     assert d.repl.target.is_none() && d.plan(.Eval).is_none()
 }
+
+test "room REPL: a mixed switch freezes the old editor, not chat or the next run" {
+    let room = eval_room_fixture()
+    room.repl_epoch = .Some("mixed:v1:janet:base:1")
+    let d = Desk.new(.Some(move room), "/launch")
+    d.draft.set_text("unsent chat")
+    d.open_repl()
+    d.repl.paste("(print 1)")
+    let .Some(.Repl { ticket, target, .. }) = d.plan(.Eval) else { assert false; return }
+    assert target.guest is .Janet && target.epoch == "mixed:v1:janet:base:1"
+    d.repl.paste("(print 2)")
+    let next = eval_room_fixture()
+    next.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
+    d.refresh(move next)
+    assert d.repl.editor.text() == "(print 2)" && d.repl.history.is_empty()
+    assert d.repl.target.is_none() && d.plan(.Eval).is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.open_repl()
+    assert d.repl.editor.is_empty() && d.draft.text() == "unsent chat"
+    d.repl.paste("let n = 42; n")
+    let .Some(.Repl { target: js, .. }) = d.plan(.Eval) else { assert false; return }
+    assert js.guest is .PsychoScript && js.epoch == "mixed:v1:psychoscript:base:2"
+    d.finish_eval(ticket, ReplReply { text: "late Janet", is_error: false })
+    assert d.repl.busy() && d.repl.history[0].reply.is_none()
+}
+
+test "room REPL: reject malformed mixed routes and separate single-guest workspaces" {
+    for epoch in [
+        "mixed:v2:janet:a:b", "mixed:v1:monty:a:b", "mixed:v1:janet:a", "mixed:v1:janet::b",
+        "mixed:v1:janet:a:", "mixed:v1:janet:a:b:", "mixed:v1:psychoscript:a:b c", "mixed:v1:janet:a:\x7f",
+    ] {
+        let room = eval_room_fixture()
+        room.repl_epoch = .Some(epoch.clone())
+        let d = Desk.new(.Some(move room), "/launch")
+        d.open_repl()
+        assert d.repl.target.is_none() && mixed_guest(epoch).is_none()
+    }
+    let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.open_repl()
+    d.repl.paste("(def a 1)")
+    d.guest = "monty"
+    assert d.plan(.Eval).is_none() && d.repl.editor.text() == "(def a 1)"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.open_repl()
+    assert d.repl.target is .Some(t) && t.guest is .Monty && d.repl.editor.is_empty()
+}
+
+test "PsychoScript editor and history render plain source, without Janet hints" {
+    provide { std.sys.Clock.Fixed } {
+        let room = eval_room_fixture()
+        room.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
+        let d = Desk.new(.Some(move room), "/launch")
+        d.open_repl()
+        d.repl.paste("let n = 1")
+        let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
+        d.finish_eval(ticket, ReplReply { text: "1", is_error: false })
+        d.repl.paste("let x = 2")
+        let app = tui.TestApp.new<Intent>(140, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("PsychoScript REPL") && !app.contains("Tab complete")
+        assert app.row(1).contains("let n") && terminal.cell_style(app.rt.grid, 3, 1).fg == ink().to_term()
+        assert app.row(14).contains("let x") && terminal.cell_style(app.rt.grid, 3, 14).fg == ink().to_term()
+        d.repl.editor.set_text("files/re")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        assert d.repl.editor.text() == "files/re"
+        let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("PsychoScript bindings") && !app.contains("Janet")
+    }
+}

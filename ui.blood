@@ -387,7 +387,10 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     } else {
         let mode = if writing { "INSERT" } else if d.draft.is_empty() { "i Write" } else { "i Resume draft" }
         let destination = if d.room is .Some(room) { "#${room.name}" } else { "Room" }
-        " ── $mode → $destination "
+        let label = " ── $mode → $destination "
+        let commands = "  : commands "
+        if d.mode is .Read && label.str_width() + commands.len() <= cols { label.push(commands) }
+        move label
     }
     let rule = std.text.repeat("─", cols.saturating_sub(lead.str_width() + 1))
     v.text_untrusted("$lead$rule", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tint })
@@ -490,10 +493,12 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
     draw_scene(mut v, mut d, session)
     if d.confirm_quit { draw_quit(mut v, d) }
     else if d.reset.is_some() { draw_reset(mut v, mut d) }
+    else if d.line.is_some() { draw_command_line(mut v, mut d) }
 }
 
 priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     if d.approval.is_some() { draw_approval(mut v, mut d); return }
+    if d.colon.is_some() { draw_colon(mut v, mut d); return }
     let cols = v.cols
     let screen = ui.tokens.Area.new(0, 0, cols, v.rows)
     let stage = d.stage(cols)

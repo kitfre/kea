@@ -1,0 +1,85 @@
+namespace blood_kea
+
+test "Commands: paste and a partial prefix never submit a review or touch chat" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.draft.set_text("keep me")
+    d.online = true
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: ';', mods: terminal.MOD_SHIFT })
+    assert d.input(.Paste { span: std.bytes.Span { off: 0, len: 8 } }, b"bounce\ny") == .Stay
+    assert d.line is .Some(line) && line.editor.is_empty() && d.colon.is_none()
+    let _ = d.key(tui.KeyEvent { code: 'b' })
+    assert d.key(enter) == .Stay && d.line.is_some()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.line is .Some(line) && line.editor.text() == "bounce"
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(enter) == .Colon && d.line.is_none()
+    assert d.plan_colon() is .Some(.Colon { task: .Bounce, .. })
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste(":refresh-prompts y")
+    assert d.key(enter) == .Stay && d.line.is_some() && d.colon.is_none()
+    let _ = d.key(esc)
+    assert d.mode is .Read && d.line.is_none() && d.draft.text() == "keep me"
+}
+
+test "Commands: Tab completes language words and Home never uses the parked room" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    let colon = tui.KeyEvent { code: ':' }
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let _ = d.key(colon)
+    d.command_paste("la")
+    let _ = d.key(tab)
+    d.command_paste("ch")
+    let _ = d.key(tab)
+    d.command_paste("p")
+    let _ = d.key(tab)
+    assert d.line is .Some(line) && line.editor.text() == "lang channel psychoscript"
+    assert d.key(enter) == .Colon
+    assert d.plan_colon() is .Some(.Colon { target, task: .Lang(args), .. }) && target.room == "ch-7" && args == "channel psychoscript"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let _ = d.key(colon)
+    d.command_paste("lang channel")
+    assert d.key(enter) == .Stay && d.line.is_some() && d.colon.is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(colon)
+    d.command_paste("lang default ")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+    assert d.key(enter) == .Colon
+    assert d.plan_colon() is .Some(.Colon { target, task: .Lang(args), .. }) && target.room.is_empty() && args == "default psychoscript"
+}
+
+test "Commands: help and errors stay inline, local shortcuts share the draft guard" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        let app = tui.TestApp.new<Intent>(62, 17)
+        let colon = tui.KeyEvent { code: ':' }
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = d.key(colon)
+        assert d.line.is_none() && d.draft.text() == ":"
+        let _ = d.key(esc)
+        let _ = d.key(colon)
+        d.command_paste("help")
+        let _ = d.key(enter)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains(":refresh-prompts") && app.contains(":agents") && app.contains("type to filter")
+        d.command_paste("agentx")
+        app.resize(36, 6)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Unknown command") && app.contains(":agentx")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_BACKSPACE })
+        let _ = d.key(tui.KeyEvent { code: 's' })
+        assert d.key(enter) == .Stay && d.mode is .Context && d.line.is_none()
+        let _ = d.key(esc)
+        let _ = d.key(colon)
+        d.command_paste("quit")
+        assert d.key(enter) == .Stay && d.confirm_quit && d.line.is_none() && d.draft.text() == ":"
+    }
+}

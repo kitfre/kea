@@ -24,7 +24,8 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | `c` | Browse channels |
 | `f` | Jump to Projects in channel settings; `h` on a folder opens Hooks |
 | `a` / `A` | Inspect live agents / toggle the sidebar or compact activity |
-| `;` | Open the room’s Janet REPL |
+| `:` | Browse commands, including `:bounce`, `:refresh-prompts` and `:lang` |
+| `;` | Open the room’s REPL |
 | `,` | Configure room, prompts, skills, agents, or extensions |
 | `b` | Open the room Board: Overview, Notes and Ledger |
 | `n` / `N` | Open room Notes / review the queue |
@@ -103,11 +104,19 @@ Posted messages render as Markdown. Headings, emphasis, task lists, quotes and a
 
 The active room loads its latest 80 messages on switch.
 
-**Room REPL:** Press `;` while reading a regular room. Try `(def x 41)`, then `(+ x 1)`. `Enter` runs Janet, `Alt+Enter` inserts a newline, and `Tab` completes common names and recent definitions locally. `↑`/`↓` recall single-line inputs; `Ctrl+P`/`Ctrl+N` also work in multiline code. `PgUp`/`PgDn` or the wheel scroll the selected input and result. `Esc` returns to chat without cancelling a run or changing your message draft.
+## Commands
 
-Code runs through Cant as you, in the first attached folder or the launch directory if none is attached. Input and results aren’t posted to chat, but code can change files or shared room state. The editor needs a current Janet room route; it never falls back to a standalone evaluation. Switching rooms, disconnecting or changing the route clears local recall and results. If the route changes while editing, copy your draft before pressing `Esc`, then reopen with `;`.
+Press `:` while reading or browsing channels. Type to filter, use `↑`/`↓` to select or `Tab` to complete, then `Enter` to open. `:help` lists commands. `Esc` closes the command line without changing your chat draft. Colons in an editor are text. Pasting never executes a command or confirms a review.
 
-**Reset the REPL:** If Cant reports a lost workspace, press `Ctrl+R` in the REPL. Press `y` to confirm, or `Esc` to cancel. This clears your Janet definitions, results, history and REPL pins for the current room workspace, not messages, notes or agents. Reset doesn’t undo external effects or rerun code.
+- `:refresh-prompts` compares the open room’s shared, steward and peer instructions with **bkea’s own defaults**. `Enter` shows changes; scroll with `↑`/`↓` or `PgUp`/`PgDn`, then `Esc` returns to the summary. **`y` replaces stored instructions, including custom ones.** bkea checks again before writing, but Cant’s read and write are separate; avoid concurrent edits. No agents restart.
+- `:bounce` previews which agents Cant can restart, which will refresh on wake and which it will skip. `y` refreshes the bundled Kea room skills and requests the eligible restarts. This doesn’t replace prompts, reset sessions or send a turn. Check individual results: “restarting” doesn’t mean ready. After confirmation, `Esc` only hides the request.
+- `:lang` shows the room’s REPL language. On mixed Cant, choose `c` for this channel or `d` for the default, then `1` Janet, `2` PsychoScript or `0` inherit (channel only). You can also review `:lang channel psychoscript`, `:lang channel inherit` or `:lang default janet` directly. The browser targets the default, not the highlighted channel. `y` applies the reviewed policy. Existing agents keep their language pins; workspaces aren’t converted. **On single-guest Cant**, `:lang janet` or `:lang monty` in a room reviews a daemon-wide switch and restart, not a room setting.
+
+**Room REPL:** Press `;` while reading a regular room. Check the language in the header. In Janet, try `(def x 41)`, then `(+ x 1)`; in PsychoScript try `41 + 1`. `Enter` runs code, `Alt+Enter` inserts a newline, and in Janet `Tab` completes common names and recent definitions locally. `↑`/`↓` recall single-line inputs; `Ctrl+P`/`Ctrl+N` also work in multiline code. `PgUp`/`PgDn` or the wheel scroll the selected input and result. `Esc` returns to chat without cancelling a run or changing your message draft.
+
+Code runs through Cant as you, in the first attached folder or the launch directory if none is attached. Input and results aren’t posted to chat, but code can change files or shared room state. The editor needs a current room route from Cant; it never falls back to a standalone evaluation. Switching rooms, disconnecting or changing the route clears local recall and results. If the route changes while editing, copy your draft before pressing `Esc`, then reopen with `;`.
+
+**Reset the REPL:** If Cant reports a lost workspace, press `Ctrl+R` in the REPL. Press `y` to confirm, or `Esc` to cancel. This clears your definitions, results, history and REPL pins for the current room workspace, not messages, notes or agents. Reset doesn’t undo external effects or rerun code.
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 

@@ -95,3 +95,30 @@ test "room REPL never falls back to an agent or unbound evaluation and never ret
         }
     }
 }
+
+test "room REPL: PsychoScript eval and reset use pi and the exact mixed epoch" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/work" }
+        let js = ReplTarget { room: "ch-7", epoch: "mixed:v1:psychoscript:base:2", cwd: "/work", guest: .PsychoScript }
+        for request in [ReplOp.Eval { code: "let n = 42; n" }, ReplOp.Reset] {
+            assert replies.try_send(r#"{"type":"repl","text":"ok","status":"ok","isError":false}"#) is .Ok(_)
+            assert !client.repl_room(js.clone(), request.clone()).is_error
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            let body = std.json.Cursor.new(call.line)
+            assert body.field("type")?.as_str()? == "repl_room_v1"
+            assert body.field("route")?.field("epoch")?.as_str()? == js.epoch
+            assert body.field("key")?.field("language")?.as_str()? == "psychoscript"
+            assert body.field("key")?.field("workerDriver")?.as_str()? == "pi"
+        }
+        let wrong = js.clone()
+        wrong.guest = .Janet
+        assert client.repl_room(move wrong, .Eval { code: "(print 1)" }).is_error
+        js.epoch = "mixed:v1:janet:base:3"
+        assert client.repl_room(move js, .Reset).is_error
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}

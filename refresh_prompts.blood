@@ -1,0 +1,70 @@
+namespace blood_kea
+
+// Never offer replacement on a truncated review. Match Kea's combined 32 KiB limit.
+priv fn prompt_review_too_large(p: RoomPrompts) -> bool {
+    let bytes: u64 = 0
+    if p.common is .Some(s) { bytes += s.len() }
+    if p.steward is .Some(s) { bytes += s.len() }
+    if p.peer is .Some(s) { bytes += s.len() }
+    bytes > 32 * 1024
+}
+
+fn Client.prompt_page(client: Client, target: ColonTarget) -> ColonPage needs { Cant } fails { Problem } {
+    let ch = client.colon_room(target)?
+    let title = "Refresh prompts"
+    let stored = ch.prompts ?? RoomPrompts {}
+    let defaults = default_room_prompts()
+    if stored == defaults {
+        return ColonPage { title, body: "Room prompts already match bkea defaults." }
+    }
+    if prompt_review_too_large(stored) {
+        return ColonPage { title, body: "Stored prompts exceed 32 KiB. Cannot review safely; nothing changed." }
+    }
+    let summary = ""
+    let detail = ""
+    let replaces = false
+    for i in 0..3u64 {
+        let layer = if i == 0 { "Shared" } else { prompt_slot_label(i) }
+        let old = prompt_slot_text(stored, i)
+        let new = prompt_slot_text(defaults, i)
+        if old == new { summary.push("\n$layer · unchanged"); continue }
+        if !detail.is_empty() { detail.push("\n\n") }
+        detail.push("$layer · current")
+        if old.is_empty() {
+            summary.push("\n$layer · added")
+            detail.push("\n(not set)")
+        } else {
+            replaces = true
+            summary.push("\n$layer · replaced")
+            for line in old.split("\n") { detail.push("\n− ${terminal.sanitize_visible(line)}") }
+        }
+        detail.push("\n$layer · bkea default\n+ ${new.replace("\n", "\n+ ")}")
+    }
+    let warning = if replaces {
+        "Replace prompts with bkea defaults?\nCustom instructions will be lost in replaced layers."
+    } else { "Add missing room prompts from bkea defaults?" }
+    ColonPage {
+        title, body: "$warning\n$summary\n\nFor new agents. No agents restart. Avoid concurrent edits: the final check and write are separate.",
+        detail, apply: .Some(.RefreshPrompts(move stored)),
+    }
+}
+
+fn Client.apply_prompts(client: Client, target: ColonTarget, move expected: RoomPrompts) -> ColonPage
+    needs { Cant } fails { Problem } {
+    let defaults = default_room_prompts()
+    let ch = client.colon_room(target)?
+    let current = ch.prompts ?? RoomPrompts {}
+    if current == defaults {
+        return ColonPage { title: "Prompts already current · ${target.room}", body: "Room prompts already match bkea defaults." }
+    }
+    // Cant normalizes empty prompts to absent. Compare all layers, including
+    // unchanged ones: ChannelSetPrompts replaces the entire set, without CAS.
+    if current != expected || prompt_review_too_large(current) {
+        return ColonPage { title: "Prompts not updated · ${target.room}", body: "Room prompts changed. Nothing written. Run :refresh-prompts to review again." }
+    }
+    let saved = client.set_prompts(target.room, .Some(defaults.clone()))?
+    if saved.id != target.room || saved.repl_epoch != target.epoch || !(saved.prompts is .Some(p) && p == defaults) {
+        fail Problem { reason: "Cant did not confirm the reviewed room and prompts" }
+    }
+    ColonPage { title: "Prompts updated · ${target.room}", body: "Stored bkea defaults for new agents. No agents restarted." }
+}

@@ -1,0 +1,114 @@
+namespace blood_kea
+
+priv fn prompt_channel(move prompts: Option<RoomPrompts>) -> Channel {
+    Channel { id: "ch-7", name: .Some("demo"), kind: "room", visibility: "private", repl_epoch: .Some("route-A"), prompts }
+}
+
+priv fn prompt_listing(move prompts: Option<RoomPrompts>) -> str {
+    std.json.encode(Reply.Channels { channels: [prompt_channel(move prompts)] })
+}
+
+test "refresh prompts: review all three layers without writing, re-list on confirmation and save exactly the defaults" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let target = ColonTarget { room: "ch-7", epoch: .Some("route-A") }
+        let old = RoomPrompts { common: .Some("One\nTwo"), steward: .Some("Keep me") }
+        let defaults = default_room_prompts()
+        assert replies.try_send(prompt_listing(.Some(old.clone()))) is .Ok(_)
+        let page = client.run_colon(target, .RefreshPrompts)?
+        assert page.body.contains("Custom instructions")
+        assert page.detail.contains("− One\n− Two") && page.detail.contains("− Keep me")
+        assert page.detail.contains("Peer · current\n(not set)")
+        for i in 0..3u64 {
+            let text = prompt_slot_text(defaults, i)
+            assert !text.is_empty() && !text.contains("kea-defaults:v")
+            assert page.detail.contains(text.replace("\n", "\n+ "))
+        }
+        let .Ok(review) = calls.try_recv() else { assert false; return }
+        assert std.json.Cursor.new(review.line).field("type")?.as_str()? == "list_channels"
+        assert calls.try_recv() is .Err(.Empty)
+        let .Some(.RefreshPrompts(expected)) = move page.apply else { assert false; return }
+        assert expected == old
+        assert replies.try_send(prompt_listing(.Some(move old))) is .Ok(_)
+        let saved = prompt_channel(.Some(defaults.clone()))
+        assert replies.try_send(std.json.encode(Reply.ChannelUpdatedResp { channel: move saved })) is .Ok(_)
+        let result = client.run_colon(target, .Apply(.RefreshPrompts(move expected)))?
+        assert result.apply.is_none() && result.body.contains("No agents restarted")
+        let .Ok(fresh) = calls.try_recv() else { assert false; return }
+        assert fresh.line == review.line
+        let .Ok(write) = calls.try_recv() else { assert false; return }
+        let .ChannelSetPrompts { channel, session_id, prompts } = std.json.decode<Request>(write.line)? else { assert false; return }
+        assert channel == target.room && session_id == client.session && prompts == .Some(move defaults)
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "refresh prompts: missing can be added; concurrent edits, clearing, already current and oversized are read-only" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let target = ColonTarget { room: "ch-7", epoch: .Some("route-A") }
+        let changed = default_room_prompts()
+        changed.peer = .Some("New instructions")
+        assert replies.try_send(prompt_listing(.None)) is .Ok(_)
+        let missing = client.prompt_page(target)?
+        let .Some(.RefreshPrompts(empty)) = move missing.apply else { assert false; return }
+        assert prompts_all_empty(empty) && !missing.body.contains("will be lost")
+        assert replies.try_send(prompt_listing(.Some(changed.clone()))) is .Ok(_)
+        let stale = client.apply_prompts(target, move empty)?
+        assert stale.apply.is_none() && stale.body.contains("Nothing written")
+        assert replies.try_send(prompt_listing(.Some(changed.clone()))) is .Ok(_)
+        let partial = client.prompt_page(target)?
+        assert partial.body.contains("Shared · unchanged") && !partial.detail.contains("Shared · current")
+        assert partial.detail.contains("New instructions")
+        assert replies.try_send(prompt_listing(.None)) is .Ok(_)
+        assert client.apply_prompts(target, move changed)?.body.contains("Nothing written")
+        assert replies.try_send(prompt_listing(.Some(default_room_prompts()))) is .Ok(_)
+        let current = client.prompt_page(target)?
+        assert current.apply.is_none() && current.body.contains("already match")
+        let huge = RoomPrompts { common: .Some(std.text.repeat("x", 32 * 1024)), peer: .Some("!") }
+        assert replies.try_send(prompt_listing(.Some(move huge))) is .Ok(_)
+        let large = client.prompt_page(target)?
+        assert large.apply.is_none() && large.body.contains("32 KiB")
+        for _ in 0..6 {
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            assert std.json.Cursor.new(call.line).field("type")?.as_str()? == "list_channels"
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "refresh prompts: a stale route stops before write; a mismatched receipt never confirms or retries" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let target = ColonTarget { room: "ch-7", epoch: .Some("route-A") }
+        let stale = prompt_channel(.None)
+        stale.repl_epoch = .Some("route-B")
+        assert replies.try_send(std.json.encode(Reply.Channels { channels: [move stale] })) is .Ok(_)
+        try { let _ = client.apply_prompts(target, RoomPrompts {})?; assert false } catch {
+            Problem { reason } => assert reason.contains("Room changed"),
+        }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        for bad in ["room", "prompts"] {
+            let saved = prompt_channel(.Some(default_room_prompts()))
+            if bad == "room" { saved.id = "ch-8" } else { saved.prompts = .None }
+            assert replies.try_send(prompt_listing(.None)) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.ChannelUpdatedResp { channel: move saved })) is .Ok(_)
+            try { let _ = client.apply_prompts(target, RoomPrompts {})?; assert false } catch {
+                Problem { reason } => assert reason.contains("did not confirm"),
+            }
+            assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}

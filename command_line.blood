@@ -1,0 +1,114 @@
+namespace blood_kea
+
+// The same closed list drives completion and dispatch. A prefix is never an
+// executable command unless the user explicitly selects a suggestion.
+@derive(Copy)
+enum LineAction { Help, Shortcut(u32), Bounce, Refresh, Lang }
+struct LineChoice { name: str, hint: str, action: LineAction }
+struct CommandLine {
+    editor: tui.TextInputState,
+    selected: Option<u64> = .None,
+    notice: str = "",
+}
+
+fn Desk.open_command_line(mut d: Desk) {
+    d.line = .Some(CommandLine { editor: tui.TextInputState.single_line() })
+}
+
+fn CommandLine.query(line: CommandLine) -> str {
+    let words = line.editor.text().split(" ")
+    words.retain { w => !w.is_empty() }
+    std.text.join(words, " ")
+}
+
+fn command_choices(query: str, room: bool) -> Vec<LineChoice> {
+    let items = Vec.new<LineChoice>()
+    if room {
+        items.push(LineChoice { name: "bounce", hint: "Review skill refresh & agent restarts", action: .Bounce })
+        items.push(LineChoice { name: "refresh-prompts", hint: "Review replacing room prompts", action: .Refresh })
+    }
+    items.push(LineChoice { name: "lang", hint: "Review REPL language", action: .Lang })
+    if query.starts_with("lang") {
+        if room {
+            items.push(LineChoice { name: "lang channel", hint: "This channel · mixed", action: .Lang })
+            items.push(LineChoice { name: "lang janet", hint: "Review daemon switch & restart", action: .Lang })
+            items.push(LineChoice { name: "lang monty", hint: "Review daemon switch & restart", action: .Lang })
+        }
+        items.push(LineChoice { name: "lang default", hint: "Inheriting channels · mixed", action: .Lang })
+        if query.starts_with("lang channel") && room {
+            items.push(LineChoice { name: "lang channel janet", hint: "Use Janet here", action: .Lang })
+            items.push(LineChoice { name: "lang channel psychoscript", hint: "Use PsychoScript here", action: .Lang })
+            items.push(LineChoice { name: "lang channel inherit", hint: "Use the default here", action: .Lang })
+        }
+        if query.starts_with("lang default") {
+            items.push(LineChoice { name: "lang default janet", hint: "Default to Janet", action: .Lang })
+            items.push(LineChoice { name: "lang default psychoscript", hint: "Default to PsychoScript", action: .Lang })
+        }
+    }
+    if room {
+        items.push(LineChoice { name: "notes", hint: "n  Room notes", action: .Shortcut('n') })
+        items.push(LineChoice { name: "board", hint: "b  Room board", action: .Shortcut('b') })
+        items.push(LineChoice { name: "agents", hint: "a  Agents & activity", action: .Shortcut('a') })
+        items.push(LineChoice { name: "repl", hint: ";  Room REPL", action: .Shortcut(';') })
+        items.push(LineChoice { name: "config", hint: ",  Configuration", action: .Shortcut(',') })
+        items.push(LineChoice { name: "usage", hint: "u  Usage", action: .Shortcut('u') })
+    }
+    items.push(LineChoice { name: "help", hint: "Browse available commands", action: .Help })
+    items.push(LineChoice { name: "quit", hint: "q  Quit Kea", action: .Shortcut('q') })
+    items.retain { item => item.name.starts_with(query) }
+    move items
+}
+
+priv fn CommandLine.edited(mut line: CommandLine) {
+    line.selected = .None
+    line.notice = ""
+}
+
+fn Desk.command_paste(mut d: Desk, text: str) {
+    let .Some(line) = std.mem.replace(mut d.line, .None) else { return }
+    line.edited()
+    if text.contains("\n") || text.contains("\r") {
+        line.notice = "Paste one command at a time"
+    } else if line.editor.is_empty() && text.starts_with(":") {
+        let _ = line.editor.paste(text[1..text.len()])
+    } else { let _ = line.editor.paste(text) }
+    d.line = .Some(move line)
+}
+
+fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let .Some(line) = std.mem.replace(mut d.line, .None) else { return .Stay }
+    let c = key.code
+    let arrow = c == terminal.KEY_UP || c == terminal.KEY_DOWN
+    if key.mods == 0 && key.kind == terminal.KEY_PRESS && c == terminal.KEY_ESCAPE { return .Stay }
+    if key.mods == 0 && (arrow || c == terminal.KEY_TAB || c == terminal.KEY_ENTER) {
+        let query = line.query()
+        let items = command_choices(query, d.mode is .Read)
+        let count = items.len()
+        if count > 0 && arrow {
+            let next = if c == terminal.KEY_DOWN { ((line.selected ?? (count - 1)) + 1) % count }
+                else { ((line.selected ?? 0) + count - 1) % count }
+            line.selected = .Some(next)
+            line.notice = ""
+        } else if count > 0 && key.kind == terminal.KEY_PRESS {
+            let i = line.selected ?? 0
+            if c == terminal.KEY_TAB {
+                // Tab descends one word at a time; Enter can still run a bare :lang.
+                if line.selected.is_none() && count > 1 && items[0].name == query && line.editor.text().ends_with(" ") { i = 1 }
+                let name = items[i].name
+                let more = name == "lang" || name == "lang channel" || name == "lang default"
+                line.editor.set_text(if more { "$name " } else { name.clone() })
+                line.edited()
+            } else if line.selected.is_some() || items[i].name == query {
+                match items[i].action {
+                    .Help => { line.editor.clear(); line.edited(); line.notice = "Commands · type to filter" },
+                    .Shortcut(code) => return d.mode_key(tui.KeyEvent { code }),
+                    .Bounce => return d.start_colon(.Bounce),
+                    .Refresh => return d.start_colon(.RefreshPrompts),
+                    .Lang => return d.start_colon(.Lang((items[i].name.strip_prefix("lang") ?? "").trim())),
+                }
+            } else { line.notice = "Select with ↑↓ or complete with Tab" }
+        }
+    } else if line.editor.handle_key(key) is .Changed { line.edited() }
+    d.line = .Some(move line)
+    .Stay
+}

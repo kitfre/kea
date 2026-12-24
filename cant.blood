@@ -12,7 +12,7 @@ fn ChannelWorkspace.project_name(ws: ChannelWorkspace) -> str {
     clean_one_line(std.path.file_name(ws.path) ?? ws.path.clone())
 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 struct RoomPrompts {
     common: Option<str> = .None,
     steward: Option<str> = .None,
@@ -409,19 +409,24 @@ layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc } {
     }
 }
 
-fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns: u64 = FAST_RPC_NS) -> Reply
+fn Client.exchange_typed<Q: std.Json, R: std.Json>(client: Client, move request: Q, timeout_ns: u64) -> R
     needs { Cant } fails { Problem } {
     try {
-        let bytes = Cant.exchange(client.socket, json_line(payload), timeout_ns)?
+        let bytes = Cant.exchange(client.socket, json_line(request), timeout_ns)?
         if bytes.is_empty() { fail Problem { reason: "Cant disconnected" } }
-        let reply = std.json.decode<Reply>(bytes.to_str()?)?
-        if reply is .Error { message } { fail Problem { reason: message.clone() } }
-        move reply
+        std.json.decode<R>(bytes.to_str()?)?
     } catch {
         std.sys.IoError { .. } => fail Problem { reason: "Cant unavailable at ${client.socket}" },
         std.json.Bad { .. } | std.Malformed { .. } => fail Problem { reason: "Malformed Cant response" },
         _ => ?,
     }
+}
+
+fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns: u64 = FAST_RPC_NS) -> Reply
+    needs { Cant } fails { Problem } {
+    let reply: Reply = client.exchange_typed(move payload, timeout_ns)?
+    if reply is .Error { message } { fail Problem { reason: message.clone() } }
+    move reply
 }
 
 fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST_RPC_NS) -> Reply

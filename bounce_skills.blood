@@ -1,0 +1,755 @@
+namespace blood_kea
+
+// Kea's workbench_skills() sends the unprojected sources, not native SKILL.md.
+// Keep these raw literals byte-for-byte with Rust Kea's skills-src/kea-apps.md
+// and skills-src/kea-extensions.md, in that order, including final newlines.
+fn workbench_skills() -> Vec<str> {
+    [        r##"---
+name: kea-apps
+description: Prototype interfaces and interaction flows, compare layouts, visualize data, and build or revise Kea dashboards and games with private previews
+---
+<!--cant:skill-v1-->
+
+# Private Kea previews
+
+Kea mounts <!--cant:slot mount janet-->`kea.view` in Cant Janet<!--cant:or monty-->`kea.view` in Cant Monty (a Python subset)<!--cant:end--> on connection. Build one self-contained value. <!--cant:slot values janet-->Browse the mounted constructors with `(doc "view/")` or check a signature and example with `(doc view/metric)` in a separate evaluation. The `view/*` constructors return data<!--cant:or monty-->`from kea import view` gives you typed constructors (also prebound as `view`). They return frozen records with distinct roles such as `view.View`, `view.Item` and `view.Action`<!--cant:end-->, **not a running app**. Construction never publishes anything. Keep the result local. Terminal controls can change local state, prepare a draft or explicitly invoke a pinned room function. Views cannot contain executable callbacks. Do not embed code, HTML or closures.
+
+Use only the guest named by the active REPL tool. Confirm signatures with `op=describe`; if this guide and the active guest disagree, stop and check the connection.
+
+## Design with the human
+
+Use this skill when someone asks how a screen should look or work, including changes to Kea itself.
+
+1. Pick the smallest decision worth seeing. Mock just that part of the screen with realistic sample data and a <!--cant:slot prototype-size janet-->`view/viewport`<!--cant:or monty-->`view.viewport`<!--cant:end--> sized in terminal cells.
+2. Compare the states that might change the decision, such as empty, busy, failed or narrow. Use <!--cant:slot alternatives janet-->`view/variants`<!--cant:or monty-->`view.variants`<!--cant:end--> for alternatives and local controls when trying a transition is more useful than describing it.
+3. Show a private preview, recommend one direction and explain the tradeoff. Revise it in the same session before implementing consequential changes. Keep variant IDs stable so the human can compare revisions.
+
+A <!--cant:slot preview janet-->`view/*`<!--cant:or monty-->`view.View`<!--cant:end--> preview models the interface without rearranging the terminal.
+
+## See the preview
+
+In a Kea room, press `;` or choose `:eval` to open <!--cant:slot evaluate janet-->the Janet prompt. Paste reviewed Janet code with the view as the **last expression**.<!--cant:or monty-->the Monty prompt. Paste reviewed Python code with the view as the **last expression**.<!--cant:end--> Enter runs the code and opens the private view full width. Use `r` for the dashboard’s raw reply, `;` then ↑ to revise the expression, or Esc to return to history. For ordinary results, `z` switches between raw and formatted text when offered in history detail or the Inspector. <!--cant:slot history janet-->`:janet`<!--cant:or monty-->`:monty`<!--cant:end--> reopens history; Enter opens a selected dashboard.
+
+**As a managed agent in a Kea room**, use <!--cant:slot agent-tool janet-->your own Cant Janet REPL tool<!--cant:or monty-->your own Cant Monty REPL tool<!--cant:end--> to present the view. No copying by the user is necessary. Build and inspect intermediate data first. When ready, return <!--cant:slot agent-result janet-->a single `view/*` value as the last expression of an evaluation. Combine widgets in one sequence passed to `view/column` or `view/row`.<!--cant:or monty-->a single `view.View` value as the last expression of an evaluation. Combine widgets with `view.column` or `view.row`.<!--cant:end--> Do not print it, put it in a list, run it in a separate CLI session, or publish it to Room Env. Tell the user to press `v` in the room stream or tap the preview strip, including in compact mode. Never claim the user opened it.
+
+For a revision, return the entire updated view in another evaluation from the same agent session. A live preview follows that agent; ←/→ browses revisions, `v` resumes live, `m` prepares an editable draft addressed to the author without changing the default destination. Sending feedback posts a normal room message, not a private DM. The preview is ephemeral; don't include secrets. If agent previews are unavailable, offer a self-contained expression to paste into `;` instead.
+
+## Try a Kea sidebar at two widths
+
+Can the Board summary stay readable while a build runs? Compare the same sidebar at 38 and 29 columns, then check whether a failure stands out at the smaller width. The values are examples, not live job data.
+<!--cant:slot sidebar janet-->
+```janet
+(do
+  (defn sidebar [width status tone]
+    (view/viewport
+      (view/column
+        [(view/heading "Board" :tone :sky)
+         (view/text "Review the new sidebar")
+         (view/spacer 1)
+         (view/heading "Activity")
+         (view/text status :tone tone)
+         (view/text "Read sidebar.rs" :tone :soft)])
+      :width width :height 8))
+  (view/variants
+    [(view/variant "running" "Running" (sidebar 38 "Building kea-tui · 8s" :mint))
+     (view/variant "compact" "Compact" (sidebar 29 "Building kea-tui · 8s" :mint))
+     (view/variant "failed" "Failed" (sidebar 29 "Build failed · exit 101" :amber))]))
+```
+<!--cant:or monty-->
+```python
+def sidebar(width, status, tone):
+    return view.viewport(view.column(
+        view.heading("Board", tone="sky"),
+        view.text("Review the new sidebar"),
+        view.spacer(1),
+        view.heading("Activity"),
+        view.text(status, tone=tone),
+        view.text("Read sidebar.rs", tone="soft"),
+    ), width=width, height=8)
+
+view.variants(
+    view.variant("running", "Running", sidebar(38, "Building kea-tui · 8s", "mint")),
+    view.variant("compact", "Compact", sidebar(29, "Building kea-tui · 8s", "mint")),
+    view.variant("failed", "Failed", sidebar(29, "Build failed · exit 101", "amber")),
+)
+```
+<!--cant:end-->
+Press `v` in the room stream for an agent preview, then Tab or Shift+Tab to switch states. Use ←/→ to compare revisions.
+
+## Start with one value
+
+A metric takes a string label and a string or finite number.
+<!--cant:slot metric janet-->
+```janet
+(view/metric "Queued jobs" 3)
+```
+<!--cant:or monty-->
+```python
+from kea import view
+
+view.metric("Queued jobs", 3)
+```
+<!--cant:end-->
+Pass raw rows directly for a one-off chart. Both charts and tables wrap raw rows in an unkeyed `kea.data/v1` dataset.
+<!--cant:slot chart janet-->
+```janet
+(view/bar-chart [{"queue" "Linux" "jobs" 2}
+                 {"queue" "macOS" "jobs" 1}]
+                :x :queue :y :jobs)
+```
+<!--cant:or monty-->
+```python
+view.bar_chart([{"queue": "Linux", "jobs": 2}, {"queue": "macOS", "jobs": 1}],
+               x="queue", y="jobs")
+```
+<!--cant:end-->
+## Compare CI runner time by suite
+
+Group the shards before building the view. Sum their durations to measure runner usage, not wall time. Sort the groups so hash iteration order cannot change the layout.
+<!--cant:slot runner-time janet-->
+```janet
+(do
+  (def jobs [{"suite" "unit" "seconds" 38}
+             {"suite" "integration" "seconds" 93}
+             {"suite" "unit" "seconds" 42}
+             {"suite" "integration" "seconds" 87}])
+  (defn summarize [suite]
+    (def shards (filter (fn [job] (= suite (get job "suite"))) jobs))
+    (def times (map (fn [job] (get job "seconds")) shards))
+    {"suite" suite "shards" (length shards) "seconds" (reduce + 0 times)})
+  (def totals (map summarize ["integration" "unit"]))
+  (def ci (view/data totals :key :suite))
+  (defn metric [row] (view/metric (get row "suite") (get row "seconds")))
+  (view/column
+    [(view/heading "CI runner usage")
+     (view/text "Runner-seconds across all shards")
+     (view/row (map metric totals))
+     (view/bar-chart ci :x :suite :y :seconds)
+     (view/table ci :columns [:suite :shards :seconds])]))
+```
+<!--cant:or monty-->
+```python
+shards = [
+    {"suite": "unit", "seconds": 38}, {"suite": "integration", "seconds": 93},
+    {"suite": "unit", "seconds": 42}, {"suite": "integration", "seconds": 87},
+]
+by_suite = {}
+for job in shards:
+    by_suite.setdefault(job["suite"], []).append(job["seconds"])
+totals = [{"suite": name, "shards": len(by_suite[name]), "seconds": sum(by_suite[name])}
+          for name in sorted(by_suite)]
+ci = view.data(totals, key="suite")
+view.column(
+    view.heading("CI runner usage"),
+    view.text("Runner-seconds across all shards"),
+    view.row([view.metric(row["suite"], row["seconds"]) for row in totals]),
+    view.bar_chart(ci, x="suite", y="seconds"),
+    view.table(ci, columns=["suite", "shards", "seconds"]),
+)
+```
+<!--cant:end-->
+<!--cant:slot children janet-->`view/row` and `view/column` each take one nonempty sequence of child views. Pass a tuple in brackets or the array from `map` directly. If it could be empty, return `(view/text "No jobs")` instead.<!--cant:or monty-->`view.row` and `view.column` take one or more `view.View` or `view.Item` children, separately or as a single list. If the list could be empty, return `view.text("No jobs")` instead.<!--cant:end--> Headings and text take strings.
+
+## Layout and color
+
+Use <!--cant:slot text-style janet-->`view/heading`, `view/text` or `view/metric` with `:tone` (mint, sky, amber, lavender, soft, white), `:align` (left, center, right) and `:bold` (true or false).<!--cant:or monty-->`view.heading`, `view.text` or `view.metric` with `tone` (mint, sky, amber, lavender, soft, white), `align` (left, center, right) and `bold` (`True` or `False`).<!--cant:end--> <!--cant:slot spans janet-->`view/spans` takes one sequence of `view/span` records with optional tone, bold, dim, badge and diff. Use `view/badge` for a standalone tag. Use keywords like `:mint` or strings for named options<!--cant:or monty-->`view.spans` combines inline `view.span` records with optional tone, bold, dim, badge and diff. Use `view.badge` for a standalone tag. Pass named styles as strings<!--cant:end-->, never escape codes.
+
+- <!--cant:slot frame janet-->`view/frame` takes a title and one child with optional `:tone`, `:border` (plain, round, double) and `:diff`.<!--cant:or monty-->`view.frame` takes a title and one child with optional `tone`, `border` (plain, round, double) and `diff`.<!--cant:end--> Wrap multiple children in a column. <!--cant:slot spacing janet-->`view/spacer` reserves 1–4 lines; `view/empty` fills an empty slot.<!--cant:or monty-->`view.spacer` reserves 1–4 lines; `view.empty()` fills an empty slot.<!--cant:end-->
+- Rows and columns support <!--cant:slot sizing janet-->`:gap` and `:align`. Wrap a direct child with `view/item` for `:weight` (1–12), `:min`, `:max` and `:basis` in cells.<!--cant:or monty-->`gap` and `align`. Wrap a direct child with `view.item` for `weight` (1–12), `min`, `max` and `basis` in cells.<!--cant:end--> A viewport gives a weighted column spare height. <!--cant:slot grid janet-->`view/grid` takes a column count (1–12), one sequence of children and optional `:gap`; grid items support `:span` and `:row-span`.<!--cant:or monty-->`view.grid` takes 1–12 columns, children and optional gap; grid items support `span` and `row_span`.<!--cant:end--> Rows and grids stack below 48 columns. Set minimums to stack earlier.
+- <!--cant:slot progress janet-->`view/progress`<!--cant:or monty-->`view.progress`<!--cant:end--> takes a nonblank label and integers `0 ≤ value ≤ max ≤ 1000000`, with positive max. A plain <!--cant:slot button janet-->`view/button`<!--cant:or monty-->`view.button`<!--cant:end--> is inert; add an ID and one action to make it interactive.
+
+## RPG inventory and paper doll
+
+Choose a canvas when **position means something**. Here the left side gets 11 of 20 shares. Enter focuses a slot; move or tap between the doll and the inventory. Detail follows focus immediately. Enter or Space commits a selection, separately from focus.
+<!--cant:slot inventory janet-->
+```janet
+(do
+  (def gear
+    (view/data
+      [{"slot" "head" "item" "Ivy crown" "rarity" "Rare" "stat" "Focus +2"}
+       {"slot" "weapon" "item" "Ash staff" "rarity" "Epic" "stat" "Magic +8"}
+       {"slot" "armor" "item" "Moss coat" "rarity" "Fine" "stat" "Guard +5"}
+       {"slot" "ring" "item" "Ember band" "rarity" "Epic" "stat" "Fire +4"}
+       {"slot" "boots" "item" "Reed shoes" "rarity" "Fine" "stat" "Speed +3"}]
+      :key :slot :id "gear"))
+  (def ref (view/data-ref "gear"))
+  (def doll
+    (view/canvas :width 41 :height 11 :fit true :data gear
+      :shapes
+      [(view/box "head" "Head" :x 15 :y 0 :w 11 :h 3 :border :round)
+       (view/box "weapon" "Weapon" :x 0 :y 4 :w 11 :h 3 :tone :lavender)
+       (view/box "armor" "Armor" :x 30 :y 4 :w 11 :h 3 :tone :sky)
+       (view/pin "ring" "Ring" :x 3 :y 9 :tone :lavender)
+       (view/pin "boots" "Boots" :x 31 :y 9 :tone :sky)
+       (view/label :x 20 :y 4 :text "●" :tone :amber)
+       (view/label :x 18 :y 5 :text "╱─┼─╲" :bold true)
+       (view/label :x 19 :y 6 :text "╱ ╲")
+       (view/label :x 18 :y 10 :spans [(view/span "Hero" :dim true)])
+       (view/connector (view/port "head" :s) (view/point 20 4) :dir :none)
+       (view/connector (view/port "weapon" :e) (view/point 17 5) :dir :none)
+       (view/connector (view/port "armor" :w) (view/point 23 5) :dir :none)
+       (view/connector (view/port "ring" :e) (view/point 19 7) :dir :none)
+       (view/connector (view/port "boots" :w) (view/point 21 7) :dir :none)]))
+  (def pack
+    (view/column
+      [(view/heading "Inventory" :tone :sky)
+       (view/table ref :columns [:item :rarity :slot])
+       (view/frame "Equipped"
+         (view/detail ref :fields
+           [(view/field :item :label "Item")
+            (view/field :rarity :label "Tier" :badge true :tone :lavender)
+            (view/field :stat :label "Bonus")]))]
+      :gap 1))
+  (view/column
+    [(view/heading "Mosslight · Fern" :tone :amber :bold true)
+     (view/spans [(view/span "LV 12" :badge true)
+                  (view/span "  HP 72/100  " :tone :mint)
+                  (view/span "2 EPIC" :tone :lavender :badge true)])
+     (view/row [(view/item doll :weight 11 :min 38)
+                (view/item pack :weight 9 :min 30)] :gap 2)]
+    :gap 0))
+```
+<!--cant:or monty-->
+```python
+gear = view.data([
+    {"slot": "head", "item": "Ivy crown", "rarity": "Rare", "stat": "Focus +2"},
+    {"slot": "weapon", "item": "Ash staff", "rarity": "Epic", "stat": "Magic +8"},
+    {"slot": "armor", "item": "Moss coat", "rarity": "Fine", "stat": "Guard +5"},
+    {"slot": "ring", "item": "Ember band", "rarity": "Epic", "stat": "Fire +4"},
+    {"slot": "boots", "item": "Reed shoes", "rarity": "Fine", "stat": "Speed +3"},
+], key="slot", id="gear")
+ref = view.data_ref("gear")
+doll = view.canvas(width=41, height=11, fit=True, data=gear, shapes=[
+    view.box("head", "Head", x=15, y=0, w=11, h=3, border="round"),
+    view.box("weapon", "Weapon", x=0, y=4, w=11, h=3, tone="lavender"),
+    view.box("armor", "Armor", x=30, y=4, w=11, h=3, tone="sky"),
+    view.pin("ring", "Ring", x=3, y=9, tone="lavender"),
+    view.pin("boots", "Boots", x=31, y=9, tone="sky"),
+    view.label(x=20, y=4, text="●", tone="amber"),
+    view.label(x=18, y=5, text="╱─┼─╲", bold=True),
+    view.label(x=19, y=6, text="╱ ╲"),
+    view.label(x=18, y=10, spans=[view.span("Hero", dim=True)]),
+    view.connector(view.port("head", "s"), view.point(20, 4), dir="none"),
+    view.connector(view.port("weapon", "e"), view.point(17, 5), dir="none"),
+    view.connector(view.port("armor", "w"), view.point(23, 5), dir="none"),
+    view.connector(view.port("ring", "e"), view.point(19, 7), dir="none"),
+    view.connector(view.port("boots", "w"), view.point(21, 7), dir="none"),
+])
+pack = view.column(
+    view.heading("Inventory", tone="sky"),
+    view.table(ref, columns=["item", "rarity", "slot"]),
+    view.frame("Equipped", view.detail(ref,
+        view.field("item", label="Item"),
+        view.field("rarity", label="Tier", badge=True, tone="lavender"),
+        view.field("stat", label="Bonus"),
+    )),
+    gap=1,
+)
+view.column(
+    view.heading("Mosslight · Fern", tone="amber", bold=True),
+    view.spans(view.span("LV 12", badge=True), view.span("  HP 72/100  ", tone="mint"),
+               view.span("2 EPIC", tone="lavender", badge=True)),
+    view.row(view.item(doll, weight=11, min=38), view.item(pack, weight=9, min=30), gap=2),
+    gap=0,
+)
+```
+<!--cant:end-->
+- A canvas is 1–200 cells wide and 1–100 high, with 1–128 shapes. Use zero-based coordinates inside it. Boxes must fit and have positive dimensions; pins mark a cell followed by text. Labels require exactly one of <!--cant:slot labels janet-->`:text` or `:spans`. `:fit true`<!--cant:or monty-->`text` or `spans`. `fit=True`<!--cant:end--> scales positions and sizes down together, not the glyphs; otherwise narrow displays clip. Leave space for text and routes.
+- Connect <!--cant:slot connectors janet-->`view/point` coordinates or `view/port` references<!--cant:or monty-->`view.point` coordinates or `view.port` references<!--cant:end--> to box/pin IDs (`n`, `s`, `e`, `w`, `center`). Every box and pin needs a unique ID in that canvas. With <!--cant:slot diagram-key janet-->`:data`, it must match a named string row key, or set `:key` explicitly.<!--cant:or monty-->`data`, it must match a named string row key, or set `key` explicitly.<!--cant:end--> The same rule applies to graph nodes.
+
+## Architecture diff graph
+
+Choose a graph when **relationships matter more than coordinates**. This illustrative migration replaces a poller. Focus a node to trace adjacent edges and inspect the responsibility below it.
+<!--cant:slot architecture janet-->
+```janet
+(do
+  (def parts
+    (view/data [{"id" "desk" "role" "Draw the active room"}
+                {"id" "host" "role" "Route room events"}
+                {"id" "jobs" "role" "Stream job status"}
+                {"id" "poll" "role" "Retired timer"}]
+               :id "parts" :key :id))
+  (view/column
+    [(view/heading "Room activity · migration" :tone :sky)
+     (view/graph :data parts :direction :left-right
+       :groups [(view/group "ui" "Kea" :tone :mint)
+                (view/group "rpc" "Cant" :tone :sky)
+                (view/group "worker" "Beaver" :tone :amber)]
+       :nodes [(view/node "desk" "Desk" :group :ui :diff :active)
+               (view/node "host" "Host" :group :rpc :diff :changed)
+               (view/node "jobs" "Jobs" :group :worker :diff :added :badge "v2")
+               (view/node "poll" "Poll" :group :rpc :diff :removed)]
+       :edges [(view/edge "desk" "host" :label "watch" :diff :changed)
+               (view/edge "host" "jobs" :label "events" :dir :both :diff :added)
+               (view/edge "desk" "poll" :label "tick" :diff :removed)])
+     (view/detail (view/data-ref "parts") :fields
+       [(view/field :role :label "Role" :tone :mint)])]))
+```
+<!--cant:or monty-->
+```python
+parts = view.data([
+    {"id": "desk", "role": "Draw the active room"},
+    {"id": "host", "role": "Route room events"},
+    {"id": "jobs", "role": "Stream job status"},
+    {"id": "poll", "role": "Retired timer"},
+], id="parts", key="id")
+view.column(
+    view.heading("Room activity · migration", tone="sky"),
+    view.graph(data=parts, direction="left-right",
+        groups=[view.group("ui", "Kea", tone="mint"),
+                view.group("rpc", "Cant", tone="sky"),
+                view.group("worker", "Beaver", tone="amber")],
+        nodes=[view.node("desk", "Desk", group="ui", diff="active"),
+               view.node("host", "Host", group="rpc", diff="changed"),
+               view.node("jobs", "Jobs", group="worker", diff="added", badge="v2"),
+               view.node("poll", "Poll", group="rpc", diff="removed")],
+        edges=[view.edge("desk", "host", label="watch", diff="changed"),
+               view.edge("host", "jobs", label="events", dir="both", diff="added"),
+               view.edge("desk", "poll", label="tick", diff="removed")],
+    ),
+    view.detail(view.data_ref("parts"), view.field("role", label="Role", tone="mint")),
+)
+```
+<!--cant:end-->
+- Graphs take 1–64 nodes, up to 128 edges and 16 groups. Default direction is `top-down`; `left-right` is useful for a pipeline. Nodes and boxes accept <!--cant:slot graph-style janet-->`:subtitle`, `:badge`, `:tone` and `:diff`.<!--cant:or monty-->`subtitle`, `badge`, `tone` and `diff`.<!--cant:end-->
+- Edges and connectors take optional short labels, <!--cant:slot edge-style janet-->`:style` (solid, dashed, bold), `:dir` (forward, both, none) and `:diff` (unchanged, added, changed, removed, active).<!--cant:or monty-->`style` (solid, dashed, bold), `dir` (forward, both, none) and `diff` (unchanged, added, changed, removed, active).<!--cant:end--> A table can read these states from <!--cant:slot table-diff janet-->`:diff-field`<!--cant:or monty-->`diff_field`<!--cant:end-->.
+- Define a dataset before <!--cant:slot detail janet-->`view/data-ref` in screen order. Give `view/detail` a dataset reference, `:fields` with one sequence of 1–32 `view/field` records and optional `:empty-text`.<!--cant:or monty-->`view.data_ref` in screen order. `view.detail` takes 1–32 `view.field` records and optional `empty_text`.<!--cant:end--> Focus wins over selection, then the first row is the fallback. Table/chart projections show at most 12 rows each, six table columns and 48 rows total. Detail shares a bounded matrix, including diagram keys outside that prefix.
+
+## Compare states or designs
+
+Keep themes as <!--cant:slot themes janet-->Janet structs and components as functions that return views.<!--cant:or monty-->ordinary Python dictionaries and components as functions that return views.<!--cant:end--> Only their **results** travel to the client. Return the comparison all at once so the user can switch states without agent calls.
+<!--cant:slot comparison janet-->
+```janet
+(do
+  (def grove {:ink :mint :danger :amber :edge :round})
+  (def night {:ink :lavender :danger :amber :edge :double})
+  (defn inventory [theme hp pack]
+    (def body
+      (view/column [(view/heading "Fern · Trail keeper")
+                    (view/progress "Health" hp 100)
+                    (view/spacer 1)
+                    (view/text pack)
+                    (view/button "Open map")]))
+    (def tone (get theme (if (< hp 25) :danger :ink)))
+    (view/viewport
+      (view/frame "Mosslight" body :tone tone :border (get theme :edge))
+      :width 36 :height 8))
+  (view/variants
+    [(view/variant "healthy" "Healthy" (inventory grove 92 "3 × Sunberry"))
+     (view/variant "injured" "Injured" (inventory night 18 "1 × Sunberry"))
+     (view/variant "empty" "Empty pack" (inventory grove 72 "No items"))]))
+```
+<!--cant:or monty-->
+```python
+grove = {"ink": "mint", "danger": "amber", "edge": "round"}
+night = {"ink": "lavender", "danger": "amber", "edge": "double"}
+
+def inventory(theme, hp, pack):
+    body = view.column(
+        view.heading("Fern · Trail keeper"),
+        view.progress("Health", hp, 100),
+        view.spacer(1),
+        view.text(pack),
+        view.button("Open map"),
+    )
+    tone = theme["danger"] if hp < 25 else theme["ink"]
+    return view.viewport(view.frame("Mosslight", body, tone=tone, border=theme["edge"]),
+                         width=36, height=8)
+
+view.variants(
+    view.variant("healthy", "Healthy", inventory(grove, 92, "3 × Sunberry")),
+    view.variant("injured", "Injured", inventory(night, 18, "1 × Sunberry")),
+    view.variant("empty", "Empty pack", inventory(grove, 72, "No items")),
+)
+```
+<!--cant:end-->
+- <!--cant:slot viewport janet-->`view/viewport` takes one child and both `:width` (8–240) and `:height` (2–100), exact integers in terminal cells.<!--cant:or monty-->`view.viewport` takes one child and both `width` (8–240) and `height` (2–100), exact integers in terminal cells.<!--cant:end--> The terminal flags width reductions and vertical overflow. Put the viewport inside each variant, not around a comparison.
+- <!--cant:slot variant janet-->Pass one sequence of variants to `view/variants`. Each `view/variant`<!--cant:or monty-->`view.variant`<!--cant:end--> takes a stable ID string (1–64 ASCII letters, digits, `_` or `-`), a nonblank label and one view. It is a record, not a standalone preview. <!--cant:slot variants janet-->`view/variants`<!--cant:or monty-->`view.variants`<!--cant:end--> takes 1–8 records with distinct case-sensitive IDs. Use it only at the root. Keep IDs fixed when revising, renaming or reordering designs.
+- Tell the user **Tab** and **Shift+Tab** change variants, while **←/→** browse agent revisions. Do not assume which variant the user selected. Narrow terminals show the selection; wide terminals can compare all designs. A new revision must include the full comparison.
+
+## Make it interactive
+
+Return this entire view. In the terminal press `v` then Enter to focus Eat berry, Enter again to spend one. Move to Routes and press Enter. Select a trail to mark it on both displays. Press `m` on a control or activate Ask agent to prepare an editable **room** message, never to send automatically.
+<!--cant:slot mosslight janet-->
+```janet
+(do
+  (def routes
+    (view/data [{"id" "grove" "trail" "Grove" "min" 8}
+                {"id" "ridge" "trail" "Ridge" "min" 15}]
+               :key "id" :id "routes"))
+  (def pack
+    (view/column
+      [(view/progress "Health" 72 100 :id "hp")
+       (view/progress "Sunberries" 2 3 :id "berries")
+       (view/spacer 1)
+       (view/grid 2
+         [(view/button "Eat berry" :id "eat" :adjust {"hp" 25 "berries" -1})
+          (view/button "Routes" :id "go" :target "map")
+          (view/toggle "Lantern" :id "lamp" :checked false)
+          (view/button "Ask agent" :id "ask" :ask true)])]))
+  (def trails
+    (view/column
+      [(view/bar-chart routes :x :trail :y :min)
+       (view/table routes :columns [:trail :min])
+       (view/grid 2
+         [(view/button "Pack" :id "back" :target "pack")
+          (view/button "Ask agent" :id "ask" :ask true)])]))
+  (view/variants
+    [(view/variant "pack" "Pack" (view/frame "Mosslight · Fern" pack))
+     (view/variant "map" "Trail map" (view/frame "Travel time" trails))]))
+```
+<!--cant:or monty-->
+```python
+routes = view.data([
+    {"id": "grove", "trail": "Grove", "min": 8},
+    {"id": "ridge", "trail": "Ridge", "min": 15},
+], key="id", id="routes")
+view.variants(
+    view.variant("pack", "Pack", view.frame("Mosslight · Fern", view.column(
+        view.progress("Health", 72, 100, id="hp"),
+        view.progress("Sunberries", 2, 3, id="berries"),
+        view.spacer(1),
+        view.grid(2,
+            view.button("Eat berry", id="eat",
+                        action=view.adjust({"hp": 25, "berries": -1})),
+            view.button("Routes", id="go", action=view.target("map")),
+            view.toggle("Lantern", id="lamp", checked=False),
+            view.button("Ask agent", id="ask", action=view.ask()),
+        ),
+    ))),
+    view.variant("map", "Trail map", view.frame("Travel time", view.column(
+        view.bar_chart(routes, x="trail", y="min"),
+        view.table(routes, columns=["trail", "min"]),
+        view.grid(2,
+            view.button("Pack", id="back", action=view.target("pack")),
+            view.button("Ask agent", id="ask", action=view.ask()),
+        ),
+    ))),
+)
+```
+<!--cant:end-->
+- Controls, meters and named datasets use variant-style IDs, unique **within a screen**. Tables, charts, diagrams and detail cards can reuse a named dataset. Give it <!--cant:slot dataset janet-->`:key` and `:id`<!--cant:or monty-->`key` and `id`<!--cant:end-->; its keys must be ID strings or safe integers. Activating a row, bar or linked shape toggles its selection everywhere.
+- A button with <!--cant:slot actions janet-->`:id` requires exactly one action: `:target` names a variant, `:ask true` prepares feedback to the originating agent, `:compute` references a [pinned function](#compute-a-new-view), or `:adjust` takes a struct keyed by string IDs and changes 1–8 same-screen meters by nonzero exact integer deltas (magnitude ≤ 1000000).<!--cant:or monty-->`id` requires one `action=`: `view.target(id)` names a variant, `view.ask()` prepares feedback to the originating agent, `view.compute(pin)` references a [pinned function](#compute-a-new-view), or `view.adjust(deltas)` changes 1–8 same-screen meters by nonzero exact integer deltas (magnitude ≤ 1000000).<!--cant:end--> Gains cap at max. If a cost cannot be paid or any meter would not change, nothing changes. A toggle requires <!--cant:slot toggle janet-->`:id` and boolean `:checked`<!--cant:or monty-->`id` and boolean `checked`<!--cant:end-->.
+- Interactive designs show one screen at a time. Arrows or `hjkl` move, Tab / Shift+Tab cycle controls, Enter or Space activates. Esc leaves controls, then Tab switches screens or Esc closes. Avoid clipping actions inside viewports. Local values survive screen changes, not a new revision or closing. Keep IDs stable to preserve focus. Only <!--cant:slot compute janet-->a `:compute` action invokes Janet<!--cant:or monty-->a `compute` action invokes Monty<!--cant:end-->, in isolation. Direct evaluations have no agent to ask.
+
+## Revise a private preview
+
+A quote like `> preview r3 call-7 · screen=map · control=ask · routes="ridge"` identifies the agent revision and the user's choices, not a copy of the view. Match the call to your earlier design. If you can't identify it, ask which version to revise rather than silently using the latest. Keep IDs stable and return the complete updated view from the same session. For Mosslight, include both screens because their buttons reference each other.
+
+## Compute a new view
+
+Use this when the available actions or layout depend on a calculation. Prefer local adjustments for simple counters. A `λ` button references <!--cant:slot pinned janet-->a self-contained shared Janet function. Check `(doc room/publish-fn)` separately. Use a disposable room approved for these writes or get permission for each one. Pass the function as a raw backtick string containing exactly one `(fn [state] ...)`. Use local `def`, `fn`, `if`, data operations and mounted view constructors. The sandbox has no REPL macros like `let`, `defn` or `and`.
+
+Read the write receipt with keyword keys (`:key`, `:rev`), but read `state` as JSON with string keys. Use `view/pin` only for canvas markers. Give the button an exact `(view/binding key revision)`<!--cant:or monty-->a self-contained shared Monty function<!--cant:end-->, **not** its source. It runs only when activated, in a fresh Linux Cant sandbox without tools, files, network, room reads or private REPL bindings. Return one complete checked view. The result stays private. Use `X` to reset to the original.
+
+**Ask permission before registering a function.** The following example writes `room/brew` in Room Env. Run it once in a new test room; <!--cant:slot guard janet-->`:based-on 0`<!--cant:or monty-->`based_on=0`<!--cant:end--> refuses to replace an existing function. Use the returned key and revision, never guess or silently follow a new revision. Keys are `room/` plus 1–64 ASCII letters, digits, `_` or `-`.
+
+`state` contains `binding` (key and revision), `control`, `screen` (ID or null), `meters`, `toggles` and `selected` (dataset ID to row key) for the active screen. Keep IDs stable. Here, each brew spends two berries and one salt. When the salt is gone the recipe disappears.
+<!--cant:slot brew janet-->
+```janet
+(def recipe
+  `(fn [state]
+     (def stock (get state "meters"))
+     (def berries (get stock "berries"))
+     (def salt (get stock "salt"))
+     (def can-brew (fn [b s] (if (>= b 2) (> s 0) false)))
+     (def brew (can-brew berries salt))
+     (def left (if brew (- berries 2) berries))
+     (def dust (if brew (- salt 1) salt))
+     (def potions (+ (get stock "potions") (if brew 1 0)))
+     (def binding (get state "binding"))
+     (def pin (view/binding (get binding "key") (get binding "revision")))
+     (view/frame "Mosslight · Apothecary"
+       (view/column
+         [(view/progress "Sunberries" left 5 :id "berries")
+          (view/progress "Moon salt" dust 2 :id "salt")
+          (view/progress "Potions" potions 2 :id "potions")
+          (view/text (if brew "Brewed +1 · Fern's tonic" "Not enough ingredients"))
+          (if (can-brew left dust)
+            (view/button "Brew again" :id "brew" :compute pin)
+            (view/heading "Gather more moon salt"))])))`)
+(def saved (room/publish-fn "brew" recipe :params ["state"] :shared true :based-on 0))
+(def pin (view/binding (get saved :key) (get saved :rev)))
+(view/frame "Mosslight · Apothecary"
+  (view/column
+    [(view/progress "Sunberries" 5 5 :id "berries")
+     (view/progress "Moon salt" 2 2 :id "salt")
+     (view/progress "Potions" 0 2 :id "potions")
+     (view/text "Fern's tonic · 2 berries + 1 salt")
+     (view/button "Brew tonic" :id "brew" :compute pin)]))
+```
+<!--cant:or monty-->
+```python
+from cant import room
+from kea import view
+
+# Send the lambda as source text, not a live function or the view it returns.
+# Inside this single expression, := names intermediate values; [-1] returns the view.
+recipe = '''lambda state: (
+    # Unlike a typed write result (.rev), this pin is JSON.
+    binding := state["binding"],
+    pin := view.binding(binding["key"], binding["revision"]),
+    stock := state["meters"],
+    can_brew := stock["berries"] >= 2 and stock["salt"] > 0,
+    left := stock["berries"] - (2 if can_brew else 0),
+    dust := stock["salt"] - (1 if can_brew else 0),
+    potions := stock["potions"] + (1 if can_brew else 0),
+    view.frame("Mosslight · Apothecary", view.column(
+        view.progress("Sunberries", left, 5, id="berries"),
+        view.progress("Moon salt", dust, 2, id="salt"),
+        view.progress("Potions", potions, 2, id="potions"),
+        view.text("Brewed +1 · Fern's tonic" if can_brew else "Not enough ingredients"),
+        view.button("Brew again", id="brew", action=view.compute(pin))
+        if left >= 2 and dust > 0 else view.heading("Gather more moon salt"),
+    )),
+)[-1]'''
+saved = room.set_fn("brew", recipe, params=["state"], shared=True, based_on=0)
+pin = view.binding(saved.key, saved.rev)
+view.frame("Mosslight · Apothecary", view.column(
+    view.progress("Sunberries", 5, 5, id="berries"),
+    view.progress("Moon salt", 2, 2, id="salt"),
+    view.progress("Potions", 0, 2, id="potions"),
+    view.text("Fern's tonic · 2 berries + 1 salt"),
+    view.button("Brew tonic", id="brew", action=view.compute(pin)),
+))
+```
+<!--cant:end-->
+## Refresh shared data
+
+Pin the function, not the data. <!--cant:slot data janet-->`:data "room/recipes"` on a `:compute` button<!--cant:or monty-->`view.compute(pin, data="room/recipes")` as a button action<!--cant:end--> requests **one** current shared JSON value on activation. Only Cant adds the `data` field to `state` with `key`, `revision` and `value`. Use a distinct `room/` key with the same syntax as a pin. The full input including data must fit 64 KiB. A missing value or stale function fails without changing the current view. Never evaluate input as source.
+
+**Get permission for both writes** <!--cant:slot permission janet-->even in a disposable room<!--cant:or monty-->or use a new disposable room<!--cant:end-->. This example creates `room/recipes` and `room/craft` in Room Env. The inventory, cost cards and buttons are <!--cant:slot helpers janet-->built with local functions<!--cant:or monty-->built with local Python expressions and lambdas<!--cant:end--> inside the pinned renderer; it cannot capture your REPL helpers. Recipes use short unique IDs, positive whole berries (B) and nonnegative whole salt (S). Including the data revision in a brew ID prevents spending at a changed price.
+<!--cant:slot craft janet-->
+```janet
+(def recipes
+  [{"id" "tonic" "name" "Fern's tonic" "berries" 2 "salt" 1}
+   {"id" "dew" "name" "Dew vial" "berries" 1 "salt" 2}])
+(def book (room/put "recipes" recipes :shared true :based-on 0))
+(def render-book
+  `(fn [state]
+     (def binding (get state "binding"))
+     (def pin (view/binding (get binding "key") (get binding "revision")))
+     (def data (get state "data"))
+     (def rows (get data "value"))
+     (def control (get state "control"))
+     (def stock (get state "meters"))
+     (def berries (get stock "berries" 5))
+     (def salt (get stock "salt" 2))
+     (def potions (get stock "potions" 0))
+     (def button (fn [label id]
+       (view/button label :id id :compute pin :data (get data "key"))))
+     (def action-id (fn [r] (string (get r "id") "-r" (get data "revision"))))
+     (def can-brew (fn [r b s]
+       (if (<= 1 (get r "berries") b) (<= 0 (get r "salt") s) false)))
+     (def chosen (get (filter (fn [r] (= control (action-id r))) rows) 0))
+     (def brew (if chosen (can-brew chosen berries salt) false))
+     (def left (if brew (- berries (get chosen "berries")) berries))
+     (def dust (if brew (- salt (get chosen "salt")) salt))
+     (def inventory (fn [b s p]
+       (view/column [(view/progress "Sunberries" b 5 :id "berries")
+                     (view/progress "Moon salt" s 2 :id "salt")
+                     (view/progress "Potions" p 5 :id "potions")])))
+     (def card (fn [r]
+       (view/row
+         [(if (can-brew r left dust)
+            (button (get r "name") (action-id r))
+            (view/text (string "Low · " (get r "name"))))
+          (view/text (string (get r "berries") "B · " (get r "salt") "S"))])))
+     (view/frame "Mosslight · Recipe book"
+       (view/column
+         [(inventory left dust (if brew (+ potions 1) potions))
+          (button "Refresh recipes" "refresh")
+          (view/toggle "Lantern" :id "lamp" :checked false)
+          (view/heading (if brew (string "Brewed · " (get chosen "name"))
+                          (if (= control "refresh") "Recipes" "Book changed · choose again")))
+          (if (empty? rows) (view/text "No recipes yet") (view/column (map card rows)))])))`)
+(def saved-book (room/publish-fn "craft" render-book :params ["state"] :shared true :based-on 0))
+(def craft (view/binding (get saved-book :key) (get saved-book :rev)))
+(view/frame "Mosslight · Recipe book"
+  (view/button "Load recipes" :id "refresh" :compute craft :data "room/recipes"))
+```
+<!--cant:or monty-->
+```python
+from cant import room
+from kea import view
+
+recipes = [
+    {"id": "tonic", "name": "Fern's tonic", "berries": 2, "salt": 1},
+    {"id": "dew", "name": "Dew vial", "berries": 1, "salt": 2},
+]
+book = room.set("recipes", recipes, shared=True, based_on=0)
+render_book = '''lambda state: (
+    data := state["data"],
+    # Unlike a typed write result (.rev), this pin is JSON.
+    binding := state["binding"],
+    pin := view.binding(binding["key"], binding["revision"]),
+    stock := state["meters"],
+    b := stock.get("berries", 5),
+    s := stock.get("salt", 2),
+    p := stock.get("potions", 0),
+    refresh := view.compute(pin, data=data["key"]),
+    button := lambda text, key: view.button(text, id=key, action=refresh),
+    action_id := lambda r: r["id"] + "-r" + str(data["revision"]),
+    can := lambda r, x, y: 1 <= r["berries"] <= x and 0 <= r["salt"] <= y,
+    chosen := [r for r in data["value"] if action_id(r) == state["control"]],
+    brew := chosen and can(chosen[0], b, s),
+    left := b - chosen[0]["berries"] if brew else b,
+    dust := s - chosen[0]["salt"] if brew else s,
+    cards := [view.row(
+        button(r["name"], action_id(r)) if can(r, left, dust) else view.text("Low · " + r["name"]),
+        view.text(str(r["berries"]) + "B · " + str(r["salt"]) + "S"),
+    ) for r in data["value"]],
+    view.frame("Mosslight · Recipe book", view.column(
+        view.column(
+            view.progress("Sunberries", left, 5, id="berries"),
+            view.progress("Moon salt", dust, 2, id="salt"),
+            view.progress("Potions", p + (1 if brew else 0), 5, id="potions"),
+        ),
+        button("Refresh recipes", "refresh"),
+        view.toggle("Lantern", id="lamp", checked=False),
+        view.heading("Brewed · " + chosen[0]["name"] if brew else
+                     "Recipes" if state["control"] == "refresh" else "Book changed · choose again"),
+        view.column(cards) if cards else view.text("No recipes yet"),
+    )),
+)[-1]'''
+saved_book = room.set_fn("craft", render_book, params=["state"], shared=True, based_on=0)
+craft = view.binding(saved_book.key, saved_book.rev)
+view.frame("Mosslight · Recipe book",
+           view.button("Load recipes", id="refresh",
+                       action=view.compute(craft, data="room/recipes")))
+```
+<!--cant:end-->
+Load recipes, switch on the lantern and brew Fern's tonic. You'll have 3 berries, 1 salt and 1 potion. The lantern stays on because its ID and default match. A refresh preserves meter overrides under the same default and max, and projected selections by typed key. A new source revision or `X` resets them.
+
+After approval, in that same REPL, add a recipe with a compare-and-swap on the original book. **No new view or function** is needed. The user activates **Refresh recipes** to see Glow syrup. The header shows the input revision used, not the function or preview revision.
+<!--cant:slot refresh janet-->
+```janet
+(def glow {"id" "glow" "name" "Glow syrup" "berries" 1 "salt" 0})
+(room/put "recipes" [glow ;recipes] :shared true :based-on (get book :rev))
+```
+<!--cant:or monty-->
+```python
+glow = {"id": "glow", "name": "Glow syrup", "berries": 1, "salt": 0}
+room.set("recipes", [glow] + recipes, shared=True, based_on=book.rev)
+```
+<!--cant:end-->
+## Snapshot rules
+
+- Reuse the same keyed dataset for related views. Keys must be unique nonblank strings or safe JSON integers. Never infer identity from row position. Only a dataset with <!--cant:slot selection janet-->`:id`<!--cant:or monty-->`id`<!--cant:end--> opts into local selection.
+- Use up to 1000 rows per dataset. Empty datasets are valid. Each row must have the same 1–32 named fields containing only strings, finite numbers, booleans or JSON null.
+- Select fields <!--cant:slot select janet-->by keyword or string. Use string keys in JSON rows and `cant/null` for JSON null, not `nil`<!--cant:or monty-->by string<!--cant:end-->. Every selected field must exist in every row. Chart x values must be strings or numbers and y values numbers. Omit <!--cant:slot columns janet-->`:columns`<!--cant:or monty-->`columns`<!--cant:end--> or give a nonempty list of distinct fields.
+- Every widget is a `kea.view/v1` value. The `kea.variant/v1` records inside a comparison also count toward node and depth limits. Kea rejects unknown fields. Keep the encoded document within 512 KiB, 512 nodes (including shapes, graph nodes, groups and edges) and 24 levels including the root. Reused data counts each time it is embedded.
+"##,
+        r##"---
+name: kea-extensions
+description: Discover, install, build, and reload Kea extensions (built-in, external Rust with kea-ext, and live hot-loaded scripts) and use kea/ui/* safely
+---
+<!--cant:skill-v1-->
+
+# Kea Extensions & Self-Interaction
+
+Kea supports three extension flavors behind one unified manifest (`extension.json`), scoped enablement (`Global` or per-room), keybind conflict tracking, and pure-data effect boundary:
+
+1. **Built-in Rust (`built-in`)** — bundled in Kea (`compaction-repl`, `voice-mode`), default-enabled and live-toggleable.
+2. **External Rust (`external-rust`)** — standalone Ratatui binaries built with `kea-ext`, hosted in crash-isolated stdio subprocesses with zero Kea recompile.
+3. **Live Hot-Loaded Janet (`janet`)** — `init.janet` scripts evaluated in Cant's isolated unbound workspace (`{sid}:ext-janet-<id>`) returning composable Ratatui widget IR and pure state-machine reducers.
+
+## 1. Discovering & Managing Extensions
+
+Inside Kea:
+- Press `Space e` or run `:extensions` (`:ext`) to open the fuzzy extension browser.
+- `Space` / `Enter` toggles the selected extension; `Tab` switches scope between `Global` and `This room`.
+- `i` inspects manifest details, mounts, commands, runtime errors, and keybind conflicts.
+- `r` (or `:ext-reload` from the palette) reloads disk manifests, restarts external subprocesses, and hot-reloads Janet scripts live with zero restart.
+
+From the CLI:
+```sh
+kea ext list
+kea ext install ./examples/ext-janet-focus
+kea ext install ./examples/ext-pulse
+kea ext enable ext-janet-focus
+kea ext disable voice-mode
+kea ext remove ext-janet-focus
+```
+
+## 2. Authoring Live Hot-Loaded Janet Extensions
+
+Create a directory with `extension.json` and `init.janet` (capped at 256 KiB; symlinks and path traversal are rejected):
+
+```json
+{
+  "id": "ext-janet-focus",
+  "name": "Focus Timer",
+  "version": "0.1.0",
+  "description": "Live hot-loaded Janet focus timer",
+  "kind": "janet",
+  "default_enabled": true,
+  "mounts": ["footer-chip", "overlay-modal"],
+  "commands": [{ "name": ":focus", "description": "Open Focus Timer" }],
+  "hooks": ["room-opened", "message-sent", "tick"],
+  "entry": "init.janet"
+}
+```
+
+Implement two pure functions in `init.janet`:
+- `(render slot state ctx)` — returns a bounded Ratatui Widget IR tree (max 256 nodes, max depth 16, strings sanitized against ANSI/control escapes):
+  - `ui/block`, `ui/paragraph`, `ui/list`, `ui/table`, `ui/tabs`, `ui/gauge`, `ui/sparkline`, `ui/barchart`, `ui/layout-h`, `ui/layout-v`
+  - Constraint helpers: `ui/len`, `ui/pct`, `ui/min`, `ui/max`, `ui/fill`
+- `(on-event event state ctx)` — returns `{:state new-state :effects [...]}` using pure-data effect constructors:
+  - `ext/notice`, `ext/navigate-room`, `ext/navigate-landing`, `ext/stage-draft`, `ext/open-overlay`, `ext/close-overlay`, `ext/toggle-extension`, `ext/reload-extensions`
+
+Example minimal `init.janet`:
+```janet
+(defn render [slot state ctx]
+  (def count (or (get state "count") 0))
+  (if (= slot "footer-chip")
+    (ui/paragraph (string "Count: " count) :fg "mint")
+    (ui/block :title "Counter" :child
+      (ui/layout-v [(ui/len 3) (ui/min 1)]
+        [(ui/gauge (min 1.0 (/ count 10)) :label (string count "/10") :color "sky")
+         (ui/paragraph "Press + to increment · Esc close" :wrap true)]))))
+
+(defn on-event [event state ctx]
+  (def count (or (get state "count") 0))
+  (cond
+    (= (get event "type") "command")
+    {:state {"count" count} :effects [(ext/open-overlay "ext-counter")]}
+
+    (and (= (get event "type") "key") (= (get event "key") "+"))
+    {:state {"count" (+ count 1)} :effects [(ext/notice (string "Count is now " (+ count 1)))]}
+
+    {:state state :effects []}))
+```
+
+Errors, timeouts (3s), oversized scripts, or runaway widget trees mark **only** that extension `Errored` in `:extensions` without affecting Kea or any room's interactive REPL. Edit `init.janet` and press `r` in `:extensions` (or run `:ext-reload`) to reload live.
+
+## 3. Authoring External Rust Ratatui Extensions (`kea-ext`)
+
+For full Ratatui ecosystem crates (custom widgets, charts, canvas, heavy compute) with zero Kea recompile:
+1. Create a Cargo binary crate depending on `kea-ext` and `ratatui` (see `examples/ext-pulse`).
+2. Implement `kea_ext::KeaPlugin`:
+   - `manifest()` — returns `PluginManifest` (`mounts`, `commands`).
+   - `render(slot, frame, ctx)` — renders directly into a real `ratatui::Frame` backed by `kea_ext::BufferBackend` (diffed `CellGrid` over stdio NDJSON).
+   - `on_key`, `on_mouse`, `on_command`, `on_hook` — return `Vec<ExtEffect>`.
+3. Call `kea_ext::run_plugin(MyPlugin::default())` from `main()`.
+4. Install with `kea ext install ./my-ext` — Kea builds the release binary and copies `extension.json` + the binary into `~/.config/kea/extensions/<id>/`.
+
+## 4. Kea Self-Interaction API (`kea/ui/*`)
+
+Kea mounts pure-data `kea/ui/*` constructors in Cant's Janet prelude (`kea.view`), keeping Cant 100% client-agnostic. Returning a `kea.ui/v1` action from a Kea room REPL evaluation asks Kea to validate and apply it safely:
+
+- `(kea/ui/notice "Build green")` — show a sanitized status notice.
+- `(kea/ui/navigate :room "ch-1")` or `(kea/ui/navigate :landing true)` — switch active view.
+- `(kea/ui/stage-draft "ch-1" "Proposed follow-up")` — populate an editable draft.
+- `(kea/ui/open-overlay "ext-janet-focus")` / `(kea/ui/close-overlay)` — manage extension overlays.
+- `(kea/ui/toggle-extension "voice-mode" false :room "ch-1")` — toggle an extension globally or per room.
+- `(kea/ui/reload-extensions)` — trigger live reload.
+- `(kea/ui-action :notice :message "Ready")` — general typed constructor.
+
+### Safety Invariants
+- **`kea/ui/stage-draft` and `ext/stage-draft` NEVER auto-send.** They validate the channel ID, enforce the 32 KiB draft cap, preserve any existing non-empty unsent draft, and open the editable compose buffer for human review.
+- **Extension toggles and reloads are never silent.** Kea validates every request against the registry and displays an explicit visible notice.
+- **Live teardown:** Disabling `voice-mode` while dictation is active immediately cancels the recording session and hides voice dock controls; re-enabling restores them with no restart.
+"##,
+    ]
+}

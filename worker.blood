@@ -11,6 +11,7 @@ enum Command {
     Notes { room: str, ticket: u64, task: NoteTask },
     LoadBoard { room: str, ticket: u64 },
     Approval { ticket: u64, task: ApprovalTask },
+    Colon { ticket: u64, target: ColonTarget, task: ColonTask },
     Reset(ResetRequest),
     Sync { active_room: str },
     ReloadChannels,
@@ -55,7 +56,9 @@ enum Outcome {
     Notes { room: str, ticket: u64, reply: NoteReply },
     Board { room: str, ticket: u64, reply: BoardReply },
     Approval { ticket: u64, reply: Result<ApprovalReply, Problem> },
+    Colon { ticket: u64, reply: Result<ColonPage, Problem> },
     Reset { request: ResetRequest, result: Result<ResetReceipt, ResetFailure> },
+    Primary { guest: str, started_ns: u64 },
     ChannelsLoaded { channels: Vec<Channel> },
     ChannelsFailed { reason: str },
     SessionsLoaded { sessions: Vec<Session> },
@@ -173,6 +176,10 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             let reply = try client.run_approval(move task)
             emit_outcome(sink, waker, .Approval { ticket, reply: move reply })
         },
+        .Colon { ticket, target, task } => {
+            let reply = try client.run_colon(target, move task)
+            emit_outcome(sink, waker, .Colon { ticket, reply: move reply })
+        },
         .Reset(request) => {
             let result = try client.reset(request)
             emit_outcome(sink, waker, .Reset { request: move request, result: move result })
@@ -190,6 +197,13 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                     emit_outcome(sink, waker, .RoomRefreshed { room: move room, started_ns })
                 } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
             }
+            // Older daemons may not answer Ping. Load chat first, independent of REPL support.
+            let observed = try client.lang_primary()
+            let guest = match move observed {
+                .Ok(primary) => primary.guest,
+                .Err(_) => "",
+            }
+            emit_outcome(sink, waker, .Primary { guest: move guest, started_ns })
         },
         .ReloadChannels => {
             try {
@@ -415,7 +429,8 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     // switch rooms beneath an editor or a pending conditional write.
     if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
     // Keep the foreground view bound to its room, including pending REPL pastes.
-    if d.approval.is_some() || d.reset.is_some() || d.ask.active() || d.mode is .Repl | .Board {
+    if d.approval.is_some() || d.reset.is_some() || d.line.is_some() || d.colon.is_some()
+        || d.ask.active() || d.mode is .Repl | .Board {
         if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
         if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
     }
@@ -437,7 +452,17 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
         .Board { room, ticket, reply } => return d.finish_board(room, ticket, move reply),
         .Approval { ticket, reply } => d.finish_approval(ticket, move reply),
+        .Colon { ticket, reply } => return d.finish_colon(ticket, move reply),
         .Reset { request, result } => return d.finish_reset(request, move result, now_ns),
+        .Primary { guest, started_ns } => {
+            // Concurrent syncs can straddle a daemon restart. Never rebind to an older guest.
+            if started_ns < d.guest_started_ns { return .None }
+            d.guest_started_ns = started_ns
+            if d.guest != guest {
+                d.guest = move guest
+                d.sync_repl()
+            }
+        },
         .ChannelsLoaded { channels } => {
             d.projects.sync_channels(channels)
             d.ask.update(channels)

@@ -25,6 +25,7 @@ enum Intent {
     CancelAgent,
     ConfirmReset,
     Approval,
+    Colon,
     SetModel(u64),
     LoadStatus,
     LoadBackup,
@@ -76,6 +77,8 @@ struct Desk {
     board: Board = Board {},
     ask: Ask,
     repl: RoomRepl,
+    guest: str = "janet",
+    guest_started_ns: u64 = 0,
     eval_ticket: u64 = 0,
     daemon: Option<DaemonStatus> = .None,
     saved: Map<str, Place>,
@@ -88,6 +91,10 @@ struct Desk {
     confirm_quit: bool = false,
     approval: Option<Approval> = .None,
     approval_ticket: u64 = 0,
+    line: Option<CommandLine> = .None,
+    colon: Option<Colon> = .None,
+    colon_ticket: u64 = 0,
+    colon_pending: u64 = 0,
     reset: Option<ResetPrompt> = .None,
     reset_at: Map<str, u64>,
     cols: u16 = 0,
@@ -330,7 +337,10 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         }
         if c == terminal.KEY_ESCAPE { d.stream.deselect(); return .Stay }
     }
-    let intent = if ctrl_c { Intent.Quit } else { d.mode_key(key) }
+    let intent = if ctrl_c { Intent.Quit }
+        else if d.colon.is_some() { d.colon_key(key) }
+        else if d.line.is_some() { d.command_key(key) }
+        else { d.mode_key(key) }
     if intent is .Quit {
         if key.kind != terminal.KEY_PRESS { return .Stay }
         if d.has_drafts() { d.confirm_quit = true; return .Stay }
@@ -338,8 +348,13 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     intent
 }
 
-priv fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
+    if (d.mode is .Read | .Channels) && !d.ask.active() && key.kind == terminal.KEY_PRESS
+        && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && (c == ':' || (c == ';' && key.mods == terminal.MOD_SHIFT)) {
+        d.open_command_line()
+        return .Stay
+    }
     if d.mode is .Repl {
         if d.repl.target.is_none() && c != terminal.KEY_ESCAPE { return .Stay }
         return d.repl_key(key)
@@ -492,7 +507,10 @@ priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 }
 
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
-    if (d.confirm_quit || d.reset.is_some() || d.approval.is_some()) && !(event is .Key { .. }) { return .Stay }
+    if !(event is .Key { .. }) {
+        if d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some() { return .Stay }
+        if d.line.is_some() && !(event is .Paste { .. }) { return .Stay }
+    }
     match event {
         .Key { code, mods, kind, .. } => d.key(tui.KeyEvent { code, mods, kind }),
         .Paste { span } => {
@@ -501,7 +519,9 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             if d.editing_folder() { d.folders.dismiss() }
             let start = span.off.to_u64()
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
-            if d.mode is .Repl {
+            if d.line.is_some() {
+                d.command_paste(text)
+            } else if d.mode is .Repl {
                 if d.repl.target.is_some() { d.repl.paste(text) }
             } else if d.mode is .Ask | .Promote {
                 if !d.ask.busy {

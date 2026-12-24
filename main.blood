@@ -28,6 +28,8 @@ fn main() -> u8 {
             let room: Option<Room> = if args.len() == 2 { .Some(client.read(args[1])?) } else { .None }
 
             let desk = Desk.new(move room, client.cwd)
+            // A live REPL needs the daemon's primary, not the default for local desks.
+            desk.guest = ""
             desk.ask.profile = AskProfile.load() ?? AskProfile {}
             run(client, mut desk)?
             0u8
@@ -137,6 +139,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                 if changes.refresh_board(mut desk) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 if changes.live { desk.stream.live_dirty = true }
                 desk.check_approval()
+                desk.check_colon()
                 if changes.history || changes.rail || changes.live || changes.resync || changes.notes || changes.board {
                     screen.rt.mark_dirty()
                 }
@@ -146,9 +149,12 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             std.sys.IoError { .. } => {
                 desk.online = false
                 desk.check_approval()
+                desk.check_colon()
                 // A confirmation must not survive a change of connection.
                 // A submitted request, however, still owns its one reply.
                 if desk.reset is .Some(prompt) && !prompt.pending { desk.reset = .None }
+                desk.guest = ""
+                desk.guest_started_ns = std.sys.Clock.now()
                 desk.invalidate_repl()
                 desk.disarm_hooks()
                 desk.live.clear_all()
@@ -283,6 +289,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             .Some(.ResumeAgent { room_id: d.id(), session_id: sess.id.clone(), handle, retry_interrupted })
         },
         .Approval => d.plan_approval(),
+        .Colon => d.plan_colon(),
         .ConfirmReset => d.plan_reset(),
         .CancelAgent => {
             let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
@@ -548,6 +555,7 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk,
         }
     }
     d.check_approval()
+    d.check_colon()
 }
 
 // A phone keyboard can change the PTY size without a final SIGWINCH.

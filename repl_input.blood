@@ -169,7 +169,7 @@ fn Desk.repl_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if plain && c == terminal.KEY_TAB {
-        if press { d.repl.complete() }
+        if press && d.repl.target is .Some(target) && target.guest is .Janet { d.repl.complete() }
         return .Stay
     }
     if c == terminal.KEY_ENTER && !press { return .Stay }

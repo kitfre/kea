@@ -1,16 +1,51 @@
 namespace blood_kea
 
+priv fn valid_repl_epoch(epoch: str) -> bool {
+    if epoch.is_empty() || epoch.len() > 256 { return false }
+    for c in epoch.chars() {
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+// A hint for dispatch, not a replacement for Cant checking the entire epoch.
+priv fn mixed_repl_guest(epoch: str) -> Option<ReplGuest> {
+    if !epoch.starts_with("mixed:v1:") || !valid_repl_epoch(epoch) { return .None }
+    let parts = epoch.split(":")
+    if parts.len() != 5 || parts[3].is_empty() || parts[4].is_empty() { return .None }
+    match parts[2] {
+        "janet" => .Some(.Janet), "psychoscript" => .Some(.PsychoScript), _ => .None,
+    }
+}
+
+fn mixed_guest(epoch: str) -> Option<str> {
+    let .Some(guest) = mixed_repl_guest(epoch) else { return .None }
+    .Some(guest.id())
+}
+
+fn ReplTarget.valid_guest(target: ReplTarget) -> bool {
+    if target.epoch.starts_with("mixed:") { return mixed_repl_guest(target.epoch) == .Some(target.guest) }
+    valid_repl_epoch(target.epoch) && !(target.guest is .PsychoScript)
+}
+
 // Only Cant can grant a room route. A working directory alone is never one.
 priv fn Desk.repl_target(d: Desk) -> Option<ReplTarget> {
     let .Some(room) = d.room else { return .None }
     let .Some(epoch) = room.repl_epoch else { return .None }
-    if room.ephemeral || room.id.is_empty() || epoch.is_empty() || epoch.len() > 256 { return .None }
-    for c in epoch.chars() {
-        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) { return .None }
+    if room.ephemeral || room.id.is_empty() { return .None }
+    let guest = if epoch.starts_with("mixed:") {
+        if d.guest != "janet" { return .None }
+        let .Some(backend) = mixed_repl_guest(epoch) else { return .None }
+        backend
+    } else {
+        if !valid_repl_epoch(epoch) { return .None }
+        match d.guest {
+            "janet" => ReplGuest.Janet, "monty" => ReplGuest.Monty, _ => return .None,
+        }
     }
     let cwd = d.project_dir()
     if !cwd.starts_with("/") || cwd.len() > 4096 || cwd.contains("\0") { return .None }
-    .Some(ReplTarget { room: room.id.clone(), epoch: epoch.clone(), cwd: move cwd })
+    .Some(ReplTarget { room: room.id.clone(), epoch: epoch.clone(), cwd: move cwd, guest })
 }
 
 fn Desk.open_repl(mut d: Desk) {
@@ -20,7 +55,7 @@ fn Desk.open_repl(mut d: Desk) {
         d.repl = RoomRepl.new()
         d.repl.target = move target
     }
-    if d.repl.target.is_none() { d.repl.notice = "No Janet room route · Esc to return" }
+    if d.repl.target.is_none() { d.repl.notice = "No valid room route · Esc to return" }
     d.mode = .Repl
 }
 
@@ -31,7 +66,7 @@ fn Desk.sync_repl(mut d: Desk) {
     let next = RoomRepl.new()
     if d.mode is .Repl {
         next.editor = move d.repl.editor
-        next.notice = "Room changed · Esc then ; to reopen"
+        next.notice = "Route changed · copy before Esc, then ; to reopen"
     }
     d.repl = move next
 }

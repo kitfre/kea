@@ -1,0 +1,69 @@
+namespace blood_kea
+
+priv fn colon_row(mut v: tui.View<Intent>, text: str, color: tui.Color, bar: bool = false) {
+    v.text_untrusted(" $text", tui.TextOptions {
+        width: .Fill, height: .Fixed(1), foreground: color, background: if bar { panel() } else { base() }, bold: bar,
+    })
+}
+
+priv fn colon_page(mut v: tui.View<Intent>, mut r: Colon, width: u64, rows: u64) {
+    let .Page(p) = r.state else { return }
+    let confirming = !r.detail && p.apply.is_some()
+    let title = if r.detail { "Review changes" } else { terminal.sanitize_visible(p.title) }
+    let text = if r.detail { terminal.sanitize(p.detail) } else { terminal.sanitize(p.body) }
+    let keys = ""
+    for choice in p.choices {
+        if !keys.is_empty() { keys.push("   ") }
+        std.text.push_scalar(mut keys, choice.key)
+        keys.push(" ${choice.label}")
+    }
+    let choices = if keys.is_empty() { Vec.new<WrapLine>() } else { wrap_editor_lines(keys, width) }
+    let height = rows.saturating_sub(3 + choices.len())
+    if height < 3 {
+        colon_row(mut v, "Enlarge terminal · Esc back", amber())
+        return
+    }
+    let lines = wrap_editor_lines(text, width)
+    r.page = height - 1
+    r.max_scroll = lines.len().saturating_sub(height)
+    r.scroll = std.num.min(r.scroll, r.max_scroll)
+    let end = std.num.min(r.scroll + height, lines.len())
+    let range = if r.max_scroll > 0 { "${r.scroll + 1}–$end/${lines.len()} · " } else { "" }
+    colon_row(mut v, "$range$title", if confirming { amber() } else { mint() }, true)
+    v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), clip: true }) { mut v =>
+        for i in r.scroll..end {
+            let ln = lines[i]
+            let line = text[ln.start..ln.end]
+            let color = if r.detail && line.starts_with("+ ") { mint() }
+                else if r.detail && line.starts_with("− ") { rose() }
+                else if i == 0 { sky() } else { ink() }
+            colon_row(mut v, line, color)
+        }
+    }
+    for ln in choices { colon_row(mut v, keys[ln.start..ln.end], mint(), true) }
+    let hints = if r.detail { "↑↓ PgUp/Dn scroll   Esc summary" }
+        else if confirming && !p.detail.is_empty() { "Enter changes   y confirm   Esc cancel" }
+        else if confirming { "y confirm   ↑↓ scroll   Esc cancel" }
+        else { "↑↓ scroll   Esc close" }
+    colon_row(mut v, hints, if confirming { amber() } else { soft() }, true)
+    r.shown = !r.detail
+}
+
+fn draw_colon(mut v: tui.View<Intent>, mut d: Desk) {
+    let .Some(r) = std.mem.replace(mut d.colon, .None) else { return }
+    r.shown = false
+    let rows = v.rows.to_u64()
+    let width = v.cols.to_u64().saturating_sub(2)
+    let scope = if r.target.room.is_empty() { "Home" }
+        else if d.room is .Some(room) && room.id == r.target.room { "#${room.name} · ${room.id}" }
+        else { r.target.room.clone() }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true, background: base() }) { mut v =>
+        colon_row(mut v, ": ${terminal.sanitize_visible(scope)}", lavender(), true)
+        if width < 38 || rows < 6 { colon_row(mut v, "Enlarge terminal · Esc back", amber()) }
+        else if r.state is .Page(_) { colon_page(mut v, mut r, width, rows) }
+        else if d.colon_pending != 0 { colon_row(mut v, "Applying…   Esc hide", amber()) }
+        else { colon_row(mut v, "Loading…   Esc cancel", soft()) }
+    }
+    if d.confirm_quit { r.shown = false }
+    d.colon = .Some(move r)
+}

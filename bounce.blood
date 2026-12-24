@@ -1,0 +1,138 @@
+namespace blood_kea
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum BounceRpc {
+    ChannelBouncePreview { channel_id: str },
+    ChannelBounce { channel_id: str, revision: str, documents: Vec<str> },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum BounceReply {
+    ChannelBouncePlan { channel_id: str, revision: str, agents: Vec<BounceAgent> },
+    ChannelBounced { channel_id: str, agents: Vec<BounceAgent> },
+    Error { message: str },
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+enum BounceRole { Peer, Steward }
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum BounceAction {
+    Restart,
+    OnWake,
+    Skip { reason: str },
+    Restarting,
+    Failed { reason: str },
+}
+
+@derive(std.Json)
+struct BounceAgent {
+    session_id: str,
+    handle: Option<str> = .None,
+    role: BounceRole,
+    action: BounceAction,
+}
+
+struct BouncePlan { revision: str, agents: Vec<BounceAgent> }
+
+// Cant owns eligibility, including skipped sessions no longer in the room.
+priv fn valid_bounce_plan(agents: Vec<BounceAgent>, room: Channel) -> bool {
+    let seen = Set.new<str>()
+    for a in agents {
+        if a.session_id.trim().is_empty() || !seen.insert(a.session_id.clone()) { return false }
+        match a.action {
+            .Restart | .OnWake => if !room.members.contains(a.session_id) { return false },
+            .Skip { .. } => {},
+            .Restarting | .Failed { .. } => return false,
+        }
+    }
+    true
+}
+
+// Compare by session, not position. A restart can still fail or be skipped
+// after the skill snapshot has been registered.
+priv fn valid_bounce_result(plan: Vec<BounceAgent>, agents: Vec<BounceAgent>) -> bool {
+    if plan.len() != agents.len() { return false }
+    let expected = Map.new<str, u64>()
+    for i in 0..plan.len() { expected.insert(plan[i].session_id.clone(), i) }
+    for a in agents {
+        let i = expected.remove(a.session_id) ?? return false
+        if a.role != plan[i].role || a.handle != plan[i].handle { return false }
+        match a.action {
+            .Restarting => if !(plan[i].action is .Restart) { return false },
+            .OnWake => if !(plan[i].action is .OnWake) { return false },
+            .Skip { .. } | .Failed { .. } => {},
+            .Restart => return false,
+        }
+    }
+    true
+}
+
+priv fn bounce_body(agents: Vec<BounceAgent>, review: bool) -> str {
+    let restarts = 0u64
+    let failures = 0u64
+    let rows = ""
+    for a in agents {
+        let name = if a.handle is .Some(h) && !h.trim().is_empty() { "@$h" } else { a.session_id.clone() }
+        let role = match a.role { .Peer => "peer", .Steward => "steward" }
+        let action = match a.action {
+            .Restart => { restarts += 1; "Restart" },
+            .OnWake => "On wake",
+            .Skip { reason } => "Skip: ${make_preview(reason, 240)}",
+            .Restarting => "Restarting",
+            .Failed { reason } => { failures += 1; "Failed: ${make_preview(reason, 240)}" },
+        }
+        rows.push("\n${make_preview(name, 96)} · $role · $action")
+    }
+    if agents.is_empty() { rows.push("\nNo room agents") }
+    if review {
+        let question = if restarts == 0 { "Refresh room skills without restarts?" }
+            else if agents.len() == 1 { "Refresh room skills and restart 1 agent?" }
+            else { "Refresh room skills and restart $restarts of ${agents.len()} agents?" }
+        "$question\nKeeps stored prompts. To replace them, run :refresh-prompts first.\nNo turn sent. Sleeping agents stay asleep.\n$rows"
+    } else {
+        "Room skills refreshed · $failures failed\nRestarting does not mean ready.\n$rows"
+    }
+}
+
+fn Client.bounce_page(client: Client, room: Channel) -> ColonPage needs { Cant } fails { Problem } {
+    let request: BounceRpc = .ChannelBouncePreview { channel_id: room.id.clone() }
+    let reply: BounceReply = client.exchange_typed(move request, SLOW_RPC_NS)?
+    match move reply {
+        .Error { message } => fail Problem { reason: "Cant rejected bounce preview: ${make_preview(message, 240)}" },
+        .ChannelBouncePlan { channel_id, revision, agents } => {
+            if channel_id != room.id || revision.trim().is_empty() || !valid_bounce_plan(agents, room) {
+                fail Problem { reason: "Membership changed or invalid bounce plan · review :bounce again" }
+            }
+            let body = bounce_body(agents, true)
+            let plan = BouncePlan { revision, agents }
+            ColonPage { title: "Bounce review", body, apply: .Some(.Bounce(move plan)) }
+        },
+        .ChannelBounced { .. } => fail Problem { reason: "Unexpected bounce preview · check agents" },
+    }
+}
+
+fn Client.apply_bounce(client: Client, target: ColonTarget, plan: BouncePlan) -> ColonPage needs { Cant } fails { Problem } {
+    // Cant compares the opaque revision (including room, prompts, membership
+    // and writer state) before registering skills. Never retry a stale plan.
+    let request: BounceRpc = .ChannelBounce {
+        channel_id: target.room.clone(), revision: plan.revision.clone(), documents: workbench_skills(),
+    }
+    let reply: BounceReply = client.exchange_typed(move request, SLOW_RPC_NS)?
+    match reply {
+        .Error { message } => return ColonPage {
+            title: "Bounce rejected", body: "Cant: ${make_preview(message, 240)}",
+        },
+        .ChannelBounced { channel_id, agents } => {
+            if channel_id == target.room && valid_bounce_result(plan.agents, agents) {
+                return ColonPage { title: "Bounce results", body: bounce_body(agents, false) }
+            }
+        },
+        .ChannelBouncePlan { .. } => {},
+    }
+    fail Problem { reason: "Unexpected bounce result · check agents" }
+}

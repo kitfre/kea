@@ -1,0 +1,134 @@
+namespace blood_kea
+
+priv const LANG_ROOM: str = r#"{"type":"backend_settings","settings":{
+    "channel_id":"ch-7","revision":"r1","route":"mixed:v1:psychoscript:base:A",
+    "available":["janet","psychoscript"],"default":"janet","channel_override":"psychoscript",
+    "pins":[{"session_id":"s1","guest":"janet"},{"session_id":"s2","guest":null}]}}"#
+priv const LANG_HOME: str = r#"{"type":"backend_settings","settings":{
+    "channel_id":null,"revision":"r0","route":null,"available":["janet","psychoscript"],
+    "default":"janet","channel_override":null,"pins":[]}}"#
+priv const LANG_SINGLE: str = "52b2c592-7892-43cd-9455-5ac9d5e672f9"
+
+priv fn lang_client() -> Client { Client { socket: "fixture", handle: "you", session: "kea-you" } }
+
+test "lang: channel inheritance keeps room revision and pins, sends explicit null and checks the rotated route" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = lang_client()
+        let target = ColonTarget { room: "ch-7", epoch: .Some("mixed:v1:psychoscript:base:A") }
+        assert replies.try_send(LANG_ROOM.clone()) is .Ok(_)
+        let page = client.lang_page(target, "channel inherit")?
+        assert page.body.contains("PsychoScript (override)") && page.body.contains("Default: Janet")
+        assert page.body.contains("s1 · janet") && page.body.contains("s2 · unknown")
+        let .Some(.Lang(change)) = move page.apply else { assert false; return }
+        let .Ok(read) = calls.try_recv() else { assert false; return }
+        assert read.line.trim() == r#"{"type":"backend_settings","channel_id":"ch-7"}"# && calls.try_recv() is .Err(.Empty)
+        let saved = LANG_ROOM.replace("r1", "r2").replace("psychoscript:base:A", "janet:base:B")
+            .replace(r#""channel_override":"psychoscript""#, r#""channel_override":null"#)
+        assert replies.try_send(saved.clone()) is .Ok(_)
+        let receipt = client.apply_lang(target, change.clone())?
+        assert receipt.body.contains("Janet (inherited)") && receipt.apply.is_none() && receipt.choices.is_empty()
+        let .Ok(write) = calls.try_recv() else { assert false; return }
+        assert write.line.trim() == r#"{"type":"set_backend","channel_id":"ch-7","revision":"r1","change":{"kind":"channel","guest":null}}"#
+        assert calls.try_recv() is .Err(.Empty)
+        // Even a valid-looking new guest can't confirm a different room incarnation.
+        assert replies.try_send(saved.replace(":base:", ":other:")) is .Ok(_)
+        let .Err(_) = try client.apply_lang(target, move change) else { assert false; return }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "lang: Home default needs no channel, scopes the write to the reviewed revision, never falls back on error" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = lang_client()
+        let home = ColonTarget { room: "" }
+        assert replies.try_send(LANG_HOME.clone()) is .Ok(_)
+        let page = client.run_colon(home, .Lang("default psychoscript"))?
+        assert page.body.contains("all inheriting channels")
+        let .Some(write) = move page.apply else { assert false; return }
+        assert replies.try_send(LANG_HOME.replace("r0", "r2").replace(r#""default":"janet""#, r#""default":"psychoscript""#)) is .Ok(_)
+        let saved = client.run_colon(home, .Apply(move write))?
+        assert saved.body.contains("Default: PsychoScript") && saved.apply.is_none()
+        let .Ok(read) = calls.try_recv() else { assert false; return }
+        let .Ok(set) = calls.try_recv() else { assert false; return }
+        assert read.line.trim() == r#"{"type":"backend_settings","channel_id":null}"#
+        assert set.line.trim() == r#"{"type":"set_backend","channel_id":null,"revision":"r0","change":{"kind":"default","guest":"psychoscript"}}"#
+        for bad in [r#"{"type":"error","message":"Backend settings require a mixed host."}"#, LANG_ROOM, "{bad"] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let .Err(_) = try client.lang_page(home, "default janet") else { assert false; return }
+            let .Ok(probe) = calls.try_recv() else { assert false; return }
+            assert probe.line == read.line && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
+test "lang: invalid scope, unknown routes and stale settings cannot arm either kind of switch" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = lang_client()
+        let home = ColonTarget { room: "" }
+        let mixed = ColonTarget { room: "ch-7", epoch: .Some("mixed:v1:psychoscript:base:A") }
+        for args in ["channel", "channel janet", "default inherit", "janet", "monty", "default monty", "default janet extra"] {
+            let .Err(_) = try client.lang_page(home, args) else { assert false; return }
+        }
+        for epoch in ["", "opaque", "mixed:v2:janet:base:A", "mixed:v1:janet::A", "mixed:v1:psychoscript:base:A"] {
+            let room = ColonTarget { room: "ch-7", epoch: .Some(epoch.clone()) }
+            let .Err(_) = try client.lang_page(room, "monty") else { assert false; return }
+        }
+        let single = ColonTarget { room: "ch-7", epoch: .Some(LANG_SINGLE) }
+        let .Err(_) = try client.lang_page(single, "default janet") else { assert false; return }
+        assert calls.try_recv() is .Err(.Empty)
+        for bad in [LANG_ROOM.replace(":base:A", ":base:B"), LANG_ROOM.replace("r1", ""), LANG_ROOM.replace("ch-7", "ch-8"),
+                    LANG_ROOM.replace("psychoscript:base", "janet:base"), LANG_ROOM.replace(r#""janet","psychoscript""#, r#""psychoscript""#)] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let .Err(_) = try client.lang_page(mixed, "default janet") else { assert false; return }
+            let .Ok(read) = calls.try_recv() else { assert false; return }
+            assert read.line.contains("backend_settings") && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
+test "lang: explicit primary switch checks open room and daemon again before requesting one restart" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = lang_client()
+        let target = ColonTarget { room: "ch-7", epoch: .Some(LANG_SINGLE) }
+        let listing = std.json.encode(Reply.Channels { channels: [Channel {
+            id: "ch-7", name: .Some("demo"), kind: "room", visibility: "private", repl_epoch: target.epoch.clone(),
+        }] })
+        let pong = r#"{"type":"pong","pid":123,"languages":["janet"]}"#
+        assert replies.try_send(listing.clone()) is .Ok(_)
+        assert replies.try_send(pong.clone()) is .Ok(_)
+        let page = client.run_colon(target, .Lang("monty"))?
+        assert page.body.contains("restart Cant for everyone")
+        let .Some(write) = move page.apply else { assert false; return }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        assert replies.try_send(listing.clone()) is .Ok(_)
+        assert replies.try_send(pong.replace("123", "124")) is .Ok(_)
+        let .Err(_) = try client.run_colon(target, .Apply(write.clone())) else { assert false; return }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        assert replies.try_send(move listing) is .Ok(_)
+        assert replies.try_send(move pong) is .Ok(_)
+        assert replies.try_send(r#"{"type":"guest_language_set","language":"monty","previous":"janet","restart_scheduled":true,"active_turns":2}"#) is .Ok(_)
+        let receipt = client.run_colon(target, .Apply(move write))?
+        assert receipt.title.contains("restart scheduled") && receipt.apply.is_none()
+        let .Ok(channels) = calls.try_recv() else { assert false; return }
+        let .Ok(ping) = calls.try_recv() else { assert false; return }
+        let .Ok(set) = calls.try_recv() else { assert false; return }
+        assert channels.line.contains("list_channels") && ping.line.trim() == r#"{"type":"ping"}"#
+        assert set.line.trim() == r#"{"type":"set_guest_language","session_id":"kea-you","language":"monty","restart":true}"# && calls.try_recv() is .Err(.Empty)
+    }
+}

@@ -1,0 +1,266 @@
+namespace blood_kea
+
+// Mixed policy and the daemon primary are separate commands on Cant's wire.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+enum Backend { Janet, Psychoscript }
+
+priv fn Backend.label(b: Backend) -> str {
+    match b { .Janet => "Janet", .Psychoscript => "PsychoScript" }
+}
+
+@derive(std.Json, Copy)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum BackendChange {
+    Default { guest: Backend },
+    Channel { guest: Option<Backend> }, // explicit null = inherit, never omit
+}
+
+@derive(std.Json)
+struct BackendPin { session_id: str, guest: Option<str> }
+
+@derive(std.Json)
+struct BackendSettings {
+    channel_id: Option<str>, revision: str, route: Option<str>, available: Vec<Backend>,
+    @std.Json(rename: "default") fallback: Backend,
+    channel_override: Option<Backend>, pins: Vec<BackendPin>,
+}
+
+enum LangChange {
+    Mixed { reviewed: BackendSettings, change: BackendChange },
+    Switch { target: ColonTarget, primary: LangPrimary },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum LangRequest {
+    BackendSettings { channel_id: Option<str> },
+    SetBackend { channel_id: Option<str>, revision: str, change: BackendChange },
+    Ping,
+    SetGuestLanguage { session_id: str, language: str, restart: bool },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum LangReply {
+    BackendSettings { settings: BackendSettings },
+    Pong { pid: u64, languages: Vec<str> },
+    GuestLanguageSet { language: str, previous: str, restart_scheduled: bool, active_turns: u64 },
+    Error { message: str },
+}
+
+priv fn Client.lang_rpc(client: Client, move request: LangRequest) -> LangReply needs { Cant } fails { Problem } {
+    let timeout = if request is .Ping { FAST_RPC_NS } else { SLOW_RPC_NS }
+    let reply: LangReply = client.exchange_typed(move request, timeout)?
+    if reply is .Error { message } { fail Problem { reason: make_preview(message, 320) } }
+    move reply
+}
+
+priv fn BackendSettings.effective(s: BackendSettings) -> Backend { s.channel_override ?? s.fallback }
+
+priv fn BackendSettings.valid(s: BackendSettings) -> bool {
+    if s.revision.trim().is_empty() || !s.available.contains(s.fallback) || !s.available.contains(s.effective()) { return false }
+    if s.channel_id.is_none() { return s.route.is_none() && s.channel_override.is_none() && s.pins.is_empty() }
+    let .Some(epoch) = s.route else { return false }
+    let .Some(guest) = mixed_guest(epoch) else { return false }
+    match s.effective() { .Janet => guest == "janet", .Psychoscript => guest == "psychoscript" }
+}
+
+priv fn BackendSettings.matches(s: BackendSettings, target: ColonTarget) -> bool {
+    if !s.valid() || s.route != target.epoch { return false }
+    if s.channel_id is .Some(id) { !target.room.is_empty() && target.room == id } else { target.room.is_empty() }
+}
+
+priv fn BackendSettings.offers(s: BackendSettings, change: BackendChange) -> bool {
+    match change {
+        .Default { guest } => s.available.contains(guest),
+        .Channel { guest } => s.channel_id.is_some() && s.available.contains(guest ?? s.fallback),
+    }
+}
+
+priv fn BackendSettings.confirms(next: BackendSettings, old: BackendSettings, change: BackendChange) -> bool {
+    if !next.valid() || old.channel_id != next.channel_id { return false }
+    let (fallback, selected) = match change {
+        .Default { guest } => (guest, old.channel_override),
+        .Channel { guest } => (old.fallback, guest),
+    }
+    if next.fallback != fallback || next.channel_override != selected { return false }
+    if old.channel_id.is_none() || next.effective() == old.effective() { return old.route == next.route }
+    // Only a guest change rotates the nonce without replacing the room base.
+    let .Some(a) = old.route else { return false }
+    let .Some(b) = next.route else { return false }
+    a.split(":")[3] == b.split(":")[3]
+}
+
+priv fn BackendSettings.summary(s: BackendSettings) -> str {
+    let text = ""
+    if s.channel_id is .Some(id) {
+        let source = if s.channel_override.is_none() { "inherited" } else { "override" }
+        text.push("${clean_one_line(id)}: ${s.effective().label()} ($source)\n")
+    }
+    text.push("Default: ${s.fallback.label()}\nApplies to room REPL and new agents. Existing agents stay pinned.")
+    for pin in s.pins {
+        let guest = pin.guest ?? "unknown"
+        text.push("\n${make_preview(pin.session_id, 40)} · ${make_preview(guest, 32)}")
+    }
+    move text
+}
+
+@derive(Copy)
+priv enum LangPick { Scope, Channel, Default, Confirm(BackendChange) }
+
+priv fn lang_pick(args: str, home: bool) -> LangPick fails { Problem } {
+    match args {
+        "" => if home { .Default } else { .Scope },
+        "default" => .Default,
+        "default janet" => .Confirm(.Default { guest: .Janet }),
+        "default psychoscript" => .Confirm(.Default { guest: .Psychoscript }),
+        "channel" if !home => .Channel,
+        "channel janet" if !home => .Confirm(.Channel { guest: .Some(.Janet) }),
+        "channel psychoscript" if !home => .Confirm(.Channel { guest: .Some(.Psychoscript) }),
+        "channel inherit" if !home => .Confirm(.Channel { guest: .None }),
+        _ => fail Problem { reason: if home { "Use :lang default" } else { "Use :lang channel or :lang default" } },
+    }
+}
+
+priv fn BackendChange.question(change: BackendChange) -> str {
+    match change {
+        .Default { guest } => "Set default to ${guest.label()}?\nAffects all inheriting channels and new unbound sessions.",
+        .Channel { guest } => if guest is .Some(g) { "Set this channel to ${g.label()}?" } else { "Inherit the default in this channel?" },
+    }
+}
+
+priv fn mixed_page(move settings: BackendSettings, pick: LangPick) -> ColonPage fails { Problem } {
+    let page = ColonPage { title: "REPL language", body: settings.summary() }
+    match pick {
+        .Scope => {
+            page.choices = [LangChoice { key: 'c', label: "This channel", args: "channel" },
+                            LangChoice { key: 'd', label: "Default", args: "default" }]
+        },
+        .Channel | .Default => {
+            let scope = if pick is .Channel { "channel" } else { "default" }
+            page.title = "REPL language · $scope"
+            if settings.available.contains(.Janet) { page.choices.push(LangChoice { key: '1', label: "Janet", args: "$scope janet" }) }
+            if settings.available.contains(.Psychoscript) { page.choices.push(LangChoice { key: '2', label: "PsychoScript", args: "$scope psychoscript" }) }
+            if pick is .Channel { page.choices.push(LangChoice { key: '0', label: "Inherit", args: "channel inherit" }) }
+        },
+        .Confirm(change) => {
+            if !settings.offers(change) { fail Problem { reason: "Requested guest unavailable" } }
+            page.body = "${change.question()}\n\n${page.body}"
+            page.apply = .Some(.Lang(.Mixed { reviewed: move settings, change }))
+        },
+    }
+    move page
+}
+
+// Ping reports just the primary even in mixed mode. Only an open room with
+// Cant's primary route (canonical UUIDv4) identifies a single-guest host.
+// Home, DMs, legacy routes and failed backend reads are never evidence.
+priv fn primary_route(epoch: str) -> bool {
+    if epoch.len() != 36 || epoch.byte(14) != '4' { return false }
+    for i in 0..36 {
+        let c = epoch.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if i == 19 {
+            if c != '8' && c != '9' && c != 'a' && c != 'b' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+@derive(Eq)
+struct LangPrimary { pid: u64, guest: str }
+
+fn Client.lang_primary(client: Client) -> LangPrimary needs { Cant } fails { Problem } {
+    let reply = client.lang_rpc(.Ping)?
+    if reply is .Pong { pid, languages } && pid != 0 && languages.len() == 1 {
+        let guest = languages[0]
+        if guest == "janet" || guest == "monty" || guest == "psychoscript" {
+            return LangPrimary { pid, guest: guest.clone() }
+        }
+    }
+    fail Problem { reason: "Cant primary not recognized" }
+}
+
+priv fn LangPrimary.other(primary: LangPrimary) -> str fails { Problem } {
+    match primary.guest {
+        "janet" => "monty", "monty" => "janet",
+        _ => fail Problem { reason: "Only Janet and Monty support a primary switch" },
+    }
+}
+
+priv fn Client.primary_page(client: Client, target: ColonTarget, args: str) -> ColonPage needs { Cant } fails { Problem } {
+    if !args.is_empty() && args != "janet" && args != "monty" {
+        fail Problem { reason: "Channel and default settings require mixed Cant" }
+    }
+    let primary = client.lang_primary()?
+    let other = primary.other()?
+    let title = "Daemon REPL language"
+    if args.is_empty() {
+        return ColonPage { title, body: "Current primary: ${primary.guest}\nSwitching restarts Cant for everyone.", choices: [
+            LangChoice { key: '1', label: "Janet", args: "janet" }, LangChoice { key: '2', label: "Monty", args: "monty" },
+        ] }
+    }
+    if args == primary.guest { return ColonPage { title, body: "Already running $args. No change." } }
+    let warning = if other == "monty" { "\nEphemeral Monty has no room REPL or switch back in bkea." } else { "" }
+    ColonPage {
+        title, body: "Switch ${primary.guest} → $other and restart Cant for everyone?\nChanges the saved primary for the entire daemon, not just this channel.$warning",
+        apply: .Some(.Lang(.Switch { target: target.clone(), primary })),
+    }
+}
+
+fn Client.lang_page(client: Client, target: ColonTarget, args: str) -> ColonPage needs { Cant } fails { Problem } {
+    let words = args.replace("\t", " ").split(" ")
+    words.retain { word => !word.is_empty() }
+    let arg = std.text.join(words, " ")
+    let home = target.room.is_empty()
+    let channel_id: Option<str> = if home {
+        if target.epoch.is_some() { fail Problem { reason: "Unexpected Home route" } }
+        .None
+    } else {
+        let .Some(epoch) = target.epoch else { fail Problem { reason: "No room route" } }
+        if primary_route(epoch) { return client.primary_page(target, arg)? }
+        if mixed_guest(epoch).is_none() { fail Problem { reason: "Unrecognized room route" } }
+        .Some(target.room.clone())
+    }
+    let pick = lang_pick(arg, home)?
+    let reply = client.lang_rpc(.BackendSettings { channel_id })?
+    let .BackendSettings { settings } = move reply else { fail Problem { reason: "Expected Cant backend settings" } }
+    if !settings.matches(target) { fail Problem { reason: "Room or backend settings changed · reopen :lang" } }
+    mixed_page(move settings, pick)?
+}
+
+fn Client.apply_lang(client: Client, target: ColonTarget, move plan: LangChange) -> ColonPage needs { Cant } fails { Problem } {
+    match move plan {
+        .Mixed { reviewed, change } => {
+            if !reviewed.matches(target) || !reviewed.offers(change) { fail Problem { reason: "Stale language review" } }
+            // Cant atomically compares this opaque revision (including the route
+            // for room-scoped observations), even when setting the default.
+            let reply = client.lang_rpc(.SetBackend {
+                channel_id: reviewed.channel_id.clone(), revision: reviewed.revision.clone(), change,
+            })?
+            if reply is .BackendSettings { settings } && settings.confirms(reviewed, change) {
+                return ColonPage { title: "REPL language saved", body: settings.summary() }
+            }
+            fail Problem { reason: "Unexpected backend result · check :lang" }
+        },
+        .Switch { target: reviewed, primary } => {
+            // run_colon already re-listed this exact room and epoch. Cant has
+            // no primary CAS, so also recheck daemon identity immediately.
+            if reviewed != target || target.room.is_empty() || !(target.epoch is .Some(epoch) && primary_route(epoch)) {
+                fail Problem { reason: "Primary route changed · reopen :lang" }
+            }
+            let next = primary.other()?
+            if client.lang_primary()? != primary { fail Problem { reason: "Daemon changed · reopen :lang" } }
+            let reply = client.lang_rpc(.SetGuestLanguage {
+                session_id: client.session.clone(), language: next.clone(), restart: true,
+            })?
+            if reply is .GuestLanguageSet { language, previous, restart_scheduled, active_turns }
+                && language == next && previous == primary.guest && restart_scheduled {
+                return ColonPage { title: "Cant restart scheduled", body: "$previous → $language · $active_turns active turns\nWait for Cant to reconnect." }
+            }
+            fail Problem { reason: "Unexpected primary switch result · check Cant before retrying" }
+        },
+    }
+}
