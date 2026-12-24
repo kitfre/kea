@@ -18,7 +18,10 @@ priv fn context_help(d: Desk, width: u64) -> str {
         if width >= 33 { return "j/k  PgUp/Dn  Enter  G live  Esc" }
         return "j/k PgDn Enter G Esc"
     }
-    if width < 30 { "j/k  Enter inspect  Esc" } else { "j/k move  Enter inspect  Esc" }
+    if width < 28 { "j/k  Enter inspect  Esc" }
+    else if width < 33 { "Enter inspect  R reset  Esc" }
+    else if width < 38 { "j/k  Enter inspect  R reset  Esc" }
+    else { "j/k move  Enter inspect  R reset  Esc" }
 }
 
 priv fn agent_meta(mut v: tui.View<Intent>, sess: Session, width: u64) -> u64 {
@@ -276,7 +279,8 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
         }
         if controls && selected is .Some(idx) {
             let st = d.live.agents[idx].session.status
-            let action = if st == "interrupted" { "r retry turn  m model" }
+            let action = if st == "waiting_permission" { "p review  x stop" }
+                else if st == "interrupted" { "r retry turn  m model" }
                 else if resumable_status(st) { "r wake  m model" }
                 else if interruptible_status(st) { "x stop  r refresh" }
                 else if busy_status(st) { "r refresh" } else { "m model  r refresh" }

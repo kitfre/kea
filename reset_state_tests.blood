@@ -1,0 +1,128 @@
+namespace blood_kea
+
+priv fn pending_room_reset(mut d: Desk) -> ResetRequest {
+    let request = ResetRequest { room: d.id(), target: .Room { keep_notes: true } }
+    d.reset = .Some(ResetPrompt { request: request.clone(), pending: true })
+    move request
+}
+
+test "room reset receipt clears the cached history window before refresh, preserving draft and settings" {
+    let room = fixture(5)
+    room.older_cursor = .Some(5)
+    room.repl_epoch = .Some("route-A")
+    room.topic = "Garden"
+    room.workspaces = [ChannelWorkspace { path: "/garden" }]
+    let d = Desk.new(.Some(move room))
+    d.draft.set_text("unsent")
+    d.layout(60, 3)
+    d.seek_seq(6)
+    d.stream.pick.tip = 2
+    d.board.book.goal = "old"
+    d.notes.book.rev = 42
+    d.open_repl()
+    d.repl.history.push(ReplEntry { code: "old" })
+    d.mode = .Config
+    let request = pending_room_reset(mut d)
+    let done = Outcome.Reset { request, result: .Ok(.Room) }
+    assert d.apply(move done, 1) is .Some(.Sync { active_room }) && active_room == "ch-7"
+    assert d.reset.is_none() && d.mode is .Config && d.cfg.notice.contains("reset")
+    assert !d.has_older() && !d.has_seq(6) && d.stream.len() == 0 && d.stream.reading.is_none()
+    assert !d.stream.pick.selected() && d.stream.arrivals.latest.is_none()
+    assert d.room is .Some(r) && r.topic == "Garden" && r.repl_epoch.is_none() && r.messages.is_empty()
+    assert d.project_dir() == "/garden" && d.draft.text() == "unsent"
+    assert d.repl.history.is_empty() && d.board.book.goal.is_empty() && d.notes.book.rev == 0
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#, mut d, "you", 2)?
+    let _ = d.apply(.RoomRefreshed { room: fixture(5), started_ns: 1 }, 3)
+    assert !d.has_seq(5)
+    let _ = d.apply(.RoomRefreshed { room: fixture(80), started_ns: 3 }, 4)
+    assert !d.has_seq(5) && d.has_seq(80) && d.draft.text() == "unsent"
+}
+
+test "room reset broadcast wins: reject stale reads, keep unsaved note and do not wipe fresh messages on receipt" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.live.seed([Session { id: "gone", channel: .Some("ch-7"), status: "idle" },
+        Session { id: "fern", channel: .Some("ch-7"), status: "idle" }], 1)
+    let request = pending_room_reset(mut d)
+
+    let _ = d.open_notes(false)
+    d.notes.mode = .Edit
+    d.notes.editor.set_text("still mine")
+    d.notes.book.rev = 41
+    d.notes.work = .Saving
+    let ticket = d.notes.ticket
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"},"pruned_session_ids":["gone"],"reset_sessions":[{"id":"fern","channelId":"ch-7","status":"hibernated"}]}"#, mut d, "you", 2)?
+    assert changes.history && changes.notes && d.reset is .Some(p) && p.observed
+    assert d.live.agents.len() == 1 && d.live.agents[0].session.status == "hibernated"
+    let _ = d.finish_notes("ch-7", ticket, .Saved(NoteBook { rev: 42 }, 0))
+    assert d.notes.stale && d.notes.editor.text() == "still mine" && d.notes.book.rev == 0
+    assert d.plan_notes(.Save).is_none()
+    d.refresh(fixture(30))
+    assert d.finish_reset(request, .Ok(.Room), 3).is_none()
+    assert d.has_seq(30) && !d.has_seq(1) && d.notes.editor.text() == "still mine"
+}
+
+test "agent reset only clears that agent and fences the old history ticket in either order" {
+    for event_first in [false, true] {
+        let d = Desk.new(.Some(fixture(1)))
+        let fern = Session { id: "a", handle: .Some("fern"), status: "hibernated", channel: .Some("ch-7") }
+        d.live.seed([fern.clone(), Session { id: "b", status: "idle", channel: .Some("ch-7") }], 1)
+        d.mode = .Context
+        d.ctx.agent_id = "a"
+        d.ctx.in_history = true
+        d.live.agents[0].history = .Loading(9)
+        d.live.agents[0].items.push(ActivityItem { summary: "old" })
+        d.live.agents[1].items.push(ActivityItem { summary: "other" })
+        d.notes.book.rev = 12
+        let request = ResetRequest { room: "ch-7", target: .Agent { session: "a", handle: "fern" } }
+        d.reset = .Some(ResetPrompt { request: request.clone(), pending: true })
+        if event_first {
+            let changes = Changes {}
+            changes.frame(r#"{"type":"event","event":"session_reset","session":{"id":"a","handle":"fern","status":"hibernated","channelId":"ch-7"}}"#, mut d, "you", 2)?
+            assert d.live.agents[0].items.is_empty()
+            d.live.agents[0].items.push(ActivityItem { summary: "fresh" })
+        }
+        assert d.finish_reset(request, .Ok(.Agent(move fern)), 3).is_none()
+        let _ = d.apply(.ActivitiesLoaded { session_id: "a", ticket: 9, records: [ActivityRecord { summary: "stale" }], announce: true }, 4)
+        if event_first { assert d.live.agents[0].items[0].summary == "fresh" }
+        else { assert d.live.agents[0].items.is_empty() }
+        assert !d.ctx.in_history && d.live.agents[1].items[0].summary == "other"
+        assert d.notes.book.rev == 12 && d.has_seq(1) && d.ctx.notice.contains("fern")
+    }
+}
+
+test "a lost reset receipt fences stale reads and resyncs without claiming success" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.mode = .Config
+    d.draft.set_text("unsent")
+    d.search.hits.push(SearchHit { channel_id: "ch-7", seq: 1, author: "fern", snippet: "old" })
+    let request = pending_room_reset(mut d)
+    let failure = ResetFailure { uncertain: true, reason: "Outcome unknown · Cant disconnected" }
+    assert d.finish_reset(request, .Err(move failure), 10) is .Some(.Sync { active_room }) && active_room == "ch-7"
+    assert d.cfg.notice.contains("unknown") && d.search.hits.is_empty() && d.reset.is_none()
+    let _ = d.apply(.RoomRefreshed { room: fixture(1), started_ns: 9 }, 11)
+    let _ = d.apply(.RoomRefreshed { room: fixture(20), started_ns: 12 }, 13)
+    assert !d.has_seq(1) && d.has_seq(20) && d.draft.text() == "unsent"
+}
+
+test "reset refusal never retries and a late success never resets the next room" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.mode = .Config
+    let request = pending_room_reset(mut d)
+    assert d.finish_reset(request, .Err(ResetFailure { reason: "Cant: agent busy" }), 1).is_none()
+    assert d.has_seq(1) && d.reset.is_none() && d.cfg.notice.contains("busy")
+    let pending = pending_room_reset(mut d)
+    let wrong = ResetRequest { room: "ch-7", target: .Room { keep_notes: false } }
+    assert d.finish_reset(wrong, .Ok(.Room), 2).is_none() && d.reset.is_some() && d.has_seq(1)
+    d.draft.set_text("saved")
+    d.seek_seq(2)
+    let other = fixture(20)
+    other.id = "ch-8"
+    d.open(move other)
+    d.draft.set_text("current")
+    assert d.finish_reset(pending, .Ok(.Room), 3).is_none()
+    assert d.id() == "ch-8" && d.has_seq(20) && d.draft.text() == "current" && d.status.is_empty()
+    d.open(fixture(40))
+    assert d.draft.text() == "saved" && d.stream.reading.is_none()
+}

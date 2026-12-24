@@ -1,0 +1,112 @@
+namespace blood_kea
+
+@derive(Eq)
+enum ResetTarget { Agent { session: str, handle: str }, Room { keep_notes: bool } }
+@derive(Eq)
+struct ResetRequest { room: str, target: ResetTarget }
+
+struct ResetPrompt {
+    request: ResetRequest,
+    room_name: str = "",
+    typed: str = "",
+    shown: bool = false,
+    confirmed: bool = false,
+    pending: bool = false,
+    observed: bool = false,
+}
+
+fn reset_shortcut(key: tui.KeyEvent) -> bool {
+    key.kind == terminal.KEY_PRESS && ((key.code == 'R' && key.mods == 0) ||
+        (key.mods == terminal.MOD_SHIFT && (key.code == 'r' || key.code == 'R')))
+}
+
+fn Desk.reset_notice(mut d: Desk, move text: str) {
+    if d.mode is .Config { d.cfg.notice = move text }
+    else if d.mode is .Context { d.ctx.notice = move text }
+    else { d.status = move text }
+}
+
+// Validate both when opening and just before dispatch. Never resolve a missing
+// selection through selected_agent: its first-row fallback is for navigation.
+priv fn Desk.reset_block(d: Desk, request: ResetRequest) -> str {
+    if !d.online { return "Offline · reset unavailable" }
+    let .Some(room) = d.room else { return "No room to reset" }
+    if room.id.is_empty() || room.id != request.room || room.ephemeral || d.ask.active() { return "Room changed · reset cancelled" }
+    if d.sending { return "Sending · wait before resetting" }
+    match request.target {
+        .Agent { session, handle } => {
+            let changed = "Agent changed · reset cancelled"
+            if !(d.mode is .Context) || d.ctx.in_history || d.ctx.agent_id != session || session.is_empty() { return changed }
+            let .Some(i) = d.live.find_agent(session) else { return changed }
+            let s = d.live.agents[i].session
+            if !(s.channel is .Some(id) && id == room.id) || agent_handle(s) != handle { return changed }
+            if busy_status(s.status) { return "Agent busy · wait before resetting" }
+        },
+        .Room { .. } => {
+            if !(d.mode is .Config) || !(d.cfg.tab is .Room) || !(d.cfg.edit is .None)
+                || d.cfg.hook_panel.is_some() || d.projects.detail.is_some() { return "Room settings changed · reset cancelled" }
+            if d.repl.busy() || d.projects.running(room.id) { return "Room busy · wait before resetting" }
+            for a in d.live.agents {
+                if a.session.channel is .Some(id) && id == room.id && busy_status(a.session.status) {
+                    return "Agent busy · wait before resetting"
+                }
+            }
+        },
+    }
+    ""
+}
+
+fn Desk.prompt_reset(mut d: Desk, move target: ResetTarget) -> Intent {
+    if d.reset.is_some() { return .Stay }
+    let .Some(room) = d.room else { return .Stay }
+    let request = ResetRequest { room: room.id.clone(), target: move target }
+    let reason = d.reset_block(request)
+    if !reason.is_empty() { d.reset_notice(move reason); return .Stay }
+    d.reset = .Some(ResetPrompt { request: move request, room_name: room.name.clone() })
+    d.reset_notice("")
+    .Stay
+}
+
+priv fn ResetPrompt.confirm(mut p: ResetPrompt, c: u32) -> bool {
+    if !p.shown { return false }
+    let .Room { keep_notes } = p.request.target else { return c == 'y' }
+    if c == terminal.KEY_ENTER { return p.typed == "reset" }
+    if c == ' ' {
+        p.request.target = .Room { keep_notes: !keep_notes }
+        p.typed = ""
+        p.shown = false
+    } else if c == terminal.KEY_BACKSPACE {
+        p.typed = p.typed[0..p.typed.len().saturating_sub(1)].clone()
+    } else if c >= 'a' && c <= 'z' && p.typed.len() < 6 {
+        std.text.push_scalar(mut p.typed, c)
+    } else { p.typed = "" }
+    false
+}
+
+fn Desk.reset_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind != terminal.KEY_PRESS || key.mods != 0 { return .Stay }
+    if d.reset is .Some(current) && current.pending { return .Stay }
+    let .Some(p) = std.mem.replace(mut d.reset, .None) else { return .Stay }
+    if key.code == terminal.KEY_ESCAPE { return .Stay }
+    let confirmed = p.confirm(key.code)
+    p.confirmed = confirmed
+    d.reset = .Some(move p)
+    if confirmed { .ConfirmReset } else { .Stay }
+}
+
+fn Desk.plan_reset(mut d: Desk) -> Option<Command> {
+    let .Some(current) = d.reset else { return .None }
+    if current.pending || !current.shown || !current.confirmed { return .None }
+    let reason = d.reset_block(current.request)
+    if !reason.is_empty() {
+        d.reset = .None
+        d.reset_notice(move reason)
+        return .None
+    }
+    let .Some(p) = std.mem.replace(mut d.reset, .None) else { return .None }
+    p.pending = true
+    p.confirmed = false
+    let request = p.request.clone()
+    d.reset = .Some(move p)
+    .Some(.Reset(move request))
+}

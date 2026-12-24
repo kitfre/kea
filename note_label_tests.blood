@@ -43,6 +43,42 @@ test "note label: fixed unbound Janet program keeps hostile text as data and tid
     }
 }
 
+test "note label: recover a lost helper once, never replay a submitted eval" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let lost = r#"{"type":"repl","isError":true,"status":"lost","text":"Reset explicitly"}"#
+        let ok = r#"{"type":"repl","isError":false,"status":"ok","text":"restarted"}"#
+        let done = r#"{"type":"repl","isError":false,"status":"ok","submissionId":1,"text":"KEA_NOTE_TITLE:Garden\nKEA_NOTE_TAG:plants"}"#
+        assert replies.try_send(lost.clone()) is .Ok(_)
+        assert replies.try_send(ok.clone()) is .Ok(_)
+        assert replies.try_send(done.clone()) is .Ok(_)
+        let label = client.generate_note_label("ch-7", "grow herbs")?
+        assert label.title == "Garden" && label.tags == ["plants"]
+        let .Ok(first) = calls.try_recv() else { assert false; return }
+        let .Ok(reset) = calls.try_recv() else { assert false; return }
+        let .Ok(retry) = calls.try_recv() else { assert false; return }
+        assert retry.line == first.line && calls.try_recv() is .Err(.Empty)
+        let wire = std.json.Cursor.new(reset.line)
+        assert wire.field("type")?.as_str()? == "repl" && wire.get_field("route")? is .None
+        assert wire.field("key")?.field("sessionId")?.as_str()? == "kea-you:bkea-note-label:ch-7"
+        let op = wire.field("request")?
+        assert op.field("op")?.as_str()? == "reset" && op.get_field("inputs")? is .None && op.get_field("code")? is .None
+
+        let submitted = r#"{"type":"repl","isError":true,"status":"lost","submissionId":9,"text":"interrupted"}"#
+        let cases: Vec<Vec<str>> = [[submitted], [lost.clone(), done], [lost.clone(), ok, lost.clone()]]
+        for chain in cases {
+            for reply in chain { assert replies.try_send(reply.clone()) is .Ok(_) }
+            let .Err(_) = try client.generate_note_label("ch-7", "grow herbs") else { assert false; return }
+            for _ in chain { assert calls.try_recv() is .Ok(_) }
+            assert calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
 test "note label: malformed, failed or incomplete outputs never become a patch" {
     let calls = std.sync.Channel.unbounded<CantCall>()
     defer std.sync.Channel.release(move calls)

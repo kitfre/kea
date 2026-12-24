@@ -187,6 +187,7 @@ enum Request {
         role: str,
         system_prompt: Option<str> = .None,
     },
+    SessionPermissionRespond { session_id: str, request_id: str, option_id: str },
     SessionCancel { session_id: str },
     SessionResume { session_id: str, retry_interrupted: bool },
     SessionSetModel { session_id: str, model: str },
@@ -301,7 +302,7 @@ enum Reply {
     Ok,
     Repl { text: str, status: str, @std.Json(rename: "isError") is_error: bool },
     Status { status: DaemonStatus },
-    Sessions { sessions: Vec<Session> },
+    Sessions { sessions: Vec<Session>, pending_permissions: Vec<PermissionRequest> = [] },
     Channels { channels: Vec<Channel> },
     ChannelMessages { channel: Channel, messages: Vec<Message> },
     ChannelOpened { channel: Channel, message: Option<Message> = .None },
@@ -438,7 +439,7 @@ fn Client.status(client: Client) -> DaemonStatus
 fn Client.sessions(client: Client) -> Vec<Session>
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.ListSessions)?
-    let .Sessions { sessions } = move reply else { fail Problem { reason: "Expected sessions" } }
+    let .Sessions { sessions, .. } = move reply else { fail Problem { reason: "Expected sessions" } }
     move sessions
 }
 
@@ -748,25 +749,37 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     } else if event == "channel_reset" {
         let .Some(channel) = json.get_field("channel")? else { return }
         let id = channel.field("id")?.as_str()?
-        d.live.clear_channel(id)
-        if id == active {
-            // Reset replaces Room Env without per-key removals. Discard the
-            // old projection and in-flight read before requesting the new one.
-            if d.mode is .Board {
-                let tab = d.board.tab
-                let _ = d.open_board(tab)
-                changes.board = true
+        d.observe_reset(id)
+        d.apply_room_reset(id, now_ns)
+        if json.get_field("pruned_session_ids")? is .Some(ids) {
+            for sid in ids.decode<Vec<str>>()? { let _ = d.live.remove_session(sid) }
+        }
+        if json.get_field("reset_sessions")? is .Some(rows) {
+            let sessions = rows.decode<Vec<Session>>()?
+            for sess in move sessions {
+                if sess.channel is .Some(ch) && ch == id { let _ = d.live.upsert_session(move sess, now_ns, true) }
             }
-            d.ctx.reset_activity()
+        }
+        let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+        changes.rail = true
+        if id == active {
+            if d.mode is .Board { changes.board = true }
+            if d.mode is .Notes { changes.notes = true }
             changes.history = true
             changes.live = true
         }
-    } else if event == "session_updated" || event == "session_reset" {
+    } else if event == "session_permission_resolved" {
+        d.approval_resolved(json.field("session_id")?.as_str()?, json.field("request_id")?.as_str()?)
+        changes.live = true
+    } else if event == "session_reset" {
+        let sess = json.field("session")?.decode<Session>()?
+        if sess.channel is .Some(room) { d.observe_reset(room, sess.id) }
+        d.apply_agent_reset(move sess, now_ns)
+        changes.live = true
+    } else if event == "session_updated" {
         let sess = json.field("session")?.decode<Session>()?
         let in_active = sess.channel is .Some(ch) && ch == active
-        let reset = event == "session_reset"
-        if reset && d.ctx.agent_id == sess.id { d.ctx.reset_activity() }
-        let changed = d.live.upsert_session(move sess, now_ns, reset)
+        let changed = d.live.upsert_session(move sess, now_ns)
         if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
         if in_active && changed && d.status.starts_with("Interrupt") { d.status = "" }
         if in_active || changed { changes.live = true }

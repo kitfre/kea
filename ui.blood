@@ -285,6 +285,12 @@ fn hints(d: Desk, narrow: bool) -> str {
     if !d.status.is_empty() { return d.status.clone() }
     let rid = d.id()
     if d.mode is .Read && d.room is .Some(room) {
+        for a in d.live.agents {
+            if a.session.status == "waiting_permission" && a.session.channel is .Some(id) && id == rid {
+                return if narrow { "a agents → p review permission   i write" }
+                    else { "a agents → p review permission   x interrupt   ? Ask   b Board   i write   q quit" }
+            }
+        }
         if d.projects.visible_run(rid, room.workspaces_rev) is .Some(run) { return "${run.label()}  f view  i write" }
         if !d.hooks.notification.is_empty() && room.watched(d.hooks).is_some() { return clean_one_line(d.hooks.notification) }
     }
@@ -482,10 +488,12 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
 fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     d.cols = v.cols
     draw_scene(mut v, mut d, session)
-    draw_quit(mut v, d)
+    if d.confirm_quit { draw_quit(mut v, d) }
+    else if d.reset.is_some() { draw_reset(mut v, mut d) }
 }
 
 priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
+    if d.approval.is_some() { draw_approval(mut v, mut d); return }
     let cols = v.cols
     let screen = ui.tokens.Area.new(0, 0, cols, v.rows)
     let stage = d.stage(cols)

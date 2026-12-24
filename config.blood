@@ -244,6 +244,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     let tab = d.cfg.tab
+    if tab is .Room && reset_shortcut(key) { return d.prompt_reset(.Room { keep_notes: true }) }
     let shifted_plus = tab is .Room && key.mods == terminal.MOD_SHIFT && (c == '+' || c == '=')
     if key.mods != 0 && !shifted_plus { return .Stay }
     if c == 'q' { return .Quit }

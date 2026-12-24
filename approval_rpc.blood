@@ -1,0 +1,85 @@
+namespace blood_kea
+
+@derive(Eq)
+struct ApprovalTarget { room: str, session: str, handle: str, driver: str, cwd: str }
+
+@derive(std.Json, Eq)
+struct PermissionOption {
+    @std.Json(rename: "optionId") option_id: str,
+    label: str,
+    kind: Option<str> = .None,
+}
+
+@derive(std.Json, Eq)
+struct PermissionRequest {
+    @std.Json(rename: "requestId") request_id: str,
+    @std.Json(rename: "sessionId") session_id: str,
+    title: str,
+    detail: Option<str> = .None,
+    options: Vec<PermissionOption> = [],
+}
+
+enum ApprovalTask {
+    Load(ApprovalTarget),
+    Answer { target: ApprovalTarget, request: PermissionRequest, option_id: str },
+}
+enum ApprovalReply { Loaded(Vec<PermissionRequest>), Sent }
+
+fn ApprovalTarget.matches(target: ApprovalTarget, s: Session) -> bool {
+    let same_handle = if s.handle is .Some(h) { h == target.handle } else { target.handle.is_empty() }
+    !target.session.trim().is_empty() && s.id == target.session && s.status == "waiting_permission"
+        && s.channel is .Some(room) && !room.trim().is_empty() && room == target.room
+        && same_handle && s.driver == target.driver && s.cwd == target.cwd
+}
+
+// Cant scopes pending request IDs by session. Option IDs are opaque: even
+// a Pi select string is sent verbatim, never interpreted as an allow/deny.
+priv fn Client.pending_approvals(client: Client, target: ApprovalTarget) -> Vec<PermissionRequest>
+    needs { Cant } fails { Problem } {
+    let reply = client.exchange(.ListSessions)?
+    let .Sessions { sessions, pending_permissions } = move reply else { fail Problem { reason: "Expected sessions" } }
+    let found = false
+    for s in sessions {
+        if s.id != target.session { continue }
+        if found || !target.matches(s) { fail Problem { reason: "Agent changed or no longer waiting" } }
+        found = true
+    }
+    if !found { fail Problem { reason: "Agent no longer available" } }
+    pending_permissions.retain { p => p.session_id == target.session }
+    let requests = Set.new<str>()
+    for p in pending_permissions {
+        if p.request_id.trim().is_empty() || !requests.insert(p.request_id.clone()) {
+            fail Problem { reason: "Missing or duplicate permission request ID" }
+        }
+        let ids = Set.new<str>()
+        for option in p.options {
+            if option.option_id.trim().is_empty() || !ids.insert(option.option_id.clone()) {
+                fail Problem { reason: "Missing or duplicate permission option ID" }
+            }
+        }
+    }
+    move pending_permissions
+}
+
+fn Client.run_approval(client: Client, move task: ApprovalTask) -> ApprovalReply needs { Cant } fails { Problem } {
+    match move task {
+        .Load(target) => .Loaded(client.pending_approvals(target)?),
+        .Answer { target, request, option_id } => {
+            // Recheck the entire reviewed request, including option order, labels and kinds.
+            let fresh = client.pending_approvals(target)?
+            if !fresh.contains(request) { fail Problem { reason: "Permission changed or already resolved" } }
+            let offered = for option in request.options { if option.option_id == option_id { break true } } else { false }
+            if !offered { fail Problem { reason: "Option not offered" } }
+            // A lost reply may follow a successful decision. Never retry.
+            let reply = try {
+                client.exchange(.SessionPermissionRespond {
+                    session_id: target.session, request_id: request.request_id, option_id,
+                })?
+            } catch {
+                Problem { reason } => fail Problem { reason: "Answer unconfirmed · ${make_preview(reason, 140)}" },
+            }
+            if !(reply is .Ok) { fail Problem { reason: "Answer unconfirmed · unexpected Cant response" } }
+            .Sent
+        },
+    }
+}

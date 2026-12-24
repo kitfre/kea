@@ -20,7 +20,8 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
         if detail.room == room.id { draw_project(mut v, d.projects, detail, width) }
         return
     }
-    v.text("  ROOM SETTINGS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    let title = if d.cfg.edit is .None && width >= 31 { "  ROOM SETTINGS    R reset room" } else { "  ROOM SETTINGS" }
+    v.text(title, tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
     let s0 = d.cfg.room_cursor == 0
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if s0 { highlight() } else { base() } }) { mut v =>
         v.text(if s0 { "  › Visibility   " } else { "    Visibility   " }, tui.TextOptions { foreground: if s0 { mint() } else { soft() } })

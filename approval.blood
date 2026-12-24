@@ -1,0 +1,148 @@
+namespace blood_kea
+
+@derive(Copy)
+enum ApprovalPhase { Loading, Choose, Confirm, Sending }
+
+struct Approval {
+    ticket: u64,
+    target: ApprovalTarget,
+    requests: Vec<PermissionRequest> = [],
+    index: u64 = 0,
+    choice: Option<u64> = .None,
+    scroll: u64 = 0,
+    max_scroll: u64 = 0,
+    page: u64 = 1,
+    shown: bool = false,
+    confirmed: bool = false,
+    phase: ApprovalPhase = .Loading,
+}
+
+fn Desk.open_approval(mut d: Desk) -> Intent {
+    if d.approval.is_some() || !(d.mode is .Context) || d.ctx.in_history { return .Stay }
+    if !d.online { d.ctx.notice = "Offline · permissions unavailable"; return .Stay }
+    // Do not follow selected_agent's first-row fallback if the card just left.
+    let .Some(i) = d.live.find_agent(d.ctx.agent_id) else { d.ctx.notice = "No agent selected"; return .Stay }
+    let s = d.live.agents[i].session
+    let handle = if s.handle is .Some(h) { h.clone() } else { "" }
+    let target = ApprovalTarget {
+        room: d.id(), session: s.id.clone(), handle, driver: s.driver.clone(), cwd: s.cwd.clone(),
+    }
+    if !target.matches(s) {
+        d.ctx.notice = "No pending permission for this agent"
+        return .Stay
+    }
+    d.ctx.notice = ""
+    d.approval = .Some(Approval { ticket: 0, target: move target })
+    .Approval
+}
+
+priv fn Desk.close_approval(mut d: Desk, move notice: str) {
+    if d.approval is .Some(a) && d.id() == a.target.room && d.ctx.agent_id == a.target.session {
+        d.ctx.notice = move notice
+    }
+    d.approval = .None
+}
+
+fn Desk.check_approval(mut d: Desk) {
+    let .Some(a) = d.approval else { return }
+    // Once dispatched, only our own reply says whether the answer was sent.
+    if a.phase is .Sending { return }
+    if !d.online { d.close_approval("Offline · permissions closed"); return }
+    if d.mode is .Context && !d.ctx.in_history && d.ctx.agent_id == a.target.session && d.id() == a.target.room
+        && d.live.find_agent(a.target.session) is .Some(i) && a.target.matches(d.live.agents[i].session) { return }
+    d.close_approval("Agent changed · permissions closed")
+}
+
+fn Desk.approval_resolved(mut d: Desk, session: str, request: str) {
+    let .Some(a) = d.approval else { return }
+    if a.phase is .Sending || a.target.session != session { return }
+    // Never splice a new choice into a reviewed snapshot, even during a load.
+    let known = for r in a.requests { if r.request_id == request { break true } } else { false }
+    if a.phase is .Loading || known {
+        d.close_approval("Permissions changed · reopen with p")
+    }
+}
+
+priv fn Approval.navigate(mut a: Approval, c: u32) {
+    if c == terminal.KEY_PAGE_DOWN || c == terminal.KEY_PAGE_UP {
+        let pos = if c == terminal.KEY_PAGE_DOWN { a.scroll.saturating_add(a.page) } else { a.scroll.saturating_sub(a.page) }
+        a.scroll = std.num.min(a.max_scroll, pos)
+    } else if !(a.phase is .Choose) { return }
+    else if c == '[' || c == ']' || c == terminal.KEY_TAB {
+        let n = a.requests.len()
+        if n < 2 { return }
+        a.index = if c == '[' { (a.index + n - 1) % n } else { (a.index + 1) % n }
+        a.choice = .None
+        a.scroll = 0
+        a.max_scroll = 0
+    } else if c == 'j' || c == terminal.KEY_DOWN || c == 'k' || c == terminal.KEY_UP {
+        let count = a.requests[a.index].options.len()
+        if count == 0 { return }
+        let down = c == 'j' || c == terminal.KEY_DOWN
+        let next = if a.choice is .Some(i) {
+            if down { std.num.min(i + 1, count - 1) } else { i.saturating_sub(1) }
+        } else if down { 0u64 } else { count - 1 }
+        a.choice = .Some(next)
+    } else { return }
+    a.shown = false
+}
+
+fn Desk.approval_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind != terminal.KEY_PRESS || key.mods != 0 { return .Stay }
+    d.check_approval()
+    let .Some(a) = std.mem.replace(mut d.approval, .None) else { return .Stay }
+    let c = key.code
+    a.confirmed = false
+    if c == terminal.KEY_ESCAPE && !(a.phase is .Sending) {
+        if !(a.phase is .Confirm) { return .Stay }
+        a.phase = .Choose
+        a.shown = false
+    } else if a.phase is .Choose && c == terminal.KEY_ENTER && a.choice.is_some() && a.shown {
+        a.phase = .Confirm
+        a.shown = false
+    } else if a.phase is .Confirm && c == 'y' && a.shown {
+        a.confirmed = true
+    } else if a.phase is .Choose | .Confirm { a.navigate(c) }
+    let intent = if a.confirmed { Intent.Approval } else { .Stay }
+    d.approval = .Some(move a)
+    intent
+}
+
+fn Desk.plan_approval(mut d: Desk) -> Option<Command> {
+    d.check_approval()
+    let .Some(current) = d.approval else { return .None }
+    let task = if current.phase is .Loading && current.ticket == 0 {
+        ApprovalTask.Load(current.target.clone())
+    } else if current.phase is .Confirm && current.confirmed && current.shown {
+        let .Some(i) = current.choice else { return .None }
+        let request = current.requests[current.index]
+        let option_id = request.options[i].option_id.clone()
+        ApprovalTask.Answer { target: current.target.clone(), request: request.clone(), option_id }
+    } else { return .None }
+    let .Some(a) = std.mem.replace(mut d.approval, .None) else { return .None }
+    d.approval_ticket += 1
+    a.ticket = d.approval_ticket
+    if a.phase is .Confirm { a.phase = .Sending; a.shown = false; a.confirmed = false }
+    d.approval = .Some(move a)
+    .Some(.Approval { ticket: d.approval_ticket, task: move task })
+}
+
+fn Desk.finish_approval(mut d: Desk, ticket: u64, move reply: Result<ApprovalReply, Problem>) {
+    d.check_approval()
+    let .Some(current) = d.approval else { return }
+    if ticket == 0 || current.ticket != ticket || !(current.phase is .Loading | .Sending) { return }
+    let loading = current.phase is .Loading
+    match move reply {
+        .Err(problem) => d.close_approval("Permission · ${clean_one_line(problem.reason)}"),
+        .Ok(.Sent) => if !loading { d.close_approval("Permission response sent") },
+        .Ok(.Loaded(requests)) => {
+            if !loading { return }
+            if requests.is_empty() { d.close_approval("No pending permissions"); return }
+            let .Some(a) = std.mem.replace(mut d.approval, .None) else { return }
+            a.requests = move requests
+            a.phase = .Choose
+            a.shown = false
+            d.approval = .Some(move a)
+        },
+    }
+}

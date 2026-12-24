@@ -1,0 +1,82 @@
+namespace blood_kea
+
+priv fn approval_screen(driver: str, move options: Vec<PermissionOption>) -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.mode = .Context
+    d.ctx.agent_id = "agent-1"
+    d.live.seed([Session {
+        id: "agent-1", handle: .Some("fern"), status: "waiting_permission", channel: .Some("ch-7"),
+        driver: driver.clone(), cwd: "/work/green field",
+    }], 1)
+    let _ = d.open_approval()
+    let .Some(.Approval { ticket, .. }) = d.plan_approval() else { assert false; return move d }
+    let request = PermissionRequest {
+        request_id: "example", session_id: "agent-1", title: "Read the report?",
+        detail: .Some("${std.text.repeat("line of detail\n", 15)}final detail"), options: move options,
+    }
+    d.finish_approval(ticket, .Ok(.Loaded([move request])))
+    move d
+}
+
+test "Permission: phone review shows the harness label and ID, not an inferred policy" {
+    provide { std.sys.Clock.Fixed } {
+        let d = approval_screen("codex", [
+            PermissionOption { option_id: "accept_session", label: "Allow for session", kind: .Some("allow_always") },
+        ])
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("@fern · codex · #garden") && app.contains("Session cwd: /work/green field")
+        assert app.contains("Read the report?") && !app.contains("final detail") && app.contains("Enter review")
+        assert d.approval is .Some(a) && !a.shown && a.choice.is_none() && a.max_scroll > 0 && a.page > 1
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("final detail") && app.contains("› Allow for session")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Label: \"Allow for session\"") && app.contains("ID: \"accept_session\"")
+        assert !app.contains("allow_always") && app.contains("y send") && app.contains("Esc back")
+        assert d.approval is .Some(review) && review.shown && review.phase is .Confirm
+        app.resize(30, 6)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("y send") && d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    }
+}
+
+test "Permission: ACP can distinguish two Allow choices by kind alone" {
+    provide { std.sys.Clock.Fixed } {
+        let d = approval_screen("agy", [
+            PermissionOption { option_id: "1", label: "Allow", kind: .Some("allow_once") },
+            PermissionOption { option_id: "2", label: "Allow", kind: .Some("allow_always") },
+        ])
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = d.key(tui.KeyEvent { code: 'k' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("allow_once") && app.contains("allow_always")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Kind: \"allow_always\"") && app.contains("ID: \"2\"") && app.contains("y send")
+    }
+}
+
+test "Permission: a long Pi label cannot arm a clipped response on resize" {
+    provide { std.sys.Clock.Fixed } {
+        let d = approval_screen("pi", [
+            PermissionOption { option_id: "  任意  ", label: "${std.text.repeat("choice ", 90)}scope-tail" },
+            PermissionOption { option_id: "__cancel__", label: "Cancel" },
+        ])
+        let app = tui.TestApp.new<Intent>(108, 28)
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("scope-tail") && app.contains("ID: \"  任意  \"") && app.contains("y send")
+        app.resize(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Option too long") && !app.contains("y send")
+        assert d.approval is .Some(a) && !a.shown && a.choice == .Some(0)
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    }
+}

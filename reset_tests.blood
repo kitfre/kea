@@ -1,0 +1,106 @@
+namespace blood_kea
+
+priv fn reset_desk() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.live.seed([
+        Session { id: "a", handle: .Some("oak"), status: "idle", channel: .Some("ch-7") },
+        Session { id: "b", handle: .Some("fern"), status: "idle", channel: .Some("ch-7") },
+    ], 1)
+    move d
+}
+
+priv fn type_reset(mut d: Desk) {
+    for c in "reset".chars() { assert d.key(tui.KeyEvent { code: c }) == .Stay }
+}
+
+test "Reset room: Keep Notes defaults on; changing it requires a fresh typed confirmation" {
+    provide { std.sys.Clock.Fixed } {
+        let d = reset_desk()
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_SHIFT })
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Reset room #garden") && app.contains("[x] Keep Notes") && app.contains("Type reset then Enter")
+        assert app.contains("stopped agents only") && app.contains("Cannot be undone")
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"reset")
+        assert d.key(enter) == .Stay && d.plan_reset().is_none()
+        type_reset(mut d)
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT }) == .Stay
+        let _ = d.key(tui.KeyEvent { code: ' ' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Notes will be erased") && d.key(enter) == .Stay
+        type_reset(mut d)
+        let confirm = d.key(enter)
+        let .Some(.Reset(request)) = d.plan(confirm) else { assert false; return }
+        assert request.room == "ch-7" && request.target is .Room { keep_notes: false }
+        assert d.key(enter) == .Stay && d.plan_reset().is_none()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.reset is .Some(p) && p.pending && p.request == request
+        assert d.key(tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }) == .Quit
+    }
+}
+
+test "Reset agent: require a painted prompt and keep the selected session through reorder" {
+    provide { std.sys.Clock.Fixed } {
+        let d = reset_desk()
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = d.key(tui.KeyEvent { code: 'R' })
+        let yes = tui.KeyEvent { code: 'y' }
+        assert d.key(yes) == .Stay && d.plan_reset().is_none()
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Reset agent @fern") && app.contains("hibernate") && app.contains("y reset agent")
+        assert d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+        let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"y")
+        assert d.plan_reset().is_none()
+        d.live.agents[0].session.status = "running"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.ctx.cursor == 1 && d.key(yes) == .ConfirmReset
+        let .Some(.Reset(request)) = d.plan_reset() else { assert false; return }
+        assert request.target is .Agent { session, handle } && session == "b" && handle == "fern"
+        assert d.plan_reset().is_none()
+    }
+}
+
+test "Reset agent: no fallback after removal, busy transition or disconnect" {
+    provide { std.sys.Clock.Fixed } {
+        for change in ["gone", "busy", "offline"] {
+            let d = reset_desk()
+            let _ = d.key(tui.KeyEvent { code: 'a' })
+            let _ = d.key(tui.KeyEvent { code: 'R' })
+            let app = tui.TestApp.new<Intent>(47, 18)
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert d.key(tui.KeyEvent { code: 'y' }) == .ConfirmReset
+            if change == "gone" { let _ = d.live.remove_session("b") }
+            if change == "busy" { d.live.agents[1].session.status = "waiting_permission" }
+            if change == "offline" { d.online = false }
+            assert d.plan_reset().is_none() && d.reset.is_none() && !d.ctx.notice.is_empty()
+        }
+    }
+}
+
+test "Reset room: reject busy rooms, cancel on Escape and never follow a room change" {
+    provide { std.sys.Clock.Fixed } {
+        let d = reset_desk()
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        let reset = tui.KeyEvent { code: 'R' }
+        d.live.agents[0].session.status = "starting"
+        let _ = d.key(reset)
+        assert d.reset.is_none() && d.cfg.notice.contains("busy")
+        d.live.agents[0].session.status = "idle"
+        let _ = d.key(reset)
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.reset.is_none() && d.mode is .Config
+        let _ = d.key(reset)
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        type_reset(mut d)
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .ConfirmReset
+        let other = fixture(1)
+        other.id = "ch-8"
+        d.refresh(move other)
+        assert d.plan_reset().is_none() && d.reset.is_none()
+    }
+}

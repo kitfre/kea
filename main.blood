@@ -136,6 +136,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                 }
                 if changes.refresh_board(mut desk) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 if changes.live { desk.stream.live_dirty = true }
+                desk.check_approval()
                 if changes.history || changes.rail || changes.live || changes.resync || changes.notes || changes.board {
                     screen.rt.mark_dirty()
                 }
@@ -144,6 +145,10 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
         } catch {
             std.sys.IoError { .. } => {
                 desk.online = false
+                desk.check_approval()
+                // A confirmation must not survive a change of connection.
+                // A submitted request, however, still owns its one reply.
+                if desk.reset is .Some(prompt) && !prompt.pending { desk.reset = .None }
                 desk.invalidate_repl()
                 desk.disarm_hooks()
                 desk.live.clear_all()
@@ -277,6 +282,8 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             d.ctx.notice = if retry_interrupted { "Resuming @$handle…" } else { "Waking @$handle…" }
             .Some(.ResumeAgent { room_id: d.id(), session_id: sess.id.clone(), handle, retry_interrupted })
         },
+        .Approval => d.plan_approval(),
+        .ConfirmReset => d.plan_reset(),
         .CancelAgent => {
             let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
             let sess = d.live.agents[aidx].session
@@ -540,6 +547,7 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk,
             .Err(_) => break,
         }
     }
+    d.check_approval()
 }
 
 // A phone keyboard can change the PTY size without a final SIGWINCH.

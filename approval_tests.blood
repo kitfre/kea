@@ -1,0 +1,134 @@
+namespace blood_kea
+
+priv fn permission_cards() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.live.seed([
+        Session { id: "s1", handle: .Some("fern"), channel: .Some("ch-7"), driver: "pi", cwd: "/demo", status: "waiting_permission" },
+        Session { id: "s2", handle: .Some("oak"), channel: .Some("ch-7"), status: "waiting_permission" },
+    ], 1)
+    assert d.key(tui.KeyEvent { code: 'a' }) == .Stay && d.ctx.agent_id == "s1"
+    move d
+}
+
+priv fn load_permissions(mut d: Desk) -> u64 {
+    let intent = d.key(tui.KeyEvent { code: 'p' })
+    assert intent == .Approval
+    let .Some(.Approval { ticket, task: .Load(target) }) = d.plan(intent) else { assert false; return 0 }
+    assert target.session == "s1" && target.room == "ch-7" && target.handle == "fern" && target.cwd == "/demo" && target.driver == "pi"
+    assert d.plan_approval().is_none()
+    ticket
+}
+
+priv fn permission_choices(mut d: Desk, ticket: u64) {
+    let requests: Vec<PermissionRequest> = [
+        PermissionRequest { session_id: "s1", request_id: "r1", title: "Read?", options: [
+            PermissionOption { option_id: "accept_session", label: "Allow for session", kind: .Some("allow_always") },
+        ] },
+        PermissionRequest { session_id: "s1", request_id: "r2", title: "Pick one", options: [
+            PermissionOption { option_id: "__cancel__", label: "Cancel" },
+            PermissionOption { option_id: " blue ", label: "Blue" },
+        ] },
+    ]
+    assert d.apply(.Approval { ticket, reply: .Ok(.Loaded(move requests)) }, 2).is_none()
+}
+
+test "Permission: review only a painted choice, then fresh y on a painted confirmation sends once" {
+    provide { std.sys.Clock.Fixed } {
+        let d = permission_cards()
+        let ticket = load_permissions(mut d)
+        permission_choices(mut d, ticket)
+        let app = tui.TestApp.new<Intent>(100, 32)
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let yes = tui.KeyEvent { code: 'y' }
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.key(enter) == .Stay && d.approval is .Some(a) && a.choice.is_none() && a.phase is .Choose
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: ']' })
+        assert d.approval is .Some(a) && a.index == 1 && a.choice.is_none() && !a.shown
+        let _ = d.key(tui.KeyEvent { code: 'k' })
+        assert d.key(enter) == .Stay && d.approval is .Some(a) && a.phase is .Choose
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT })
+        assert d.approval is .Some(a) && a.phase is .Choose && a.shown
+        let _ = d.key(enter)
+        assert d.key(yes) == .Stay && d.approval is .Some(a) && a.phase is .Confirm && !a.shown
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"y")
+        assert d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+        assert d.key(enter) == .Stay && d.plan_approval().is_none()
+        let send = d.key(yes)
+        let .Some(.Approval { ticket: sent, task: .Answer { target, request, option_id } }) = d.plan(send) else { assert false; return }
+        assert sent != ticket && target.session == "s1" && request.request_id == "r2" && option_id == " blue "
+        d.approval_resolved("s1", "r2")
+        d.live.agents[0].session.status = "running"
+        d.check_approval()
+        d.finish_approval(ticket, .Err(Problem { reason: "late" }))
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.approval is .Some(a) && a.phase is .Sending && d.key(yes) == .Stay && d.plan_approval().is_none()
+        d.finish_approval(sent, .Ok(.Sent))
+        assert d.approval.is_none() && d.ctx.notice.contains("sent")
+    }
+}
+
+test "Permission: Esc abandons a load, review or chooser; stale replies cannot replace choices" {
+    provide { std.sys.Clock.Fixed } {
+        let d = permission_cards()
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let stale = load_permissions(mut d)
+        let _ = d.key(esc)
+        let fresh = load_permissions(mut d)
+        permission_choices(mut d, stale)
+        assert d.approval is .Some(a) && a.phase is .Loading && a.ticket == fresh
+        permission_choices(mut d, fresh)
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let app = tui.TestApp.new<Intent>(100, 32)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        d.finish_approval(fresh, .Ok(.Loaded([])))
+        assert d.approval is .Some(a) && a.phase is .Confirm
+        let _ = d.key(esc)
+        assert d.approval is .Some(a) && a.phase is .Choose && !a.shown
+        let _ = d.key(esc)
+        assert d.approval.is_none() && d.mode is .Context && d.plan_approval().is_none()
+    }
+}
+
+test "Permission: resolution invalidates a matching snapshot or racing load, not another session" {
+    let d = permission_cards()
+    let stale = load_permissions(mut d)
+    d.approval_resolved("s1", "r1")
+    permission_choices(mut d, stale)
+    assert d.approval.is_none()
+    let fresh = load_permissions(mut d)
+    permission_choices(mut d, fresh)
+    d.approval_resolved("s2", "r1")
+    d.approval_resolved("s1", "old")
+    assert d.approval.is_some()
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"session_permission_resolved","session_id":"s1","request_id":"r1"}"#, mut d, "me", 3)?
+    assert d.approval.is_none() && d.plan_approval().is_none()
+}
+
+test "Permission: never follow a replacement card or dispatch after a target change" {
+    provide { std.sys.Clock.Fixed } {
+        for change in ["gone", "busy", "cwd", "offline"] {
+            let d = permission_cards()
+            let ticket = load_permissions(mut d)
+            permission_choices(mut d, ticket)
+            let app = tui.TestApp.new<Intent>(100, 32)
+            let _ = d.key(tui.KeyEvent { code: 'j' })
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert d.key(tui.KeyEvent { code: 'y' }) == .Approval
+            if change == "gone" { let _ = d.live.remove_session("s1") }
+            if change == "busy" { d.live.agents[0].session.status = "running" }
+            if change == "cwd" { d.live.agents[0].session.cwd = "/other" }
+            if change == "offline" { d.online = false }
+            assert d.plan_approval().is_none() && d.approval.is_none()
+            if change != "cwd" { assert d.key(tui.KeyEvent { code: 'p' }) == .Stay && d.approval.is_none() }
+        }
+    }
+}

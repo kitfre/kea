@@ -9,6 +9,17 @@ fn fixture(first: u64) -> Room {
     Room { id: "ch-7", name: "garden", visibility: "private", messages }
 }
 
+test "room reset discards earlier reads, even after fresh messages arrive" {
+    let d = Desk.new(.Some(fixture(10)))
+    let batch = Changes {}
+    batch.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#, mut d, "you", 20)?
+    let _ = d.apply(.RoomRefreshed { room: fixture(30), started_ns: 21 }, 22)
+    let _ = d.apply(.RoomRefreshed { room: fixture(10), started_ns: 19 }, 23)
+    let _ = d.apply(.OlderLoaded { room_id: "ch-7", page: HistoryPage { messages: fixture(1).messages }, started_ns: 18 }, 24)
+    let _ = d.apply(.SearchDone { room_id: "ch-7", query: "old", hits: [], started_ns: 17 }, 25)
+    assert d.has_seq(30) && !d.has_seq(10) && !d.has_seq(1) && d.search.last_query.is_empty()
+}
+
 test "a shifted history window and a narrower terminal keep the same reading position" {
     let d = Desk.new(.Some(fixture(10)))
     d.layout(60, 4)

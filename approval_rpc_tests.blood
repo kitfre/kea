@@ -1,0 +1,92 @@
+namespace blood_kea
+
+priv fn wire_target() -> ApprovalTarget {
+    ApprovalTarget { room: "ch-7", session: "s1", handle: "fern", driver: "codex", cwd: "/repo" }
+}
+
+priv const WIRE_REQUEST: str = r#"{"requestId":"p1","sessionId":"s1","title":"Run tests?","detail":"blood test","options":[{"optionId":"accept_session","label":"Allow for session","kind":"allow_always"},{"optionId":"decline","label":"Deny"}]}"#
+
+priv fn wire_pending(rows: str) -> str {
+    let agent = r#"{"id":"s1","handle":"fern","channelId":"ch-7","driver":"codex","cwd":"/repo","status":"waiting_permission"}"#
+    "{\"type\":\"sessions\",\"sessions\":[$agent],\"pending_permissions\":[$rows]}"
+}
+
+test "Approval wire: load just the selected session, recheck, send the offered ID not its kind" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let other = r#"{"requestId":"p1","sessionId":"s2","title":"Unrelated"}"#
+        assert replies.try_send(wire_pending("$other,$WIRE_REQUEST")) is .Ok(_)
+        let .Loaded(rows) = client.run_approval(.Load(wire_target()))? else { assert false; return }
+        assert rows.len() == 1 && rows[0].session_id == "s1" && rows[0].request_id == "p1"
+        assert rows[0].options[0].label == "Allow for session" && rows[0].options[0].kind is .Some("allow_always")
+        assert replies.try_send(wire_pending(WIRE_REQUEST)) is .Ok(_)
+        assert replies.try_send(r#"{"type":"ok"}"#) is .Ok(_)
+        let answer = ApprovalTask.Answer { target: wire_target(), request: rows[0].clone(), option_id: "accept_session" }
+        assert client.run_approval(move answer)? is .Sent
+        for _ in 0..2 {
+            let .Ok(read) = calls.try_recv() else { assert false; return }
+            assert read.line == "{\"type\":\"list_sessions\"}\n"
+        }
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let expected = r#"{"type":"session_permission_respond","session_id":"s1","request_id":"p1","option_id":"accept_session"}"#
+        assert call.line == "$expected\n" && calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Approval wire: changed, missing, ambiguous or unoffered choices stop at the fresh list" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let same = wire_pending(WIRE_REQUEST)
+        for snapshot in [
+            wire_pending(""), same.replace("/repo", "/elsewhere"), same.replace("waiting_permission", "running"),
+            same.replace("blood test", "blood build"), same.replace("Allow for session", "Allow always"),
+            wire_pending("$WIRE_REQUEST,$WIRE_REQUEST"), same.clone(),
+        ] {
+            let option_id = if snapshot == same { "not_offered" } else { "accept_session" }
+            let request = std.json.decode<PermissionRequest>(WIRE_REQUEST)?
+            assert replies.try_send(snapshot.clone()) is .Ok(_)
+            let task = ApprovalTask.Answer { target: wire_target(), request, option_id }
+            let .Err(_) = try client.run_approval(move task) else { assert false; return }
+            let .Ok(read) = calls.try_recv() else { assert false; return }
+            assert read.line == "{\"type\":\"list_sessions\"}\n" && calls.try_recv() is .Err(.Empty)
+        }
+        // Reject even on the initial read, before an ambiguous choice can be painted.
+        for bad in [same.replace("decline", "accept_session"), same.replace("accept_session", "")] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let .Err(_) = try client.run_approval(.Load(wire_target())) else { assert false; return }
+        }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Approval wire: Pi select stays literal and a lost or unexpected reply never retries" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let row = r#"{"requestId":"p2","sessionId":"s1","title":"Pick","options":[{"optionId":"  A / B  ","label":"  A / B  "}]}"#
+        for response in [r#"{"type":"sessions","sessions":[]}"#, ""] {
+            let target = wire_target()
+            target.driver = "pi"
+            let request = std.json.decode<PermissionRequest>(row)?
+            assert replies.try_send(wire_pending(row).replace("codex", "pi")) is .Ok(_)
+            assert replies.try_send(response.clone()) is .Ok(_)
+            let task = ApprovalTask.Answer { target, request, option_id: "  A / B  " }
+            let .Err(problem) = try client.run_approval(move task) else { assert false; return }
+            assert problem.reason.contains("unconfirmed") && calls.try_recv() is .Ok(_)
+            let .Ok(sent) = calls.try_recv() else { assert false; return }
+            assert std.json.Cursor.new(sent.line).field("option_id")?.as_str()? == "  A / B  "
+            assert calls.try_recv() is .Err(.Empty)
+        }
+    }
+}

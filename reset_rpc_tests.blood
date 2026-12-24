@@ -1,0 +1,64 @@
+namespace blood_kea
+
+test "Reset RPC: keep Notes uses a distinct request and never downgrades or retries" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "Fern.Field", session: "kea-fern-field" }
+        let keep = ResetRequest { room: "ch-7", target: .Room { keep_notes: true } }
+        let clear = ResetRequest { room: "ch-7", target: .Room { keep_notes: false } }
+        let ok = r#"{"type":"channel_reset","channel":{"id":"ch-7","kind":"room"},"pruned_session_ids":["old"]}"#
+        assert replies.try_send(ok.clone()) is .Ok(_)
+        assert client.reset(clear)? is .Room
+        let .Ok(full) = calls.try_recv() else { assert false; return }
+        assert full.line == "{\"type\":\"channel_reset\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\"}\n"
+        assert replies.try_send(move ok) is .Ok(_)
+        assert client.reset(keep)? is .Room
+        let .Ok(saved) = calls.try_recv() else { assert false; return }
+        assert saved.line == "{\"type\":\"channel_reset_keeping\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\",\"keep_key\":\"room/notes\"}\n"
+        assert calls.try_recv() is .Err(.Empty)
+
+        assert replies.try_send(r#"{"type":"error","message":"unknown variant channel_reset_keeping"}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"channel_reset","channel":{"id":"ch-8"}}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"ok"}"#) is .Ok(_)
+        // No fourth reply: the daemon disconnected before confirming the reset.
+        for expected in ["unknown variant", "Outcome unknown", "Outcome unknown", "disconnected"] {
+            let .Err(problem) = try client.reset(keep) else { assert false; return }
+            assert problem.reason.contains(expected) && problem.uncertain == (expected != "unknown variant")
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            assert call.line == saved.line && calls.try_recv() is .Err(.Empty)
+        }
+        let other = Client { socket: "fixture", handle: "you", session: "agent" }
+        let .Err(_) = try other.reset(clear) else { assert false; return }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Reset RPC: target the session ID, confirm the same hibernated agent in the same room" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let request = ResetRequest { room: "ch-7", target: .Agent { session: "s1", handle: "ash" } }
+        assert replies.try_send(r#"{"type":"session_reset","session":{"id":"s1","handle":"ash","channelId":"ch-7","status":"hibernated"}}"#) is .Ok(_)
+        let .Agent(agent) = client.reset(request)? else { assert false; return }
+        assert agent.id == "s1" && agent.status == "hibernated"
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        assert call.line == "{\"type\":\"session_reset\",\"session_id\":\"s1\"}\n"
+        for wrong in [
+            r#"{"id":"s2","handle":"ash","channelId":"ch-7","status":"hibernated"}"#,
+            r#"{"id":"s1","handle":"ash","channelId":"ch-8","status":"hibernated"}"#,
+            r#"{"id":"s1","handle":"fir","channelId":"ch-7","status":"hibernated"}"#,
+            r#"{"id":"s1","handle":"ash","channelId":"ch-7","status":"running"}"#,
+        ] {
+            assert replies.try_send("{\"type\":\"session_reset\",\"session\":$wrong}") is .Ok(_)
+            let .Err(problem) = try client.reset(request) else { assert false; return }
+            assert problem.uncertain
+            assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}

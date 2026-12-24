@@ -1,0 +1,117 @@
+namespace blood_kea
+
+// Keep the pending request until its own RPC completes. A broadcast can win
+// the race, followed by fresh messages or activity before that completion.
+fn Desk.observe_reset(mut d: Desk, room: str, agent: str = "") {
+    let .Some(p) = d.reset else { return }
+    if p.request.room != room { return }
+    if !agent.is_empty() && !(p.request.target is .Agent { session, .. } && session == agent) { return }
+    if std.mem.replace(mut d.reset, .None) is .Some(prompt) && prompt.pending {
+        prompt.observed = true
+        d.reset = .Some(move prompt)
+    }
+}
+
+fn Desk.apply_agent_reset(mut d: Desk, move session: Session, now_ns: u64) {
+    if d.ctx.agent_id == session.id {
+        d.ctx.reset_activity()
+        d.ctx.next_history = .None
+        d.ctx.notice = ""
+    }
+    d.live.clear_queued_for(session.id)
+    let _ = d.live.upsert_session(move session, now_ns, true)
+    let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+    d.stream.live_dirty = true
+}
+
+priv fn Room.clear_chat(mut r: Room) {
+    // Sequence numbers keep increasing across a reset. Leaving even one old
+    // message would let Desk.refresh prepend it as a loaded history page.
+    r.messages.clear()
+    r.older_cursor = .None
+    r.unread = 0
+    r.repl_epoch = .None
+}
+
+priv fn Notes.after_room_reset(mut n: Notes) {
+    let next = Notes.new()
+    next.ticket = n.ticket + 1
+    if n.editing() {
+        // Retain the editor, not the old write revision or handoff target.
+        next.editor = move n.editor
+        next.mode = n.mode
+        next.tone = n.tone
+        next.stale = true
+        next.notice = "Room reset · unsaved draft"
+    } else if n.mode is .Queue { next.mode = .Queue }
+    n = move next
+}
+
+fn Desk.apply_room_reset(mut d: Desk, id: str, now_ns: u64) {
+    d.reset_at.insert(id.clone(), now_ns)
+    d.live.clear_channel(id)
+    let _ = d.nav.observe(id, 0)
+    let count = d.search.hits.len()
+    d.search.hits.retain { hit => hit.channel_id != id }
+    if count != d.search.hits.len() { d.search.filter(d.id()) }
+    if id != d.id() {
+        if d.saved.remove(id) is .Some(place) {
+            d.saved.insert(id.clone(), Place { draft: move place.draft })
+        }
+        // A Quick Ask thread can still be showing this room behind it.
+        if d.ask.parked is .Some(old) && old.id == id {
+            if std.mem.replace(mut d.ask.parked, .None) is .Some(room) {
+                room.clear_chat()
+                d.ask.parked = .Some(move room)
+            }
+            d.ask.backdrop = Stream {}
+        }
+        return
+    }
+    if std.mem.replace(mut d.room, .None) is .Some(room) {
+        room.clear_chat()
+        d.room = .Some(move room)
+    }
+    d.stream = Stream {}
+    d.ctx.reset_activity()
+    d.ctx.next_history = .None
+    d.ctx.notice = ""
+    d.sync_repl()
+    d.board = Board { tab: d.board.tab, ticket: d.board.ticket }
+    d.notes.after_room_reset()
+}
+
+fn Desk.finish_reset(mut d: Desk, request: ResetRequest, move result: Result<ResetReceipt, ResetFailure>, now_ns: u64) -> Option<Command> {
+    let .Some(prompt) = d.reset else { return .None }
+    if !prompt.pending || prompt.request != request { return .None }
+    let observed = prompt.observed
+    d.reset = .None
+    let active = request.room == d.id()
+    match move result {
+        .Err(problem) => {
+            if active { d.reset_notice("Reset · ${clean_one_line(problem.reason)}") }
+            // A dropped connection can lose both the receipt and the event.
+            // Replace, never merge, the next snapshot. Do not repeat the reset.
+            if !observed && request.target is .Room { .. } && problem.uncertain {
+                d.apply_room_reset(request.room, now_ns)
+                if active { return .Some(.Sync { active_room: d.id() }) }
+            }
+        },
+        .Ok(.Agent(session)) => {
+            // Never reinsert a removed agent or move one back from another room.
+            if !observed && d.live.find_agent(session.id) is .Some(i) && d.live.agents[i].session.channel == session.channel {
+                d.apply_agent_reset(move session, now_ns)
+            }
+            if active && request.target is .Agent { handle, .. } { d.reset_notice("Reset @$handle") }
+        },
+        .Ok(.Room) => {
+            if !observed { d.apply_room_reset(request.room, now_ns) }
+            if active {
+                d.reset_notice("Room reset")
+                // Only the event carries the new roster. The receipt alone needs a refresh.
+                if !observed { return .Some(.Sync { active_room: d.id() }) }
+            }
+        },
+    }
+    .None
+}

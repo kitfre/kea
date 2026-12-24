@@ -15,6 +15,7 @@ test "context focus: permission and busy groups outrank idle stewards; selection
     ]
     d.live.agents[4].session.channel = .Some("ch-8")
     d.ctx.agent_id = "idle"
+    assert hints(d, true).contains("p review permission")
     assert d.ctx.room_agents(d.live, d.id()) == [3u64, 2, 1, 0]
     assert d.key(tui.KeyEvent { code: 'a' }) == .Stay
     assert d.ctx.agent_id == "gate" && d.ctx.cursor == 0

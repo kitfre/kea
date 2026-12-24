@@ -23,6 +23,8 @@ enum Intent {
     RefreshActivities,
     ResumeAgent,
     CancelAgent,
+    ConfirmReset,
+    Approval,
     SetModel(u64),
     LoadStatus,
     LoadBackup,
@@ -84,6 +86,10 @@ struct Desk {
     online: bool = false,
     sending: bool = false,
     confirm_quit: bool = false,
+    approval: Option<Approval> = .None,
+    approval_ticket: u64 = 0,
+    reset: Option<ResetPrompt> = .None,
+    reset_at: Map<str, u64>,
     cols: u16 = 0,
     default_cwd: str = "",
 }
@@ -102,7 +108,7 @@ fn Desk.new(move room: Option<Room> = .None, default_cwd: str = "") -> Desk {
     let cfg = ConfigState { editor: tui.TextInputState.multiline() }
     let d = Desk {
         room: .None, mode, nav, ctx, search, cfg, notes: Notes.new(), ask: Ask.new(), repl: RoomRepl.new(), saved: Map.new<str, Place>(),
-        draft: tui.TextInputState.multiline(), default_cwd: default_cwd.clone(),
+        draft: tui.TextInputState.multiline(), default_cwd: default_cwd.clone(), reset_at: Map.new<str, u64>(),
     }
     if room is .Some(r) {
         if r.ephemeral { d.ask.origin = .Some(.Channels) }
@@ -314,8 +320,10 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind == terminal.KEY_RELEASE { return .Stay }
     if d.confirm_quit { return d.quit_key(key) }
     let c = key.code
-    if d.voice.recording() { return d.voice_key(key) }
     let ctrl_c = key.mods == terminal.MOD_CTRL && c == 'c'
+    if d.approval.is_some() && !ctrl_c { return d.approval_key(key) }
+    if d.reset is .Some(prompt) && !(prompt.pending && ctrl_c) { return d.reset_key(key) }
+    if d.voice.recording() { return d.voice_key(key) }
     if d.mode is .Read && d.stream.pick.selected() {
         if ctrl_c || (key.mods == 0 && c == 'y') {
             return if key.kind == terminal.KEY_PRESS { .CopySelection } else { .Stay }
@@ -484,7 +492,7 @@ priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 }
 
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
-    if d.confirm_quit && !(event is .Key { .. }) { return .Stay }
+    if (d.confirm_quit || d.reset.is_some() || d.approval.is_some()) && !(event is .Key { .. }) { return .Stay }
     match event {
         .Key { code, mods, kind, .. } => d.key(tui.KeyEvent { code, mods, kind }),
         .Paste { span } => {

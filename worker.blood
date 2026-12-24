@@ -10,6 +10,8 @@ enum Command {
     Ask { ticket: u64, job: AskJob },
     Notes { room: str, ticket: u64, task: NoteTask },
     LoadBoard { room: str, ticket: u64 },
+    Approval { ticket: u64, task: ApprovalTask },
+    Reset(ResetRequest),
     Sync { active_room: str },
     ReloadChannels,
     ReadRoom { id: str, open: bool },
@@ -52,6 +54,8 @@ enum Outcome {
     Ask { ticket: u64, reply: AskReply },
     Notes { room: str, ticket: u64, reply: NoteReply },
     Board { room: str, ticket: u64, reply: BoardReply },
+    Approval { ticket: u64, reply: Result<ApprovalReply, Problem> },
+    Reset { request: ResetRequest, result: Result<ResetReceipt, ResetFailure> },
     ChannelsLoaded { channels: Vec<Channel> },
     ChannelsFailed { reason: str },
     SessionsLoaded { sessions: Vec<Session> },
@@ -61,9 +65,9 @@ enum Outcome {
     BackupLoaded(Backups),
     BackupFailed(str),
     StatusFailed { reason: str },
-    RoomOpened { room: Room },
+    RoomOpened { room: Room, started_ns: u64 = 0 },
     RoomOpenFailed { id: str, reason: str },
-    RoomRefreshed { room: Room },
+    RoomRefreshed { room: Room, started_ns: u64 = 0 },
     RoomMetaUpdated { channel: Channel, notice: str },
     RoomMetaFailed { reason: str },
     RoomCreated { room: Room, label: str },
@@ -80,11 +84,11 @@ enum Outcome {
     ModelSwitchFailed { room_id: str, reason: str },
     ActivitiesLoaded { session_id: str, ticket: u64, records: Vec<ActivityRecord>, announce: bool },
     ActivitiesFailed { session_id: str, ticket: u64, reason: str },
-    OlderLoaded { room_id: str, page: HistoryPage },
+    OlderLoaded { room_id: str, page: HistoryPage, started_ns: u64 = 0 },
     OlderFailed { room_id: str, reason: str },
-    SearchDone { room_id: str, query: str, hits: Vec<SearchHit> },
+    SearchDone { room_id: str, query: str, hits: Vec<SearchHit>, started_ns: u64 = 0 },
     SearchFailed { reason: str },
-    HitJumped { room: Option<Room>, older_pages: Vec<HistoryPage>, target_channel: str, target_seq: u64 },
+    HitJumped { room: Option<Room>, older_pages: Vec<HistoryPage>, target_channel: str, target_seq: u64, started_ns: u64 = 0 },
     HitJumpFailed { reason: str },
     SkillsLoaded { revision: u64, entries: Vec<SkillEntry>, notice: str },
     SkillsFailed { revision: u64, reason: str },
@@ -122,6 +126,9 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
     needs { Cant, UsageSources, ProjectRunner, HookRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    // A room reset can overtake reads on the other workers. A reply that
+    // started before the reset must not repopulate chat or search results.
+    let started_ns = std.sys.Clock.now()
     match cmd {
         .Repl { ticket, target, request } => {
             let reply = client.repl_room(move target, move request)
@@ -162,6 +169,14 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             let reply: BoardReply = try { .Loaded(client.read_board(room)?) } catch { Problem { reason } => .Failed(reason) }
             emit_outcome(sink, waker, .Board { room, ticket, reply: move reply })
         },
+        .Approval { ticket, task } => {
+            let reply = try client.run_approval(move task)
+            emit_outcome(sink, waker, .Approval { ticket, reply: move reply })
+        },
+        .Reset(request) => {
+            let result = try client.reset(request)
+            emit_outcome(sink, waker, .Reset { request: move request, result: move result })
+        },
         .Sync { active_room } => {
             try {
                 let channels = client.channels()?
@@ -172,7 +187,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             if !active_room.is_empty() {
                 try {
                     let room = client.read(active_room)?
-                    emit_outcome(sink, waker, .RoomRefreshed { room: move room })
+                    emit_outcome(sink, waker, .RoomRefreshed { room: move room, started_ns })
                 } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
             }
         },
@@ -187,9 +202,9 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 let room = client.read(id)?
                 if open {
                     if room.id != id { fail Problem { reason: "Unexpected channel" } }
-                    emit_outcome(sink, waker, .RoomOpened { room: move room })
+                    emit_outcome(sink, waker, .RoomOpened { room: move room, started_ns })
                 } else {
-                    emit_outcome(sink, waker, .RoomRefreshed { room: move room })
+                    emit_outcome(sink, waker, .RoomRefreshed { room: move room, started_ns })
                 }
             } catch {
                 Problem { reason } => {
@@ -269,13 +284,13 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         .LoadOlder { room_id, before_seq } => {
             try {
                 let page = client.history_page(room_id, .Some(before_seq), 80)?
-                emit_outcome(sink, waker, .OlderLoaded { room_id, page: move page })
+                emit_outcome(sink, waker, .OlderLoaded { room_id, page: move page, started_ns })
             } catch { Problem { reason } => emit_outcome(sink, waker, .OlderFailed { room_id, reason }) }
         },
         .RunSearch { room_id, query } => {
             try {
                 let hits = client.search(query, 40)?
-                emit_outcome(sink, waker, .SearchDone { room_id, query, hits: move hits })
+                emit_outcome(sink, waker, .SearchDone { room_id, query, hits: move hits, started_ns })
             } catch { Problem { reason } => emit_outcome(sink, waker, .SearchFailed { reason }) }
         },
         .JumpHit { target_channel, current_channel, target_seq } => {
@@ -299,7 +314,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 }
                 emit_outcome(sink, waker, .HitJumped {
                     room: move opened, older_pages: move older_pages,
-                    target_channel, target_seq,
+                    target_channel, target_seq, started_ns,
                 })
             } catch { Problem { reason } => emit_outcome(sink, waker, .HitJumpFailed { reason }) }
         },
@@ -383,6 +398,10 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
     }
 }
 
+priv fn Desk.current_read(d: Desk, room: str, started_ns: u64) -> bool {
+    started_ns >= (d.reset_at.lookup(room) ?? 0)
+}
+
 priv fn Desk.seed_sessions(mut d: Desk, move sessions: Vec<Session>, now_ns: u64) {
     d.live.seed(move sessions, now_ns)
     let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
@@ -396,7 +415,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     // switch rooms beneath an editor or a pending conditional write.
     if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
     // Keep the foreground view bound to its room, including pending REPL pastes.
-    if d.ask.active() || d.mode is .Repl | .Board {
+    if d.approval.is_some() || d.reset.is_some() || d.ask.active() || d.mode is .Repl | .Board {
         if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
         if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
     }
@@ -417,6 +436,8 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .Ask { ticket, reply } => return d.finish_ask(ticket, move reply, now_ns),
         .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
         .Board { room, ticket, reply } => return d.finish_board(room, ticket, move reply),
+        .Approval { ticket, reply } => d.finish_approval(ticket, move reply),
+        .Reset { request, result } => return d.finish_reset(request, move result, now_ns),
         .ChannelsLoaded { channels } => {
             d.projects.sync_channels(channels)
             d.ask.update(channels)
@@ -468,13 +489,15 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             if d.mode is .Usage { d.usage.notice = "Status: $reason" }
             else if d.mode is .Config { d.cfg.notice = "Status: $reason" }
         },
-        .RoomOpened { room } => d.open(move room),
+        .RoomOpened { room, started_ns } => {
+            if d.current_read(room.id, started_ns) { d.open(move room) }
+        },
         .RoomOpenFailed { id, reason } => {
             if !d.browsing() { d.mode = .Channels; d.nav.filter(id) }
             d.nav.notice = "Could not open: $reason"
         },
-        .RoomRefreshed { room } => {
-            if d.id() == room.id { d.refresh(move room) }
+        .RoomRefreshed { room, started_ns } => {
+            if d.id() == room.id && d.current_read(room.id, started_ns) { d.refresh(move room) }
         },
         .RoomMetaUpdated { channel, notice } => {
             d.apply_channel_meta(move channel)
@@ -558,8 +581,8 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
                 if d.ctx.agent_id == session_id { d.ctx.notice = "Activity: $reason" }
             }
         },
-        .OlderLoaded { room_id, page } => {
-            if d.id() == room_id {
+        .OlderLoaded { room_id, page, started_ns } => {
+            if d.id() == room_id && d.current_read(room_id, started_ns) {
                 let added = d.prepend_older(move page)
                 d.status = if added > 0 { "Loaded $added older messages" } else { "Beginning of history" }
             }
@@ -567,18 +590,20 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .OlderFailed { room_id, reason } => {
             if d.id() == room_id { d.status = "History: $reason" }
         },
-        .SearchDone { room_id, query, hits } => {
-            if d.id() != room_id { return .None }
+        .SearchDone { room_id, query, hits, started_ns } => {
+            if d.id() != room_id || !d.current_read(room_id, started_ns) { return .None }
             // Global Cant hits include ephemeral rooms and have no visibility metadata.
             // Discard their snippets before they can be displayed or selected for JumpHit.
             hits.retain { hit =>
+                if !d.current_read(hit.channel_id, started_ns) { return false }
                 if hit.channel_id == room_id { return true }
                 for ch in d.nav.channels { if ch.id == hit.channel_id { break true } } else { false }
             }
             d.search.apply(query, move hits, room_id)
         },
         .SearchFailed { reason } => d.search.notice = "Search: $reason",
-        .HitJumped { room, older_pages, target_channel, target_seq } => {
+        .HitJumped { room, older_pages, target_channel, target_seq, started_ns } => {
+            if !d.current_read(target_channel, started_ns) { return .None }
             if room is .Some(opened) { d.open(move opened) }
             if d.id() == target_channel {
                 for page in older_pages { let _ = d.prepend_older(page.clone()) }

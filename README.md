@@ -123,6 +123,19 @@ In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay
 
 Activity shows recent calls retained by Cant, including any truncation in the source. Timestamps and short excerpts of that agent’s room messages appear where history provides timing. Janet code is highlighted locally, never executed by the reader.
 
+## Approvals
+
+A waiting agent gets an amber card without interrupting your typing. Press `a`, select that agent and press `p` to see what it’s asking. Use `[` / `]` for other requests from that agent and `PgUp` / `PgDn` for details. The folder shown belongs to the session, not necessarily the command.
+
+Use `j` / `k` or the arrows to choose a response, `Enter` to review it, then `y` to send. `Esc` backs out without answering. **Kea only offers “Trust” or “Always” when the harness does.** For example, Codex’s *Allow for session* is not permanent. Kea shows the supplied choices, checks the request again before sending, and never stores a blanket approval or retries a response.
+
+## Reset context
+
+- **One agent:** Press `a`, select the agent, then press `R`. Check the name and press `y`. Cant clears that agent’s local turn history, context and watches, then puts it to sleep. Room chat, Board and other agents stay intact.
+- **Whole room:** Press `,` → Room → `R`. **Keep Notes** starts checked. `Space` toggles it. Type `reset` and press `Enter` to confirm, or `Esc` to cancel. This erases chat, agent contexts and shared room data, including decisions, frictions and receipts. Only the saved Notes cards survive if checked. Room settings, attached folders and your local chat draft stay. In a room with a steward, Cant removes peers and keeps the steward. Otherwise it removes only stopped agents.
+
+Neither reset can be undone. Wait for affected agents to finish first. Kea never retries a reset or falls back to deleting Notes if Cant can’t keep them. If the connection drops before confirmation, check the room before trying again.
+
 ## Board
 
 Press `b` while reading a room. Switch with `Tab` / `Shift+Tab` or jump by number. `Esc` returns to chat with your draft and reading position intact.

@@ -190,6 +190,15 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     let rid = d.id()
     let reading = d.ctx.in_history
+    // Reconciliation may select a replacement if the displayed agent just left.
+    if d.mode is .Context && !reading && c == 'p' && key.mods == 0 && key.kind == terminal.KEY_PRESS {
+        return d.open_approval()
+    }
+    if d.mode is .Context && !reading && reset_shortcut(key) {
+        let .Some(i) = d.live.find_agent(d.ctx.agent_id) else { d.ctx.notice = "No agent selected"; return .Stay }
+        let s = d.live.agents[i].session
+        return d.prompt_reset(.Agent { session: s.id.clone(), handle: agent_handle(s) })
+    }
     let agents = d.ctx.room_agents(d.live, rid)
     let row = d.ctx.reconcile(d.live, agents)
     if d.mode is .Context {

@@ -1,0 +1,126 @@
+namespace blood_kea
+
+priv fn approval_line(mut v: tui.View<Intent>, text: str, ink_color: tui.Color, bg: tui.Color, bold: bool = false) {
+    v.text_untrusted(" $text", tui.TextOptions {
+        width: .Fill, height: .Fixed(1), foreground: ink_color, background: bg, bold,
+    })
+}
+
+// Pi choices can be arbitrary strings, including a second "Cancel". Show
+// the actual ID and make controls and surrounding whitespace unambiguous.
+priv fn approval_quote(text: str) -> str {
+    let visible = terminal.sanitize_visible(text).replace("\"", "\\\"")
+    "\"$visible\""
+}
+
+// ACP can label both options "Allow" and put the scope only in kind.
+// Codex's accept_session is session-only despite its allow_always category.
+priv fn approval_kind(driver: str, option: PermissionOption) -> str {
+    if driver == "codex" && option.option_id == "accept_session" { return "" }
+    if option.kind is .Some(kind) { kind.clone() } else { "" }
+}
+
+priv fn approval_review(driver: str, option: PermissionOption) -> str {
+    let text = "Label: ${approval_quote(option.label)}\nID: ${approval_quote(option.option_id)}"
+    let kind = approval_kind(driver, option)
+    if !kind.is_empty() { text.push("\nKind: ${approval_quote(kind)}") }
+    move text
+}
+
+priv fn approval_options(mut v: tui.View<Intent>, a: Approval, width: u64, count: u64) {
+    let options = a.requests[a.index].options
+    let choice = a.choice
+    let focus = choice ?? 0
+    let start = std.num.min(focus.saturating_sub(count / 2), options.len().saturating_sub(count))
+    for i in start..start + count {
+        let item = options[i]
+        let current = choice == .Some(i)
+        let mark = if current { "›" } else { " " }
+        let label = terminal.sanitize_visible(item.label)
+        let id = terminal.sanitize_visible(item.option_id)
+        let kind = terminal.sanitize_visible(approval_kind(a.target.driver, item))
+        let hint = if kind.is_empty() || kind == id { id } else { "$id  ·  $kind" }
+        let row = ui.tokens.fit("$label  ·  $hint", width - 2, .Middle)
+        approval_line(mut v, "$mark $row", if current { mint() } else { ink() }, if current { highlight() } else { base() }, current)
+    }
+}
+
+priv fn approval_body(mut v: tui.View<Intent>, mut a: Approval, width: u64, rows: u64) {
+    if a.index >= a.requests.len() { approval_line(mut v, "No request · Esc back", soft(), base()); return }
+    let r = a.requests[a.index]
+    let confirm = a.phase is .Confirm
+    let choice = a.choice ?? r.options.len()
+    let valid = choice < r.options.len()
+    if confirm && !valid { approval_line(mut v, "No option selected · Esc back", amber(), base()); return }
+    let review = if confirm { approval_review(a.target.driver, r.options[choice]) } else { "" }
+    let lines = wrap_editor_lines(review, width)
+    let two = !confirm && width < 68
+    // Reserve the entire response before allocating the pageable request.
+    let available = rows.saturating_sub(if two { 3u64 } else { 2u64 })
+    let count = if confirm { lines.len() } else { std.num.min(r.options.len(), available / 2) }
+    if count >= available {
+        approval_line(mut v, "Option too long to show in full", amber(), base(), true)
+        approval_line(mut v, "Enlarge terminal · Esc back", ink(), panel())
+        return
+    }
+    let text = terminal.sanitize(r.title)
+    let title_end = text.len()
+    if r.detail is .Some(detail) && !detail.is_empty() { text.push("\n${terminal.sanitize(detail)}") }
+    let body = wrap_editor_lines(text, width)
+    let height = available - count
+    a.page = std.num.max(1u64, height.saturating_sub(1))
+    a.max_scroll = body.len().saturating_sub(height)
+    a.scroll = std.num.min(a.scroll, a.max_scroll)
+    let end = std.num.min(body.len(), a.scroll + height)
+    v.col(tui.Box { height: .Fixed(height.to_u16()), width: .Fill, clip: true }) { mut v =>
+        for i in a.scroll..end {
+            let ln = body[i]
+            let title = ln.start <= title_end
+            approval_line(mut v, text[ln.start..ln.end], if title { sky() } else { ink() }, base(), title)
+        }
+    }
+    let position = if valid { "${choice + 1}/${r.options.len()}" } else { "${r.options.len()}" }
+    let heading = if confirm { "Confirm option $position" } else if r.options.is_empty() { "No options offered" } else { "Options  $position" }
+    let range = if a.max_scroll > 0 { "  ·  ${a.scroll + 1}–$end/${body.len()}" } else { "" }
+    approval_line(mut v, "$heading$range", if confirm { amber() } else { lavender() }, panel(), true)
+    if confirm {
+        for ln in lines { approval_line(mut v, review[ln.start..ln.end], ink(), highlight(), true) }
+        approval_line(mut v, "y send   PgUp/Dn details   Esc back", amber(), panel(), true)
+    } else {
+        approval_options(mut v, a, width, count)
+        if two { approval_line(mut v, "[ ] request  PgUp/Dn details", soft(), panel()) }
+        let keys = if two { "j/k choose  Enter review  Esc back" }
+            else { "[ ] request   PgUp/Dn details   j/k choose   Enter review   Esc back" }
+        approval_line(mut v, keys, mint(), panel())
+    }
+    a.shown = valid && count > 0
+}
+
+fn draw_approval(mut v: tui.View<Intent>, mut d: Desk) {
+    let .Some(a) = std.mem.replace(mut d.approval, .None) else { return }
+    a.shown = false
+    a.max_scroll = 0
+    a.page = 1
+    let width = v.cols.to_u64().saturating_sub(2)
+    let rows = v.rows.to_u64()
+    let t = a.target
+    let who = if t.handle.is_empty() { t.session.clone() } else { "@${t.handle}" }
+    let room = if d.room is .Some(r) && r.id == t.room { "#${r.name} (${t.room})" } else { t.room.clone() }
+    let scope = "${terminal.sanitize_visible(who)} · ${terminal.sanitize_visible(t.driver)} · ${terminal.sanitize_visible(room)}\nSession cwd: ${terminal.sanitize_visible(t.cwd)}"
+    let context = wrap_editor_lines(scope, width)
+    let remaining = rows.saturating_sub(1 + context.len())
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        let status = if a.phase is .Loading { "Loading…  Esc back" } else if a.phase is .Sending { "Sending…" }
+            else { "${a.index + 1}/${a.requests.len()}" }
+        approval_line(mut v, "Permission $status", mint(), panel(), true)
+        if width < 36 || remaining < 5 {
+            approval_line(mut v, "Enlarge terminal to review", amber(), base())
+            if !(a.phase is .Sending) { approval_line(mut v, "Esc back", soft(), base()) }
+        } else {
+            for ln in context { approval_line(mut v, scope[ln.start..ln.end], ink(), panel()) }
+            if a.phase is .Choose | .Confirm { approval_body(mut v, mut a, width, remaining) }
+        }
+    }
+    if d.confirm_quit { a.shown = false }
+    d.approval = .Some(move a)
+}

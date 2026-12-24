@@ -13,18 +13,22 @@ priv struct LabelKey {
 priv struct LabelInputs { note: str }
 
 @derive(std.Json)
-priv struct LabelEval { op: str = "eval", code: str, inputs: LabelInputs }
+@std.Json(tag: "op", rename_all: "snake_case")
+priv enum LabelOp { Eval { code: str, inputs: LabelInputs }, Reset }
 
 @derive(std.Json)
 priv struct LabelRequest {
     @std.Json(rename: "type") kind: str = "repl",
-    key: LabelKey, request: LabelEval,
+    key: LabelKey, request: LabelOp,
 }
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum LabelReply {
-    Repl { text: str, status: str, @std.Json(rename: "isError") is_error: bool },
+    Repl {
+        text: str, status: str, @std.Json(rename: "isError") is_error: bool,
+        @std.Json(rename: "submissionId") submission: Option<u64> = .None,
+    },
     Error { message: str },
 }
 
@@ -48,27 +52,41 @@ fn Client.generate_note_label(client: Client, room: str, text: str) -> NoteLabel
     let note = std.text.from_utf8_slice(trimmed[0..trimmed.floor_char_boundary(4096)]) ?? {
         fail Problem { reason: "Invalid note text" }
     }
+    let key = LabelKey { session_id: "${client.session}:bkea-note-label:$room" }
     let line = json_line(LabelRequest {
-        key: LabelKey { session_id: "${client.session}:bkea-note-label:$room" },
-        request: LabelEval { code: LABEL_PROGRAM, inputs: LabelInputs { note: move note } },
+        key: key.clone(), request: .Eval { code: LABEL_PROGRAM, inputs: LabelInputs { note: move note } },
     })
+    let reply = client.label_exchange(line)?
+    // Cant can lose this stateless helper across restarts. Recover once, only
+    // when the eval had no submission. Never repeat a possible model call.
+    if reply is .Repl { status, is_error: true, submission: .None, .. } && status == "lost" {
+        let reset = client.label_exchange(json_line(LabelRequest { key, request: .Reset }))?
+        if !(reset is .Repl { status: state, is_error: false, submission: .None, .. } && state == "ok") {
+            fail Problem { reason: "Could not restart note labeling" }
+        }
+        reply = client.label_exchange(line)?
+    }
+    match reply {
+        .Error { message } => {
+            if message.starts_with("Requested REPL language") { fail Problem { reason: "Note labeling requires Janet" } }
+            fail Problem { reason: "Cant rejected the label request" }
+        },
+        .Repl { text: output, status, is_error, .. } => {
+            if status == "lost" { fail Problem { reason: "Note labeling workspace lost · try again" } }
+            if is_error || status != "ok" { fail Problem { reason: "Note label evaluation failed" } }
+            parse_note_label(output)?
+        },
+    }
+}
+
+priv fn Client.label_exchange(client: Client, line: str) -> LabelReply needs { Cant } fails { Problem } {
     // Give Cant five seconds beyond the model timeout for startup and teardown.
     let bytes = try { Cant.exchange(client.socket, line, 20_000_000_000)? } catch {
         std.sys.IoError { kind: .TimedOut, .. } => fail Problem { reason: "Note labeling timed out" },
         std.sys.IoError { .. } => fail Problem { reason: "Cant unavailable for note labeling" },
     }
     if bytes.is_empty() { fail Problem { reason: "Cant disconnected during note labeling" } }
-    let reply = std.json.decode_bytes<LabelReply>(bytes.view_of()) ?? fail Problem { reason: "Invalid label response" }
-    match reply {
-        .Error { message } => {
-            if message.starts_with("Requested REPL language") { fail Problem { reason: "Note labeling requires Janet" } }
-            fail Problem { reason: "Cant rejected the label request" }
-        },
-        .Repl { text: output, status, is_error } => {
-            if is_error || status != "ok" { fail Problem { reason: "Note label evaluation failed" } }
-            parse_note_label(output)?
-        },
-    }
+    std.json.decode_bytes<LabelReply>(bytes.view_of()) ?? fail Problem { reason: "Invalid label response" }
 }
 
 priv fn parse_note_label(output: str) -> NoteLabel fails { Problem } {
