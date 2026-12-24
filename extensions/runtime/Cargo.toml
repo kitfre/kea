@@ -8,9 +8,16 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
-bundled-usage = []
+bundled-guests = []
 
 [dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch", "simd"] }
 
 [dev-dependencies]

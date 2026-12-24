@@ -352,27 +352,43 @@ fn local_client() -> Client needs { std.sys.Env } {
     Client { socket: path, handle: user, session, cwd, config_path: cant_config_path(), home: std.sys.Env.var("HOME") ?? "" }
 }
 
-fn write_json<T: std.Json>(fd: std.os.Fd, move payload: T) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn json_line<T: std.Json>(payload: T) -> str {
     let line = std.json.encode(payload)
     line.push("\n")
-    std.sys.Net.send(fd, line)?
+    move line
 }
 
 const FAST_RPC_NS: u64 = 5_000_000_000
 const SLOW_RPC_NS: u64 = 30_000_000_000
 
-fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns: u64 = FAST_RPC_NS) -> Reply
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
-    try {
-        let fd = std.sys.Unix.connect(client.socket)?
-        defer std.os.close_quiet(move fd)
-        write_json(fd, move payload)?
-        let bytes = std.bytes.Bytes.new()
-        loop {
-            let n = std.sys.read_fd_within(fd.borrow().raw_fd(), client.socket, mut bytes, timeout_ns, false)?
-            if n == 0 { fail Problem { reason: "Cant disconnected" } }
-            if bytes.view_of()[bytes.len() - 1] == '\n' { break }
+// One newline-framed RPC. An empty response means EOF before a complete line.
+// The event subscription owns a persistent socket instead.
+shareable service Cant {
+    fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError };
+}
+
+layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc } {
+    fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        // Unix is task-local; the service shared by workers holds no socket.
+        provide { std.sys.Unix.Live } {
+            let fd = std.sys.Unix.connect(socket)?
+            defer std.os.close_quiet(move fd)
+            std.sys.Net.send(fd, line)?
+            let bytes = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.read_fd_within(fd.borrow().raw_fd(), socket, mut bytes, timeout_ns, false)?
+                if n == 0 { return std.bytes.Bytes.new() }
+                if bytes.view_of()[bytes.len() - 1] == '\n' { return move bytes }
+            }
         }
+    }
+}
+
+fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns: u64 = FAST_RPC_NS) -> Reply
+    needs { Cant } fails { Problem } {
+    try {
+        let bytes = Cant.exchange(client.socket, json_line(payload), timeout_ns)?
+        if bytes.is_empty() { fail Problem { reason: "Cant disconnected" } }
         let reply = std.json.decode<Reply>(bytes.to_str()?)?
         if reply is .Error { message } { fail Problem { reason: message.clone() } }
         move reply
@@ -384,26 +400,26 @@ fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns
 }
 
 fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST_RPC_NS) -> Reply
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     client.exchange_json(move request, timeout_ns)?
 }
 
 fn Client.status(client: Client) -> DaemonStatus
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.Status)?
     let .Status { status } = move reply else { fail Problem { reason: "Expected status" } }
     move status
 }
 
 fn Client.sessions(client: Client) -> Vec<Session>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ListSessions)?
     let .Sessions { sessions } = move reply else { fail Problem { reason: "Expected sessions" } }
     move sessions
 }
 
 fn Client.channels(client: Client) -> Vec<Channel>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ListChannels { session_id: client.session.clone(), include_closed: false })?
     let .Channels { channels } = move reply else { fail Problem { reason: "Expected channel list" } }
     move channels
@@ -412,7 +428,7 @@ fn Client.channels(client: Client) -> Vec<Channel>
 const READ_LIMIT: u64 = 80
 
 fn Client.read(client: Client, target: str) -> Room
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: READ_LIMIT })?
     let .ChannelMessages { channel, messages } = move reply else { fail Problem { reason: "Expected room history" } }
     let name = channel.name ?? channel.id.clone()
@@ -428,7 +444,7 @@ fn Client.read(client: Client, target: str) -> Room
 }
 
 fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, move visibility: Option<str>) -> Channel
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelUpdate {
         channel: channel.clone(), session_id: client.session.clone(), topic, visibility,
     })?
@@ -437,7 +453,7 @@ fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, 
 }
 
 fn Client.set_prompts(client: Client, channel: str, move prompts: Option<RoomPrompts>) -> Channel
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelSetPrompts {
         channel: channel.clone(), prompts, session_id: client.session.clone(),
     })?
@@ -446,7 +462,7 @@ fn Client.set_prompts(client: Client, channel: str, move prompts: Option<RoomPro
 }
 
 fn Client.add_workspace(client: Client, channel: str, path: str) -> Channel
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelAddWorkspace {
         channel: channel.clone(), path: path.clone(), session_id: client.session.clone(),
     })?
@@ -455,7 +471,7 @@ fn Client.add_workspace(client: Client, channel: str, path: str) -> Channel
 }
 
 fn Client.remove_workspace(client: Client, channel: str, path: str) -> Channel
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelRemoveWorkspace {
         channel: channel.clone(), path: path.clone(), session_id: client.session.clone(),
     })?
@@ -464,7 +480,7 @@ fn Client.remove_workspace(client: Client, channel: str, path: str) -> Channel
 }
 
 fn Client.list_skills(client: Client, move scope: SkillScope, cwd: str) -> Vec<SkillEntry>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let dir = if cwd.trim().is_empty() { client.cwd.clone() } else { cwd.clone() }
     let reply = match scope {
         .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.List { scope: ScopeRoom { room: id }, cwd: dir } })?,
@@ -475,7 +491,7 @@ fn Client.list_skills(client: Client, move scope: SkillScope, cwd: str) -> Vec<S
 }
 
 fn Client.read_skill(client: Client, move scope: SkillScope, name: str, cwd: str, digest: str) -> SkillDoc
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let dir: Option<str> = if cwd.trim().is_empty() { .Some(client.cwd.clone()) } else { .Some(cwd.clone()) }
     let dig: Option<str> = if digest.is_empty() { .None } else { .Some(digest.clone()) }
     let reply = match scope {
@@ -489,7 +505,7 @@ fn Client.read_skill(client: Client, move scope: SkillScope, name: str, cwd: str
 }
 
 fn Client.set_skill_enabled(client: Client, move scope: SkillScope, name: str, enabled: Option<bool>)
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = match scope {
         .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.SetEnabled { scope: ScopeRoom { room: id }, name: name.clone(), enabled } })?,
         .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.SetEnabled { scope: ScopeWorkspace { workspace: path }, name: name.clone(), enabled } })?,
@@ -499,7 +515,7 @@ fn Client.set_skill_enabled(client: Client, move scope: SkillScope, name: str, e
 }
 
 fn Client.history_page(client: Client, channel_id: str, before_seq: Option<u64>, limit: u64 = 80) -> HistoryPage
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.Conversation {
         session_id: client.session.clone(),
         handle: client.handle.clone(),
@@ -511,14 +527,14 @@ fn Client.history_page(client: Client, channel_id: str, before_seq: Option<u64>,
 }
 
 fn Client.search(client: Client, query: str, limit: u64 = 40) -> Vec<SearchHit>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.SearchMessages { query: query.clone(), limit: .Some(limit) })?
     let .SearchResults { hits } = move reply else { fail Problem { reason: "Expected search results" } }
     move hits
 }
 
 fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let ws = Vec.new<ChannelWorkspace>()
     let trimmed_ws = workspace.trim()
     if !trimmed_ws.is_empty() { ws.push(ChannelWorkspace { path: trimmed_ws.clone() }) }
@@ -538,7 +554,7 @@ fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
 struct SpawnSpec { driver: str, cwd: str, channel: str, handle: str, role: str }
 
 fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let trimmed_h = spec.handle.trim()
     let handle_opt: Option<str> = if trimmed_h.is_empty() { .None } else { .Some(trimmed_h) }
     let reply = client.exchange(.SessionStart {
@@ -553,7 +569,7 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
 }
 
 fn Client.send(client: Client, id: str, move body: str) -> Sent
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelSend {
         session_id: client.session.clone(), target: id.clone(), handle: client.handle.clone(), body,
     })?
@@ -564,28 +580,28 @@ fn Client.send(client: Client, id: str, move body: str) -> Sent
 }
 
 fn Client.cancel(client: Client, session_id: str)
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.SessionCancel { session_id: session_id.clone() })?
     if reply is .Ok { return }
     fail Problem { reason: "Unexpected cancel response" }
 }
 
 fn Client.resume(client: Client, session_id: str, retry_interrupted: bool) -> Session
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.SessionResume { session_id: session_id.clone(), retry_interrupted }, SLOW_RPC_NS)?
     let .SessionStarted { session } = move reply else { fail Problem { reason: "Unexpected resume response" } }
     move session
 }
 
 fn Client.set_model(client: Client, session_id: str, model: str) -> Session
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.SessionSetModel { session_id: session_id.clone(), model: model.clone() }, SLOW_RPC_NS)?
     let .SessionModelSet { session } = move reply else { fail Problem { reason: "Unexpected model response" } }
     move session
 }
 
 fn Client.activities(client: Client, session_id: str, limit: u64 = 20) -> Vec<ActivityRecord>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { Problem } {
+    needs { Cant } fails { Problem } {
     let reply = client.exchange(.SessionActivities { session_id: session_id.clone(), limit: .Some(limit) })?
     let .SessionActivities { activities, .. } = move reply else { fail Problem { reason: "Expected activities" } }
     move activities
@@ -597,11 +613,11 @@ fn Client.subscribe(client: Client) -> std.os.Fd
     needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     let fd = std.sys.Unix.connect(client.socket)?
     errdefer std.os.close_quiet(move fd)
-    write_json(fd, Request.Subscribe {
+    std.sys.Net.send(fd, json_line(Request.Subscribe {
         include_channels: false,
         include_channel_updates: true,
         include_output: false,
-    })?
+    }))?
     move fd
 }
 

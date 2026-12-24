@@ -1,6 +1,7 @@
 namespace kea_host
 
 pub extern service Wasm {
+    fn bundled_voice() -> i64 = "kea_voice_load";
     fn bundled_usage() -> i64 = "kea_usage_load";
     fn load(wasm: [u8]) -> i64 = "kea_load";
     fn call(handle: i64, request: [u8], mut output: [u8]) -> i32 = "kea_call";
@@ -21,7 +22,7 @@ fn fault(code: i64) -> Fault {
 }
 
 @derive(Copy)
-pub struct Grants { notices: bool = false, usage: bool = false }
+pub struct Grants { notices: bool = false, usage: bool = false, voice: bool = false }
 
 pub linear struct Plugin {
     priv handle: i64,
@@ -43,6 +44,12 @@ pub fn bundled_usage() -> Plugin needs { Wasm } fails { Fault } {
     Plugin { handle, grants: Grants { usage: true } }
 }
 
+pub fn bundled_voice() -> Plugin needs { Wasm } fails { Fault } {
+    let handle = Wasm.bundled_voice()
+    if handle <= 0 { fail fault(handle) }
+    Plugin { handle, grants: Grants { voice: true } }
+}
+
 pub fn Plugin.close(move plugin: Plugin) needs { Wasm } {
     let Plugin { handle, .. } = move plugin
     Wasm.drop(handle)
@@ -56,11 +63,29 @@ fn check_label(text: str) fails { Fault } {
     }
 }
 
+// Install/remove only ask for review. The app additionally checks which
+// review was active when the user confirmed it, before doing any work.
+priv fn allows_lifecycle(hook: kea_ext.Hook, action: kea_ext.LifecycleAction, stage: kea_ext.SetupStage) -> bool {
+    let .Update(.Lifecycle(event)) = hook else { return false }
+    match action {
+        .Check => event is .Check && stage is .Working,
+        .Install | .Remove => event is .Confirm && stage is .Working,
+        .Start => event is .Start && stage is .Listening,
+        .Stop => event is .Stop && stage is .Stopping,
+        .Cancel => event is .Cancel && stage is .Idle,
+    }
+}
+
 fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.Reply fails { Fault } {
     let reply = kea_ext.decode<kea_ext.Reply>(bytes) ?? fail .BadReply
     // Leave space for the event and viewport in the next request.
     if reply.state.len() > 2048 { fail .Limit }
     check_label(reply.view.text)?
+    if reply.view.setup is .Some(setup) {
+        if !grants.voice || reply.view.dashboard.is_some() { fail .Denied }
+        let recipe: Vec<kea_ext.Dependency> = [.Recorder, .LocalSpeech, .SherpaMic, .Nemotron]
+        if setup.dependencies != recipe { fail .Denied }
+    } else if grants.voice { fail .BadReply }
     if reply.view.dashboard is .Some(dash) {
         if !grants.usage { fail .Denied }
         if dash.panels.is_empty() || dash.panels.len() > 5 { fail .BadReply }
@@ -68,8 +93,12 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
     match reply.effect {
         .None => (),
         .Notice(text) => {
-            if !grants.notices || hook is .Render { fail .Denied }
+            if !grants.notices || grants.voice || hook is .Render { fail .Denied }
             check_label(text)?
+        },
+        .Lifecycle(action) => {
+            let .Some(setup) = reply.view.setup else { fail .Denied }
+            if !allows_lifecycle(hook, action, setup.stage) { fail .Denied }
         },
         .Refresh => if !grants.usage || !(hook is .Update(.Refresh) | .Update(.Opened)) { fail .Denied },
         .OpenSelected => if !grants.usage || !(hook is .Update(.Activate)) { fail .Denied },

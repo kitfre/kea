@@ -1,0 +1,26 @@
+namespace voice
+
+// Only the stage crosses calls. Audio, transcripts and setup results stay in the host.
+fn update(stage: kea_ext.SetupStage, event: kea_ext.Event) -> kea_ext.Transition<kea_ext.SetupStage> {
+    let step = kea_ext.Transition { state: stage }
+    let .Lifecycle(e) = event else { return move step }
+    match e {
+        .Check => if stage is .Idle { step.state = .Working; step.effect = .Lifecycle(.Check) },
+        .Install => if stage is .Idle { step.state = .ReviewInstall },
+        .Remove => if stage is .Idle { step.state = .ReviewRemove },
+        .Confirm => {
+            if stage is .ReviewInstall { step.state = .Working; step.effect = .Lifecycle(.Install) }
+            if stage is .ReviewRemove { step.state = .Working; step.effect = .Lifecycle(.Remove) }
+        },
+        .Start => if stage is .Idle { step.state = .Listening; step.effect = .Lifecycle(.Start) },
+        .Stop => if stage is .Listening { step.state = .Stopping; step.effect = .Lifecycle(.Stop) },
+        .Cancel => { step.state = .Idle; step.effect = .Lifecycle(.Cancel) },
+        .Finished => step.state = .Idle,
+    }
+    move step
+}
+
+@export("kea_v3")
+pub fn dispatch(request: [u8], mut output: [u8]) -> i32 {
+    kea_ext.serve(request, mut output, kea_ext.SetupStage.Idle, update, view)
+}

@@ -31,6 +31,8 @@ struct ConfigState {
     room_cursor: u64 = 0,
     prompt_cursor: u64 = 0,
     skill_cursor: u64 = 0,
+    voice_selected: bool = false,
+    review_shown: Option<kea_ext.SetupStage> = .None,
     skill_workspace_scope: bool = false,
     skills: Vec<SkillEntry> = [],
     skills_loaded: bool = false,
@@ -117,6 +119,56 @@ fn ConfigState.select_tab(mut cfg: ConfigState, tab: ConfigTab) -> Intent {
     .Stay
 }
 
+fn Desk.voice_setup_open(d: Desk) -> bool {
+    d.cfg.tab is .Extensions && d.cfg.voice_selected && d.voice.stage is .ReviewInstall | .ReviewRemove | .Working
+}
+
+// Keep the entire setup flow modal. Confirmation only belongs to a review the
+// terminal has actually drawn, not to a batched 'iy' or a repeat from a held key.
+priv fn Desk.setup_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    if c == terminal.KEY_ESCAPE {
+        if d.voice.job is .Some(.Remove) { return .Stay }
+        d.cfg.scroll = ConfigScroll {}
+        d.cfg.review_shown = .None
+        return .Lifecycle(.Cancel)
+    }
+    if key.mods != 0 { return .Stay }
+    if c == terminal.KEY_DOWN || c == 'j' { d.cfg.scroll.by(true, 1) }
+    if c == terminal.KEY_UP || c == 'k' { d.cfg.scroll.by(false, 1) }
+    if c == 'y' && key.kind == terminal.KEY_PRESS && d.cfg.review_shown == .Some(d.voice.stage)
+        && d.cfg.scroll.top == d.cfg.scroll.limit {
+        d.cfg.review_shown = .None
+        d.cfg.scroll = ConfigScroll {}
+        return .Lifecycle(.Confirm)
+    }
+    .Stay
+}
+
+priv fn Desk.extension_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let voice = c == terminal.KEY_DOWN || c == 'j' || c == 'v'
+    if voice || c == terminal.KEY_UP || c == 'k' {
+        let changed = voice != d.cfg.voice_selected
+        d.cfg.voice_selected = voice
+        d.cfg.scroll = ConfigScroll {}
+        d.cfg.notice = ""
+        if changed && voice && !d.voice.checked { return .Lifecycle(.Check) }
+        return .Stay
+    }
+    if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
+    if c == 'r' { return .ReloadUsage }
+    if c == ' ' { return if d.cfg.voice_selected { .ToggleVoice } else { .ToggleUsage } }
+    if !d.cfg.voice_selected { return .Stay }
+    if c == 't' { return .Lifecycle(.Check) }
+    if (c == 'i' && !d.voice.managed) || (c == 'd' && d.voice.managed) {
+        d.cfg.scroll = ConfigScroll {}
+        d.cfg.review_shown = .None
+        return .Lifecycle(if c == 'i' { .Install } else { .Remove })
+    }
+    .Stay
+}
+
 fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if !(d.cfg.edit is .None) {
@@ -168,6 +220,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.scroll.by(c == terminal.KEY_PAGE_DOWN, step)
         return .Stay
     }
+    if d.voice_setup_open() { return d.setup_key(key) }
     if d.cfg.skill_doc.is_some() {
         if c == terminal.KEY_ESCAPE || (key.mods == 0 && (c == 'q' || c == 'h')) {
             d.cfg.skill_doc = .None
@@ -196,14 +249,10 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == 'h' || c == terminal.KEY_LEFT {
         return d.cfg.select_tab(match tab { .Room => .Extensions, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents })
     }
-    // There's one bundled extension. Navigate its details rather than a one-item list.
-    if tab is .Extensions && (c == terminal.KEY_UP || c == 'k' || c == terminal.KEY_DOWN || c == 'j') {
-        d.cfg.scroll.by(c == terminal.KEY_DOWN || c == 'j', 1)
-        return .Stay
-    }
+
     d.cfg.scroll.follow = true
     // Reveal a selection scrolled out of view before acting on it.
-    if d.cfg.scroll.selection_hidden && (c == terminal.KEY_ENTER || c == ' ' || c == 'e' || c == 'd' || c == 'x' || c == 'c' || c == 'v') {
+    if !(tab is .Extensions) && d.cfg.scroll.selection_hidden && (c == terminal.KEY_ENTER || c == ' ' || c == 'e' || c == 'd' || c == 'x' || c == 'c' || c == 'v') {
         return .Stay
     }
     match d.cfg.tab {
@@ -249,12 +298,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             }
             if c == 'c' || c == 'd' { return .ClearPrompt }
         },
-        .Extensions => {
-            if key.kind == terminal.KEY_PRESS {
-                if c == ' ' { return .ToggleUsage }
-                if c == 'r' { return .ReloadUsage }
-            }
-        },
+        .Extensions => return d.extension_key(key),
         .Agents => {
             if c == 'r' { return .LoadBackup }
             if c == terminal.KEY_DOWN || c == 'j' { d.cfg.backup_target = .Small; d.cfg.notice = "" }

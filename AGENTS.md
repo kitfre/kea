@@ -14,6 +14,18 @@ our reference for the experience, not a blueprint for the internals.
   security reviews. Flag concrete risks to real data or other people before
   trying something consequential.
 
+## Blood services and layers
+
+- **Swap the outside world, not the application.** At a meaningful I/O boundary,
+  define a small typed `service`. Callers declare `needs`; wire a live `layer`
+  with `provide` at the app root and a scripted one in tests. Keep raw socket,
+  process and FFI access in the live layer. Prefer existing stdlib layers like
+  `std.sys.Clock.Test` and `std.sys.MemFs` over new wrappers.
+- Keep the real parsing, state transitions and UI in the test path. See
+  `worker_tests.blood` for a real worker running with scripted Cant and Usage
+  sources and a controllable clock. Keep focused integration tests for the
+  live adapters. Don't add a service where a plain function will do.
+
 ## Blood tooling
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.

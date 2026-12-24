@@ -1,0 +1,63 @@
+namespace blood_kea
+
+// Run the real refresh commands in a deterministic order. Only the terminal
+// wake pipe is live: no network access, provider processes or user files.
+test "usage refresh survives Cant disconnect, ages fallback and rejects late probes" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let commands = std.sync.Channel.unbounded<Command>()
+    defer std.sync.Channel.release(move commands)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let script = UsageScript {
+        codex: .Timeout,
+        agy: .Data(r#"{"command":{"data":{"groups":[{"name":"Pro","buckets":[{"remaining_fraction":0.25}]}]}}}"#),
+        claude: Quota { status: .Unavailable("no snapshot") },
+        history: UsageHistory { now: 100, codex: Quota { at: 90, windows: [
+            QuotaWindow { label: "Week", remaining: 12, reset: 200000 },
+        ] } },
+    }
+    provide {
+        Cant.Scripted(calls, replies), UsageSources.Scripted(script), std.sys.Clock.Test,
+        std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(120, 24, caps, tui.RunConfig {})
+        let d = Desk.new(.Some(fixture(1)))
+        d.mode = .Usage
+        d.online = true
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000_000 })
+        // Sessions succeed. The next RPC (daemon status) sees EOF.
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"s1","status":"idle"}]}"#) is .Ok(_)
+        let .Some(refresh) = d.plan(.RefreshUsage, client, 120) else { assert false; return }
+        dispatch(commands, move refresh)
+        std.sync.Channel.close(commands)
+        let waker = wake.waker()
+        scope {
+            let task = fork { worker_loop(client, commands, outcomes, waker) }
+            std.tasks.Task.join_ok(move task)
+        }
+        drain_outcomes(mut screen, mut d, commands, outcomes)
+        assert !d.usage.loading && d.live.agents.len() == 1
+        assert d.usage.notice == "Status: Cant disconnected"
+        assert d.usage.quotas.claude.status is .Unavailable("no snapshot")
+        assert d.usage.quotas.codex.status is .Cached && d.usage.quotas.codex.windows[0].remaining == 12
+        assert d.usage.quotas.agy.at == 100 && d.usage.quotas.agy.windows[0].remaining == 25
+
+        // Overview repaints every 30 seconds without issuing another refresh.
+        assert screen.pulse(d) == 130_000_000_000
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 30_000_000_000 })
+        assert screen.pulse(d) == 160_000_000_000
+        execute_command(client, .Probe(d.usage.revision - 1, .Agy), outcomes, wake.waker())
+        drain_outcomes(mut screen, mut d, commands, outcomes)
+        assert d.usage.quotas.agy.at == 100
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
+        d.usage.tick_quotas(quota_now())
+        assert d.usage.quotas.codex.status is .Unavailable(_)
+    }
+}

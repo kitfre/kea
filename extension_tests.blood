@@ -3,12 +3,12 @@ namespace blood_kea
 test "extension preferences survive restart without overwriting stale or invalid files" {
     provide { std.sys.Env.Test, std.sys.SystemFs } {
         let tmp = std.r#test.TempDir.with_prefix("blood-kea-extensions")?
-        defer { let _ = std.r#test.TempDir.close(move tmp) ?? () }
+        defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.Env.Test.set("HOME", tmp.path())
         std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.join("xdg")?)
         let path = tmp.join("xdg/blood-kea/extensions.json")?
         let e = Extensions.load()
-        assert e.enabled && e.notice.is_empty() && !std.sys.Fs.exists(path)?
+        assert e.enabled && !e.voice && e.notice.is_empty() && !std.sys.Fs.exists(path)?
         let stale = Extensions.load()
         e.toggle()
         assert !e.enabled && e.notice.is_empty() && !Extensions.load().enabled
@@ -17,12 +17,26 @@ test "extension preferences survive restart without overwriting stale or invalid
         assert stale.enabled && !stale.notice.is_empty() && stale.error == "runtime error"
         e.toggle()
         assert e.enabled && Extensions.load().enabled
-        for bad in ["{broken", r#"{"usage":false,"other":42}"#, r#"{"usage":"no"}"#] {
+        std.sys.write_text(path, r#"{"usage":false}"#)?
+        let old = Extensions.load()
+        assert !old.enabled && !old.voice && old.notice.is_empty()
+        let other = Extensions.load()
+        old.toggle_voice()
+        assert !old.enabled && old.voice && Extensions.load().voice
+        other.toggle()
+        assert !other.enabled && !other.notice.is_empty() && Extensions.load().voice
+        old.toggle()
+        let both = Extensions.load()
+        assert both.enabled && both.voice
+        other.toggle_voice()
+        assert !other.voice && !other.notice.is_empty() && Extensions.load().voice
+        for bad in ["{broken", r#"{"usage":false,"other":42}"#, r#"{"usage":"no"}"#, r#"{"usage":true,"voice":1}"#] {
             std.sys.write_text(path, bad)?
             let invalid = Extensions.load()
             assert !invalid.enabled && !invalid.notice.is_empty()
             invalid.toggle()
-            assert !invalid.enabled && !invalid.notice.is_empty() && std.sys.Fs.read_text(path)? == bad
+            invalid.toggle_voice()
+            assert !invalid.voice && !invalid.enabled && !invalid.notice.is_empty() && std.sys.Fs.read_text(path)? == bad
         }
         std.sys.Env.Test.unset("XDG_CONFIG_HOME")
         let fallback = Extensions.load()
@@ -54,10 +68,17 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
         let _ = screen.rt.render(0) { mut v => draw_config(mut v, mut d) }
         let compact = screen.rt.out.to_str()?
         assert compact.contains("[5 Extensions]") && compact.contains("Disabled") && compact.contains("r reload")
-        let _ = d.key(tui.KeyEvent { code: 'j' })
-        assert d.cfg.scroll.top == 1
-        let _ = d.key(tui.KeyEvent { code: 'k' })
-        assert d.cfg.scroll.top == 0
+        assert compact.contains("Usage") && compact.contains("Voice")
+        assert d.key(tui.KeyEvent { code: 'j' }) == .Lifecycle(.Check) && d.cfg.voice_selected
+        d.voice.checked = true
+        assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleVoice
+        assert d.key(tui.KeyEvent { code: 't' }) == .Lifecycle(.Check)
+        assert d.key(tui.KeyEvent { code: 'r' }) == .ReloadUsage
+        assert d.key(tui.KeyEvent { code: 'd' }) == .Stay
+        assert d.key(tui.KeyEvent { code: 'k' }) == .Stay && !d.cfg.voice_selected
+        assert d.key(tui.KeyEvent { code: terminal.KEY_DOWN }) == .Stay && d.cfg.voice_selected
+        assert d.key(tui.KeyEvent { code: terminal.KEY_UP }) == .Stay && !d.cfg.voice_selected
+        let _ = screen.rt.render(1) { mut v => draw_config(mut v, mut d) }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
         let _ = screen.rt.render(1) { mut v => draw_config(mut v, mut d) }
         assert d.cfg.scroll.selection_hidden && d.key(tui.KeyEvent { code: ' ' }) == .Stay
@@ -65,4 +86,58 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
         let _ = screen.rt.render(2) { mut v => draw_config(mut v, mut d) }
         assert screen.rt.out.to_str()?.contains("Module failed") && !d.cfg.scroll.selection_hidden
     }
+}
+
+test "Voice needs a visible review and a fresh y; setup and cancellation stay modal" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.key(tui.KeyEvent { code: ',' })
+    let _ = d.key(tui.KeyEvent { code: '5' })
+    assert d.key(tui.KeyEvent { code: 'v' }) == .Lifecycle(.Check)
+    d.voice = VoiceState { checked: true, recorder: true, detail: "Local server missing" }
+    let app = tui.TestApp.new<Intent>(100, 22)
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("Space to review")
+    assert app.contains("Local server missing") && app.contains("pw-record (found)") && app.contains("Microphone")
+    assert d.key(tui.KeyEvent { code: 'i', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'i' }) == .Lifecycle(.Install)
+    d.voice.stage = .ReviewInstall
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("~867 MiB") && app.contains("~690 MiB") && app.contains("SHA-256")
+    assert app.contains("NVIDIA Nemotron") && app.contains("y install")
+    assert app.contains("microphone on demand") && app.contains("No system service")
+    app.resize(26, 9)
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("PgDn") && !app.contains("y install")
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    assert d.key(tui.KeyEvent { code: '1' }) == .Stay && d.cfg.tab is .Extensions
+    assert d.key(tui.KeyEvent { code: ' ' }) == .Stay
+    for _ in 0..d.cfg.scroll.limit {
+        if d.cfg.scroll.top == d.cfg.scroll.limit { break }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+    }
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("y install")
+    assert d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'y', mods: terminal.MOD_CTRL }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Lifecycle(.Confirm)
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    d.voice = VoiceState { stage: .Working, title: "Downloading", progress: 42 }
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("Downloading") && app.contains("42%") && app.contains("Esc cancel")
+    assert d.key(tui.KeyEvent { code: 'r' }) == .Stay && d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Lifecycle(.Cancel)
+    d.voice = VoiceState { managed: true }
+    assert d.key(tui.KeyEvent { code: 'd' }) == .Lifecycle(.Remove)
+    d.voice.stage = .ReviewRemove
+    app.resize(78, 18)
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("Delete only") && app.contains("y remove") && app.contains("cannot be cancelled")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Lifecycle(.Cancel)
+    d.voice = VoiceState { stage: .Working, job: .Some(.Remove) }
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("Removing…") && !app.contains("Esc")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+    assert d.mode is .Config && !d.extensions.voice
 }

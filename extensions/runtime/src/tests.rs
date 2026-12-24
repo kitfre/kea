@@ -10,7 +10,7 @@ fn guest(extra: &str, body: &str) -> String {
         {extra}
         (memory (export "memory") 1)
         (func (export "blood_alloc") (param i32 i32) (result i32) i32.const 16)
-        (func (export "kea_v2") (param i32 i32 i32 i32) (result i32) {body}))"#
+        (func (export "kea_v3") (param i32 i32 i32 i32) (result i32) {body}))"#
     )
 }
 

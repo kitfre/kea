@@ -5,8 +5,8 @@ test "bundled Usage updates its chart query, reflows without another read and fe
         let tmp = std.r#test.TempDir.with_prefix("kea-usage")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
-        let runtime = UsageRuntime { plugin: .None }
-        defer UsageRuntime.close(move runtime)
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
         d.reload_usage(mut runtime)
         let wide = kea_ext.Viewport { columns: 120, rows: 24 }

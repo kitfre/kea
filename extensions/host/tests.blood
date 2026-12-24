@@ -40,3 +40,31 @@ test "the counter adapts at 12 columns and commits a granted reset with its noti
         assert plugin.dispatch(.Next, wide)?.view.text == "Count: 1"
     }
 }
+
+test "bundled voice reviews before acting and keeps effects separate from render" {
+    provide { kea_host.Wasm } {
+        let guest = kea_host.bundled_voice()?
+        defer kea_host.Plugin.close(move guest)
+        let size = kea_ext.Viewport { columns: 80, rows: 24 }
+        assert guest.dispatch(.Lifecycle(.Confirm), size)?.effect is .None
+        let install = guest.dispatch(.Lifecycle(.Install), size)?
+        assert install.effect is .None && install.view.setup is .Some(s) && s.stage is .ReviewInstall
+        let review = guest.render(size)?
+        assert review.setup is .Some(s) && s.stage is .ReviewInstall
+        assert guest.dispatch(.Lifecycle(.Confirm), size)?.effect is .Lifecycle(.Install)
+        assert guest.dispatch(.Lifecycle(.Confirm), size)?.effect is .None
+        let finished = guest.dispatch(.Lifecycle(.Finished), size)?
+        assert finished.effect is .None && finished.view.setup is .Some(s) && s.stage is .Idle
+        let remove = guest.dispatch(.Lifecycle(.Remove), size)?
+        assert remove.effect is .None && remove.view.setup is .Some(s) && s.stage is .ReviewRemove
+        assert guest.dispatch(.Lifecycle(.Confirm), size)?.effect is .Lifecycle(.Remove)
+        assert guest.dispatch(.Lifecycle(.Cancel), size)?.effect is .Lifecycle(.Cancel)
+        assert guest.dispatch(.Lifecycle(.Check), size)?.effect is .Lifecycle(.Check)
+        assert guest.dispatch(.Lifecycle(.Start), size)?.effect is .None
+        let _ = guest.dispatch(.Lifecycle(.Finished), size)?
+        assert guest.dispatch(.Lifecycle(.Start), size)?.effect is .Lifecycle(.Start)
+        assert guest.dispatch(.Lifecycle(.Stop), size)?.effect is .Lifecycle(.Stop)
+        let cancel = guest.dispatch(.Lifecycle(.Cancel), size)?
+        assert cancel.effect is .Lifecycle(.Cancel) && cancel.view.setup is .Some(s) && s.stage is .Idle
+    }
+}

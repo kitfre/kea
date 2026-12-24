@@ -235,6 +235,7 @@ fn hints(d: Desk, narrow: bool) -> str {
     let busy = !rid.is_empty() && d.live.has_interruptible(rid)
     let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()
     let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
+    if d.extensions.voice { usage_hint.push("   v voice") }
     if d.mode is .Write {
         let has_draft = !d.draft.text().trim().is_empty()
         if busy && has_draft {
@@ -255,7 +256,35 @@ fn hints(d: Desk, narrow: bool) -> str {
     else { "c channels   a context   , config$usage_hint   / search   q quit" }
 }
 
+priv fn voice_composer(mut v: tui.View<Intent>, s: VoiceState, height: u64, cols: u64) {
+    let stopping = s.stage is .Stopping
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span(" ● ", tui.Style { foreground: if stopping { amber() } else { rose() } })
+        v.span(s.title, tui.Style { foreground: ink(), bold: true })
+        if !stopping && cols >= 38 && s.level is .Some(level) {
+            let n = std.num.min(level, 100u64) / 10
+            v.span("   ${std.text.repeat("▰", n)}${std.text.repeat("▱", 10 - n)}", tui.Style { foreground: mint() })
+        }
+        if cols >= 52 { v.span("   Local · private draft", tui.Style { foreground: soft() }) }
+    }
+    let text = if s.preview.is_empty() { "Waiting for speech…" } else { clean_one_line(s.preview) }
+    let lines = wrap_editor_lines(text, cols.saturating_sub(4))
+    v.col(tui.Box { width: .Fill, height: .Fixed(height.to_u16()), clip: true }) { mut v =>
+        for i in lines.len().saturating_sub(height)..lines.len() {
+            let line = lines[i]
+            v.text_untrusted("   ${text[line.start..line.end]}", tui.TextOptions {
+                width: .Fill, height: .Fixed(1), foreground: if s.preview.is_empty() { soft() } else { ink() },
+            })
+        }
+    }
+    let help = if stopping { " Esc cancel" } else if cols < 52 { " Space review  Esc cancel" }
+               else if s.level.is_none() { " Wait for words · Space review    Esc cancel" }
+               else { " Space stop and review    Esc cancel and keep draft" }
+    v.text(help, tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: mint() })
+}
+
 fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
+    if d.voice.recording() { voice_composer(mut v, d.voice, input_h, cols); return }
     let writing = d.mode is .Write
     let tint = if writing || d.browsing() || d.mode is .Search { mint() } else { soft() }
     let lead = if d.browsing() {
@@ -294,7 +323,7 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
 fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, cols: u64, docked: bool) needs { std.sys.Clock } {
     let rows = v.rows.to_u64()
     let editor_w = std.num.max(8u64, cols.saturating_sub(4))
-    let input_h = if d.mode is .Write {
+    let input_h = if d.voice.recording() { std.num.clamp(rows / 6, 1u64, 4u64) } else if d.mode is .Write {
         let lines = wrapped_line_count(d.draft.text(), editor_w)
         std.num.clamp(lines, 1u64, std.num.clamp(rows / 4, 1u64, 6u64))
     } else { 0u64 }

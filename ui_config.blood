@@ -239,7 +239,7 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64
     }
 }
 
-priv fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: tui.Color) {
+fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: tui.Color) {
     for ln in wrap_editor_lines(text, width.saturating_sub(2)) {
         v.text_untrusted("  ${text[ln.start..ln.end]}", tui.TextOptions {
             width: .Fill, height: .Fixed(1), foreground: color,
@@ -247,27 +247,36 @@ priv fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: tu
     }
 }
 
-priv fn draw_config_extensions(mut v: tui.View<Intent>, e: Extensions, width: u64, height: u64, mut focus: Option<u32>) {
+priv fn extension_row(mut v: tui.View<Intent>, name: str, shortcut: str, active: bool, enabled: bool, failed: bool, width: u64) {
+    let lead = if active { "  › " } else { "    " }
+    let state = if failed { "Error" } else if enabled { "Enabled" } else { "Disabled" }
+    let tint = if failed { amber() } else if enabled { mint() } else { soft() }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if active { highlight() } else { base() } }) { mut v =>
+        v.text("$lead$name", tui.TextOptions { width: .Fill, foreground: if active { ink() } else { soft() }, bold: active })
+        if width >= 24 { v.text("$shortcut   ", tui.TextOptions { foreground: sky() }) }
+        v.text("$state ", tui.TextOptions { width: .Fixed(9), foreground: tint, bold: active })
+    }
+}
+
+priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) {
+    if d.voice_setup_open() { draw_voice_setup(mut v, d.voice, width); return }
     let compact = height < 12
-    let failed = !e.error.is_empty()
-    let state = if failed { "Error" } else if e.enabled { "Enabled" } else { "Disabled" }
-    let tint = if failed { amber() } else if e.enabled { mint() } else { soft() }
     if !compact {
         v.text("  BUNDLED · WASM", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
     }
-    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
-        v.text("  › Usage", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
-        if compact && width >= 36 { v.text("Bundled · Wasm   ", tui.TextOptions { foreground: soft() }) }
-        v.text("$state ", tui.TextOptions { foreground: tint, bold: true })
-    }
-    focus = v.last_node_index()
+    let voice = d.cfg.voice_selected
+    let e = d.extensions
+    let failed = !e.error.is_empty()
+    extension_row(mut v, "Usage", "u", !voice, e.enabled, failed, width)
+    if !voice { focus = v.last_node_index() }
+    extension_row(mut v, "Voice", "v", voice, e.voice, false, width)
+    if voice { focus = v.last_node_index() }
     if !e.notice.is_empty() { extension_text(mut v, width, e.notice, amber()) }
+    if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    if voice { draw_voice_config(mut v, d.voice, width, compact); return }
     if failed { extension_text(mut v, width, e.error, amber()) }
-    // The bundled key is reserved in Read mode; there are no user bindings.
     let binding = if !e.enabled || failed { "inactive" } else { "no conflicts" }
     extension_text(mut v, width, "Shortcut u · $binding", sky())
-    if compact && width < 36 { extension_text(mut v, width, "Bundled · Wasm", soft()) }
-    if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
     extension_text(mut v, width, "Track quotas, tokens, costs and context. In Usage, r refreshes.", ink())
     if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
     v.text("  PERMISSIONS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
@@ -278,15 +287,18 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, e: Extensions, width: u6
 }
 
 priv fn config_footer(d: Desk, cols: u64) -> str {
+    if d.voice_setup_open() { return voice_setup_help(d, cols) }
     if !d.cfg.notice.is_empty() { return d.cfg.notice.clone() }
     if d.cfg.edit is .Backup(_) { return "Tab driver   Enter save   Esc cancel" }
     if d.cfg.edit is .Prompt { return "Ctrl+S save   Enter newline   Esc cancel" }
     if !(d.cfg.edit is .None) { return "Enter save   Esc cancel" }
     if d.cfg.skill_doc.is_some() { return "j/k scroll   Esc back to skills" }
     match d.cfg.tab {
-        .Extensions => if d.cfg.scroll.selection_hidden { "j/k scroll  Enter return" }
-            else if cols < 35 || d.cfg.scroll.limit == 0 { "Space toggle  r reload" }
-            else { "Space toggle  r reload  j/k scroll" },
+        .Extensions => if d.cfg.scroll.selection_hidden { "Enter return  PgUp/PgDn" }
+            else if d.cfg.voice_selected { voice_config_help(d.voice, cols, d.cfg.scroll.limit > 0) }
+            else if cols < 35 { "Space toggle  r reload" }
+            else if cols < 53 || d.cfg.scroll.limit == 0 { "j/k select  Space toggle  r reload" }
+            else { "j/k select  Space toggle  r reload  PgUp/PgDn scroll" },
         .Agents => "j/k select   Enter edit   r reload   Esc back",
         .Room => "1–5 or Tab section   j/k select   v visibility   t topic   + add dir   d remove   Esc back",
         .Prompts => "1–5 or Tab section   j/k select   Enter edit   c clear   Esc back",
@@ -336,11 +348,15 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
             .Room => draw_config_room(mut v, d, w, mut focus),
             .Prompts => draw_config_prompts(mut v, d, w, height, mut focus),
             .Skills => draw_config_skills(mut v, d, w, mut focus),
-            .Extensions => draw_config_extensions(mut v, d.extensions, w, height, mut focus),
+            .Extensions => draw_config_extensions(mut v, d, w, height, mut focus),
             .Agents => draw_config_agents(mut v, d.cfg, w, height, mut focus),
         }
     }
     d.cfg.scroll.place(mut v, slot, height, focus)
+    d.cfg.review_shown = .None
+    if d.voice_setup_open() && !(d.voice.stage is .Working) && w >= 18 && height >= 2 && d.cfg.scroll.top == d.cfg.scroll.limit {
+        d.cfg.review_shown = .Some(d.voice.stage)
+    }
 }
 
 fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
@@ -350,8 +366,8 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
     v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
             v.text(if cols < 32 { "config " } else { "kea / config " }, tui.TextOptions { foreground: mint(), bold: true })
-            v.text_untrusted("· $room_label", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
-            v.text("Esc back", tui.TextOptions { foreground: soft() })
+            v.text_untrusted(if cols < 29 { "" } else { "· $room_label" }, tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+            v.text(if d.voice_setup_open() { voice_setup_hint(d.voice) } else { "Esc back" }, tui.TextOptions { foreground: soft() })
         }
         if cols >= 78 && rows >= 8 {
             let rail = 20u16

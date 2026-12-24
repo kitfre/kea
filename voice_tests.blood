@@ -1,0 +1,115 @@
+namespace blood_kea
+
+// The bundled guest still drives the lifecycle. Only the worker is scripted:
+// an empty inbox means no update yet; a closed inbox means the worker failed.
+@derive(Copy)
+priv enum VoiceCall { Start(VoiceJob), Stop, Cancel, Shutdown }
+
+priv layer Voice.Scripted(calls: std.sync.Channel<VoiceCall>, reports: std.sync.Channel<VoiceReport>): Voice {
+    fn start(job: VoiceJob) -> bool { calls.try_send(.Start(job)) is .Ok(_) }
+    fn stop() { let _ = calls.try_send(.Stop) }
+    fn cancel() { let _ = calls.try_send(.Cancel) }
+    fn shutdown() { let _ = calls.try_send(.Shutdown) }
+    fn poll() -> Option<VoiceReport> fails { Problem } {
+        let next = reports.try_recv()
+        if next is .Err(.Closed) { fail Problem { reason: "worker closed" } }
+        let .Ok(report) = move next else { return .None }
+        .Some(move report)
+    }
+}
+
+priv fn Desk.press_voice(mut d: Desk, mut runtime: ExtensionRuntime, code: u32)
+    needs { Voice, std.sys.Fs, kea_host.Wasm, std.r#test.Asserts } {
+    let input = d.key(tui.KeyEvent { code })
+    let size = kea_ext.Viewport { columns: 100, rows: 20 }
+    assert d.resolve_voice(mut runtime, input, size) == .Stay
+}
+
+test "voice: partial text stays private until Space and a final result; never auto-send" {
+    let calls = std.sync.Channel.unbounded<VoiceCall>()
+    defer std.sync.Channel.release(move calls)
+    let reports = std.sync.Channel.unbounded<VoiceReport>()
+    defer std.sync.Channel.release(move reports)
+    provide { kea_host.Wasm, std.sys.MemFs, Voice.Scripted(calls, reports) } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        let _ = d.draft.paste("Existing")
+        let edits = d.draft.undo_len()
+        d.press_voice(mut runtime, 'v')
+        assert calls.try_recv() is .Err(.Empty)
+        d.extensions.voice = true
+        d.press_voice(mut runtime, 'v')
+        assert calls.try_recv() is .Ok(.Start(.Record))
+        assert d.voice.stage is .Listening && d.voice.job is .Some(.Record)
+        assert reports.try_send(VoiceReport { text: "partial", level: .Some(64) }) is .Ok(_)
+        assert d.poll_voice(mut runtime)
+        assert !d.poll_voice(mut runtime)
+        assert d.voice.preview == "partial" && d.voice.level == .Some(64)
+        assert d.draft.text() == "Existing" && d.mode is .Read
+
+        d.press_voice(mut runtime, 'v')
+        d.press_voice(mut runtime, terminal.KEY_ENTER)
+        assert calls.try_recv() is .Err(.Empty)
+        d.press_voice(mut runtime, ' ')
+        assert calls.try_recv() is .Ok(.Stop) && d.voice.stage is .Stopping
+        d.press_voice(mut runtime, terminal.KEY_ENTER)
+        assert calls.try_recv() is .Err(.Empty)
+        assert reports.try_send(VoiceReport { done: true, text: "  final words " }) is .Ok(_)
+        assert d.poll_voice(mut runtime)
+        assert d.draft.text() == "Existing final words" && d.mode is .Write && !d.sending
+        assert d.voice.stage is .Idle && d.voice.preview.is_empty() && d.voice.job.is_none()
+        assert d.key(tui.KeyEvent { code: 'z', mods: terminal.MOD_CTRL }) == .Stay
+        assert d.draft.text() == "Existing" && d.draft.undo_len() == edits
+    }
+}
+
+test "voice: cancel, room switch and worker failures preserve the original draft" {
+    let calls = std.sync.Channel.unbounded<VoiceCall>()
+    defer std.sync.Channel.release(move calls)
+    let reports = std.sync.Channel.unbounded<VoiceReport>()
+    defer std.sync.Channel.release(move reports)
+    provide { kea_host.Wasm, std.sys.MemFs, Voice.Scripted(calls, reports) } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions.voice = true
+        let _ = d.draft.paste("keep me")
+
+        d.press_voice(mut runtime, 'v')
+        d.press_voice(mut runtime, terminal.KEY_ESCAPE)
+        assert calls.try_recv() is .Ok(.Start(.Record))
+        assert calls.try_recv() is .Ok(.Cancel)
+        d.press_voice(mut runtime, 'v') // Don't let a new recording inherit the late result.
+        assert calls.try_recv() is .Err(.Empty)
+        assert reports.try_send(VoiceReport { done: true, text: "late" }) is .Ok(_)
+        assert d.poll_voice(mut runtime)
+        assert d.voice.job.is_none() && d.draft.text() == "keep me" && d.mode is .Read
+
+        d.press_voice(mut runtime, 'v')
+        assert calls.try_recv() is .Ok(.Start(.Record))
+        let other = fixture(1)
+        other.id = "ch-8"
+        d.open(move other)
+        assert reports.try_send(VoiceReport { done: true, text: "wrong room" }) is .Ok(_)
+        assert d.poll_voice(mut runtime)
+        assert calls.try_recv() is .Ok(.Cancel)
+        assert d.draft.is_empty() && d.mode is .Read
+        d.open(fixture(1))
+        assert d.draft.text() == "keep me"
+
+        d.press_voice(mut runtime, 'v')
+        assert calls.try_recv() is .Ok(.Start(.Record))
+        assert reports.try_send(VoiceReport { done: true, text: "ignored", error: "disconnected" }) is .Ok(_)
+        assert d.poll_voice(mut runtime)
+        assert d.status == "disconnected" && d.draft.text() == "keep me" && d.mode is .Read
+
+        d.press_voice(mut runtime, 'v')
+        assert calls.try_recv() is .Ok(.Start(.Record))
+        std.sync.Channel.close(reports)
+        assert d.poll_voice(mut runtime)
+        assert calls.try_recv() is .Ok(.Shutdown)
+        assert d.voice.stage is .Idle && d.voice.job.is_none() && d.status == "worker closed"
+        assert d.draft.text() == "keep me" && d.mode is .Read
+    }
+}

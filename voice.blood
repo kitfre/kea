@@ -1,0 +1,247 @@
+namespace blood_kea
+
+// Native host only. The guest cannot address the filesystem, select a process,
+// receive audio or see the draft. Only one native operation can own the mic.
+extern service VoiceIO {
+    fn start(operation: i32) -> i32 = "kea_voice_start";
+    fn poll(mut output: [u8]) -> i32 = "kea_voice_poll";
+    fn signal(signal: i32) = "kea_voice_signal";
+}
+
+@derive(Copy, Eq)
+enum VoiceJob { Check, Install, Remove, Record }
+
+service Voice {
+    fn start(job: VoiceJob) -> bool;
+    fn poll() -> Option<VoiceReport> fails { Problem };
+    fn stop();
+    fn cancel();
+    fn shutdown();
+}
+
+// Only this layer knows the native operation codes and wire format. A missing
+// report means "not yet"; a failed poll means the worker must be shut down.
+layer Voice.Live: Voice needs { VoiceIO } {
+    fn start(job: VoiceJob) -> bool {
+        let op: i32 = match job { .Check => 1, .Install => 2, .Remove => 3, .Record => 4 }
+        VoiceIO.start(op) == 0
+    }
+
+    fn poll() -> Option<VoiceReport> fails { Problem } {
+        let buf = std.bytes.Bytes.zeroed(131072)
+        let n = VoiceIO.poll(mut buf.slice_mut(0, buf.len()))
+        if n == 0 { return .None }
+        if n < 0 || n.to_u64() > buf.len() { fail Problem { reason: "Voice worker failed" } }
+        let report = std.json.decode_bytes<VoiceReport>(buf.view_range(0, n.to_u64())) ?? {
+            fail Problem { reason: "Invalid Voice response" }
+        }
+        .Some(move report)
+    }
+
+    fn stop() { VoiceIO.signal(1) }
+    fn cancel() { VoiceIO.signal(2) }
+    fn shutdown() { VoiceIO.signal(3) }
+}
+
+struct VoiceState {
+    stage: kea_ext.SetupStage = .Idle,
+    title: str = "Voice setup",
+    detail: str = "",
+    checked: bool = false,
+    recorder: bool = false,
+    server: bool = false,
+    managed: bool = false,
+    progress: u64 = 0,
+    error: str = "",
+    job: Option<VoiceJob> = .None,
+    room: str = "",
+    preview: str = "",
+    level: Option<u64> = .None,
+}
+
+@derive(std.Json)
+struct VoiceReport {
+    done: bool = false,
+    detail: str = "",
+    progress: u64 = 0,
+    error: str = "",
+    recorder: bool = false,
+    server: bool = false,
+    managed: bool = false,
+    text: str = "",
+    level: Option<u64> = .None,
+}
+
+fn VoiceState.recording(s: VoiceState) -> bool { s.stage is .Listening | .Stopping }
+
+fn Desk.voice_key(d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind != terminal.KEY_PRESS { return .Stay }
+    if key.code == terminal.KEY_ESCAPE || (key.mods & terminal.MOD_CTRL != 0 && key.code == 'c') {
+        return .Lifecycle(.Cancel)
+    }
+    if d.voice.stage is .Listening && key.mods == 0 && key.code == ' ' {
+        return .Lifecycle(.Stop)
+    }
+    .Stay
+}
+
+priv fn ExtensionRuntime.drop_voice(mut runtime: ExtensionRuntime) needs { kea_host.Wasm } {
+    if std.mem.replace(mut runtime.voice, .None) is .Some(p) { kea_host.Plugin.close(move p) }
+}
+
+// Only the guest's reducer chooses the next stage. The host additionally
+// checks that a confirmed install cannot be substituted for a removal.
+priv fn VoiceState.step(mut s: VoiceState, mut runtime: ExtensionRuntime, event: kea_ext.LifecycleEvent, size: kea_ext.Viewport)
+    -> Option<kea_ext.LifecycleAction> needs { kea_host.Wasm } fails { kea_host.Fault } {
+    let plugin = match std.mem.replace(mut runtime.voice, .None) {
+        .Some(p) => move p,
+        .None => kea_host.bundled_voice()?,
+    }
+    errdefer kea_host.Plugin.close(move plugin)
+    let frame = plugin.dispatch(.Lifecycle(event), size)?
+    let .Some(setup) = frame.view.setup else { fail .BadReply }
+    let action: Option<kea_ext.LifecycleAction> = match frame.effect {
+        .None => .None,
+        .Lifecycle(a) => .Some(a),
+        _ => fail .Denied,
+    }
+    if action is .Some(.Install) && !(s.stage is .ReviewInstall) { fail .Denied }
+    if action is .Some(.Remove) && !(s.stage is .ReviewRemove) { fail .Denied }
+    if setup.stage is .ReviewInstall && !(event is .Install) { fail .Denied }
+    if setup.stage is .ReviewRemove && !(event is .Remove) { fail .Denied }
+    s.title = move frame.view.text
+    s.stage = setup.stage
+    if std.mem.replace(mut runtime.voice, .Some(move plugin)) is .Some(old) { kea_host.Plugin.close(move old) }
+    action
+}
+
+priv fn Desk.voice_fault(mut d: Desk, mut runtime: ExtensionRuntime, reason: str) needs { kea_host.Wasm, Voice } {
+    if d.voice.job.is_some() { Voice.shutdown() }
+    runtime.drop_voice()
+    d.voice = VoiceState { error: reason.clone() }
+    if !(d.mode is .Config) { d.status = reason.clone() }
+}
+
+fn Desk.resolve_voice(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent, size: kea_ext.Viewport)
+    -> Intent needs { std.sys.Fs, kea_host.Wasm, Voice } {
+    if input is .ToggleVoice {
+        d.extensions.toggle_voice()
+        if d.extensions.notice.is_empty() { d.status = "" }
+        return .Stay
+    }
+    if input is .ReloadUsage {
+        runtime.drop_voice()
+        if d.voice.job.is_none() { d.voice = VoiceState {} }
+        return input
+    }
+    let .Lifecycle(event) = input else { return input }
+    if d.voice.job.is_some() && !(event is .Stop | .Cancel) { return .Stay }
+    if event is .Start {
+        if !d.extensions.voice || !(d.mode is .Read) || d.sending || d.room.is_none() { return .Stay }
+    } else if !(event is .Stop | .Cancel) {
+        if !(d.mode is .Config) || !(d.cfg.tab is .Extensions) || !d.cfg.voice_selected { return .Stay }
+    }
+    d.voice.error = ""
+    let result = d.voice.step(mut runtime, event, size) ?? {
+        d.voice_fault(mut runtime, "Voice extension unavailable · r reload")
+        return .Stay
+    }
+    let .Some(action) = result else { return .Stay }
+    let job: VoiceJob = match action {
+        .Start => {
+            d.voice.room = d.id().clone()
+            d.voice.preview = ""
+            d.voice.level = .None
+            d.status = ""
+            VoiceJob.Record
+        },
+        .Stop => { Voice.stop(); return .Stay },
+        .Cancel => {
+            if d.voice.job.is_some() { Voice.cancel() }
+            d.voice.preview = ""
+            d.voice.detail = ""
+            d.voice.progress = 0
+            d.voice.room = ""
+            return .Stay
+        },
+        .Check => .Check, .Install => .Install, .Remove => .Remove,
+    }
+    if !Voice.start(job) {
+        d.voice_fault(mut runtime, "Cannot start Voice worker")
+        return .Stay
+    }
+    d.voice.job = .Some(job)
+    d.voice.detail = if job is .Check { "Checking recorder and local service…" } else { "" }
+    d.voice.progress = 0
+    .Stay
+}
+
+// The original editor is untouched during streaming. Even a confirmed final
+// result can only enter the composer in its original room, never send a message.
+priv fn Desk.review_voice(mut d: Desk, report: VoiceReport) {
+    if d.voice.room != d.id() || !(d.mode is .Read) || d.sending { return }
+    let spoken = clean_one_line(report.text).trim()
+    if !report.error.is_empty() { d.status = report.error.clone(); return }
+    if spoken.is_empty() { d.status = "No speech recognized"; return }
+    let base = d.draft.text()
+    let end = base.len()
+    let suffix = if base.is_empty() || base.ends_with(" ") || base.ends_with("\n") { spoken } else { " $spoken" }
+    if !d.draft.replace_range(end, end, suffix) { d.status = "Could not append dictation"; return }
+    d.mode = .Write
+    d.status = ""
+}
+
+priv fn Desk.apply_voice(mut d: Desk, mut runtime: ExtensionRuntime, move report: VoiceReport) needs { kea_host.Wasm } fails { kea_host.Fault } {
+    let .Some(job) = d.voice.job else { return }
+    if report.done { d.voice.job = .None }
+    // After cancel, drain the old job before allowing another to begin.
+    if d.voice.stage is .Idle {
+        // Esc may arrive after atomic publish but before the UI has seen it.
+        // Reflect what actually happened, never restore a cancelled transcript.
+        if report.done && report.error.is_empty() && job is .Install | .Remove {
+            d.voice.managed = report.managed
+            d.voice.detail = move report.detail
+        }
+        return
+    }
+    if !report.done {
+        d.voice.preview = move report.text
+        d.voice.level = report.level
+        d.voice.detail = move report.detail
+        d.voice.progress = report.progress
+        return
+    }
+    let _ = d.voice.step(mut runtime, .Finished, kea_ext.Viewport { columns: 0, rows: 0 })?
+    if job is .Record {
+        d.review_voice(report)
+        d.voice.preview = ""
+        d.voice.room = ""
+    } else {
+        d.voice.detail = move report.detail
+        d.voice.progress = 0
+        if report.error.is_empty() {
+            if job is .Check {
+                d.voice.checked = true
+                d.voice.recorder = report.recorder
+                d.voice.server = report.server
+            }
+            d.voice.managed = report.managed
+        }
+        d.voice.error = move report.error
+    }
+}
+
+fn Desk.poll_voice(mut d: Desk, mut runtime: ExtensionRuntime) -> bool needs { kea_host.Wasm, Voice } {
+    if d.voice.recording() && (d.voice.room != d.id() || !(d.mode is .Read)) {
+        Voice.cancel()
+        runtime.drop_voice()
+        d.voice.stage = .Idle
+        d.voice.preview = ""
+    }
+    let next = try { Voice.poll()? } catch {
+        Problem { reason } => { d.voice_fault(mut runtime, reason); return true },
+    }
+    let .Some(report) = move next else { return false }
+    d.apply_voice(mut runtime, move report) ?? d.voice_fault(mut runtime, "Voice extension failed")
+    true
+}

@@ -48,3 +48,53 @@ test "dashboard effects need both a grant and the corresponding user gesture" {
     }
     assert denied
 }
+
+priv fn refused(reply: kea_ext.Reply, grants: Grants, hook: kea_ext.Hook) -> bool fails { Fault } {
+    try {
+        let _ = accept(kea_ext.encode(reply).view_of(), grants, hook)?
+        false
+    } catch {
+        Fault.Denied | Fault.BadReply => true,
+        _ => ?,
+    }
+}
+
+test "voice needs its exact catalog recipe and cannot mix in a dashboard" {
+    let voice = Grants { voice: true }
+    let reply = kea_ext.Reply { state: std.buf.new<u8>(), view: kea_ext.View {}, effect: .None }
+    assert refused(reply, voice, .Render)?
+    reply.view.setup = .Some(kea_ext.Setup { dependencies: [.Recorder, .LocalSpeech, .Nemotron, .SherpaMic], stage: .Idle })
+    assert refused(reply, voice, .Render)?
+    reply.view.setup = .Some(kea_ext.Setup { dependencies: [.Recorder, .LocalSpeech, .SherpaMic, .Nemotron], stage: .Idle })
+    let _ = accept(kea_ext.encode(reply).view_of(), voice, .Render)?
+    assert refused(reply, Grants {}, .Render)?
+    reply.view.dashboard = .Some(kea_ext.Dashboard { panels: [.Activity] })
+    assert refused(reply, Grants { usage: true }, .Render)?
+    assert refused(reply, Grants { usage: true, voice: true }, .Render)?
+}
+
+test "voice setup effects require confirmation, never review, resize or completion" {
+    let voice = Grants { voice: true }
+    let confirm = kea_ext.Hook.Update(.Lifecycle(.Confirm))
+    let reply = kea_ext.Reply {
+        state: std.buf.new<u8>(),
+        view: kea_ext.View { setup: .Some(kea_ext.Setup {
+            dependencies: [.Recorder, .LocalSpeech, .SherpaMic, .Nemotron], stage: .Working,
+        }) },
+        effect: .None,
+    }
+    let actions: Vec<kea_ext.LifecycleAction> = [.Install, .Remove]
+    for action in actions {
+        reply.effect = .Lifecycle(action)
+        let _ = accept(kea_ext.encode(reply).view_of(), voice, confirm)?
+        assert refused(reply, Grants {}, confirm)?
+        assert refused(reply, voice, .Render)?
+        assert refused(reply, voice, .Update(.Lifecycle(.Install)))?
+        assert refused(reply, voice, .Update(.Lifecycle(.Remove)))?
+        assert refused(reply, voice, .Update(.Lifecycle(.Finished)))?
+    }
+    reply.effect = .Lifecycle(.Check)
+    assert refused(reply, voice, confirm)?
+    reply.view.setup = .None
+    assert refused(reply, Grants {}, .Update(.Lifecycle(.Check)))?
+}

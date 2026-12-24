@@ -90,7 +90,7 @@ priv fn emit_outcome(out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker, m
 }
 
 priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    needs { Cant } {
     for t in targets {
         try {
             client.cancel(t.session)?
@@ -103,7 +103,7 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, terminal.TermWakeSys } {
+    needs { Cant, UsageSources, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     match cmd {
         .Sync { active_room, load_activities } => {
             try {
@@ -275,12 +275,12 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             } catch { Problem { reason } => emit_outcome(sink, waker, .StatusFailed { reason }) }
         },
         .Probe(revision, kind) => {
-            let result = run_probe(kind)
+            let result = UsageSources.probe(kind)
             let quota = probe_quota(kind, move result, quota_now())
             emit_outcome(sink, waker, .QuotaLoaded { revision, kind, quota: move quota })
         },
         .RefreshUsage(revision) => {
-            let claude = read_claude_quota(client.home, quota_now())
+            let claude = UsageSources.claude(client.home, quota_now())
             emit_outcome(sink, waker, .UsageLoaded { revision, update: .Claude(move claude) })
             let sessions: UsageUpdate = try { .Sessions(client.sessions()?) } catch {
                 Problem { reason } => .Failed(reason),
@@ -290,7 +290,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 Problem { reason } => .Failed(reason),
             }
             emit_outcome(sink, waker, .UsageLoaded { revision, update: move status })
-            let history = read_usage_history(client.home)
+            let history = UsageSources.history(client.home)
             emit_outcome(sink, waker, .UsageLoaded { revision, update: .History(move history) })
         },
         .UpdateRoom { room_id, topic, visibility } => {

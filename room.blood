@@ -25,6 +25,8 @@ enum Intent {
     LoadBackup,
     SaveBackup,
     ToggleUsage,
+    ToggleVoice,
+    Lifecycle(kea_ext.LifecycleEvent),
     ReloadUsage,
     UsageEvent(kea_ext.Event),
     RefreshUsage,
@@ -54,6 +56,7 @@ struct Desk {
     cfg: ConfigState,
     extensions: Extensions = Extensions {},
     usage: UsageState = UsageState {},
+    voice: VoiceState = VoiceState {},
     daemon: Option<DaemonStatus> = .None,
     saved: Map<str, Place>,
     stream: Stream = Stream {},
@@ -236,6 +239,7 @@ fn Desk.sent(mut d: Desk) {
 fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind == terminal.KEY_RELEASE { return .Stay }
     let c = key.code
+    if d.voice.recording() { return d.voice_key(key) }
     if key.mods & terminal.MOD_CTRL != 0 && c == 'c' { return .Quit }
     if d.browsing() { return d.channel_key(key) }
     if d.inspecting() { return d.context_key(key) }
@@ -271,6 +275,11 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         let intent = d.cfg.select_tab(tab)
         if intent != .Stay { return intent }
         if d.daemon.is_none() { return .LoadStatus }
+        return .Stay
+    }
+    if c == 'v' && key.kind == terminal.KEY_PRESS {
+        if !d.extensions.voice { d.status = "Voice off · , 5 v for setup"; return .Stay }
+        if !d.sending && d.room.is_some() { return .Lifecycle(.Start) }
         return .Stay
     }
     if c == 'u' {
@@ -344,6 +353,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
     match event {
         .Key { code, mods, kind, .. } => d.key(tui.KeyEvent { code, mods, kind }),
         .Paste { span } => {
+            if d.voice.recording() { return .Stay }
             let start = span.off.to_u64()
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
             if d.mode is .Config && !(d.cfg.edit is .None) {

@@ -1,0 +1,17 @@
+namespace kea_ext
+
+// Identifiers in the host's catalog, not executable installation instructions.
+@derive(bind.Pack, Copy, Eq)
+pub enum Dependency { Recorder, LocalSpeech, SherpaMic, Nemotron }
+
+@derive(bind.Pack, Copy, Eq)
+pub enum LifecycleEvent { Check, Install, Remove, Confirm, Start, Stop, Cancel, Finished }
+
+@derive(bind.Pack, Copy, Eq)
+pub enum LifecycleAction { Check, Install, Remove, Start, Stop, Cancel }
+
+@derive(bind.Pack, Copy, Eq)
+pub enum SetupStage { Idle, ReviewInstall, ReviewRemove, Working, Listening, Stopping }
+
+@derive(bind.Pack, Eq)
+pub struct Setup { dependencies: Vec<Dependency>, stage: SetupStage }

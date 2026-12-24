@@ -1,20 +1,24 @@
 namespace kea_ext
 
 @derive(bind.Pack, Copy, Eq)
-pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate }
+pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate, Lifecycle(LifecycleEvent) }
 
 @derive(bind.Pack, Copy)
 pub struct Viewport { columns: u64, rows: u64 }
 
 @derive(bind.Pack)
-pub struct View { text: str = "", dashboard: Option<Dashboard> = .None }
+pub struct View {
+    text: str = "",
+    dashboard: Option<Dashboard> = .None,
+    setup: Option<Setup> = .None,
+}
 
 @derive(bind.Pack)
-pub enum Effect { None, Notice(str), Refresh, OpenSelected }
+pub enum Effect { None, Notice(str), Refresh, OpenSelected, Lifecycle(LifecycleAction) }
 
 pub struct Transition<S> { state: S, effect: Effect = .None }
 
-// kea_v2 is positional. The host holds the state bytes but never interprets them.
+// kea_v3 is positional. The host holds the state bytes but never interprets them.
 @derive(bind.Pack, Copy)
 pub enum Hook { Update(Event), Render }
 

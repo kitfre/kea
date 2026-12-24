@@ -632,8 +632,8 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
 
 test "usage screen orders sessions by context occupancy, renders metrics, and jumps on Enter" {
     provide { std.sys.Clock.Fixed, std.sys.Env.Test, std.sys.MemFs, kea_host.Wasm } {
-        let runtime = UsageRuntime { plugin: .None }
-        defer UsageRuntime.close(move runtime)
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
         let size = kea_ext.Viewport { columns: 120, rows: 18 }
         let d = Desk.new(.Some(fixture(1)))
         d.reset_usage(mut runtime)

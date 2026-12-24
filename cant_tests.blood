@@ -1,0 +1,65 @@
+namespace blood_kea
+
+struct CantCall { socket: str, line: str, timeout_ns: u64 }
+
+// Queue replies before calling the real client. No script left means disconnect.
+layer Cant.Scripted(calls: std.sync.Channel<CantCall>, replies: std.sync.Channel<str>): Cant {
+    fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes {
+        let _ = calls.try_send(CantCall { socket: socket.clone(), line: line.clone(), timeout_ns })
+        let .Ok(reply) = replies.try_recv() else { return std.bytes.Bytes.new() }
+        std.bytes.Bytes.from_vec(std.bytes.of_str(reply))
+    }
+}
+
+test "Cant: a send requires its own room confirmation and reports transport and daemon failures" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        assert replies.try_send(r#"{"type":"channel_sent","channel_id":"other"}"#) is .Ok(_)
+        assert replies.try_send("{bad") is .Ok(_)
+        assert replies.try_send(r#"{"type":"error","message":"room closed"}"#) is .Ok(_)
+        for expected in [
+            "Delivery unconfirmed · check before retrying", "Malformed Cant response",
+            "room closed", "Cant disconnected",
+        ] {
+            try {
+                let _ = client.send("ch-7", "first\nsecond")?
+                assert false
+            } catch { Problem { reason } => assert reason == expected }
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            assert call.socket == "fixture" && call.timeout_ns == FAST_RPC_NS
+            let wire = call.line.trim()
+            assert call.line == "$wire\n" && !wire.contains("\n")
+            let row = std.json.Cursor.new(call.line)
+            assert row.field("target")?.as_str()? == "ch-7"
+            assert row.field("body")?.as_str()? == "first\nsecond"
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Cant: skill envelopes and slow session RPCs share the wire transport" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/repo" }
+        assert replies.try_send(r#"{"type":"skill_catalog","entries":[]}"#) is .Ok(_)
+        assert client.list_skills(.Room("ch-7"), "")?.is_empty()
+        let .Ok(skills) = calls.try_recv() else { assert false; return }
+        let row = std.json.Cursor.new(skills.line)
+        assert row.field("type")?.as_str()? == "skills"
+        assert row.field("request")?.field("scope")?.field("room")?.as_str()? == "ch-7"
+        assert row.field("request")?.field("cwd")?.as_str()? == "/repo"
+
+        assert replies.try_send(r#"{"type":"session_started","session":{"id":"agent","status":"idle"}}"#) is .Ok(_)
+        assert client.resume("agent", true)?.id == "agent"
+        let .Ok(resume) = calls.try_recv() else { assert false; return }
+        assert resume.timeout_ns == SLOW_RPC_NS
+        assert std.json.Cursor.new(resume.line).field("type")?.as_str()? == "session_resume"
+    }
+}

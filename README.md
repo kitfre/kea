@@ -10,7 +10,7 @@ blood build --release -o blood_kea
 ./blood_kea attach blood-kea   # open by name or ID
 ```
 
-Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and the Usage guest are linked into the executable; only `blood_kea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
+Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and both bundled guests are linked into the executable; only `blood_kea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
 
 The channel list docks at 100 columns and opens full-screen in narrower panes. `c` focuses it and refreshes the list. Move with `j`/`k` or ↑/↓, `/` filters by name or ID, `r` refreshes, and `Enter` opens the selection. `Esc` clears the filter, then returns to the conversation. The highlight is only a selection: `●` marks the open room, `✎` marks an unsent draft. Each room keeps its own draft and reading position for this session.
 
@@ -21,6 +21,7 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | `c` | Browse channels |
 | `,` | Configure room, prompts, skills, agents, or extensions |
 | `u` | Open Usage (bundled, enabled by default) |
+| `v` | Dictate locally (opt in under `,` → `5` → `v`) |
 | `Tab` | Toggle between the two most recently visited rooms |
 | `[` / `]` | Previous / next channel alphabetically |
 | `i` | Write or resume a draft |
@@ -46,6 +47,8 @@ Scope: the latest 80 posted messages in the active room, fetched afresh on switc
 
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 
+For an example of testing without a daemon or provider CLIs, see [the worker test](worker_tests.blood). It runs a real background worker with `Cant.Scripted`, `UsageSources.Scripted` and `std.sys.Clock.Test`. Only the RPC transport and local data sources are simulated; the client still encodes requests, decodes replies and reconciles results. Advancing the clock tests quota expiry without sleeping.
+
 ## Usage and extensions
 
 In a room press `u`, then `1` Overview, `2` Models or `3` Sessions. `t` cycles 14 days / 12 weeks / 24 hours (UTC); `m` cycles tokens, turns and reported cost. `g` groups Overview by harness or model. `r` refreshes, `PgUp`/`PgDn` or the wheel scroll, and `Esc` returns. In Sessions, `j`/`k` selects an agent and `Enter` opens its room.
@@ -64,4 +67,14 @@ In a room press `u`, then `1` Overview, `2` Models or `3` Sessions. `t` cycles 1
 
 History is a **partial local sample**, not a billing report. Kea reads bounded tails of recent JSONL logs for Pi, Cant Pi, Antigravity, Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`). Missing prices stay unknown. Cant's live context gauges show current occupancy, not historical spend. Quota replies, logs and session data stay outside Wasm.
 
-Press `,` then `5` to inspect the bundled [Wasm extension](extensions/README.md). `Space` toggles it for all rooms; `r` rereads preferences and reloads the embedded module. The setting lives in `$XDG_CONFIG_HOME/blood-kea/extensions.json` (default `~/.config/blood-kea/extensions.json`), not Cant's config. Disabled Usage doesn't register `u` or start history reads or quota probes.
+Press `,` then `5` to inspect the bundled [Wasm extensions](extensions/README.md). `j`/`k` selects an extension, `Space` toggles it for all rooms and `r` reloads preferences and the embedded modules. The setting lives in `$XDG_CONFIG_HOME/blood-kea/extensions.json` (default `~/.config/blood-kea/extensions.json`), not Cant's config. Disabled Usage doesn't register `u` or start history reads or quota probes.
+
+## Voice
+
+Press `,` → `5` → `v` to select Voice. The first check looks for `pw-record`, tries a WebSocket handshake with the local speech server and checks for a managed install. `t` repeats it. None of this opens the mic. **Space enables dictation; it does not install anything.**
+
+- **Existing setup:** if `pw-record` and a compatible Sherpa-ONNX server at `ws://127.0.0.1:6006` are available, Kea prefers them. Use only a service you trust: the connection is local but unauthenticated. Kea does not read Rust Kea’s command configuration or modify its service.
+- **Fresh install (Linux x86-64):** `i` reviews the managed setup. Read to the bottom (`PgDn` if needed), then `y` confirms. Requires `/usr/bin/curl`, `/usr/bin/bzip2`, ALSA (`libasound.so.2`) and about 1.3 GB free. The two pinned GitHub releases download ~867 MiB; only the microphone executable and [Nemotron 3.5 streaming model](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) files are kept (~690 MiB). Review the model license before installation. The recognizer runs on demand without a server. `Esc` cancels an in-progress download; retry with `i`.
+- **Removal:** `d` reviews removal, `y` deletes the owned files under `$XDG_DATA_HOME/blood-kea/voice` (default `~/.local/share/blood-kea/voice`). Files that no longer match the install receipt require manual attention. Removal and enablement are separate.
+
+Back in a room, press `v` in Read mode. Watch the private preview, then press **Space** to stop and append the words to the draft as one undoable edit. For the on-demand recognizer, pause until your last words appear: it uses the last displayed text. `Esc` or `Ctrl+C` while recording cancels and keeps the draft. Enter sends only from the editor. Recording is limited to five minutes and 16 KiB of transcript. Audio is captured on the machine running Kea, not your SSH client.

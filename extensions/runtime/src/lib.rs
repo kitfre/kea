@@ -1,5 +1,8 @@
 //! Host ABI for import-free Blood extensions. Only the compiled module survives a call.
 
+mod setup;
+mod voice;
+
 use std::{collections::BTreeMap, panic::catch_unwind, sync::Mutex};
 use wasmi::{
     CompilationMode, Config, EnforcedLimits, Engine, ExternType, FuncType, Instance, Module, Store,
@@ -58,7 +61,7 @@ fn compile(bytes: &[u8]) -> Result<Module, Error> {
     if module.imports().next().is_some()
         || !matches!(module.get_export("memory"), Some(ExternType::Memory(_)))
         || !function("blood_alloc", FuncType::new([I32; 2], [I32]))
-        || !function("kea_v2", FuncType::new([I32; 4], [I32]))
+        || !function("kea_v3", FuncType::new([I32; 4], [I32]))
         || (module.get_export("__wasm_call_ctors").is_some()
             && !function("__wasm_call_ctors", FuncType::new([], [])))
     {
@@ -84,7 +87,7 @@ fn execute(module: &Module, request: &[u8], cap: usize) -> Result<Vec<u8>, Error
     }
     let memory = guest.get_memory(&store, "memory").ok_or(Error::Invalid)?;
     let alloc = guest.get_typed_func::<(i32, i32), i32>(&store, "blood_alloc")?;
-    let run = guest.get_typed_func::<(i32, i32, i32, i32), i32>(&store, "kea_v2")?;
+    let run = guest.get_typed_func::<(i32, i32, i32, i32), i32>(&store, "kea_v3")?;
 
     // Two disjoint aligned slices. Dropping the store frees both, even on a trap.
     let ptr = alloc.call(&mut store, ((2 * IO_BYTES) as i32, 16))?;
@@ -145,11 +148,19 @@ pub unsafe extern "C" fn kea_load(wasm: *const u8, n: usize) -> i64 {
 }
 
 /// Load the Usage guest embedded at build time, with the same lifetime as kea_load.
-#[cfg(feature = "bundled-usage")]
+#[cfg(feature = "bundled-guests")]
 #[unsafe(no_mangle)]
 pub extern "C" fn kea_usage_load() -> i64 {
     let wasm = include_bytes!("../../usage.wasm");
     // The embedded bytes are valid for the entire process lifetime.
+    unsafe { kea_load(wasm.as_ptr(), wasm.len()) }
+}
+
+#[cfg(feature = "bundled-guests")]
+#[unsafe(no_mangle)]
+pub extern "C" fn kea_voice_load() -> i64 {
+    let wasm = include_bytes!("../../voice.wasm");
+    // Like Usage, only load a copy embedded at build time.
     unsafe { kea_load(wasm.as_ptr(), wasm.len()) }
 }
 

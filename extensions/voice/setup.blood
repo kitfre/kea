@@ -1,0 +1,15 @@
+namespace voice
+
+fn view(stage: kea_ext.SetupStage, _viewport: kea_ext.Viewport) -> kea_ext.View {
+    let text = match stage {
+        .Idle => "Voice setup",
+        .ReviewInstall => "Review voice installation",
+        .ReviewRemove => "Review voice removal",
+        .Working => "Working…",
+        .Listening => "Listening…",
+        .Stopping => "Finishing dictation…",
+    }
+    kea_ext.View { text, setup: .Some(kea_ext.Setup {
+        dependencies: [.Recorder, .LocalSpeech, .SherpaMic, .Nemotron], stage,
+    }) }
+}

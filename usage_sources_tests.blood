@@ -1,0 +1,16 @@
+namespace blood_kea
+
+struct UsageScript {
+    codex: ProbeResult = .Missing,
+    agy: ProbeResult = .Missing,
+    claude: Quota = Quota {},
+    history: UsageHistory = UsageHistory {},
+}
+
+layer UsageSources.Scripted(script: UsageScript): UsageSources {
+    fn probe(kind: ProbeKind) -> ProbeResult {
+        match kind { .Codex => script.codex.clone(), .Agy => script.agy.clone() }
+    }
+    fn claude(home: str, now: u64) -> Quota { script.claude.clone() }
+    fn history(home: str) -> UsageHistory { script.history.clone() }
+}
