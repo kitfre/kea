@@ -3,6 +3,7 @@ namespace kea_host
 pub extern service Wasm {
     fn bundled_voice() -> i64 = "kea_voice_load";
     fn bundled_usage() -> i64 = "kea_usage_load";
+    fn bundled_compaction() -> i64 = "kea_compaction_load";
     fn load(wasm: [u8]) -> i64 = "kea_load";
     fn call(handle: i64, request: [u8], mut output: [u8]) -> i32 = "kea_call";
     fn drop(handle: i64) = "kea_drop";
@@ -22,17 +23,19 @@ fn fault(code: i64) -> Fault {
 }
 
 @derive(Copy)
-pub struct Grants { notices: bool = false, usage: bool = false, voice: bool = false }
+pub struct Grants { notices: bool = false, usage: bool = false, voice: bool = false, compaction: bool = false }
 
 pub linear struct Plugin {
     priv handle: i64,
-    grants: Grants,
+    priv grants: Grants,
     state: Option<buf<u8>> = .None,
 }
 
 pub struct Frame { view: kea_ext.View, effect: kea_ext.Effect }
 
 pub fn load(wasm: [u8], grants: Grants) -> Plugin needs { Wasm } fails { Fault } {
+    // Only the embedded reducer can receive a compaction grant.
+    if grants.compaction { fail .Denied }
     let handle = Wasm.load(wasm)
     if handle <= 0 { fail fault(handle) }
     Plugin { handle, grants }
@@ -48,6 +51,12 @@ pub fn bundled_voice() -> Plugin needs { Wasm } fails { Fault } {
     let handle = Wasm.bundled_voice()
     if handle <= 0 { fail fault(handle) }
     Plugin { handle, grants: Grants { voice: true } }
+}
+
+pub fn bundled_compaction() -> Plugin needs { Wasm } fails { Fault } {
+    let handle = Wasm.bundled_compaction()
+    if handle <= 0 { fail fault(handle) }
+    Plugin { handle, grants: Grants { compaction: true } }
 }
 
 pub fn Plugin.close(move plugin: Plugin) needs { Wasm } {
@@ -90,11 +99,22 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
         if !grants.usage { fail .Denied }
         if dash.panels.is_empty() || dash.panels.len() > 5 { fail .BadReply }
     } else if grants.usage { fail .BadReply }
+    if grants.compaction && hook is .Update(.Compaction(_)) {
+        if !(reply.effect is .Compaction(_)) || reply.view.text != "" { fail .BadReply }
+    }
     match reply.effect {
         .None => (),
         .Notice(text) => {
             if !grants.notices || grants.voice || hook is .Render { fail .Denied }
             check_label(text)?
+        },
+        .Compaction(plan) => {
+            let .Update(.Compaction(sample)) = hook else { fail .Denied }
+            if !grants.compaction || plan.limit != sample.limit() { fail .Denied }
+            if plan.rotate {
+                let .Some(limit) = plan.limit else { fail .Denied }
+                if !sample.exact || !(plan.pressure is .Due) || !sample.reached(limit) { fail .Denied }
+            }
         },
         .Lifecycle(action) => {
             let .Some(setup) = reply.view.setup else { fail .Denied }
@@ -108,6 +128,7 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
 
 priv fn Plugin.invoke(plugin: Plugin, hook: kea_ext.Hook, viewport: kea_ext.Viewport)
     -> kea_ext.Reply needs { Wasm } fails { Fault } {
+    if hook is .Update(.Compaction(_)) && !plugin.grants.compaction { fail .Denied }
     let request = kea_ext.encode(kea_ext.Request { state: plugin.state.clone(), hook, viewport })
     let output = std.bytes.Bytes.zeroed(4096)
     let n = Wasm.call(plugin.handle, request.view_of(), mut output.slice_mut(0, 4096))

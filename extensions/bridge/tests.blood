@@ -98,3 +98,37 @@ test "voice setup effects require confirmation, never review, resize or completi
     reply.view.setup = .None
     assert refused(reply, Grants {}, .Update(.Lifecycle(.Check)))?
 }
+test "only the compaction hook and grant permit a plan, within the supplied authority" {
+    let grants = Grants { compaction: true }
+    let s = kea_ext.CompactionSample { used: 75, window: 100, exact: true, threshold: .Some(80), earlier: .Some(75) }
+    let hook = kea_ext.Hook.Update(.Compaction(s))
+    let plan = kea_ext.CompactionPlan { pressure: .Due, limit: .Some(75), rotate: true }
+    let reply = kea_ext.Reply { state: std.buf.new<u8>(), view: kea_ext.View {}, effect: .Compaction(plan) }
+    let _ = accept(kea_ext.encode(reply).view_of(), grants, hook)?
+    assert refused(reply, Grants { notices: true }, hook)?
+    assert refused(reply, grants, .Render)?
+    assert refused(reply, grants, .Update(.Opened))?
+    s.exact = false
+    assert refused(reply, grants, .Update(.Compaction(s)))?
+    s.exact = true
+    s.used = 74
+    assert refused(reply, grants, .Update(.Compaction(s)))?
+    s.window = 0
+    assert refused(reply, grants, .Update(.Compaction(s)))?
+    s.threshold = .None
+    s.window = 100
+    s.used = 75
+    assert refused(reply, grants, .Update(.Compaction(s)))?
+    plan.limit = .None
+    reply.effect = .Compaction(plan)
+    assert refused(reply, grants, .Update(.Compaction(s)))?
+    plan.limit = .Some(70)
+    reply.effect = .Compaction(plan)
+    assert refused(reply, grants, hook)?
+    plan.limit = .Some(75)
+    plan.pressure = .Warning
+    reply.effect = .Compaction(plan)
+    assert refused(reply, grants, hook)?
+    reply.effect = .None
+    assert refused(reply, grants, hook)?
+}

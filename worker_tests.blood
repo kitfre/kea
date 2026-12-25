@@ -28,7 +28,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
     }
     provide {
         Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test,
-        std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
     } {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
@@ -49,7 +49,9 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
             let task = fork { worker_loop(client, commands, outcomes, waker) }
             std.tasks.Task.join_ok(move task)
         }
-        drain_outcomes(mut screen, mut d, commands, outcomes, answers)
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        drain_outcomes(mut screen, mut d, mut runtime, commands, outcomes, answers)
         assert !d.usage.loading && d.live.agents.len() == 1
         assert d.usage.notice == "Status: Cant disconnected"
         assert d.usage.quotas.claude.status is .Unavailable("no snapshot")
@@ -61,7 +63,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
         std.sys.Clock.Test.advance(std.time.Duration { ns: 30_000_000_000 })
         assert screen.pulse(d) == 160_000_000_000
         execute_command(client, .Probe(d.usage.revision - 1, .Agy), outcomes, wake.waker())
-        drain_outcomes(mut screen, mut d, commands, outcomes, answers)
+        drain_outcomes(mut screen, mut d, mut runtime, commands, outcomes, answers)
         assert d.usage.quotas.agy.at == 100
         std.sys.Clock.Test.advance(std.time.Duration { ns: 86_400_000_000_000 })
         d.usage.tick_quotas(quota_now())
@@ -76,7 +78,7 @@ test "agent project call dispatches once without input; expired calls and polls 
     defer std.sync.Channel.release(move outcomes)
     let answers = std.sync.Channel.unbounded<ProjectAnswer>()
     defer std.sync.Channel.release(move answers)
-    provide { std.sys.Clock.Test } {
+    provide { std.sys.Clock.Test, kea_host.Wasm } {
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(80, 24, caps, tui.RunConfig {})
         let d = Desk.new(.None)
@@ -92,11 +94,13 @@ test "agent project call dispatches once without input; expired calls and polls 
         }
         let poll = ProjectQuery.Result { caller, run_id: "start" }
         assert outcomes.try_send(.ProjectCall { call_id: "poll", query: poll, deadline: now + 1_000_000_000 }) is .Ok(_)
-        drain_outcomes(mut screen, mut d, commands, outcomes, answers)
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        drain_outcomes(mut screen, mut d, mut runtime, commands, outcomes, answers)
         assert commands.try_recv() is .Ok(.RunProject { plan, run_id: "start", room: "ch-7", path: "/code/demo", rev: 3, caller: .Some(_), .. }) && plan.kind == .Test
         assert commands.try_recv() is .Err(.Empty)
         for id in ["start", "poll"] {
-            assert answers.try_recv() is .Ok(answer) && answer.call_id == id && answer.reply is .Ok(r)
+            assert answers.try_recv() is .Ok(.Project { call_id, reply: .Ok(r) }) && call_id == id
                 && r.run_id == "start" && r.status == "running" && r.action == "blood.test"
         }
     }

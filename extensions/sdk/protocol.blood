@@ -1,7 +1,7 @@
 namespace kea_ext
 
 @derive(bind.Pack, Copy, Eq)
-pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate, Lifecycle(LifecycleEvent) }
+pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate, Lifecycle(LifecycleEvent), Compaction(CompactionSample) }
 
 @derive(bind.Pack, Copy)
 pub struct Viewport { columns: u64, rows: u64 }
@@ -14,7 +14,7 @@ pub struct View {
 }
 
 @derive(bind.Pack)
-pub enum Effect { None, Notice(str), Refresh, OpenSelected, Lifecycle(LifecycleAction) }
+pub enum Effect { None, Notice(str), Refresh, OpenSelected, Lifecycle(LifecycleAction), Compaction(CompactionPlan) }
 
 pub struct Transition<S> { state: S, effect: Effect = .None }
 

@@ -291,9 +291,22 @@ priv fn extension_row(mut v: tui.View<Intent>, name: str, shortcut: str, active:
     let tint = if failed { amber() } else if enabled { mint() } else { soft() }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if active { highlight() } else { base() } }) { mut v =>
         v.text("$lead$name", tui.TextOptions { width: .Fill, foreground: if active { ink() } else { soft() }, bold: active })
-        if width >= 24 { v.text("$shortcut   ", tui.TextOptions { foreground: sky() }) }
+        if width >= 17 + name.str_width() + shortcut.str_width() {
+            v.text("$shortcut   ", tui.TextOptions { foreground: sky() })
+        }
         v.text("$state ", tui.TextOptions { width: .Fixed(9), foreground: tint, bold: active })
     }
+}
+
+priv fn draw_compaction_config(mut v: tui.View<Intent>, e: Extensions, width: u64) {
+    if !e.compaction_error.is_empty() { extension_text(mut v, width, e.compaction_error, amber()) }
+    extension_text(mut v, width, ":checkpoint · room controls", sky())
+    extension_text(mut v, width, "Warn when an agent’s context fills up.", ink())
+    extension_text(mut v, width, "Opt in to earlier checkpoints in eligible public rooms. Driver limits and Off apply.", ink())
+    extension_text(mut v, width, "Room caps clear on reload or disconnect.", soft())
+    v.text("  PERMISSIONS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    extension_text(mut v, width, "Token counts, exactness and limits only.", ink())
+    extension_text(mut v, width, "No messages, file access or agent resets.", soft())
 }
 
 priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) {
@@ -302,16 +315,19 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
     if !compact {
         v.text("  BUNDLED · WASM", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
     }
-    let voice = d.cfg.voice_selected
+    let selected = d.cfg.extension
     let e = d.extensions
     let failed = !e.error.is_empty()
-    extension_row(mut v, "Usage", "u", !voice, e.enabled, failed, width)
-    if !voice { focus = v.last_node_index() }
-    extension_row(mut v, "Voice", "v", voice, e.voice, false, width)
-    if voice { focus = v.last_node_index() }
+    extension_row(mut v, "Usage", "u", selected is .Usage, e.enabled, failed, width)
+    if selected is .Usage { focus = v.last_node_index() }
+    extension_row(mut v, "Voice", "v", selected is .Voice, e.voice, false, width)
+    if selected is .Voice { focus = v.last_node_index() }
+    extension_row(mut v, "Compaction", ":checkpoint", selected is .Compaction, e.compaction, !e.compaction_error.is_empty(), width)
+    if selected is .Compaction { focus = v.last_node_index() }
     if !e.notice.is_empty() { extension_text(mut v, width, e.notice, amber()) }
     if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
-    if voice { draw_voice_config(mut v, d.voice, width, compact); return }
+    if selected is .Voice { draw_voice_config(mut v, d.voice, width, compact); return }
+    if selected is .Compaction { draw_compaction_config(mut v, e, width); return }
     if failed { extension_text(mut v, width, e.error, amber()) }
     let binding = if !e.enabled || failed { "inactive" } else { "no conflicts" }
     extension_text(mut v, width, "Shortcut u · $binding", sky())
@@ -339,7 +355,7 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
     if d.cfg.skill_doc.is_some() { return "j/k scroll   Esc back to skills" }
     match d.cfg.tab {
         .Extensions => if d.cfg.scroll.selection_hidden { "Enter return  PgUp/PgDn" }
-            else if d.cfg.voice_selected { voice_config_help(d.voice, cols, d.cfg.scroll.limit > 0) }
+            else if d.cfg.extension is .Voice { voice_config_help(d.voice, cols, d.cfg.scroll.limit > 0) }
             else if cols < 35 { "Space toggle  r reload" }
             else if cols < 53 || d.cfg.scroll.limit == 0 { "j/k select  Space toggle  r reload" }
             else { "j/k select  Space toggle  r reload  PgUp/PgDn scroll" },

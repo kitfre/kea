@@ -31,6 +31,7 @@ enum Intent {
     LoadBackup,
     SaveBackup,
     ToggleUsage,
+    ToggleCompaction,
     ToggleVoice,
     Lifecycle(kea_ext.LifecycleEvent),
     ReloadUsage,
@@ -72,6 +73,8 @@ struct Desk {
     folders: FolderInput = FolderInput {},
     extensions: Extensions = Extensions {},
     usage: UsageState = UsageState {},
+    compaction: Compaction = Compaction {},
+    rotation_ready: bool = false,
     voice: VoiceState = VoiceState {},
     notes: Notes,
     board: Board = Board {},
@@ -338,6 +341,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == terminal.KEY_ESCAPE { d.stream.deselect(); return .Stay }
     }
     let intent = if ctrl_c { Intent.Quit }
+        else if d.compaction.inspector.is_some() { d.checkpoint_key(key) }
         else if d.colon.is_some() { d.colon_key(key) }
         else if d.line.is_some() { d.command_key(key) }
         else { d.mode_key(key) }
@@ -508,7 +512,8 @@ priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
     if !(event is .Key { .. }) {
-        if d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some() { return .Stay }
+        if d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some()
+            || d.compaction.inspector.is_some() { return .Stay }
         if d.line.is_some() && !(event is .Paste { .. }) { return .Stay }
     }
     match event {

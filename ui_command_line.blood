@@ -4,7 +4,7 @@ fn draw_command_line(mut v: tui.View<Intent>, mut d: Desk) {
     let .Some(line) = std.mem.replace(mut d.line, .None) else { return }
     let query = line.query()
     let room = d.mode is .Read
-    let items = command_choices(query, room)
+    let items = command_choices(query, room, d.extensions.compaction)
     let count = items.len()
     let cursor = line.selected ?? 0
     let width = v.cols

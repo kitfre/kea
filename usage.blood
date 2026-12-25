@@ -20,10 +20,20 @@ fn UsageState.project(mut u: UsageState) {
     let d = u.dashboard
     u.chart = usage_chart(u.history, d.window, d.metric, d.grouping)
 }
+
+// Occupancy uses Cant's effective window even with Compaction disabled.
 fn session_usage_pct(sess: Session) -> u64 {
     let .Some(u) = sess.context_usage else { return 0 }
-    if u.context_window == 0 { return 0 }
-    std.num.min(100u64, std.sys.telemetry_mul_div(u.used_tokens, 100, u.context_window))
+    let window = sess.effective_window()
+    if window == 0 { return 0 }
+    std.num.min(100u64, std.sys.telemetry_mul_div(u.used_tokens, 100, window))
+}
+
+fn context_percent(sess: Session) -> str {
+    let .Some(u) = sess.context_usage else { return "—" }
+    if sess.effective_window() == 0 { return "—" }
+    let prefix = if u.source == "exact" { "" } else { "~" }
+    "$prefix${session_usage_pct(sess)}%"
 }
 
 // Sort sessions across all rooms: highest context occupancy first, then busy, then handle.

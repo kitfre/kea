@@ -144,7 +144,7 @@ fn Desk.resolve_voice(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent,
     if event is .Start {
         if !d.extensions.voice || !(d.mode is .Read) || d.sending || d.room.is_none() { return .Stay }
     } else if !(event is .Stop | .Cancel) {
-        if !(d.mode is .Config) || !(d.cfg.tab is .Extensions) || !d.cfg.voice_selected { return .Stay }
+        if !(d.mode is .Config) || !(d.cfg.tab is .Extensions) || !(d.cfg.extension is .Voice) { return .Stay }
     }
     if event is .Stop && !(d.voice.stage is .Listening) { return .Stay }
     if event is .Cancel | .Start { d.voice.send_on_stop = false }

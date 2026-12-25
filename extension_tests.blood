@@ -8,7 +8,7 @@ test "extension preferences survive restart without overwriting stale or invalid
         std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.join("xdg")?)
         let path = tmp.join("xdg/blood-kea/extensions.json")?
         let e = Extensions.load()
-        assert e.enabled && !e.voice && e.notice.is_empty() && !std.sys.Fs.exists(path)?
+        assert e.enabled && !e.voice && e.compaction && e.notice.is_empty() && !std.sys.Fs.exists(path)?
         let stale = Extensions.load()
         e.toggle()
         assert !e.enabled && e.notice.is_empty() && !Extensions.load().enabled
@@ -19,7 +19,7 @@ test "extension preferences survive restart without overwriting stale or invalid
         assert e.enabled && Extensions.load().enabled
         std.sys.write_text(path, r#"{"usage":false}"#)?
         let old = Extensions.load()
-        assert !old.enabled && !old.voice && old.notice.is_empty()
+        assert !old.enabled && !old.voice && old.compaction && old.notice.is_empty()
         let other = Extensions.load()
         old.toggle_voice()
         assert !old.enabled && old.voice && Extensions.load().voice
@@ -30,13 +30,34 @@ test "extension preferences survive restart without overwriting stale or invalid
         assert both.enabled && both.voice
         other.toggle_voice()
         assert !other.voice && !other.notice.is_empty() && Extensions.load().voice
-        for bad in ["{broken", r#"{"usage":false,"other":42}"#, r#"{"usage":"no"}"#, r#"{"usage":true,"voice":1}"#] {
+        std.sys.write_text(path, r#"{"usage":true,"voice":true}"#)?
+        let legacy = Extensions.load()
+        assert legacy.enabled && legacy.voice && legacy.compaction
+        legacy.compaction_error = "runtime error"
+        legacy.toggle_compaction()
+        assert !legacy.compaction && legacy.compaction_error.is_empty() && legacy.notice.is_empty()
+        // Only Compaction changed on disk. A stale Voice writer must not re-enable it.
+        both.toggle_voice()
+        assert both.voice && !both.notice.is_empty()
+        let saved = Extensions.load()
+        assert saved.enabled && saved.voice && !saved.compaction
+        saved.toggle()
+        saved.toggle_voice()
+        let disabled = Extensions.load()
+        assert disabled.notice.is_empty() && !disabled.enabled && !disabled.voice && !disabled.compaction
+        legacy.toggle_compaction()
+        assert !legacy.compaction && !legacy.notice.is_empty() && !Extensions.load().compaction
+        for bad in [
+            "{broken", r#"{"usage":false,"other":42}"#, r#"{"usage":"no"}"#,
+            r#"{"usage":true,"voice":1}"#, r#"{"usage":true,"compaction":1}"#,
+        ] {
             std.sys.write_text(path, bad)?
             let invalid = Extensions.load()
-            assert !invalid.enabled && !invalid.notice.is_empty()
+            assert !invalid.enabled && !invalid.voice && !invalid.compaction && !invalid.notice.is_empty()
             invalid.toggle()
             invalid.toggle_voice()
-            assert !invalid.voice && !invalid.enabled && !invalid.notice.is_empty() && std.sys.Fs.read_text(path)? == bad
+            invalid.toggle_compaction()
+            assert !invalid.voice && !invalid.enabled && !invalid.compaction && std.sys.Fs.read_text(path)? == bad
         }
         std.sys.Env.Test.unset("XDG_CONFIG_HOME")
         let fallback = Extensions.load()
@@ -68,16 +89,16 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
         let _ = screen.rt.render(0) { mut v => draw_config(mut v, mut d) }
         let compact = screen.rt.out.to_str()?
         assert compact.contains("[5 Extensions]") && compact.contains("Disabled") && compact.contains("r reload")
-        assert compact.contains("Usage") && compact.contains("Voice")
-        assert d.key(tui.KeyEvent { code: 'j' }) == .Lifecycle(.Check) && d.cfg.voice_selected
+        assert compact.contains("Usage") && compact.contains("Voice") && compact.contains("Compaction")
+        assert d.key(tui.KeyEvent { code: 'j' }) == .Lifecycle(.Check) && d.cfg.extension is .Voice
         d.voice.checked = true
         assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleVoice
         assert d.key(tui.KeyEvent { code: 't' }) == .Lifecycle(.Check)
         assert d.key(tui.KeyEvent { code: 'r' }) == .ReloadUsage
         assert d.key(tui.KeyEvent { code: 'd' }) == .Stay
-        assert d.key(tui.KeyEvent { code: 'k' }) == .Stay && !d.cfg.voice_selected
-        assert d.key(tui.KeyEvent { code: terminal.KEY_DOWN }) == .Stay && d.cfg.voice_selected
-        assert d.key(tui.KeyEvent { code: terminal.KEY_UP }) == .Stay && !d.cfg.voice_selected
+        assert d.key(tui.KeyEvent { code: 'k' }) == .Stay && d.cfg.extension is .Usage
+        assert d.key(tui.KeyEvent { code: terminal.KEY_DOWN }) == .Stay && d.cfg.extension is .Voice
+        assert d.key(tui.KeyEvent { code: terminal.KEY_UP }) == .Stay && d.cfg.extension is .Usage
         let _ = screen.rt.render(1) { mut v => draw_config(mut v, mut d) }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
         let _ = screen.rt.render(1) { mut v => draw_config(mut v, mut d) }
@@ -86,6 +107,30 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
         let _ = screen.rt.render(2) { mut v => draw_config(mut v, mut d) }
         assert screen.rt.out.to_str()?.contains("Module failed") && !d.cfg.scroll.selection_hidden
     }
+}
+
+test "Compaction shows room controls and permissions at 47x18 without Voice actions" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.key(tui.KeyEvent { code: ',' })
+    let _ = d.key(tui.KeyEvent { code: '5' })
+    assert d.key(tui.KeyEvent { code: 'j' }) == .Lifecycle(.Check) && d.cfg.extension is .Voice
+    d.voice = VoiceState { stage: .Working, job: .Some(.Check) }
+    assert d.key(tui.KeyEvent { code: 'j' }) == .Stay && d.cfg.extension is .Compaction
+    d.voice = VoiceState { checked: true }
+    assert d.key(tui.KeyEvent { code: 'j' }) == .Stay && d.cfg.extension is .Compaction
+    let app = tui.TestApp.new<Intent>(47, 18)
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("Compaction") && app.contains(":checkpoint · room controls")
+    assert app.contains("PERMISSIONS") && app.contains("No messages") && d.cfg.scroll.limit == 0
+    assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleCompaction
+    assert d.key(tui.KeyEvent { code: ' ', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'r' }) == .ReloadUsage
+    assert d.key(tui.KeyEvent { code: 'i' }) == .Stay && d.key(tui.KeyEvent { code: 't' }) == .Stay
+    d.extensions.compaction_error = "Compaction failed"
+    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    assert app.contains("Compaction failed")
+    assert d.key(tui.KeyEvent { code: 'k' }) == .Stay && d.cfg.extension is .Voice
+    assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleVoice
 }
 
 test "Voice needs a visible review and a fresh y; setup and cancellation stay modal" {

@@ -24,7 +24,8 @@ priv fn context_help(d: Desk, width: u64) -> str {
     else { "j/k move  Enter inspect  R reset  Esc" }
 }
 
-priv fn agent_meta(mut v: tui.View<Intent>, sess: Session, width: u64) -> u64 {
+priv fn agent_meta(mut v: tui.View<Intent>, a: AgentState, width: u64, compaction: bool) -> u64 {
+    let sess = a.session
     let rows = 0u64
     if sess.model.is_some() || !sess.driver.is_empty() {
         let model = sess.model ?? "default"
@@ -32,17 +33,27 @@ priv fn agent_meta(mut v: tui.View<Intent>, sess: Session, width: u64) -> u64 {
         context_line(mut v, make_preview("  $model$driver", width.saturating_sub(2)), soft())
         rows += 1
     }
-    if sess.context_usage is .Some(u) && u.context_window > 0 {
-        let pct = std.num.min(100u64, (u.used_tokens * 100) / u.context_window)
-        let fill = std.num.min(10u64, (pct + 5) / 10)
-        let bar = "${std.text.repeat("█", fill)}${std.text.repeat("░", 10 - fill)}"
-        let bar_color = if pct >= 85 { rose() } else if pct >= 60 { amber() } else { mint() }
-        let ratio = "${token_label(u.used_tokens)}/${token_label(u.context_window)}"
+    let window = sess.effective_window()
+    if sess.context_usage is .Some(u) && window > 0 {
+        let pct = context_percent(sess)
+        let ratio = "${token_label(u.used_tokens)}/${token_label(window)}"
+        let cue = if a.compaction is .Some(r) { " ${pressure_label(r)}" } else { "" }
+        let color = if a.compaction is .Some(r) { pressure_color(r) } else { soft() }
+        let cells = std.num.min(10u64, width.saturating_sub(pct.len() + ratio.len() + cue.len() + 5))
+        let fill = (session_usage_pct(sess) * cells + 50) / 100
+        let bar = "${std.text.repeat("█", fill)}${std.text.repeat("░", cells - fill)}"
         v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-            v.span("    $bar ", tui.Style { foreground: bar_color })
-            v.span("${pct}% ", tui.Style { foreground: ink() })
-            v.span(ratio, tui.Style { foreground: soft() })
+            v.span("  $bar ", tinted(color))
+            v.span("$pct ", tinted(ink()))
+            v.span(ratio, tinted(soft()))
+            v.span(cue, tinted(color))
         }
+        rows += 1
+    }
+    if compaction && (sess.active_checkpoint_id.is_some() || sess.last_checkpoint_stats.is_some()) {
+        let seed = if sess.last_checkpoint_stats is .Some(stats) { " · last seed ${stats.seed_tokens}" } else { "" }
+        let id = sess.active_checkpoint_id ?? "—"
+        context_line(mut v, make_preview("CP $id$seed", width.saturating_sub(2)), sky())
         rows += 1
     }
     if sess.last_error is .Some(err) && !err.trim().is_empty() {
@@ -93,7 +104,7 @@ priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, line: WrapLine,
     }
 }
 
-priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, room: Room, replies: Vec<LiveReply>, online: bool, width: u64, rows: u64) needs { std.sys.Clock } {
+priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, room: Room, replies: Vec<LiveReply>, online: bool, compaction: bool, width: u64, rows: u64) needs { std.sys.Clock } {
     if rows == 0 { return }
     let n = a.items.len()
     let badge = if !online { "offline" } else if ctx.reader.following { "● live" }
@@ -104,7 +115,7 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
         v.text_untrusted(" $title", tui.TextOptions { width: .Fill, foreground: mint(), bold: true })
         v.text("$badge ", tui.TextOptions { foreground: if online && ctx.reader.following { mint() } else { amber() } })
     }
-    let meta = if rows >= 12 { agent_meta(mut v, a.session, width) } else { 0u64 }
+    let meta = if rows >= 12 { agent_meta(mut v, a, width, compaction) } else { 0u64 }
     let height = rows.saturating_sub(1 + meta)
     if height == 0 { return }
     if n == 0 {
@@ -268,6 +279,7 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
     let agents = d.ctx.room_agents(d.live, rid)
     let selected = d.ctx.selected_agent(d.live, rid)
     let w = width.to_u64()
+    let compaction = d.compaction_ready()
     let controls = d.mode is .Context && !d.ctx.in_history && v.rows >= 8 && !agents.is_empty()
     let height = v.rows.to_u64().saturating_sub(if controls { 2u64 } else { 1u64 })
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
@@ -277,7 +289,7 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
                 model_picker(mut v, d, d.live.agents[idx].session, w, height)
             } else if d.mode is .Context && d.ctx.in_history && selected is .Some(idx) && d.room is .Some(room) {
                 if d.live.agents[idx].history is .Cold { d.ctx.next_history = .Some(idx) }
-                tool_history(mut v, mut d.ctx, d.live.agents[idx], room, d.live.replies, d.online, w, height)
+                tool_history(mut v, mut d.ctx, d.live.agents[idx], room, d.live.replies, d.online, compaction, w, height)
             } else { agent_stack(mut v, mut d, agents, w, height) }
         }
         if controls && selected is .Some(idx) {

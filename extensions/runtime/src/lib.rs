@@ -164,6 +164,14 @@ pub extern "C" fn kea_voice_load() -> i64 {
     unsafe { kea_load(wasm.as_ptr(), wasm.len()) }
 }
 
+#[cfg(feature = "bundled-guests")]
+#[unsafe(no_mangle)]
+pub extern "C" fn kea_compaction_load() -> i64 {
+    let wasm = include_bytes!("../../compaction.wasm");
+    // The embedded bytes are valid for the entire process lifetime.
+    unsafe { kea_load(wasm.as_ptr(), wasm.len()) }
+}
+
 /// Return the number of reply bytes written, or a negative code without writing.
 ///
 /// # Safety

@@ -1,10 +1,15 @@
 namespace blood_kea
 
 // Owned by the event loop, not the copyable UI model. Survives reconnects.
-linear struct ExtensionRuntime { plugin: Option<kea_host.Plugin>, voice: Option<kea_host.Plugin> = .None }
+linear struct ExtensionRuntime {
+    plugin: Option<kea_host.Plugin>,
+    voice: Option<kea_host.Plugin> = .None,
+    compaction: Option<kea_host.Plugin> = .None,
+}
 
 fn ExtensionRuntime.close(move runtime: ExtensionRuntime) needs { kea_host.Wasm } {
-    let ExtensionRuntime { plugin, voice } = move runtime
+    let ExtensionRuntime { plugin, voice, compaction } = move runtime
+    if move compaction is .Some(p) { kea_host.Plugin.close(move p) }
     if move voice is .Some(p) { kea_host.Plugin.close(move p) }
     if move plugin is .Some(p) { kea_host.Plugin.close(move p) }
 }
@@ -18,6 +23,7 @@ fn Desk.reload_usage(mut d: Desk, mut runtime: ExtensionRuntime)
     needs { std.sys.Env, std.sys.Fs, kea_host.Wasm } {
     d.extensions = Extensions.load()
     d.reset_usage(mut runtime)
+    d.reset_compaction(mut runtime)
 }
 
 fn Desk.reset_usage(mut d: Desk, mut runtime: ExtensionRuntime) needs { kea_host.Wasm } {
@@ -32,12 +38,16 @@ fn Desk.reset_usage(mut d: Desk, mut runtime: ExtensionRuntime) needs { kea_host
     } catch { err => d.usage_fault(err) }
 }
 
-fn Desk.usage_fault(mut d: Desk, fault: kea_host.Fault) {
-    d.extensions.error = match fault {
+fn guest_fault(fault: kea_host.Fault) -> str {
+    match fault {
         .InvalidModule => "Invalid bundled module", .Limit => "Runtime limit reached",
         .Trap => "Guest trapped", .BadReply => "Invalid guest reply",
         .Denied => "Permission denied", .Runtime => "Runtime unavailable",
     }
+}
+
+fn Desk.usage_fault(mut d: Desk, fault: kea_host.Fault) {
+    d.extensions.error = guest_fault(fault)
     if d.mode is .Usage {
         d.mode = .Read
         d.status = USAGE_UNAVAILABLE
@@ -58,6 +68,12 @@ fn Desk.resize_usage(mut d: Desk, runtime: ExtensionRuntime, size: kea_ext.Viewp
 fn Desk.resolve_usage(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent, size: kea_ext.Viewport)
     -> Intent needs { std.sys.Env, std.sys.Fs, kea_host.Wasm } {
     if input is .ReloadUsage { d.reload_usage(mut runtime); return .Stay }
+    if input is .ToggleCompaction {
+        let before = d.extensions.compaction
+        d.extensions.toggle_compaction()
+        if before != d.extensions.compaction { d.reset_compaction(mut runtime) }
+        return .Stay
+    }
     if input is .ToggleUsage {
         let before = d.extensions.enabled
         d.extensions.toggle()

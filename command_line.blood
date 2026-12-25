@@ -3,7 +3,7 @@ namespace blood_kea
 // The same closed list drives completion and dispatch. A prefix is never an
 // executable command unless the user explicitly selects a suggestion.
 @derive(Copy)
-enum LineAction { Help, Shortcut(u32), Bounce, Refresh, Lang }
+enum LineAction { Help, Shortcut(u32), Bounce, Refresh, Lang, Checkpoint }
 struct LineChoice { name: str, hint: str, action: LineAction }
 struct CommandLine {
     editor: tui.TextInputState,
@@ -21,10 +21,11 @@ fn CommandLine.query(line: CommandLine) -> str {
     std.text.join(words, " ")
 }
 
-fn command_choices(query: str, room: bool) -> Vec<LineChoice> {
+fn command_choices(query: str, room: bool, compaction: bool) -> Vec<LineChoice> {
     let items = Vec.new<LineChoice>()
     if room {
         items.push(LineChoice { name: "bounce", hint: "Review skill refresh & agent restarts", action: .Bounce })
+        if compaction { items.push(LineChoice { name: "checkpoint", hint: "Inspect context & rotation policy", action: .Checkpoint }) }
         items.push(LineChoice { name: "refresh-prompts", hint: "Review replacing room prompts", action: .Refresh })
     }
     items.push(LineChoice { name: "lang", hint: "Review REPL language", action: .Lang })
@@ -82,7 +83,7 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.mods == 0 && key.kind == terminal.KEY_PRESS && c == terminal.KEY_ESCAPE { return .Stay }
     if key.mods == 0 && (arrow || c == terminal.KEY_TAB || c == terminal.KEY_ENTER) {
         let query = line.query()
-        let items = command_choices(query, d.mode is .Read)
+        let items = command_choices(query, d.mode is .Read, d.extensions.compaction)
         let count = items.len()
         if count > 0 && arrow {
             let next = if c == terminal.KEY_DOWN { ((line.selected ?? (count - 1)) + 1) % count }
@@ -102,6 +103,7 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
                 match items[i].action {
                     .Help => { line.editor.clear(); line.edited(); line.notice = "Commands · type to filter" },
                     .Shortcut(code) => return d.mode_key(tui.KeyEvent { code }),
+                    .Checkpoint => return d.open_checkpoint(),
                     .Bounce => return d.start_colon(.Bounce),
                     .Refresh => return d.start_colon(.RefreshPrompts),
                     .Lang => return d.start_colon(.Lang((items[i].name.strip_prefix("lang") ?? "").trim())),

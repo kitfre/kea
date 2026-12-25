@@ -88,9 +88,9 @@ priv fn occupancy_color(pct: u64) -> tui.Color {
 
 priv fn context_value(sess: Session, detail: bool) -> str {
     let .Some(u) = sess.context_usage else { return "—" }
-    if u.context_window == 0 { return "—" }
-    let pct = session_usage_pct(sess)
-    if detail { "$pct% ${token_label(u.used_tokens)}/${token_label(u.context_window)}" } else { "$pct%" }
+    let window = sess.effective_window()
+    let pct = context_percent(sess)
+    if detail && window > 0 { "$pct ${token_label(u.used_tokens)}/${token_label(window)}" } else { move pct }
 }
 
 priv fn draw_top_context(mut v: tui.View<Intent>, live: Live, width: u64, count: u64) {
@@ -132,7 +132,7 @@ priv fn draw_session(mut v: tui.View<Intent>, d: Desk, sess: Session, width: u64
     let show_model = width >= 78
     let gauge_w = std.num.min(12u64, width / 6)
     let detail = width >= 48
-    let amount_w = if detail { 19u64 } else { 5u64 }
+    let amount_w = if detail { 20u64 } else { 6u64 }
     let model_w = if show_model { 21u64 } else { 0u64 }
     let metrics_w = if wide { 31u64 } else { 0u64 }
     let who_w = width.saturating_sub(4 + amount_w + gauge_w + model_w + metrics_w)

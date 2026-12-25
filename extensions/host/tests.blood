@@ -68,3 +68,33 @@ test "bundled voice reviews before acting and keeps effects separate from render
         assert cancel.effect is .Lifecycle(.Cancel) && cancel.view.setup is .Some(s) && s.stage is .Idle
     }
 }
+test "bundled compaction can advise earlier, never later, and estimates only report pressure" {
+    provide { kea_host.Wasm } {
+        let guest = kea_host.bundled_compaction()?
+        defer kea_host.Plugin.close(move guest)
+        let size = kea_ext.Viewport { columns: 0, rows: 0 }
+        let s = kea_ext.CompactionSample { used: 3, window: 4, exact: true, threshold: .Some(80), earlier: .Some(95) }
+        let native = guest.dispatch(.Compaction(s), size)?
+        assert native.effect is .Compaction(p) && p.limit == .Some(80) && p.pressure is .Warning && !p.rotate
+        s.earlier = .Some(75)
+        let capped = guest.dispatch(.Compaction(s), size)?
+        assert capped.effect is .Compaction(p) && p.limit == .Some(75) && p.pressure is .Due && p.rotate
+        s.exact = false
+        let estimate = guest.dispatch(.Compaction(s), size)?
+        assert estimate.effect is .Compaction(p) && p.pressure is .Due && !p.rotate
+        assert guest.render(size)?.text == ""
+    }
+}test "loading a module from disk cannot acquire the bundled compaction grant" {
+    provide { std.sys.Host, kea_host.Wasm } {
+        let wasm = read_module("counter.wasm")?
+        let denied = try {
+            let guest = kea_host.load(wasm, kea_host.Grants { compaction: true })?
+            guest.close()
+            false
+        } catch {
+            kea_host.Fault.Denied => true,
+            _ => ?,
+        }
+        assert denied
+    }
+}

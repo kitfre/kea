@@ -148,6 +148,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
         } catch {
             std.sys.IoError { .. } => {
                 desk.online = false
+                desk.compaction = Compaction {}
                 desk.check_approval()
                 desk.check_colon()
                 // A confirmation must not survive a change of connection.
@@ -238,7 +239,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             let role = spawn_role_name(d.ctx.spawn_role)
             let handle = d.ctx.spawn_handle.text().trim()
             let cwd = d.project_dir()
-            let system_prompt = kea_agent_hint(room, driver)
+            let system_prompt = kea_agent_hint(room, driver, d.compaction_ready())
             d.ctx.notice = "Starting $role ($driver)…"
             .Some(.SpawnAgent { room_id: room.id.clone(), spec: SpawnSpec {
                 driver, cwd, channel: room.id.clone(), handle, role, system_prompt,
@@ -343,7 +344,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             d.cfg.backup = .Saving
             .Some(.Backup(.Save { target, expected, next }))
         },
-        .ToggleVoice | .Lifecycle(_) | .ToggleUsage | .ReloadUsage | .UsageEvent(_) => .None, // handled with the runtime in pump
+        .ToggleVoice | .Lifecycle(_) | .ToggleUsage | .ToggleCompaction | .ReloadUsage | .UsageEvent(_) => .None, // handled with the runtime in pump
         .RefreshUsage => {
             if !d.extensions.enabled || d.usage.loading ||
                 d.usage.quotas.codex.status is .Checking || d.usage.quotas.agy.status is .Checking { return .None }
@@ -525,11 +526,17 @@ fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
     if screen.finish_due == 0 { screen.frame_due } else { std.num.min(screen.frame_due, screen.finish_due) }
 }
 
-fn drain_outcomes(mut screen: Screen, mut d: Desk,
+fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime,
                   cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
-                  answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock } {
+                  answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock, kea_host.Wasm } {
     loop {
         match out_ch.try_recv() {
+            .Ok(.RotationCall { call_id, request, deadline }) => {
+                if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
+                let rotate = d.rotation_decision(mut runtime, request)
+                let _ = answers.try_send(.Rotation { call_id, rotate })
+                if !d.compaction_ready() { screen.rt.mark_dirty() }
+            },
             .Ok(.ProjectCall { call_id, query, deadline }) => {
                 if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
                 let reply: Result<ProjectReceipt, Problem> = match d.projects.query(call_id, move query) {
@@ -539,7 +546,7 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk,
                     },
                     .Err(problem) => .Err(move problem),
                 }
-                let _ = answers.try_send(ProjectAnswer { call_id, reply: move reply })
+                let _ = answers.try_send(.Project { call_id, reply: move reply })
                 screen.rt.mark_dirty()
             },
             .Ok(outcome) => {
@@ -587,7 +594,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     }
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
-        drain_outcomes(mut screen, mut d, cmd_ch, out_ch, answers)
+        drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
         if d.hooks.active {
             if d.tick_hooks(std.sys.Clock.now()) is .Some(cmd) {
@@ -612,6 +619,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             if wake_at == 0 || poll_at < wake_at { wake_at = poll_at }
         }
         if screen.rt.is_dirty() {
+            d.observe_compaction(mut runtime)
             if d.mode is .Usage {
                 d.usage.tick_quotas(quota_now())
                 d.resize_usage(runtime, kea_ext.Viewport { columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64() })
@@ -664,7 +672,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 dispatch(cmd_ch, move cmd)
             }
         }
-        drain_outcomes(mut screen, mut d, cmd_ch, out_ch, answers)
+        drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         if ready & terminal.WAIT_EXTRA != 0 { return true }
     }
     false

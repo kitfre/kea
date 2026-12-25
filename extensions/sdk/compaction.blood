@@ -1,0 +1,37 @@
+namespace kea_ext
+
+// Effective token window and percentages only. No session identity or content.
+@derive(bind.Pack, Copy, Eq)
+pub struct CompactionSample {
+    used: u64,
+    window: u64,
+    exact: bool,
+    threshold: Option<u64> = .None,
+    earlier: Option<u64> = .None,
+}
+
+@derive(bind.Pack, Copy, Eq)
+pub enum Pressure { Normal, Warning, Due }
+
+@derive(bind.Pack, Copy, Eq)
+pub struct CompactionPlan {
+    pressure: Pressure,
+    limit: Option<u64>,
+    rotate: bool,
+}
+
+// Neither guest nor host may turn a disabled driver on or raise its limit.
+pub fn CompactionSample.limit(s: CompactionSample) -> Option<u64> {
+    let .Some(driver) = s.threshold else { return .None }
+    if driver == 0 || driver > 99 { return .None }
+    let cap = s.earlier ?? driver
+    if cap == 0 || cap > 99 { return .None }
+    .Some(std.num.min(driver, cap))
+}
+
+// used >= ceil(window * percent / 100), without rounding the reading or
+// overflowing either product, even at the largest representable window.
+pub fn CompactionSample.reached(s: CompactionSample, percent: u64) -> bool {
+    if s.window == 0 || percent > 100 { return false }
+    s.used >= (s.window / 100) * percent + ((s.window % 100) * percent + 99) / 100
+}

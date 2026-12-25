@@ -1,0 +1,108 @@
+namespace blood_kea
+
+priv fn checkpoint_desk() -> Desk {
+    let room = fixture(1)
+    room.visibility = "public"
+    let d = Desk.new(.Some(move room))
+    d.nav.update([Channel { id: "ch-7", name: .Some("garden"), kind: "room", visibility: "public" }], "ch-7")
+    d.online = true
+    d.rotation_ready = true
+    d.projects.mount = .Ready
+    d.draft.set_text("keep this draft")
+    d.live.seed([
+        Session {
+            id: "fern", handle: .Some("fern"), status: "running", channel: .Some("ch-7"),
+            context_usage: .Some(ContextUsage { used_tokens: 75_000, context_window: 200_000, compaction_ceiling: .Some(100_000), source: "estimated" }),
+            auto_rotate_percent: .Some(80), active_checkpoint_id: .Some("cp-live"),
+            last_checkpoint_stats: .Some(CheckpointStats {
+                checkpoint_id: "cp-previous", seed_tokens: 851, trigger: "manual", brief_source: "carried",
+                full_count: 5, stub_count: 14, folded_count: 7, burst_folded_count: 3, pins_count: 2, digest_inlined: true,
+            }),
+        },
+        Session { id: "ash", handle: .Some("ash"), status: "idle", channel: .Some("ch-7") },
+        Session { id: "gone", handle: .Some("gone"), status: "stopped", channel: .Some("ch-7") },
+        Session { id: "foreign", handle: .Some("foreign"), status: "running", channel: .Some("ch-8"), active_checkpoint_id: .Some("private") },
+    ], 1)
+    d.live.agents[0].compaction = .Some(CompactionReading {
+        sample: kea_ext.CompactionSample { used: 75_000, window: 100_000, exact: false, threshold: .Some(80) },
+        plan: kea_ext.CompactionPlan { pressure: .Warning, limit: .Some(80), rotate: false },
+    })
+    move d
+}
+
+test "checkpoint follows the selected session across roster changes without exposing other rooms" {
+    let d = checkpoint_desk()
+    let _ = d.open_checkpoint()
+    let app = tui.TestApp.new<Intent>(47, 18)
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("1/2") && app.contains("› @fern") && app.contains("~75%  warning")
+    assert app.contains("75000/100000 · estimated") && app.contains("effective 80%")
+    assert app.contains("cp-live") && app.contains("cp-previous") && app.contains("Seed 851 tokens")
+    assert app.contains("Full 5 · stub 14 · folded 7") && app.contains("Burst 3 · pins 2 · digest inline")
+    assert !app.contains("private") && !app.contains("@foreign") && !app.contains("@gone")
+    d.live.agents[0].session.status = "idle"
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("2/2") && app.contains("› @fern")
+    let _ = d.checkpoint_key(tui.KeyEvent { code: 'k' })
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("› @ash") && app.contains("Context unavailable") && !app.contains("cp-live")
+    for i in 10u64..20u64 {
+        let _ = d.live.upsert_session(Session { id: "s$i", handle: .Some("peer$i"), status: "idle", channel: .Some("ch-7") }, 2)
+        let _ = d.checkpoint_key(tui.KeyEvent { code: 'j' })
+    }
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("› @peer18") && !app.contains("@ash") && app.contains("Esc")
+    let _ = d.checkpoint_key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.compaction.inspector.is_none() && d.draft.text() == "keep this draft"
+}
+
+test "agent cards and history show the effective window without changing pane height" {
+    provide { std.sys.Clock.Fixed } {
+        let d = checkpoint_desk()
+        let app = tui.TestApp.new<Intent>(36, 18)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 36, true) }
+        assert app.row(1).contains("@fern") && app.row(4).contains("ctx ~75%/80% warning")
+        assert app.row(4).ends_with("╯") && app.row(5).contains("@ash")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 36, true) }
+        assert app.contains("~75% 75k/100k warning") && app.contains("CP cp-live · last seed 851")
+    }
+}
+
+test "rotation cap is staged, visible before apply, and restricted to the owning room" {
+    let d = checkpoint_desk()
+    let app = tui.TestApp.new<Intent>(47, 18)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let minus = tui.KeyEvent { code: '-' }
+    let _ = d.open_checkpoint()
+    let _ = d.checkpoint_key(minus)
+    let _ = d.checkpoint_key(enter)
+    assert d.compaction.earlier("ch-7").is_none()
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("Cant default → 75%") && app.contains("Enter apply")
+    let _ = d.checkpoint_key(enter)
+    assert d.compaction.earlier("ch-7") == .Some(75) && d.compaction.earlier("ch-8").is_none()
+    let _ = d.checkpoint_key(minus)
+    let _ = d.checkpoint_key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.compaction.earlier("ch-7") == .Some(75)
+    let _ = d.open_checkpoint()
+    let _ = d.checkpoint_key(tui.KeyEvent { code: 'r' })
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("75% → Cant default")
+    let _ = d.checkpoint_key(enter)
+    assert d.compaction.earlier("ch-7").is_none()
+    let _ = d.checkpoint_key(minus)
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    d.rotation_ready = false
+    let _ = d.checkpoint_key(enter)
+    let _ = app.draw { mut v => draw_checkpoint(mut v, mut d) }
+    assert app.contains("read only") && !app.contains("Enter apply") && d.compaction.earlier("ch-7").is_none()
+    d.rotation_ready = true
+    d.room = .Some(Room { id: "ch-8", name: "garden", visibility: "public", messages: [] })
+    let _ = d.checkpoint_key(enter)
+    assert d.compaction.inspector.is_none() && d.compaction.earlier("ch-8").is_none()
+    d.extensions.compaction = false
+    let _ = d.open_checkpoint()
+    assert d.compaction.inspector.is_none() && session_usage_pct(d.live.agents[0].session) == 75
+}

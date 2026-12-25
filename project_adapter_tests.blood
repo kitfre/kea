@@ -20,6 +20,7 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
         defer std.os.close_quiet(move peer)
         let pending = std.bytes.Bytes.new()
         let frames = r#"{"type":"adapter_attached","adapter_id":"fixture"}
+{"type":"rotation_policy_v1","call_id":"policy","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}
 {"type":"invoke_capability","call_id":"a","tool_name":"project/actions","args":"api"}
 {"type":"invoke_capability","call_id":"b","tool_name":"project/actions","caller_session_id":"agent","args":{"project":"api","cwd":"/"}}
 {"type":"invoke_capability","call_id":"c","tool_name":"project/actions","caller_session_id":"agent","args":"../api"}
@@ -28,10 +29,12 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
 {"type":"invoke_capability","call_id":"f","tool_name":"project/build","caller_session_id":"agent","args":{"project":"api","argv":["-o","elsewhere"]}}"#
         std.sys.Net.send(peer, "$frames\n")?
         let ack = adapter.frame(fd, mut pending, true)?
-        assert ack is .AdapterAttached { adapter_id, rejected_capabilities } && adapter_id == "fixture" && rejected_capabilities.is_empty()
-        for expected in ["a", "b", "c", "d", "e", "f"] {
+        let mount = ProjectMount.Offline
+        let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
+        assert !ready && sink.try_recv() is .Ok(.ProjectMount(.Ready))
+        for expected in ["policy", "a", "b", "c", "d", "e", "f"] {
             let frame = adapter.frame(fd, mut pending, false)?
-            let response = adapter.response(move frame)?
+            let response = adapter.response(move frame, ready)?
             let reply = std.json.Cursor.new(response)
             assert reply.field("type")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == expected
             assert !reply.field("ok")?.as_bool()? && !reply.field("error")?.as_str()?.is_empty()
@@ -51,6 +54,48 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
             }
             std.tasks.Task.join_ok(move stop)
         }
+    }
+}
+
+test "rotation policy: only a negotiated callback reaches Desk; false is a decision, not a decline" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let mount = ProjectMount.Offline
+        let ack = std.json.decode<ProjectFrame>(r#"{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}"#)?
+        assert adapter.attached(mut mount, "other", ack) is .None && sink.try_recv() is .Err(.Empty)
+        let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
+        assert ready && sink.try_recv() is .Ok(.ProjectMount(.Ready))
+        assert sink.try_recv() is .Ok(.RotationReady(true))
+
+        assert answers.try_send(.Rotation { call_id: "old", rotate: .Some(true) }) is .Ok(_)
+        assert answers.try_send(.Project { call_id: "p", reply: .Err(Problem { reason: "unrelated" }) }) is .Ok(_)
+        for expected in [Option.Some(false), .Some(true), .None] {
+            assert answers.try_send(.Rotation { call_id: "p", rotate: expected }) is .Ok(_)
+            let frame = std.json.decode<ProjectFrame>(r#"{"type":"rotation_policy_v1","call_id":"p","session_id":"agent",
+                "channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)?
+            let response = adapter.response(move frame, ready)?
+            let reply = std.json.Cursor.new(response)
+            assert reply.field("type")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == "p"
+            assert reply.field("ok")?.as_bool()? == expected.is_some()
+            if expected is .Some(rotate) { assert reply.field("value")?.field("rotate")?.as_bool()? == rotate }
+            let .Ok(.RotationCall { call_id, request, deadline }) = sink.try_recv() else { assert false; return }
+            assert call_id == "p" && deadline == std.sys.Clock.now() + 150_000_000
+            assert request.session_id == "agent" && request.channel_id == "ch-7" && request.driver == "pi"
+            assert request.used_tokens == 72000 && request.effective_window == 100000 && request.threshold == 80
+        }
+        assert calls.try_recv() is .Err(.Empty) && sink.try_recv() is .Err(.Empty) && answers.try_recv() is .Err(.Empty)
     }
 }
 
@@ -75,7 +120,8 @@ test "project adapter: one start per named action; polling rechecks caller witho
         let metadata = std.json.encode(Reply.ChannelMessages { channel: room.clone(), messages: [] })
         std.sys.Fs.make_dir_all("/code/api")?
         std.sys.write_text("/code/api/package.blood", "")?
-        assert answers.try_send(ProjectAnswer { call_id: "old", reply: .Err(Problem { reason: "late" }) }) is .Ok(_)
+        assert answers.try_send(.Rotation { call_id: "ask-Check", rotate: .Some(true) }) is .Ok(_)
+        assert answers.try_send(.Project { call_id: "old", reply: .Err(Problem { reason: "late" }) }) is .Ok(_)
         for expected in [ProjectKind.Check, .Test, .Build] {
             let tool = match expected { .Check => "project/check", .Test => "project/test", .Build => "project/build" }
             let id = "ask-${expected.title()}"
@@ -84,7 +130,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
             assert replies.try_send(metadata.clone()) is .Ok(_)
             assert replies.try_send(metadata.clone()) is .Ok(_)
             let started = ProjectReceipt { run_id: id.clone(), action: expected.id(), status: "running" }
-            assert answers.try_send(ProjectAnswer { call_id: id.clone(), reply: .Ok(move started) }) is .Ok(_)
+            assert answers.try_send(.Project { call_id: id.clone(), reply: .Ok(move started) }) is .Ok(_)
             let result = adapter.response(.InvokeCapability {
                 call_id: id.clone(), tool_name: move tool, caller_session_id: .Some("agent"), args: .Str("api"),
             })?
@@ -103,7 +149,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
         assert replies.try_send(adapter_session("codex")) is .Ok(_)
         assert replies.try_send(move metadata) is .Ok(_)
         let running = ProjectReceipt { run_id: "ask-Build", action: "blood.build", status: "running" }
-        assert answers.try_send(ProjectAnswer { call_id: "poll", reply: .Ok(move running) }) is .Ok(_)
+        assert answers.try_send(.Project { call_id: "poll", reply: .Ok(move running) }) is .Ok(_)
         let poll = adapter.response(.InvokeCapability {
             call_id: "poll", tool_name: "project/result", caller_session_id: .Some("agent"), args: .Str("ask-Build"),
         })?
@@ -129,7 +175,10 @@ priv fn adapter_session(driver: str) -> str {
 }
 
 test "Kea registers Project and Board tools under their exact guest paths" {
-    let .Some(capabilities) = kea_capabilities() else { assert false; return }
+    let .Some(line) = project_attach("fixture") else { assert false; return }
+    let attach = std.json.Cursor.new(line)
+    assert attach.field("type")?.as_str()? == "attach_adapter" && attach.field("rotation_policy_v1")?.as_bool()?
+    let capabilities = attach.field("capabilities")?.decode<Vec<std.json.Value>>()?
     let names = Vec.new<str>()
     for tool in capabilities {
         let json = std.json.encode(tool)

@@ -37,6 +37,8 @@ struct AgentState {
     replying: bool = false,
     items: Vec<ActivityItem> = [],
     history: ActivityHistory = .Cold,
+    compaction: Option<CompactionReading> = .None,
+    compaction_due: bool = false,
 }
 
 struct QueuedTarget {
@@ -172,6 +174,8 @@ priv fn AgentState.observe(mut a: AgentState, move sess: Session, now_ns: u64) {
         a = new_agent(move sess, now_ns)
         return
     }
+    // A new checkpoint re-arms the cue even if token counts haven't changed.
+    if a.session.active_checkpoint_id != sess.active_checkpoint_id { a.compaction_due = false }
     let prev = a.session.status
     let busy = busy_status(sess.status)
     // A refresh may have missed the intermediate idle event. The last

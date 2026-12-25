@@ -1,0 +1,158 @@
+namespace blood_kea
+
+struct CheckpointInspector {
+    room: str,
+    agent: str = "",
+    staged: Option<u64>,
+    shown: bool = false,
+}
+
+priv fn Desk.checkpoint_agents(d: Desk, room: str) -> Vec<u64> {
+    let agents = d.ctx.room_agents(d.live, room)
+    agents.retain { i => d.live.agents[i].session.status != "stopped" }
+    move agents
+}
+
+// Session refresh may reorder the roster between a frame and the next key.
+priv fn CheckpointInspector.select(mut p: CheckpointInspector, live: Live, agents: Vec<u64>, up: bool = false, down: bool = false) -> u64 {
+    let row = for i in 0..agents.len() {
+        if live.agents[agents[i]].session.id == p.agent { break i }
+    } else { 0u64 }
+    if down && row + 1 < agents.len() { row += 1 }
+    if up && row > 0 { row -= 1 }
+    p.agent = if agents.is_empty() { "" } else { live.agents[agents[row]].session.id.clone() }
+    row
+}
+
+fn Desk.open_checkpoint(mut d: Desk) -> Intent {
+    let room = d.id()
+    if room.is_empty() { return .Stay }
+    if !d.compaction_ready() {
+        d.status = "Compaction unavailable · , then 5 for Extensions"
+        return .Stay
+    }
+    d.compaction.inspector = .Some(CheckpointInspector {
+        room: room.clone(), staged: d.compaction.earlier(room), agent: d.ctx.agent_id.clone(),
+    })
+    .Stay
+}
+
+fn Desk.checkpoint_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let plus = key.mods == terminal.MOD_SHIFT && (c == '+' || c == '=')
+    if key.kind == terminal.KEY_RELEASE || (key.mods != 0 && !plus) { return .Stay }
+    let .Some(p) = std.mem.replace(mut d.compaction.inspector, .None) else { return .Stay }
+    if c == terminal.KEY_ESCAPE || d.id() != p.room || !d.compaction_ready() { return .Stay }
+    let agents = d.checkpoint_agents(p.room)
+    let row = p.select(d.live, agents, c == 'k' || c == terminal.KEY_UP, c == 'j' || c == terminal.KEY_DOWN)
+    if d.can_set_rotation() && key.kind == terminal.KEY_PRESS {
+        if c == '+' || plus || c == '-' {
+            let native = if agents.is_empty() { 80u64 } else { d.live.agents[agents[row]].session.auto_rotate_percent ?? 80 }
+            let from = std.num.min(100u64, p.staged ?? native)
+            let step = if c == '-' { from.saturating_sub(1) / 5 * 5 } else { from / 5 * 5 + 5 }
+            p.staged = .Some(std.num.max(50u64, std.num.min(95u64, step)))
+            p.shown = false
+        } else if c == 'r' {
+            p.staged = .None
+            p.shown = false
+        } else if c == terminal.KEY_ENTER && p.shown && p.staged != d.compaction.earlier(p.room) {
+            d.compaction.set_earlier(p.room, p.staged)
+        }
+    }
+    d.compaction.inspector = .Some(move p)
+    .Stay
+}
+
+fn pressure_color(reading: CompactionReading) -> tui.Color {
+    match reading.plan.pressure { .Normal => mint(), .Warning => amber(), .Due => rose() }
+}
+
+// Pressure alone doesn't imply a rotation: Off and estimates only warn.
+fn pressure_label(reading: CompactionReading) -> str {
+    match reading.plan.pressure {
+        .Normal => "normal", .Warning => "warning", .Due => if reading.plan.rotate { "due" } else { "high" },
+    }
+}
+
+priv fn checkpoint_row(mut v: tui.View<Intent>, text: str, tint: tui.Color, bar: bool = false) {
+    v.text_untrusted(" $text", tui.TextOptions {
+        width: .Fill, height: .Fixed(1), foreground: tint, background: if bar { panel() } else { base() }, bold: bar,
+    })
+}
+
+priv fn checkpoint_agent(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool) {
+    let lead = if selected { "›" } else { " " }
+    let color = if a.compaction is .Some(r) { pressure_color(r) } else { soft() }
+    let state = if a.compaction is .Some(r) { "  ${pressure_label(r)}" } else { "" }
+    let badge = " ${context_percent(a.session)}$state "
+    let name = make_preview("@${agent_handle(a.session)}", width.saturating_sub(2 + badge.str_width()))
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
+        v.text_untrusted("$lead $name", tui.TextOptions { width: .Fill, foreground: if selected { ink() } else { soft() }, bold: selected })
+        v.text(badge, tui.TextOptions { foreground: color, bold: selected })
+    }
+}
+
+priv fn checkpoint_detail(mut v: tui.View<Intent>, a: AgentState, width: u64) {
+    let s = a.session
+    if s.context_usage is .Some(u) && s.effective_window() > 0 {
+        let source = if u.source == "exact" { "exact" } else if u.source == "estimated" { "estimated" } else { "source unknown" }
+        checkpoint_row(mut v, "Context  ${u.used_tokens}/${s.effective_window()} · $source", ink(), true)
+    } else { checkpoint_row(mut v, "Context unavailable", soft(), true) }
+    let native = if s.auto_rotate_percent is .Some(n) { "$n%" } else { "off" }
+    let effective = if a.compaction is .Some(r) && r.plan.limit is .Some(n) { " · effective $n%" } else { "" }
+    checkpoint_row(mut v, "Driver   $native$effective", soft())
+    let active = s.active_checkpoint_id ?? "—"
+    checkpoint_row(mut v, "Active   ${ui.tokens.fit(clean_one_line(active), width - 11, .Middle)}", sky())
+    let .Some(stats) = s.last_checkpoint_stats else {
+        checkpoint_row(mut v, "No checkpoint statistics yet", soft())
+        return
+    }
+    let last = ui.tokens.fit(clean_one_line(stats.checkpoint_id), width - 11, .Middle)
+    checkpoint_row(mut v, "Last     $last", sky())
+    checkpoint_row(mut v, "Seed ${stats.seed_tokens} tokens · ${clean_one_line(stats.trigger)} · ${clean_one_line(stats.brief_source)}", ink())
+    checkpoint_row(mut v, "Full ${stats.full_count} · stub ${stats.stub_count} · folded ${stats.folded_count}", soft())
+    let digest = if stats.digest_inlined { "inline" } else { "not inline" }
+    checkpoint_row(mut v, "Burst ${stats.burst_folded_count} · pins ${stats.pins_count} · digest $digest", soft())
+}
+
+priv fn cap_label(cap: Option<u64>) -> str {
+    if cap is .Some(n) { "$n%" } else { "Cant default" }
+}
+
+fn draw_checkpoint(mut v: tui.View<Intent>, mut d: Desk) {
+    let .Some(p) = std.mem.replace(mut d.compaction.inspector, .None) else { return }
+    let .Some(room) = d.room else { return }
+    if room.id != p.room || !d.compaction_ready() { return }
+    let agents = d.checkpoint_agents(room.id)
+    let row = p.select(d.live, agents)
+    let width = v.cols.to_u64()
+    let rows = v.rows.to_u64()
+    let fits = width >= 43 && rows >= 12
+    p.shown = fits && d.can_set_rotation() && !d.confirm_quit
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        if !fits { checkpoint_row(mut v, "Enlarge terminal · Esc back", amber()) }
+        else {
+            let n = agents.len()
+            let pos = if n == 0 { "0" } else { "${row + 1}/$n" }
+            checkpoint_row(mut v, "CHECKPOINT · $pos · #${clean_one_line(room.name)}", mint(), true)
+            let count = std.num.min(n, rows - 11)
+            let top = std.num.min(row.saturating_sub(count / 2), n - count)
+            v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+                for i in top..top + count { checkpoint_agent(mut v, d.live.agents[agents[i]], width, i == row) }
+                if n == 0 { checkpoint_row(mut v, "No active agents in this room", soft()) }
+                else { checkpoint_detail(mut v, d.live.agents[agents[row]], width) }
+            }
+            if p.shown {
+                let current = d.compaction.earlier(room.id)
+                let edit = if current != p.staged { " → ${cap_label(p.staged)}" } else { "" }
+                checkpoint_row(mut v, "Room cap  ${cap_label(current)}$edit", if edit.is_empty() { sky() } else { amber() }, true)
+                checkpoint_row(mut v, "This window · earlier only · off stays off", soft())
+                checkpoint_row(mut v, "j/k  +/- cap  r default  Enter apply  Esc", mint(), true)
+            } else {
+                checkpoint_row(mut v, "Cant default · read only", soft(), true)
+                checkpoint_row(mut v, "j/k select agent   Esc back", mint(), true)
+            }
+        }
+    }
+    d.compaction.inspector = .Some(move p)
+}

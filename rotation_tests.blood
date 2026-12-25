@@ -1,0 +1,38 @@
+namespace blood_kea
+
+// A live callback is authoritative about occupancy, not the frontmost card.
+test "Compaction: only the opted-in room can ask for earlier rotation, independent of focus" {
+    provide { kea_host.Wasm } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        d.reset_compaction(mut runtime)
+        let _ = d.apply(.ProjectMount(.Ready), 1)
+        let _ = d.apply(.RotationReady(true), 2)
+        d.nav.channels = [Channel { id: "ch-8", kind: "room", name: .Some("other"), visibility: "public" }]
+        d.live.seed([Session {
+            id: "oak", channel: .Some("ch-8"), status: "idle", driver: "pi", auto_rotate_percent: .Some(80),
+            context_usage: .Some(ContextUsage { source: "estimated", used_tokens: 1, context_window: 100 }),
+        }], 3)
+        let req = RotationRequest {
+            session_id: "oak", channel_id: "ch-8", driver: "pi", used_tokens: 750, effective_window: 1000, threshold: 80,
+        }
+        assert !d.can_set_rotation() && d.rotation_decision(mut runtime, req).is_none()
+        d.compaction.set_earlier("ch-8", .Some(75))
+        assert d.rotation_decision(mut runtime, req) is .Some(true)
+        req.used_tokens = 749
+        assert d.rotation_decision(mut runtime, req) is .Some(false)
+        req.used_tokens = 750
+        d.live.agents[0].session.channel = .Some("ch-7")
+        assert d.rotation_decision(mut runtime, req).is_none()
+        d.live.agents[0].session.channel = .Some("ch-8")
+        d.nav.channels[0].visibility = "private"
+        assert d.rotation_decision(mut runtime, req).is_none()
+        d.nav.channels[0].visibility = "public"
+        let _ = d.apply(.ProjectMount(.Offline), 4)
+        let _ = d.apply(.ProjectMount(.Ready), 5)
+        assert !d.rotation_ready && d.compaction.earlier("ch-8").is_none()
+        assert d.rotation_decision(mut runtime, req).is_none()
+    }
+}

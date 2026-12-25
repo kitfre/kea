@@ -1,8 +1,12 @@
 # Blood Kea extensions
 
-[Usage](usage/usage.blood) (on by default) and [Voice](voice/voice.blood) (opt-in) are built into the client. The native Config → 5 Extensions tab remains usable even if the guest fails. The app and this workspace share `sdk/` and `bridge/`. The build script compiles the guests first, then embeds `usage.wasm` and `voice.wasm` in the Rust static library and builds an independent counter demo. Rebuild the client from the repository root after running the script.
+Three Wasm guests ship with the client. [Usage](usage/usage.blood) and [Compaction](compaction/compaction.blood) are on by default; [Voice](voice/voice.blood) is opt-in. The native Config → 5 Extensions tab remains usable even if the guest fails. The app and this workspace share `sdk/` and `bridge/`. The build script compiles the guests first, then embeds `usage.wasm`, `compaction.wasm` and `voice.wasm` in the Rust static library and builds an independent counter demo. Rebuild the client from the repository root after running the script.
 
 Usage owns page selection, time window, metric, grouping and panel layout. It returns a bounded [dashboard](sdk/dashboard.blood) with symbolic panel requests. The host resolves those requests locally; no quota readings, logs, model names, room IDs or history aggregates cross into Wasm. Refresh is permitted only on open or explicit refresh, and navigation only on activation of the selected session. A resize cannot issue an effect. The native host runs fixed [quota checks](../README.md#usage-and-extensions) in parallel with the history scan and drops late results after disable or reload. The guest cannot select an executable, provider, command argument or network address.
+
+[Compaction](compaction/compaction.blood) receives only a typed numeric `CompactionSample` and an exact/estimated flag, never a session ID or transcript. Its `CompactionPlan` classifies pressure and can vote for earlier rotation. The bridge accepts that effect only from the bundled guest for a matching update, never from a render. It checks the proposed limit, exact reading and threshold crossing. Cards cache plans; painting never sends a rotation request.
+
+The Projects adapter negotiates `rotation_policy_v1` on attach. Cant can then ask once at an eligible turn boundary, not through an agent-callable tool. The host checks the room opt-in, roster and driver, dispatches the fresh measurement, and replies on the same call ID. No vote, late reply or disconnect means native policy. The guest cannot replace the session or choose checkpoint contents.
 
 ## Run it
 

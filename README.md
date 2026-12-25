@@ -10,7 +10,7 @@ blood build --release -o bkea
 ./bkea attach blood-kea        # open by name or ID
 ```
 
-Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and both bundled guests are linked into the executable; only `bkea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
+Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and the bundled guests are linked into the executable; only `bkea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
 
 The channel list docks at 100 columns and opens full-screen in narrower panes. `c` focuses it and refreshes the list. Move with `j`/`k` or ↑/↓, `/` filters by name or ID, `r` refreshes, and `Enter` opens the selection. `Esc` clears the filter, then returns to the conversation. The highlight is only a selection: `●` marks the open room, `✎` marks an unsent draft. Each room keeps its own draft and reading position for this session.
 
@@ -24,7 +24,7 @@ Blue counts start from Cant's unread totals. Following the latest messages clear
 | `c` | Browse channels |
 | `f` | Jump to Projects in channel settings; `h` on a folder opens Hooks |
 | `a` / `A` | Inspect live agents / toggle the sidebar or compact activity |
-| `:` | Browse commands, including `:bounce`, `:refresh-prompts` and `:lang` |
+| `:` | Browse commands, including `:checkpoint`, `:bounce`, `:refresh-prompts` and `:lang` |
 | `;` | Open the room’s REPL |
 | `,` | Configure room, prompts, skills, agents, or extensions |
 | `b` | Open the room Board: Overview, Notes and Ledger |
@@ -181,6 +181,14 @@ In Cards, `t` generates or replaces the selected note’s title and tags. `T` fi
 `N` opens the queued and pending notes. `Space` marks cards. `Enter` drafts the marked notes (or the highlighted one) in room order. Review and edit before **Ctrl+S posts to the room, addressed to the steward**. Enter only adds a line in this draft. Other `@` mentions are neutralized. Sending does not mark notes done.
 
 Writes require the exact binding revision, never an unconditional overwrite. If someone changes the notes while you're editing, `Ctrl+R` reloads the room and keeps your text as an **unsaved new note**, or `Esc` discards the edit and `r` reloads. Check the room before retrying an unconfirmed save or post.
+
+## Compaction
+
+In a room, run `:checkpoint`. Use `j`/`k` to inspect an agent’s context, active checkpoint and last checkpoint statistics. `~` means estimated. Percentages use the smaller of the model window and the harness compaction ceiling. An estimate can warn but **never triggers a rotation**. `Esc` returns to your draft. Opening the inspector does not checkpoint anyone.
+
+**Earlier rotation is opt-in per public room.** In the window that owns the Cant policy connection, `-`/`+` stages a room cap in five-point steps (50–95%). Check the proposed value and press `Enter` to apply it. `r` then `Enter` restores Cant’s defaults. `Esc` discards unapplied edits. For example, a 75% cap brings an 80% driver forward to 75%, leaves a 70% driver at 70%, and never enables an Off driver. The cap covers all eligible agents in the room, including while you view another room. It lasts until you clear it, disable or reload Compaction, disconnect, or quit this window. It does not edit Cant settings.
+
+Kea’s Wasm extension decides whether an exact reading warrants an earlier checkpoint at a clean turn boundary. Cant alone creates the checkpoint and rotates the session. Native rotation continues without Kea or if the extension fails or times out. Older daemons, other windows, and private rooms get a read-only inspector. Toggle Compaction under `,` → `5`; turning it off leaves Usage and Voice alone.
 
 ## Usage and extensions
 

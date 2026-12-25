@@ -3,6 +3,9 @@ namespace blood_kea
 @derive(Copy, Eq)
 enum ConfigTab { Room, Prompts, Skills, Agents, Extensions }
 
+@derive(Copy, Eq)
+enum ConfigExtension { Usage, Voice, Compaction }
+
 enum BackupState { Unloaded, Loading, Saving, Ready(Backups), Failed(str) }
 
 @derive(Copy, Eq)
@@ -31,7 +34,7 @@ struct ConfigState {
     room_cursor: u64 = 0,
     prompt_cursor: u64 = 0,
     skill_cursor: u64 = 0,
-    voice_selected: bool = false,
+    extension: ConfigExtension = .Usage,
     review_shown: Option<kea_ext.SetupStage> = .None,
     project_shown: Option<ProjectReview> = .None,
     hook_panel: Option<str> = .None,
@@ -125,7 +128,7 @@ fn ConfigState.select_tab(mut cfg: ConfigState, tab: ConfigTab) -> Intent {
 }
 
 fn Desk.voice_setup_open(d: Desk) -> bool {
-    d.cfg.tab is .Extensions && d.cfg.voice_selected && d.voice.stage is .ReviewInstall | .ReviewRemove | .Working
+    d.cfg.tab is .Extensions && d.cfg.extension is .Voice && d.voice.stage is .ReviewInstall | .ReviewRemove | .Working
 }
 
 // Keep the entire setup flow modal. Confirmation only belongs to a review the
@@ -139,6 +142,11 @@ priv fn Desk.setup_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Lifecycle(.Cancel)
     }
     if key.mods != 0 { return .Stay }
+    // Traversing the Voice row starts a background probe. Don't swallow the
+    // next j/k and leave Space aimed at Voice instead of the requested row.
+    if d.voice.job is .Some(.Check) && (c == terminal.KEY_DOWN || c == terminal.KEY_UP || c == 'j' || c == 'k') {
+        return d.extension_key(key)
+    }
     if c == terminal.KEY_DOWN || c == 'j' { d.cfg.scroll.by(true, 1) }
     if c == terminal.KEY_UP || c == 'k' { d.cfg.scroll.by(false, 1) }
     if c == 'y' && key.kind == terminal.KEY_PRESS && d.cfg.review_shown == .Some(d.voice.stage)
@@ -152,19 +160,24 @@ priv fn Desk.setup_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 
 priv fn Desk.extension_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
-    let voice = c == terminal.KEY_DOWN || c == 'j' || c == 'v'
-    if voice || c == terminal.KEY_UP || c == 'k' {
-        let changed = voice != d.cfg.voice_selected
-        d.cfg.voice_selected = voice
+    let current = d.cfg.extension
+    let down = c == terminal.KEY_DOWN || c == 'j'
+    let up = c == terminal.KEY_UP || c == 'k'
+    if down || up || c == 'v' {
+        d.cfg.extension = if c == 'v' { .Voice }
+            else if down { match current { .Usage => .Voice, .Voice | .Compaction => .Compaction } }
+            else { match current { .Usage | .Voice => .Usage, .Compaction => .Voice } }
         d.cfg.scroll = ConfigScroll {}
         d.cfg.notice = ""
-        if changed && voice && !d.voice.checked { return .Lifecycle(.Check) }
+        if current != d.cfg.extension && d.cfg.extension is .Voice && !d.voice.checked { return .Lifecycle(.Check) }
         return .Stay
     }
     if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
     if c == 'r' { return .ReloadUsage }
-    if c == ' ' { return if d.cfg.voice_selected { .ToggleVoice } else { .ToggleUsage } }
-    if !d.cfg.voice_selected { return .Stay }
+    if c == ' ' {
+        return match current { .Usage => .ToggleUsage, .Voice => .ToggleVoice, .Compaction => .ToggleCompaction }
+    }
+    if !(current is .Voice) { return .Stay }
     if c == 't' { return .Lifecycle(.Check) }
     if (c == 'i' && !d.voice.managed) || (c == 'd' && d.voice.managed) {
         d.cfg.scroll = ConfigScroll {}

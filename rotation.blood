@@ -1,0 +1,48 @@
+namespace blood_kea
+
+// The adapter owns only an earlier checkpoint for explicitly selected rooms.
+// It cannot suppress Cant's native ceiling or schedule work on its own.
+priv fn Desk.rotation_owner(d: Desk) -> bool {
+    d.online && d.rotation_ready && d.projects.mount is .Ready && d.compaction_ready()
+}
+
+priv fn Desk.rotation_room(d: Desk, id: str) -> bool {
+    for ch in d.nav.channels {
+        if ch.id == id {
+            return ch.visibility == "public" && ch.kind == "room" && !ch.closed
+                && ch.archived_at.is_none() && !ch.ephemeral
+        }
+    }
+    false
+}
+
+fn Desk.rotation_cap(d: Desk, room: str) -> Option<u64> {
+    let .Some(cap) = d.compaction.earlier(room) else { return .None }
+    if d.rotation_owner() && d.rotation_room(room) { .Some(cap) } else { .None }
+}
+
+fn Desk.can_set_rotation(d: Desk) -> bool {
+    let .Some(room) = d.room else { return false }
+    d.rotation_owner() && !d.ask.active() && !room.ephemeral && room.visibility == "public" && d.rotation_room(room.id)
+}
+
+// This is a vote for a single clean turn, not a client-initiated RPC. Cant
+// supplies exact usage at the boundary; the UI feed may still be one sample
+// behind. Use the roster to verify identity, never to substitute a reading.
+fn Desk.rotation_decision(mut d: Desk, mut runtime: ExtensionRuntime, req: RotationRequest)
+    -> Option<bool> needs { kea_host.Wasm } {
+    let .Some(cap) = d.rotation_cap(req.channel_id) else { return .None }
+    if req.effective_window == 0 || req.threshold == 0 || req.threshold > 99 {
+        return .None
+    }
+    let .Some(i) = d.live.find_agent(req.session_id) else { return .None }
+    let s = d.live.agents[i].session
+    if !(s.channel is .Some(id) && id == req.channel_id) || s.driver != req.driver
+        || s.status == "stopped" || s.auto_rotate_percent != .Some(req.threshold) { return .None }
+    let sample = kea_ext.CompactionSample {
+        used: req.used_tokens, window: req.effective_window, exact: true,
+        threshold: .Some(req.threshold), earlier: .Some(cap),
+    }
+    let .Some(plan) = d.compaction_plan(mut runtime, sample) else { return .None }
+    .Some(plan.rotate)
+}

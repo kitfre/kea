@@ -1,0 +1,103 @@
+namespace blood_kea
+
+struct Compaction {
+    inspector: Option<CheckpointInspector> = .None,
+    caps: Map<str, u64> = Map.new<str, u64>(),
+}
+
+@derive(Copy)
+struct CompactionReading {
+    sample: kea_ext.CompactionSample,
+    plan: kea_ext.CompactionPlan,
+    alert: bool = false,
+}
+
+fn Compaction.earlier(c: Compaction, room: str) -> Option<u64> { c.caps.lookup(room) }
+
+fn Compaction.set_earlier(mut c: Compaction, room: str, value: Option<u64>) {
+    if room.is_empty() { return }
+    if value is .Some(p) {
+        if p >= 50 && p <= 95 && p % 5 == 0 { c.caps.insert(room.clone(), p) }
+    } else { let _ = c.caps.remove(room) }
+}
+
+// Cant's effective window, not necessarily the advertised model window.
+fn Session.effective_window(s: Session) -> u64 {
+    let .Some(u) = s.context_usage else { return 0 }
+    std.num.min(u.context_window, u.compaction_ceiling ?? u.context_window)
+}
+
+priv fn Desk.compaction_sample(d: Desk, s: Session) -> Option<kea_ext.CompactionSample> {
+    let .Some(u) = s.context_usage else { return .None }
+    let window = s.effective_window()
+    if s.status == "stopped" || window == 0 { return .None }
+    let earlier: Option<u64> = if s.channel is .Some(id) { d.rotation_cap(id) } else { .None }
+    .Some(kea_ext.CompactionSample {
+        used: u.used_tokens, window, exact: u.source == "exact", threshold: s.auto_rotate_percent, earlier,
+    })
+}
+
+fn Desk.compaction_ready(d: Desk) -> bool {
+    d.extensions.compaction && d.extensions.compaction_error.is_empty()
+}
+
+priv fn Desk.clear_compaction(mut d: Desk) {
+    d.compaction = Compaction {}
+    for a in mut d.live.agents {
+        a.compaction = .None
+        a.compaction_due = false
+    }
+}
+
+fn Desk.reset_compaction(mut d: Desk, mut runtime: ExtensionRuntime) needs { kea_host.Wasm } {
+    if std.mem.replace(mut runtime.compaction, .None) is .Some(p) { kea_host.Plugin.close(move p) }
+    d.clear_compaction()
+    d.extensions.compaction_error = ""
+    if !d.extensions.compaction { return }
+    try {
+        let p = kea_host.bundled_compaction()?
+        if std.mem.replace(mut runtime.compaction, .Some(move p)) is .Some(old) { kea_host.Plugin.close(move old) }
+    } catch { err => d.extensions.compaction_error = guest_fault(err) }
+}
+
+priv fn ExtensionRuntime.decide_compaction(mut runtime: ExtensionRuntime, sample: kea_ext.CompactionSample)
+    -> kea_ext.CompactionPlan needs { kea_host.Wasm } fails { kea_host.Fault } {
+    let .Some(p) = std.mem.replace(mut runtime.compaction, .None) else { fail .Runtime }
+    errdefer kea_host.Plugin.close(move p)
+    let frame = p.dispatch(.Compaction(sample), kea_ext.Viewport { columns: 0, rows: 0 })?
+    let .Compaction(plan) = frame.effect else { fail .BadReply }
+    if std.mem.replace(mut runtime.compaction, .Some(move p)) is .Some(old) { kea_host.Plugin.close(move old) }
+    plan
+}
+
+// Both observations and Cant's clean-turn callback use the same guest. A
+// fault invalidates every earlier cap; the native Cant policy remains active.
+fn Desk.compaction_plan(mut d: Desk, mut runtime: ExtensionRuntime, sample: kea_ext.CompactionSample)
+    -> Option<kea_ext.CompactionPlan> needs { kea_host.Wasm } {
+    if !d.compaction_ready() { return .None }
+    try { .Some(runtime.decide_compaction(sample)?) } catch {
+        err => {
+            d.extensions.compaction_error = guest_fault(err)
+            d.clear_compaction()
+            .None
+        },
+    }
+}
+
+fn Desk.observe_compaction(mut d: Desk, mut runtime: ExtensionRuntime) needs { kea_host.Wasm } {
+    if !d.compaction_ready() { return }
+    for i in 0..d.live.agents.len() {
+        let .Some(sample) = d.compaction_sample(d.live.agents[i].session) else {
+            d.live.agents[i].compaction = .None
+            continue
+        }
+        let plan = if d.live.agents[i].compaction is .Some(prev) && prev.sample == sample {
+            prev.plan
+        } else { d.compaction_plan(mut runtime, sample) ?? return }
+        // The card remains Due. Only the first frame of the crossing alerts.
+        let due = plan.pressure is .Due
+        let alert = due && !d.live.agents[i].compaction_due
+        d.live.agents[i].compaction_due = due
+        d.live.agents[i].compaction = .Some(CompactionReading { sample, plan, alert })
+    }
+}

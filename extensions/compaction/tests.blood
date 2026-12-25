@@ -1,0 +1,33 @@
+namespace compaction
+
+test "pressure uses the raw ratio, even at the largest token window" {
+    let s = kea_ext.CompactionSample { used: 649, window: 1000, exact: true, threshold: .Some(80) }
+    assert plan(s).pressure is .Normal
+    s.used = 650
+    assert plan(s).pressure is .Warning
+    s.used = 799
+    assert plan(s).pressure is .Warning && !plan(s).rotate
+    s.used = 800
+    assert plan(s).pressure is .Due && plan(s).rotate
+    s.window = 18446744073709551615u64
+    s.used = 14757395258967641291u64
+    assert !plan(s).rotate
+    s.used += 1
+    assert plan(s).rotate
+    s.window = 0
+    assert plan(s).pressure is .Normal && !plan(s).rotate
+}
+
+test "Off still shows 70/85 pressure but a cap cannot enable rotation" {
+    let s = kea_ext.CompactionSample { used: 69, window: 100, exact: true, earlier: .Some(55) }
+    assert plan(s).pressure is .Normal
+    s.used = 70
+    assert plan(s).pressure is .Warning
+    s.used = 85
+    assert plan(s).pressure is .Due && plan(s).limit.is_none() && !plan(s).rotate
+    s.threshold = .Some(0)
+    assert !plan(s).rotate
+    s.threshold = .Some(1)
+    s.used = 0
+    assert !plan(s).rotate
+}

@@ -1,0 +1,135 @@
+namespace blood_kea
+
+test "Cant checkpoint telemetry is optional and the effective window clamps the ceiling" {
+    let sessions = std.json.decode<Vec<Session>>(r#"[
+        {"id":"old","status":"idle"},
+        {"id":"bare","status":"idle","contextUsage":{"contextWindow":100,"compactionCeiling":200},"lastCheckpointStats":{}},
+        {"id":"new","status":"running","autoRotatePercent":80,"activeCheckpointId":"cp-2",
+         "contextUsage":{"contextWindow":1000,"compactionCeiling":200,"usedTokens":170,"source":"exact"},
+         "lastCheckpointStats":{"checkpointId":"cp-2","trigger":"manual","seedTokens":123,"fullCount":4,
+          "stubCount":5,"foldedCount":6,"burstFoldedCount":7,"pinsCount":8,"briefSource":"auto_brief","digestInlined":true}}
+    ]"#)?
+    assert sessions[0].effective_window() == 0 && sessions[0].auto_rotate_percent.is_none()
+    assert sessions[0].active_checkpoint_id.is_none() && sessions[0].last_checkpoint_stats.is_none()
+    assert sessions[1].effective_window() == 100 && sessions[1].context_usage is .Some(u) && u.source.is_empty()
+    assert sessions[1].last_checkpoint_stats is .Some(stats) && stats.seed_tokens == 0 && !stats.digest_inlined
+    let s = sessions[2]
+    assert s.effective_window() == 200 && s.auto_rotate_percent == .Some(80) && s.active_checkpoint_id == .Some("cp-2")
+    let .Some(t) = s.last_checkpoint_stats else { assert false; return }
+    assert t.checkpoint_id == "cp-2" && t.trigger == "manual" && t.brief_source == "auto_brief" && t.digest_inlined
+    assert t.seed_tokens == 123 && t.full_count == 4 && t.stub_count == 5 && t.folded_count == 6
+    assert t.burst_folded_count == 7 && t.pins_count == 8
+}
+
+priv fn pressure_session(used: u64, source: str = "exact") -> Session {
+    Session {
+        id: "a", channel: .Some("ch-7"), status: "running", auto_rotate_percent: .Some(80),
+        context_usage: .Some(ContextUsage {
+            used_tokens: used, context_window: 1000, compaction_ceiling: .Some(100), source: source.clone(),
+        }),
+    }
+}
+
+test "bundled Compaction alerts once per crossing and checkpoint; a fault clears only its own state" {
+    provide { kea_host.Wasm } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        d.status = "send unconfirmed"
+        d.voice.detail = "unrelated"
+        d.reset_usage(mut runtime)
+        d.reset_compaction(mut runtime)
+        d.live.seed([pressure_session(80)], 0)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.alert && r.plan.rotate && r.sample.window == 100
+        d.live.seed([pressure_session(81)], 1)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && !r.alert && r.plan.pressure is .Due
+        d.live.seed([pressure_session(79)], 2)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && !r.alert && r.plan.pressure is .Warning
+        d.live.seed([pressure_session(81)], 3)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.alert
+
+        // The wrong grant makes a second dispatch observable. A changed checkpoint
+        // re-arms the alert but is not a new numeric sample for the guest.
+        let wrong = kea_host.bundled_usage()?
+        if std.mem.replace(mut runtime.compaction, .Some(move wrong)) is .Some(old) { kea_host.Plugin.close(move old) }
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && !r.alert
+        let next = pressure_session(81)
+        next.active_checkpoint_id = .Some("cp-2")
+        let _ = d.live.upsert_session(move next, 4)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.alert && r.plan.rotate
+        d.compaction.set_earlier("ch-7", .Some(70))
+        d.live.seed([pressure_session(82)], 5)
+        d.observe_compaction(mut runtime)
+        assert !d.compaction_ready() && d.live.agents[0].compaction.is_none() && d.compaction.earlier("ch-7").is_none()
+        d.resize_usage(runtime, kea_ext.Viewport { columns: 120, rows: 24 })
+        assert d.usage.dashboard.split && d.extensions.error.is_empty() && d.voice.detail == "unrelated"
+        assert d.status == "send unconfirmed" && d.mode is .Read
+    }
+}
+
+test "Compaction respects driver Off, estimates, room scope, adapter ownership and extension disable" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-compaction")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new()
+        d.reload_usage(mut runtime)
+        d.online = true
+        d.nav.channels = [Channel { id: "ch-7", name: .Some("garden"), visibility: "public", kind: "room" }]
+        d.compaction.set_earlier("ch-7", .Some(70))
+        d.compaction.set_earlier("ch-7", .Some(71))
+        assert d.compaction.earlier("ch-7") == .Some(70) && d.compaction.earlier("garden").is_none()
+        d.live.seed([pressure_session(70)], 0)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && !r.plan.rotate && r.plan.limit == .Some(80)
+        d.rotation_ready = true
+        d.projects.mount = .Ready
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.plan.rotate && r.plan.limit == .Some(70)
+        // Losing the adapter must revert an already cached Due reading even
+        // without a new context feed event.
+        let _ = d.apply(.ProjectMount(.Offline), 1)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.sample.earlier.is_none() && !r.plan.rotate && r.plan.limit == .Some(80)
+        let _ = d.apply(.ProjectMount(.Ready), 2)
+        let _ = d.apply(.RotationReady(true), 3)
+        assert d.compaction.earlier("ch-7").is_none()
+        d.compaction.set_earlier("ch-7", .Some(70))
+        d.nav.channels[0].closed = true
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.plan.limit == .Some(80)
+        d.nav.channels[0].closed = false
+        for source in ["estimated", ""] {
+            d.live.seed([pressure_session(90, source)], 4)
+            d.observe_compaction(mut runtime)
+            assert d.live.agents[0].compaction is .Some(r) && !r.sample.exact && !r.plan.rotate
+        }
+        let off = pressure_session(90)
+        off.auto_rotate_percent = .None
+        d.live.seed([move off], 5)
+        d.observe_compaction(mut runtime)
+        assert d.live.agents[0].compaction is .Some(r) && r.plan.limit.is_none() && !r.plan.rotate
+        let size = kea_ext.Viewport { columns: 80, rows: 24 }
+        assert d.resolve_usage(mut runtime, .ToggleCompaction, size) == .Stay
+        d.observe_compaction(mut runtime)
+        assert !d.compaction_ready() && d.live.agents[0].compaction.is_none() && d.extensions.enabled
+        assert d.compaction.earlier("ch-7").is_none()
+    }
+}
+
+test "Compaction hints are opt-in and keep the default launch prompt intact" {
+    let room = fixture(1)
+    let .Some(base) = kea_agent_hint(room, "pi") else { assert false; return }
+    let .Some(hint) = kea_agent_hint(room, "pi", true) else { assert false; return }
+    assert hint.starts_with(base) && !base.contains("Compaction") && hint.contains("checkpoint")
+    room.ephemeral = true
+    assert kea_agent_hint(room, "pi", true).is_none()
+}
