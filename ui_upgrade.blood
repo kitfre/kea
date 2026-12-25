@@ -1,0 +1,49 @@
+namespace blood_kea
+
+priv fn upgrade_line(mut v: tui.View<Intent>, text: str, color: tui.Color, bar: bool = false) {
+    v.text_untrusted(" $text", tui.TextOptions {
+        width: .Fill, height: .Fixed(1), foreground: color, background: if bar { panel() } else { base() }, bold: bar,
+    })
+}
+
+priv fn upgrade_review(mut v: tui.View<Intent>, room: str, target: UpgradeTarget, plan: UpgradePlan) -> bool {
+    let width = v.cols.to_u64().saturating_sub(2)
+    let restore = plan.action is .Restore
+    let keys = if restore { "y restore   Esc cancel" } else { "y upgrade   Esc cancel" }
+    let text = "Agent: @${terminal.sanitize_visible(target.handle)}\nRoom: $room\nSession: ${terminal.sanitize_visible(target.session)}"
+    let summary = text.len()
+    text.push("\n${terminal.sanitize_visible(plan.summary)}")
+    let warnings = text.len()
+    for warning in plan.warnings { text.push("\nWarning: ${terminal.sanitize_visible(warning)}") }
+
+    // Measure exactly what we paint, including both bars. No partial reviews.
+    let lines = wrap_editor_lines(text, width)
+    if width < keys.len() || lines.len() + 2 > v.rows.to_u64() {
+        upgrade_line(mut v, if width < 20 { "Esc · resize" } else { "Resize · Esc cancel" }, amber(), true)
+        return false
+    }
+    upgrade_line(mut v, if restore { "Restore agent REPL?" } else { "Upgrade agent REPL?" }, mint(), true)
+    for line in lines {
+        let color = if line.start < summary { sky() } else if line.start < warnings { ink() } else { amber() }
+        upgrade_line(mut v, text[line.start..line.end], color)
+    }
+    upgrade_line(mut v, keys, mint(), true)
+    true
+}
+
+fn draw_upgrade(mut v: tui.View<Intent>, mut d: Desk) {
+    let .Some(u) = std.mem.replace(mut d.upgrade, .None) else { return }
+    u.shown = false
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        if u.phase is .Review(plan) {
+            let id = terminal.sanitize_visible(u.target.room)
+            let room = if d.room is .Some(r) && r.id == u.target.room { "#${terminal.sanitize_visible(r.name)} ($id)" } else { move id }
+            u.shown = upgrade_review(mut v, room, u.target, plan)
+        } else if u.phase is .Loading {
+            upgrade_line(mut v, "Checking REPL…   Esc cancel", soft(), true)
+        } else { upgrade_line(mut v, "Applying REPL change…", amber(), true) }
+    }
+    if d.confirm_quit || d.reset.is_some() || d.line.is_some() { u.shown = false }
+    if !u.shown { u.confirmed = false }
+    d.upgrade = .Some(move u)
+}

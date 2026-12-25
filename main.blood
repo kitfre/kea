@@ -148,6 +148,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
         } catch {
             std.sys.IoError { .. } => {
                 desk.online = false
+                desk.check_upgrade()
                 desk.compaction = Compaction {}
                 desk.check_approval()
                 desk.check_colon()
@@ -289,6 +290,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             .Some(.ResumeAgent { room_id: d.id(), session_id: sess.id.clone(), handle, retry_interrupted })
         },
         .Approval => d.plan_approval(),
+        .Upgrade => d.plan_upgrade(),
         .Colon => d.plan_colon(),
         .ConfirmReset => d.plan_reset(),
         .CancelAgent => {
@@ -567,11 +569,12 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
 // A phone keyboard can change the PTY size without a final SIGWINCH.
 // Compare with the last PTY sample, not the grid: an unchanged PTY must
 // not undo a newer size reported directly in the terminal input stream.
-priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: bool) {
-    if !signaled && size.ws_col == screen.host_size.ws_col && size.ws_row == screen.host_size.ws_row { return }
+priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: bool) -> bool {
+    if !signaled && size.ws_col == screen.host_size.ws_col && size.ws_row == screen.host_size.ws_row { return false }
     screen.host_size = size
     screen.rt.note_host_size(size)
     screen.rt.resize(size.ws_col, size.ws_row)
+    true
 }
 
 // A lone Esc takes up to 25 ms to decode. Let an already-buffered cancel
@@ -640,7 +643,8 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         let signaled = ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED) != 0
         let woke = std.sys.Clock.now()
         if signaled || woke >= screen.size_due {
-            screen.sync_size(host.size(), signaled)
+            // A confirmation can arrive in the same batch as a shrink, before repaint.
+            if screen.sync_size(host.size(), signaled) { d.unshow_upgrade() }
             screen.size_due = woke + SIZE_CHECK_NS
         }
         let n = if ready & terminal.WAIT_INPUT != 0 { host.read(host.now(), mut scratch) } else { 0i64 }
@@ -649,6 +653,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), std.sys.Clock.now(), mut screen.events)
         for event in screen.events {
             if event is .Resize { cols, rows, inband, .. } {
+                d.unshow_upgrade()
                 if !inband { screen.host_size = terminal.winsize_cells(cols.to_u16(), rows.to_u16()) }
                 let _ = screen.rt.route_event(event)
                 continue
@@ -668,6 +673,8 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let resolved = d.resolve_voice(mut runtime, input, size)
             let intent = d.resolve_usage(mut runtime, resolved, size)
             if intent is .Quit { return false }
+            // Recheck at dispatch: a phone keyboard may shrink the PTY between size polls.
+            if intent is .Upgrade && screen.sync_size(host.size(), false) { d.unshow_upgrade() }
             if d.plan(intent) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)
             }

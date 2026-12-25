@@ -1,0 +1,97 @@
+namespace blood_kea
+
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "snake_case")
+enum UpgradeAction { Upgrade, Restore }
+
+struct UpgradeTarget { room: str, session: str, handle: str }
+struct UpgradePlan { action: UpgradeAction, revision: str, summary: str, warnings: Vec<str> }
+enum UpgradeTask {
+    Preview(UpgradeTarget),
+    Apply { target: UpgradeTarget, action: UpgradeAction, revision: str },
+}
+enum UpgradeReply { Ready(UpgradePlan), Unavailable(str), Applied(str) }
+struct UpgradeFailure { reason: str, uncertain: bool = false }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum UpgradeRpc {
+    SessionReplUpgradePreview { channel_id: str, session_id: str },
+    SessionReplUpgradeApply { channel_id: str, session_id: str, action: UpgradeAction, revision: str },
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+priv enum UpgradeOffer {
+    Unavailable { reason: str },
+    Ready { revision: str, action: UpgradeAction, summary: str, warnings: Vec<str> },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum UpgradeReceipt {
+    SessionReplUpgradePlan { channel_id: str, session_id: str, plan: UpgradeOffer },
+    SessionReplUpgraded { channel_id: str, session_id: str, action: UpgradeAction, summary: str },
+    Error { message: str },
+}
+
+// Reject rather than edit a warning or normalize the opaque revision.
+priv fn valid_upgrade_line(text: str) -> bool {
+    !terminal.has_term_hazard(text) && !text.trim().is_empty()
+}
+
+priv fn UpgradeTask.target(task: UpgradeTask) -> view UpgradeTarget {
+    match task { .Preview(t) | .Apply { target: t, .. } => t }
+}
+
+// A lost or unverifiable apply receipt may follow a successful switch.
+priv fn UpgradeTask.unverified(task: UpgradeTask) -> UpgradeFailure {
+    if task is .Apply { .. } {
+        return UpgradeFailure { uncertain: true, reason: "Outcome unknown · review again" }
+    }
+    UpgradeFailure { reason: "Could not verify REPL upgrade preview" }
+}
+
+fn Client.run_upgrade(client: Client, move task: UpgradeTask) -> UpgradeReply needs { Cant } fails { UpgradeFailure } {
+    if client.session != session_id(client.handle) { fail UpgradeFailure { reason: "Upgrade requires the local human session" } }
+    let target = task.target()
+    if !target.room.starts_with("ch-") || !valid_upgrade_line(target.room[3..target.room.len()]) || target.session == client.session
+        || !valid_upgrade_line(target.session) || !valid_upgrade_line(target.handle) {
+        fail UpgradeFailure { reason: "Invalid agent target" }
+    }
+    let request: UpgradeRpc = match task {
+        .Preview(_) => .SessionReplUpgradePreview { channel_id: target.room.clone(), session_id: target.session.clone() },
+        .Apply { action, revision, .. } => {
+            if !valid_upgrade_line(revision) { fail UpgradeFailure { reason: "Invalid upgrade revision" } }
+            .SessionReplUpgradeApply {
+                channel_id: target.room.clone(), session_id: target.session.clone(), action, revision: revision.clone(),
+            }
+        },
+    }
+    let reply: UpgradeReceipt = client.exchange_typed(move request, SLOW_RPC_NS) ?? fail task.unverified()
+    match move reply {
+        .Error { message } => {
+            if valid_upgrade_line(message) { fail UpgradeFailure { reason: "Cant: $message" } }
+        },
+        .SessionReplUpgradePlan { channel_id, session_id, plan } => {
+            if task is .Apply { .. } || channel_id != target.room || session_id != target.session { fail task.unverified() }
+            match move plan {
+                .Unavailable { reason } => {
+                    if valid_upgrade_line(reason) { return .Unavailable(move reason) }
+                },
+                .Ready { revision, action, summary, warnings } => {
+                    if !valid_upgrade_line(revision) || !valid_upgrade_line(summary) { fail task.unverified() }
+                    for warning in warnings {
+                        if !valid_upgrade_line(warning) { fail task.unverified() }
+                    }
+                    return .Ready(UpgradePlan { action, revision, summary, warnings })
+                },
+            }
+        },
+        .SessionReplUpgraded { channel_id, session_id, action, summary } => {
+            if task is .Apply { action: expected, .. } && action == expected && channel_id == target.room
+                && session_id == target.session && valid_upgrade_line(summary) { return .Applied(move summary) }
+        },
+    }
+    fail task.unverified()
+}

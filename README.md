@@ -135,6 +135,12 @@ Up to two small panes above the composer show who’s working, their latest comp
 
 In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. On an **interrupted** agent, `r` retries the original turn, so check what already ran first. `n` adds an agent and `m` picks a model.
 
+**Upgrade an agent’s REPL:** Press `a`, select an idle or hibernated Janet agent, then press `U`. Check the room, handle, session ID and warnings. Press `y` to switch workspaces or `Esc` to cancel. If the whole preview doesn’t fit, enlarge the terminal first.
+
+Cant needs a clean saved workspace with no pending work, open PTYs or live `workspace/pin` data. Save any pins elsewhere before unpinning them. The first **Upgrade** parks the original workspace and starts fresh with the current tools. Press `U` again to review **Restore**. It reopens the original and parks any saved state from the newer workspace. Upgrading again reopens that saved state, or starts fresh if the agent never used the newer workspace.
+
+Definitions stay on their own side. REPL history, result IDs and output handles don’t transfer. Neither switch replays code, resets the conversation or changes the room. Both workspaces need compatible runners and saved state. **Reset or close discards both.** If the connection drops, open a new preview to check which workspace is active. Kea never retries the switch.
+
 **Remove a peer:** Press `a`, select an idle or resumable peer’s card, then press `D`. Check the handle, room and session ID. Press `y` to permanently delete that session, its history and all bindings the peer owns outside `room/`, or `Esc` to cancel. Room chat, Notes, `room/*` bindings and other agents stay. Kea rechecks the peer before sending and never retries. If the outcome is unknown, check the room before trying again.
 
 **Press `Enter` on a card for full-screen Activity.** Calls run oldest to newest, with the latest open. `k` goes to an older call, `j` to a newer one. Use `PgUp`/`PgDn` to read the selected call’s wrapped code and output, and `Enter` to fold or reopen it. These keys pause following. `G` jumps to the latest call and follows again. `Esc` returns to the cards, then to chat.

@@ -1,0 +1,114 @@
+namespace blood_kea
+
+enum UpgradePhase { Loading, Review(UpgradePlan), Sending }
+
+struct Upgrade {
+    ticket: u64 = 0,
+    target: UpgradeTarget,
+    phase: UpgradePhase = .Loading,
+    shown: bool = false,
+    confirmed: bool = false,
+}
+
+// Only Cant can tell whether this particular agent has an upgradeable REPL.
+fn Desk.can_upgrade(d: Desk, s: Session) -> bool {
+    d.online && !d.sending && d.mode is .Context && !d.ctx.in_history && !d.ask.active()
+        && !d.confirm_quit && d.reset.is_none() && d.approval.is_none() && d.line.is_none()
+        && d.colon.is_none() && d.compaction.inspector.is_none() && !d.voice.recording()
+        && d.room is .Some(room) && !room.ephemeral && !room.id.trim().is_empty()
+        && s.channel is .Some(id) && id == room.id && !s.id.trim().is_empty() && s.id == d.ctx.agent_id
+        && (s.status == "idle" || s.status == "hibernated")
+}
+
+fn Desk.open_upgrade(mut d: Desk) -> Intent {
+    if d.upgrade.is_some() { return .Stay }
+    if !d.online { d.ctx.notice = "Offline · REPL unavailable"; return .Stay }
+    let .Some(i) = d.live.find_agent(d.ctx.agent_id) else { d.ctx.notice = "No agent selected"; return .Stay }
+    let s = d.live.agents[i].session
+    if !d.can_upgrade(s) {
+        d.ctx.notice = if busy_status(s.status) { "Agent busy · wait to upgrade" } else { "REPL upgrade unavailable" }
+        return .Stay
+    }
+    let target = UpgradeTarget { room: d.id(), session: s.id.clone(), handle: agent_handle(s) }
+    d.ctx.notice = ""
+    d.upgrade = .Some(Upgrade { target: move target })
+    .Upgrade
+}
+
+priv fn Desk.close_upgrade(mut d: Desk, move notice: str) {
+    if d.upgrade is .Some(u) && d.id() == u.target.room && d.ctx.agent_id == u.target.session {
+        d.ctx.notice = move notice
+    }
+    d.upgrade = .None
+}
+
+// A reset may leave both the session ID and its idle status unchanged.
+fn Desk.check_upgrade(mut d: Desk, reset: bool = false) {
+    let .Some(u) = d.upgrade else { return }
+    if u.phase is .Sending {
+        // No roster event is a receipt. Never retry a lost apply.
+        if !d.online { d.close_upgrade("REPL outcome unknown · U to review") }
+        return
+    }
+    if !reset && d.id() == u.target.room && d.live.find_agent(u.target.session) is .Some(i) {
+        let s = d.live.agents[i].session
+        if d.can_upgrade(s) && agent_handle(s) == u.target.handle { return }
+    }
+    d.close_upgrade("REPL review closed · U to review again")
+}
+
+fn Desk.unshow_upgrade(mut d: Desk) {
+    let .Some(u) = std.mem.replace(mut d.upgrade, .None) else { return }
+    u.shown = false
+    u.confirmed = false
+    d.upgrade = .Some(move u)
+}
+
+fn Desk.upgrade_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind != terminal.KEY_PRESS || key.mods != 0 { return .Stay }
+    d.check_upgrade()
+    let .Some(u) = std.mem.replace(mut d.upgrade, .None) else { return .Stay }
+    if key.code == terminal.KEY_ESCAPE && !(u.phase is .Sending) { return .Stay }
+    u.confirmed = key.code == 'y' && u.shown && u.phase is .Review(_)
+    let intent = if u.confirmed { Intent.Upgrade } else { .Stay }
+    d.upgrade = .Some(move u)
+    intent
+}
+
+fn Desk.plan_upgrade(mut d: Desk) -> Option<Command> {
+    d.check_upgrade()
+    let .Some(current) = d.upgrade else { return .None }
+    let task = if current.phase is .Loading && current.ticket == 0 {
+        UpgradeTask.Preview(current.target.clone())
+    } else if current.phase is .Review(plan) && current.confirmed && current.shown {
+        UpgradeTask.Apply { target: current.target.clone(), action: plan.action, revision: plan.revision.clone() }
+    } else { return .None }
+    let .Some(u) = std.mem.replace(mut d.upgrade, .None) else { return .None }
+    d.upgrade_ticket += 1
+    u.ticket = d.upgrade_ticket
+    if u.confirmed { u.phase = .Sending; u.confirmed = false; u.shown = false }
+    d.upgrade = .Some(move u)
+    .Some(.Upgrade { ticket: d.upgrade_ticket, task: move task })
+}
+
+fn Desk.finish_upgrade(mut d: Desk, ticket: u64, move reply: Result<UpgradeReply, UpgradeFailure>) {
+    d.check_upgrade()
+    let .Some(current) = d.upgrade else { return }
+    if ticket == 0 || current.ticket != ticket || current.phase is .Review(_) { return }
+    let loading = current.phase is .Loading
+    match move reply {
+        .Err(problem) => {
+            if problem.uncertain { d.close_upgrade("REPL outcome unknown · U to review") }
+            else { d.close_upgrade("REPL · ${clean_one_line(problem.reason)}") }
+        },
+        .Ok(.Unavailable(reason)) => if loading { d.close_upgrade("REPL · ${clean_one_line(reason)}") },
+        .Ok(.Applied(summary)) => if !loading { d.close_upgrade("REPL · ${clean_one_line(summary)}") },
+        .Ok(.Ready(plan)) => {
+            if !loading { return }
+            let .Some(u) = std.mem.replace(mut d.upgrade, .None) else { return }
+            u.phase = .Review(move plan)
+            u.shown = false
+            d.upgrade = .Some(move u)
+        },
+    }
+}

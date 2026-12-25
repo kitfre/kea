@@ -25,6 +25,7 @@ enum Intent {
     CancelAgent,
     ConfirmReset,
     Approval,
+    Upgrade,
     Colon,
     SetModel(u64),
     LoadStatus,
@@ -94,6 +95,8 @@ struct Desk {
     confirm_quit: bool = false,
     approval: Option<Approval> = .None,
     approval_ticket: u64 = 0,
+    upgrade: Option<Upgrade> = .None,
+    upgrade_ticket: u64 = 0,
     line: Option<CommandLine> = .None,
     colon: Option<Colon> = .None,
     colon_ticket: u64 = 0,
@@ -331,6 +334,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.confirm_quit { return d.quit_key(key) }
     let c = key.code
     let ctrl_c = key.mods == terminal.MOD_CTRL && c == 'c'
+    if d.upgrade is .Some(u) && !(u.phase is .Sending && ctrl_c) { return d.upgrade_key(key) }
     if d.approval.is_some() && !ctrl_c { return d.approval_key(key) }
     if d.reset is .Some(prompt) && !(prompt.pending && ctrl_c) { return d.reset_key(key) }
     if d.voice.recording() { return d.voice_key(key) }
@@ -512,7 +516,7 @@ priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
     if !(event is .Key { .. }) {
-        if d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some()
+        if d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.upgrade.is_some() || d.colon.is_some()
             || d.compaction.inspector.is_some() { return .Stay }
         if d.line.is_some() && !(event is .Paste { .. }) { return .Stay }
     }

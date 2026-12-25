@@ -300,6 +300,10 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
                 else if interruptible_status(st) { "x stop  r refresh" }
                 else if busy_status(st) { "r refresh" } else { "m model  r refresh" }
             let keys = "$action  n add"
+            if d.can_upgrade(d.live.agents[idx].session) {
+                keys = "U upgrade  $keys"
+                if keys.len() >= w { keys = keys.replace("  ", " ") }
+            }
             let hide = "  a hide"
             if docked && keys.len() + hide.len() < w { keys.push(hide) }
             context_line(mut v, keys, soft())

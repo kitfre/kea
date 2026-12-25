@@ -719,7 +719,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     if kind == "ok" { changes.history = true; changes.resync = true; return }
     if kind == "channel_deleted" {
         let id = json.field("channel_id")?.as_str()?
-        if d.id() == id { d.disarm_hooks(); d.invalidate_repl() }
+        if d.id() == id { d.disarm_hooks(); d.invalidate_repl(); d.check_upgrade(true) }
         d.projects.reconcile(id, [])
         changes.rail = true
         return
@@ -793,6 +793,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let id = channel.field("id")?.as_str()?
         d.observe_reset(id)
         d.apply_room_reset(id, now_ns)
+        if id == active { d.check_upgrade(true) }
         if json.get_field("pruned_session_ids")? is .Some(ids) {
             for sid in ids.decode<Vec<str>>()? { let _ = d.live.remove_session(sid) }
         }
@@ -816,18 +817,23 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     } else if event == "session_reset" {
         let sess = json.field("session")?.decode<Session>()?
         if sess.channel is .Some(room) { d.observe_reset(room, sess.id) }
+        let selected = sess.id == d.ctx.agent_id
         d.apply_agent_reset(move sess, now_ns)
+        if selected { d.check_upgrade(true) }
         changes.live = true
     } else if event == "session_updated" {
         let sess = json.field("session")?.decode<Session>()?
         let in_active = sess.channel is .Some(ch) && ch == active
         let changed = d.live.upsert_session(move sess, now_ns)
+        // A busy → idle pair can arrive together; revoke on the first frame.
+        d.check_upgrade()
         if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
         if in_active && changed && d.status.starts_with("Interrupt") { d.status = "" }
         if in_active || changed { changes.live = true }
     } else if event == "session_removed" {
         let sid = json.field("session_id")?.as_str()?
         if d.apply_session_removal(sid) {
+            d.check_upgrade()
             if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
             changes.live = true
         }

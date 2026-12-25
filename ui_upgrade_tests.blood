@@ -1,0 +1,67 @@
+namespace blood_kea
+
+priv fn upgrade_cards() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.live.seed([Session {
+        id: "sess-12345678901234567890-end", handle: .Some("fern"), status: "idle", channel: .Some("ch-7"), role: "peer",
+    }], 1)
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    move d
+}
+
+test "REPL upgrade: docked hint opens a separate review and waits for a fresh y" {
+    provide { std.sys.Clock.Fixed } {
+        let d = upgrade_cards()
+        let app = tui.TestApp.new<Intent>(110, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("U upgrade") && app.contains("R reset") && app.contains("D remove") && app.contains("n add")
+        let open = d.key(tui.KeyEvent { code: 'U' })
+        let .Some(.Upgrade { ticket, task: .Preview(_) }) = d.plan(open) else { assert false; return }
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let yes = tui.KeyEvent { code: 'y' }
+        assert app.contains("Checking REPL") && d.reset.is_none() && d.key(yes) == .Stay
+        d.finish_upgrade(ticket, .Ok(.Ready(UpgradePlan {
+            action: .Upgrade, revision: "opaque", summary: "Switch to the new REPL.", warnings: ["Definitions stay parked."],
+        })))
+        assert d.key(yes) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Upgrade agent REPL?") && app.contains("@fern") && app.contains("#garden (ch-7)")
+        assert app.contains("Session: sess-12345678901234567890-end") && app.contains("Switch to the new REPL.")
+        assert app.contains("Warning: Definitions stay parked.") && app.contains("y upgrade") && app.contains("Esc cancel")
+        let confirm = d.key(yes)
+        assert d.plan(confirm) is .Some(.Upgrade { task: .Apply { action: .Upgrade, revision: "opaque", .. }, .. })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Applying REPL change") && !app.contains("y upgrade") && d.key(yes) == .Stay
+    }
+}
+
+test "REPL restore: wrap identity and every warning, disarm on losing even one row" {
+    provide { std.sys.Clock.Fixed } {
+        let d = upgrade_cards()
+        let open = d.key(tui.KeyEvent { code: 'U' })
+        let .Some(.Upgrade { ticket, .. }) = d.plan(open) else { assert false; return }
+        d.finish_upgrade(ticket, .Ok(.Ready(UpgradePlan {
+            action: .Restore, revision: "opaque", summary: "Restore the old REPL.",
+            warnings: ["Keep parked values separate.", "No merge."],
+        })))
+        let app = tui.TestApp.new<Intent>(34, 10)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Restore agent REPL?") && app.contains("y restore") && !app.contains("y upgrade")
+        assert app.contains("sess-12345678901234567890-end") && app.contains("Restore the old REPL.")
+        assert app.contains("Keep parked values") && app.contains("separate.") && app.contains("Warning: No merge.")
+        assert d.upgrade is .Some(u) && u.shown
+        app.resize(34, 9)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Resize") && app.contains("Esc cancel") && !app.contains("y restore")
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Stay && d.plan(.Upgrade).is_none()
+        app.resize(34, 10)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("y restore") && d.plan(.Upgrade).is_none()
+        app.resize(20, 20)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("y restore") && d.key(tui.KeyEvent { code: 'y' }) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.upgrade.is_none() && d.mode is .Context
+    }
+}
