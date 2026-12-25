@@ -124,8 +124,8 @@ test "room REPL: a mixed switch freezes the old editor, not chat or the next run
     d.repl.paste("let n = 42; n")
     let .Some(.Repl { target: js, .. }) = d.plan(.Eval) else { assert false; return }
     assert js.guest is .PsychoScript && js.epoch == "mixed:v1:psychoscript:base:2"
-    d.finish_eval(ticket, ReplReply { text: "late Janet", is_error: false })
-    assert d.repl.busy() && d.repl.history[0].reply.is_none()
+    d.finish_eval(ticket, ReplReply { text: "late Janet", is_error: false, completion_names: ["late/name"] })
+    assert d.repl.busy() && d.repl.history[0].reply.is_none() && d.repl.completion_names.is_empty()
 }
 
 test "room REPL: reject malformed mixed routes and separate single-guest workspaces" {
@@ -194,8 +194,10 @@ test "room REPL: Monty local Tab uses Python spellings and only successful simpl
     for code in ["status = 2", "stale == 1", "stamp.value = 3", "start = missing", "def step(x): return x"] {
         d.repl.editor.set_text(code.clone())
         let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
-        d.finish_eval(ticket, ReplReply { text: "", is_error: code.contains("missing") })
+        d.finish_eval(ticket, ReplReply { text: "", is_error: code.contains("missing"), completion_names: ["fern.read_all"] })
     }
+    d.repl.editor.set_text("fern.re")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "fern.read_all"
     d.repl.editor.set_text("sta")
     assert d.key(tab) == .Stay && d.repl.editor.text() == "status"
     d.repl.editor.set_text("ste")
@@ -215,7 +217,9 @@ test "PsychoScript colors draft and history and keeps completion and reset at 47
         d.open_repl()
         d.repl.paste("let n = '//' /* comment */")
         let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
-        d.finish_eval(ticket, ReplReply { text: "1", is_error: false })
+        d.finish_eval(ticket, ReplReply {
+            text: "1", is_error: false, completion_names: ["cant().fern.read", "cant().fern.repot", "fern.repot"],
+        })
         d.repl.paste("const x = cant().room.list({}) // ok")
         let app = tui.TestApp.new<Intent>(47, 16)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
@@ -226,11 +230,22 @@ test "PsychoScript colors draft and history and keeps completion and reset at 47
         assert app.row(13).contains("const x") && terminal.cell_style(app.rt.grid, 3, 13).fg == lavender().to_term()
         assert terminal.cell_style(app.rt.grid, 25, 13).fg == sky().to_term()
         assert terminal.cell_style(app.rt.grid, 34, 13).fg == soft().to_term()
+        let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+        d.repl.editor.set_text("cant().fern.r")
+        assert d.key(tab) == .Stay && d.repl.editor.text() == "cant().fern.re"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("cant().fern.repot") && app.contains("Tab complete") && app.contains("Ctrl+R reset")
+        d.repl.editor.set_text("fern.r")
+        assert d.key(tab) == .Stay && d.repl.editor.text() == "fern.r"
         d.repl.editor.set_text("files/re")
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
         assert d.repl.editor.text() == "files/re"
         let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert app.contains("PsychoScript bindings") && !app.contains("Janet")
+        let .Some(.Repl { ticket: reset, .. }) = d.plan(.ResetRepl) else { assert false; return }
+        d.finish_eval(reset, ReplReply { text: "ok", is_error: false })
+        d.repl.editor.set_text("cant().fern.r")
+        assert d.key(tab) == .Stay && d.repl.editor.text() == "cant().fern.r"
     }
 }

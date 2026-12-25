@@ -10,6 +10,7 @@ struct RoomRepl {
     target: Option<ReplTarget> = .None,
     phase: ReplPhase = .Idle,
     history: Vec<ReplEntry> = [],
+    completion_names: Vec<str> = [],
     cursor: Option<u64> = .None,
     scratch: Option<tui.TextInputState> = .None,
     notice: str = "",
@@ -62,6 +63,7 @@ fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
             if std.mem.replace(mut r.scratch, .None) is .Some(draft) { r.editor = move draft }
         }
         r.history.clear()
+        r.completion_names.clear()
         r.scratch = .None
         r.cursor = .None
         r.scroll = 0
@@ -70,6 +72,14 @@ fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
         return
     }
     if !(r.phase is .Evaluating) || r.history.is_empty() { return }
+    // Keep only the latest successful snapshot, never a catalog per history entry.
+    if !reply.is_error && r.target is .Some(target) {
+        r.completion_names.clear()
+        let names = std.mem.take(mut reply.completion_names)
+        for name in move names {
+            if safe_repl_name(target.guest, name) { r.completion_names.push(move name) }
+        }
+    }
     if reply.lost { r.notice = "Ctrl+R reset · workspace lost" }
     let last = r.history.len() - 1
     if reply.text.len() > 32768 {
@@ -120,6 +130,26 @@ priv fn repl_names(guest: ReplGuest) -> Vec<str> {
 
 priv fn repl_symbol(guest: ReplGuest, b: u8) -> bool {
     repl_identifier(guest, b) || b == '.' || (guest is .Janet && (b == '-' || b == '/' || b == '?' || b == '!'))
+}
+
+// Accept native tool paths, not arbitrary source or terminal text.
+priv fn safe_repl_name(guest: ReplGuest, name: str) -> bool {
+    if name.is_empty() || name.len() > 256 { return false }
+    let start = 0u64
+    if guest is .PsychoScript {
+        if !name.starts_with("cant().") { return false }
+        start = "cant().".len()
+    }
+    let separator = if guest is .Janet { '/' } else { '.' }
+    let first = true
+    for i in start..name.len() {
+        let b = name.byte(i)
+        if first && (b == separator || std.text.is_ascii_digit(b)) { return false }
+        first = b == separator
+        if first || (guest is .Janet && (b == '-' || b == '?' || b == '!')) { continue }
+        if b >= 128 || !repl_identifier(guest, b) { return false }
+    }
+    !first
 }
 
 // Only the leading, simple binding of a successful cell. Don't mine arbitrary
@@ -181,6 +211,9 @@ priv fn RoomRepl.complete(mut r: RoomRepl) {
     let matches = Vec.new<str>()
     for name in repl_names(guest) {
         if name.starts_with(prefix) { matches.push(name.clone()) }
+    }
+    for name in r.completion_names {
+        if name.starts_with(prefix) && !matches.contains(name) { matches.push(name.clone()) }
     }
     for entry in r.history {
         if !(entry.reply is .Some(reply) && !reply.is_error) { continue }

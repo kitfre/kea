@@ -300,7 +300,10 @@ struct Sent {
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
     Ok,
-    Repl { text: str, status: str, @std.Json(rename: "isError") is_error: bool },
+    Repl {
+        text: str, status: str, @std.Json(rename: "isError") is_error: bool,
+        @std.Json(rename: "completionNames") completion_names: Vec<str> = [],
+    },
     Status { status: DaemonStatus },
     Sessions { sessions: Vec<Session>, pending_permissions: Vec<PermissionRequest> = [] },
     Channels { channels: Vec<Channel> },

@@ -9,7 +9,7 @@ fn ReplGuest.id(guest: ReplGuest) -> str {
 
 @derive(Eq)
 struct ReplTarget { room: str, epoch: str, cwd: str, guest: ReplGuest = .Janet }
-struct ReplReply { text: str, is_error: bool, lost: bool = false }
+struct ReplReply { text: str, is_error: bool, lost: bool = false, completion_names: Vec<str> = [] }
 
 @derive(std.Json)
 @std.Json(tag: "op", rename_all: "snake_case")
@@ -52,7 +52,7 @@ fn Client.repl_room(client: Client, move target: ReplTarget, move request: ReplO
     let reply = try { client.exchange_json(move rpc, SLOW_RPC_NS)? } catch {
         Problem { reason } => return ReplReply { text: "$action unconfirmed · ${clean_one_line(reason)}", is_error: true },
     }
-    let .Repl { text, status, is_error } = move reply else {
+    let .Repl { text, status, is_error, completion_names } = move reply else {
         return ReplReply { text: "$action unconfirmed · unexpected Cant response", is_error: true }
     }
     let safe = terminal.sanitize(text)
@@ -60,5 +60,5 @@ fn Client.repl_room(client: Client, move target: ReplTarget, move request: ReplO
         let message = if safe.trim().is_empty() { "$action failed" } else { "$action failed · $safe" }
         return ReplReply { text: message, is_error: true, lost: status == "lost" }
     }
-    ReplReply { text: safe, is_error: false }
+    ReplReply { text: safe, is_error: false, completion_names }
 }

@@ -42,6 +42,47 @@ test "room REPL worker sends only the observed Janet route and returns the submi
     }
 }
 
+test "room REPL: Tab uses only the current route's last successful tool snapshot" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/work" }
+        let room = fixture(1)
+        room.repl_epoch = .Some("epoch-A")
+        let d = Desk.new(.Some(move room), "/work")
+        d.open_repl()
+        let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+        let tools = r#"{"type":"repl","status":"ok","isError":false,"text":"1","completionNames":["orchard/pick-fruit","orchard/print\n","orchard/paste)","orchard/p\u001b","orchard/plant()","files/list"]}"#
+        let failed = r#"{"type":"repl","status":"ok","isError":true,"text":"error","completionNames":["orchard/plant"]}"#
+        let empty = r#"{"type":"repl","status":"ok","isError":false,"text":"1","completionNames":[]}"#
+        let legacy = r#"{"type":"repl","status":"ok","isError":false,"text":"1"}"#
+        for wire in [tools.clone(), failed, empty.clone(), tools.clone(), legacy.clone(), tools] {
+            d.repl.editor.set_text("(def pear 1)")
+            let .Some(.Repl { ticket, target, request }) = d.plan(.Eval) else { assert false; return }
+            assert replies.try_send(wire.clone()) is .Ok(_)
+            d.finish_eval(ticket, client.repl_room(move target, move request))
+            assert calls.try_recv() is .Ok(_)
+            let expected = if wire == empty || wire == legacy { "orchard/p" } else { "orchard/pick-fruit" }
+            d.repl.editor.set_text("orchard/p")
+            assert d.key(tab) == .Stay && d.repl.editor.text() == expected
+            d.repl.editor.set_text("files/li")
+            assert d.key(tab) == .Stay && d.repl.editor.text() == "files/list" && d.repl.notice.is_empty()
+            d.repl.editor.set_text("pea")
+            assert d.key(tab) == .Stay && d.repl.editor.text() == "pear"
+            assert calls.try_recv() is .Err(.Empty) && d.eval_ticket == ticket
+        }
+        let other = fixture(1)
+        other.id = "ch-8"
+        other.repl_epoch = .Some("epoch-A")
+        d.open(move other)
+        d.open_repl()
+        d.repl.editor.set_text("orchard/p")
+        assert d.key(tab) == .Stay && d.repl.editor.text() == "orchard/p"
+    }
+}
+
 test "late navigation cannot redirect a REPL paste; a new epoch invalidates before refresh" {
     let room = fixture(1)
     room.repl_epoch = .Some("epoch-A")
