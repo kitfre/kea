@@ -797,7 +797,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         if in_active || changed { changes.live = true }
     } else if event == "session_removed" {
         let sid = json.field("session_id")?.as_str()?
-        if d.live.remove_session(sid) {
+        if d.apply_session_removal(sid) {
             if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
             changes.live = true
         }

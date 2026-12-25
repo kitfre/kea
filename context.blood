@@ -194,9 +194,12 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.mode is .Context && !reading && c == 'p' && key.mods == 0 && key.kind == terminal.KEY_PRESS {
         return d.open_approval()
     }
-    if d.mode is .Context && !reading && reset_shortcut(key) {
+    let remove = key.kind == terminal.KEY_PRESS && ((c == 'D' && key.mods == 0) ||
+        (key.mods == terminal.MOD_SHIFT && (c == 'd' || c == 'D')))
+    if d.mode is .Context && !reading && (remove || reset_shortcut(key)) {
         let .Some(i) = d.live.find_agent(d.ctx.agent_id) else { d.ctx.notice = "No agent selected"; return .Stay }
         let s = d.live.agents[i].session
+        if remove { return d.prompt_reset(.Remove { session: s.id.clone(), handle: agent_handle(s) }) }
         return d.prompt_reset(.Agent { session: s.id.clone(), handle: agent_handle(s) })
     }
     let agents = d.ctx.room_agents(d.live, rid)

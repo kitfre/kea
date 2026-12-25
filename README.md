@@ -133,6 +133,8 @@ Up to two small panes above the composer show who’s working, their latest comp
 
 In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. On an **interrupted** agent, `r` retries the original turn, so check what already ran first. `n` adds an agent and `m` picks a model.
 
+**Remove a peer:** Press `a`, select an idle or resumable peer’s card, then press `D`. Check the handle, room and session ID. Press `y` to permanently delete that session, its history and all bindings the peer owns outside `room/`, or `Esc` to cancel. Room chat, Notes, `room/*` bindings and other agents stay. Kea rechecks the peer before sending and never retries. If the outcome is unknown, check the room before trying again.
+
 **Press `Enter` on a card for full-screen Activity.** Calls run oldest to newest, with the latest open. `k` goes to an older call, `j` to a newer one. Use `PgUp`/`PgDn` to read the selected call’s wrapped code and output, and `Enter` to fold or reopen it. These keys pause following. `G` jumps to the latest call and follows again. `Esc` returns to the cards, then to chat.
 
 Activity shows recent calls retained by Cant, including any truncation in the source. Timestamps and short excerpts of that agent’s room messages appear where history provides timing. Janet code is highlighted locally, never executed by the reader.

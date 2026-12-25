@@ -1,6 +1,6 @@
 namespace blood_kea
 
-enum ResetReceipt { Agent(Session), Room }
+enum ResetReceipt { Agent(Session), Removed, Room }
 struct ResetFailure { reason: str, uncertain: bool = false }
 
 // A separate tag is the retention guarantee: an older daemon must reject
@@ -9,6 +9,7 @@ struct ResetFailure { reason: str, uncertain: bool = false }
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum ResetRpc {
     SessionReset { session_id: str },
+    SessionRemove { session_id: str },
     ChannelReset { session_id: str, channel_id: str },
     ChannelResetKeeping { session_id: str, channel_id: str, keep_key: str },
 }
@@ -19,6 +20,7 @@ priv struct ResetChannel { id: str }
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 priv enum ResetReply {
+    Ok,
     SessionReset { session: Session },
     ChannelReset { channel: ResetChannel },
     Error { message: str },
@@ -34,6 +36,24 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
             }
             .SessionReset { session_id: session.clone() }
         },
+        .Remove { session, handle } => {
+            if session.trim().is_empty() || session == client.session || handle.trim().is_empty() {
+                fail ResetFailure { reason: "Invalid peer target" }
+            }
+            // Cant accepts only a session ID. Recheck the exact card at the
+            // last possible moment, before the single destructive exchange.
+            let sessions = client.sessions() ?? fail ResetFailure { reason: "Could not verify peer with Cant" }
+            let found = false
+            for s in sessions {
+                if s.id != session { continue }
+                if found { fail ResetFailure { reason: "Duplicate peer ID" } }
+                let reason = peer_removal_block(s, request.room, handle)
+                if !reason.is_empty() { fail ResetFailure { reason } }
+                found = true
+            }
+            if !found { fail ResetFailure { reason: "Peer no longer available" } }
+            .SessionRemove { session_id: session.clone() }
+        },
         .Room { keep_notes } => if keep_notes {
             .ChannelResetKeeping { session_id: client.session.clone(), channel_id: request.room.clone(), keep_key: "room/notes" }
         } else {
@@ -47,6 +67,7 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
     if bytes.is_empty() { fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant disconnected" } }
     let reply = std.json.decode_bytes<ResetReply>(bytes.view_of()) ?? fail ResetFailure { uncertain: true, reason: "Outcome unknown · invalid Cant response" }
     match move reply {
+        .Ok => { if request.target is .Remove { .. } { return .Removed } },
         .Error { message } => fail ResetFailure { reason: "Cant: ${make_preview(message, 160)}" },
         .ChannelReset { channel } => {
             if request.target is .Room { .. } && channel.id == request.room { return .Room }
@@ -57,5 +78,6 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
                 && session.status == "hibernated" { return .Agent(move session) }
         },
     }
+    if request.target is .Remove { .. } { fail ResetFailure { uncertain: true, reason: "Outcome unknown · unexpected removal receipt" } }
     fail ResetFailure { uncertain: true, reason: "Outcome unknown · unexpected reset receipt" }
 }

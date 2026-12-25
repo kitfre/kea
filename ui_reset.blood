@@ -18,6 +18,16 @@ priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) {
             reset_line(mut v, "Cannot be undone.", amber())
             reset_line(mut v, "y reset agent    Esc cancel", ink(), true)
         },
+        .Remove { session, handle } => {
+            reset_line(mut v, "Remove peer @$handle?", amber(), true)
+            reset_line(mut v, "#${p.room_name}", ink())
+            reset_line(mut v, "Session: $session", soft())
+            reset_line(mut v, "Permanently deletes this session,", ink())
+            reset_line(mut v, "its history and peer-owned bindings.", ink())
+            reset_line(mut v, "Room chat, Notes and room/* stay.", mint())
+            reset_line(mut v, "Cannot be undone.", amber())
+            reset_line(mut v, "y remove peer    Esc cancel", ink(), true)
+        },
         .Room { keep_notes } => {
             reset_line(mut v, make_preview("Reset room #${p.room_name}?", width), amber(), true)
             reset_line(mut v, make_preview(p.request.room, width), soft())
@@ -37,20 +47,28 @@ priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) {
 
 fn draw_reset(mut v: tui.View<Intent>, mut d: Desk) {
     let .Some(p) = std.mem.replace(mut d.reset, .None) else { return }
-    let width = std.num.min(v.cols, 54u16)
+    let removing = p.request.target is .Remove { .. }
+    let minimum = 43u64
+    if p.request.target is .Remove { session, handle } {
+        // Never ask for confirmation with a clipped identity.
+        minimum = std.num.max(minimum, handle.str_width() + "Remove peer @?".len() + 2)
+        minimum = std.num.max(minimum, p.room_name.str_width() + 3)
+        minimum = std.num.max(minimum, session.str_width() + "Session: ".len() + 2)
+    }
+    let width = std.num.min(v.cols.to_u64(), std.num.max(minimum, 54u64)).to_u16()
     let height = if p.request.target is .Room { .. } { 13u16 } else { 10u16 }
     // A key in the opening input batch cannot confirm an unseen warning.
-    p.shown = width >= 43 && v.rows >= height && !p.pending
+    p.shown = width.to_u64() >= minimum && v.rows >= height && !p.pending
     let framed = width >= 24 && v.rows >= 4
     v.overlay("confirm-reset", tui.Overlay {
         width: .Fixed(width), height: .Fixed(if p.shown { height } else if framed { 4u16 } else { 2u16 }),
         border: if framed { .Rounded } else { .None }, border_color: amber(), background: panel(), backdrop_alpha: 112,
     }) { mut v =>
         if p.pending {
-            reset_line(mut v, "Reset pending…", amber(), true)
+            reset_line(mut v, if removing { "Removal pending…" } else { "Reset pending…" }, amber(), true)
             reset_line(mut v, "Ctrl+C quit · does not cancel", ink())
         } else if !p.shown {
-            reset_line(mut v, "Enlarge to reset", amber(), true)
+            reset_line(mut v, if removing { "Enlarge to remove" } else { "Enlarge to reset" }, amber(), true)
             reset_line(mut v, "Esc cancel", ink())
         } else { reset_warning(mut v, p, width.to_u64() - 2) }
     }

@@ -6,10 +6,29 @@ fn Desk.observe_reset(mut d: Desk, room: str, agent: str = "") {
     let .Some(p) = d.reset else { return }
     if p.request.room != room { return }
     if !agent.is_empty() && !(p.request.target is .Agent { session, .. } && session == agent) { return }
+    // A room reset can cancel an open warning but doesn't prove a pending
+    // removal happened. Only session_removed for that exact ID does.
+    if p.pending && p.request.target is .Remove { .. } { return }
+    d.mark_reset_observed()
+}
+
+priv fn Desk.mark_reset_observed(mut d: Desk) {
     if std.mem.replace(mut d.reset, .None) is .Some(prompt) && prompt.pending {
         prompt.observed = true
         d.reset = .Some(move prompt)
     }
+}
+
+fn Desk.apply_session_removal(mut d: Desk, id: str) -> bool {
+    if d.reset is .Some(p) && p.request.target is .Remove { session, .. } && session == id {
+        d.mark_reset_observed()
+    }
+    if !d.live.remove_session(id) { return false }
+    // Invalidate the roster index, not the last painted selection. Reconcile
+    // needs the old reader state to keep Enter from opening a replacement.
+    d.ctx.next_history = .None
+    d.stream.live_dirty = true
+    true
 }
 
 fn Desk.apply_agent_reset(mut d: Desk, move session: Session, now_ns: u64) {
@@ -89,6 +108,13 @@ fn Desk.finish_reset(mut d: Desk, request: ResetRequest, move result: Result<Res
     let active = request.room == d.id()
     match move result {
         .Err(problem) => {
+            if request.target is .Remove { .. } {
+                if !active { return .None }
+                if problem.uncertain {
+                    d.reset_notice(if observed { "Peer gone · no receipt" } else { "Removal unknown · reconnect" })
+                } else { d.reset_notice("Remove · ${clean_one_line(problem.reason)}") }
+                return .None
+            }
             if active { d.reset_notice("Reset · ${clean_one_line(problem.reason)}") }
             // A dropped connection can lose both the receipt and the event.
             // Replace, never merge, the next snapshot. Do not repeat the reset.
@@ -96,6 +122,13 @@ fn Desk.finish_reset(mut d: Desk, request: ResetRequest, move result: Result<Res
                 d.apply_room_reset(request.room, now_ns)
                 if active { return .Some(.Sync { active_room: d.id() }) }
             }
+        },
+        .Ok(.Removed) => {
+            let .Remove { session, handle } = request.target else { return .None }
+            if !observed && d.apply_session_removal(session) {
+                let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
+            }
+            if active { d.reset_notice("Removed @$handle") }
         },
         .Ok(.Agent(session)) => {
             // Never reinsert a removed agent or move one back from another room.

@@ -1,7 +1,11 @@
 namespace blood_kea
 
 @derive(Eq)
-enum ResetTarget { Agent { session: str, handle: str }, Room { keep_notes: bool } }
+enum ResetTarget {
+    Agent { session: str, handle: str },
+    Remove { session: str, handle: str },
+    Room { keep_notes: bool },
+}
 @derive(Eq)
 struct ResetRequest { room: str, target: ResetTarget }
 
@@ -26,14 +30,38 @@ fn Desk.reset_notice(mut d: Desk, move text: str) {
     else { d.status = move text }
 }
 
+// Match the displayed handle, including the ID fallback for unnamed peers.
+// Callers always resolve the exact session ID, never the display name.
+fn peer_removal_block(s: Session, room: str, handle: str) -> str {
+    if s.id.trim().is_empty() || !(s.channel is .Some(id) && id == room)
+        || handle.trim().is_empty() || agent_handle(s) != handle {
+        return "Peer changed · removal cancelled"
+    }
+    if s.role != "peer" { return "Only peers can be removed" }
+    if s.status != "idle" && !resumable_status(s.status) { return "Peer busy · wait before removing" }
+    ""
+}
+
+fn Desk.can_remove_peer(d: Desk, s: Session) -> bool {
+    d.reset_block(ResetRequest { room: d.id(), target: .Remove { session: s.id.clone(), handle: agent_handle(s) } }).is_empty()
+}
+
 // Validate both when opening and just before dispatch. Never resolve a missing
 // selection through selected_agent: its first-row fallback is for navigation.
 priv fn Desk.reset_block(d: Desk, request: ResetRequest) -> str {
-    if !d.online { return "Offline · reset unavailable" }
-    let .Some(room) = d.room else { return "No room to reset" }
-    if room.id.is_empty() || room.id != request.room || room.ephemeral || d.ask.active() { return "Room changed · reset cancelled" }
-    if d.sending { return "Sending · wait before resetting" }
+    let removing = request.target is .Remove { .. }
+    let action = if removing { "removal" } else { "reset" }
+    if !d.online { return "Offline · $action unavailable" }
+    let .Some(room) = d.room else { return if removing { "No room selected" } else { "No room to reset" } }
+    if room.id.is_empty() || room.id != request.room || room.ephemeral || d.ask.active() { return "Room changed · $action cancelled" }
+    if d.sending { return if removing { "Sending · wait before removing" } else { "Sending · wait before resetting" } }
     match request.target {
+        .Remove { session, handle } => {
+            let changed = "Peer changed · removal cancelled"
+            if !(d.mode is .Context) || d.ctx.in_history || d.ctx.agent_id != session { return changed }
+            let .Some(i) = d.live.find_agent(session) else { return changed }
+            return peer_removal_block(d.live.agents[i].session, room.id, handle)
+        },
         .Agent { session, handle } => {
             let changed = "Agent changed · reset cancelled"
             if !(d.mode is .Context) || d.ctx.in_history || d.ctx.agent_id != session || session.is_empty() { return changed }

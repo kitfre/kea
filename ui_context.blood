@@ -183,6 +183,9 @@ priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, widt
     let room = if d.room is .Some(r) { " · #${r.name}" } else { "" }
     v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.text_untrusted(" AGENTS (${agents.len()})$room", tui.TextOptions { width: .Fill, foreground: if focused { mint() } else { ink() }, bold: true })
+        if focused && width >= 28 && cursor < agents.len() && d.can_remove_peer(d.live.agents[agents[cursor]].session) {
+            v.text(" D remove ", tui.TextOptions { foreground: soft() })
+        }
         if agents.len() > 1 { v.text(" ${cursor + 1}/${agents.len()} ", tui.TextOptions { foreground: soft() }) }
     }
     if agents.is_empty() {

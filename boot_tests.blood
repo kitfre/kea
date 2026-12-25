@@ -1,0 +1,148 @@
+namespace blood_kea
+
+priv fn removal_request() -> ResetRequest {
+    ResetRequest { room: "ch-7", target: .Remove { session: "a", handle: "fern" } }
+}
+
+priv fn removal_desk() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.live.seed([
+        Session { id: "a", handle: .Some("fern"), role: "peer", status: "idle", channel: .Some("ch-7") },
+        Session { id: "b", handle: .Some("oak"), role: "peer", status: "idle", channel: .Some("ch-7") },
+    ], 1)
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    move d
+}
+
+test "Remove peer: only an exact inactive peer card, never history or a fallback row" {
+    let d = removal_desk()
+    let remove = tui.KeyEvent { code: 'D' }
+    for status in ["idle", "interrupted", "stopped", "hibernated", "error"] {
+        d.live.agents[0].session.status = status.clone()
+        assert d.can_remove_peer(d.live.agents[0].session)
+    }
+    for status in ["running", "starting", "waiting_permission", "unknown"] {
+        d.live.agents[0].session.status = status.clone()
+        assert d.key(remove) == .Stay && d.reset.is_none()
+    }
+    d.live.agents[0].session.status = "idle"
+    d.ctx.in_history = true
+    assert d.key(remove) == .Stay && d.reset.is_none()
+    d.ctx.in_history = false
+    assert d.live.remove_session("a")
+    assert d.key(remove) == .Stay && d.reset.is_none() && d.ctx.agent_id == "a"
+}
+
+test "Remove peer: Enter just after a removal event never opens another agent's history" {
+    let d = removal_desk()
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.key(enter)
+    d.ctx.next_history = .Some(0)
+    let changes = Changes {}
+    changes.frame(r#"{"type":"event","event":"session_removed","session_id":"a"}"#, mut d, "you", 2)?
+    assert d.ctx.next_history.is_none() && d.ctx.in_history && d.ctx.agent_id == "a"
+    let _ = d.key(enter)
+    assert !d.ctx.in_history && d.ctx.agent_id == "b"
+}
+
+test "Remove peer: dispatch revalidates the warning's target and context" {
+    for change in ["rename", "busy", "steward", "move", "selected", "gone", "ask", "offline"] {
+        let d = removal_desk()
+        d.reset = .Some(ResetPrompt { request: removal_request(), shown: true })
+        assert d.key(tui.KeyEvent { code: 'y' }) == .ConfirmReset
+        if change == "rename" { d.live.agents[0].session.handle = .Some("ash") }
+        if change == "busy" { d.live.agents[0].session.status = "running" }
+        if change == "steward" { d.live.agents[0].session.role = "steward" }
+        if change == "move" { d.live.agents[0].session.channel = .Some("ch-8") }
+        if change == "selected" { d.ctx.agent_id = "b" }
+        if change == "gone" { let _ = d.live.remove_session("a") }
+        if change == "ask" { d.ask.origin = .Some(.Channels) }
+        if change == "offline" { d.online = false }
+        assert d.plan_reset().is_none() && d.reset.is_none() && !d.ctx.notice.is_empty()
+    }
+}
+
+test "Remove peer: event first or no broadcast removes only that card, not chat or Notes" {
+    for event_first in [false, true] {
+        let d = removal_desk()
+        d.live.agents[1].items.push(ActivityItem { summary: "other" })
+        d.notes.book.rev = 42
+        d.reset = .Some(ResetPrompt { request: removal_request(), pending: true })
+        if event_first {
+            let changes = Changes {}
+            changes.frame(r#"{"type":"event","event":"session_removed","session_id":"a"}"#, mut d, "you", 2)?
+            assert changes.live && d.reset is .Some(p) && p.pending && p.observed
+            assert d.live.agents.len() == 1
+        }
+        assert d.apply(.Reset { request: removal_request(), result: .Ok(.Removed) }, 3).is_none()
+        assert d.reset.is_none() && d.ctx.notice == "Removed @fern" && d.live.agents.len() == 1
+        assert d.live.agents[0].session.id == "b" && d.live.agents[0].items[0].summary == "other"
+        assert d.has_seq(1) && d.notes.book.rev == 42
+    }
+}
+
+test "Remove peer RPC: reject a nonhuman caller or stale roster without sending a mutation" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let other = Client { socket: "fixture", handle: "you", session: "agent" }
+        assert (try other.reset(removal_request())) is .Err(_) && calls.try_recv() is .Err(.Empty)
+        for row in [
+            "",
+            r#"{"id":"a","channelId":"ch-7","handle":"ash","role":"peer","status":"idle"}"#,
+            r#"{"id":"a","channelId":"ch-7","handle":"fern","role":"steward","status":"idle"}"#,
+            r#"{"id":"a","channelId":"ch-7","handle":"fern","role":"peer","status":"waiting_permission"}"#,
+            r#"{"id":"a","channelId":"ch-8","handle":"fern","role":"peer","status":"idle"}"#,
+            r#"{"id":"b","channelId":"ch-7","handle":"fern","role":"peer","status":"idle"}"#,
+        ] {
+            assert replies.try_send("{\"type\":\"sessions\",\"sessions\":[$row]}") is .Ok(_)
+            let .Err(problem) = try client.reset(removal_request()) else { assert false; return }
+            assert !problem.uncertain
+            let .Ok(list) = calls.try_recv() else { assert false; return }
+            assert list.line == "{\"type\":\"list_sessions\"}\n" && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
+
+test "Remove peer RPC: one exact remove after preflight, never retry on refusal or EOF" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let unnamed = removal_desk()
+        unnamed.live.agents[0].session.handle = .None
+        let _ = unnamed.key(tui.KeyEvent { code: 'D' })
+        let .Some(prompt) = unnamed.reset else { assert false; return }
+        assert prompt.request.target is .Remove { session, handle } && session == "a" && handle == "a"
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"a","channelId":"ch-7","role":"peer","status":"idle"}]}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"ok"}"#) is .Ok(_)
+        assert client.reset(prompt.request)? is .Removed
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        for outcome in ["ok", "refused", "EOF"] {
+            assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"a","channelId":"ch-7","handle":"fern","role":"peer","status":"hibernated"}]}"#) is .Ok(_)
+            if outcome == "ok" { assert replies.try_send(r#"{"type":"ok"}"#) is .Ok(_) }
+            if outcome == "refused" { assert replies.try_send(r#"{"type":"error","message":"refused"}"#) is .Ok(_) }
+            let result = try client.reset(removal_request())
+            if outcome == "ok" { assert result is .Ok(.Removed) }
+            else {
+                assert result is .Err(problem) && problem.uncertain == (outcome == "EOF")
+                let d = removal_desk()
+                d.reset = .Some(ResetPrompt { request: removal_request(), pending: true })
+                assert d.finish_reset(removal_request(), move result, 2).is_none()
+                assert d.live.agents.len() == 2 && d.reset.is_none() && d.has_seq(1)
+                let expected = if outcome == "EOF" { "unknown · reconnect" } else { "refused" }
+                assert d.ctx.notice.contains(expected)
+            }
+            let .Ok(list) = calls.try_recv() else { assert false; return }
+            let .Ok(remove) = calls.try_recv() else { assert false; return }
+            assert list.line == "{\"type\":\"list_sessions\"}\n"
+            assert remove.line == "{\"type\":\"session_remove\",\"session_id\":\"a\"}\n" && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}

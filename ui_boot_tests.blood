@@ -1,0 +1,54 @@
+namespace blood_kea
+
+priv fn peer_cards() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.live.seed([Session {
+        id: "sess-42", handle: .Some("fern"), role: "peer", status: "idle", channel: .Some("ch-7"),
+    }], 1)
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    move d
+}
+
+test "Remove peer: only confirm after painting the target, loss and retained room data" {
+    provide { std.sys.Clock.Fixed } {
+        let d = peer_cards()
+        let app = tui.TestApp.new<Intent>(47, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("D remove") && app.contains("R reset") && app.contains("Enter inspect")
+        let _ = d.key(tui.KeyEvent { code: 'D' })
+        let yes = tui.KeyEvent { code: 'y' }
+        assert d.key(yes) == .Stay && d.plan_reset().is_none()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Remove peer @fern?") && app.contains("#garden") && app.contains("Session: sess-42")
+        assert app.contains("Permanently deletes this session") && app.contains("its history and peer-owned bindings.")
+        assert app.contains("Room chat, Notes and room/* stay.") && app.contains("y remove peer    Esc cancel")
+        let confirm = d.key(yes)
+        let .Some(.Reset(request)) = d.plan(confirm) else { assert false; return }
+        assert request.room == "ch-7" && request.target is .Remove { session, handle } && session == "sess-42" && handle == "fern"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Removal pending") && !app.contains("y remove peer")
+        assert d.key(yes) == .Stay && d.plan_reset().is_none()
+    }
+}
+
+test "Remove peer: resizing disarms the warning and Escape returns to the card" {
+    provide { std.sys.Clock.Fixed } {
+        let d = peer_cards()
+        let app = tui.TestApp.new<Intent>(43, 10)
+        let _ = d.key(tui.KeyEvent { code: 'd', mods: terminal.MOD_SHIFT })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("y remove peer")
+        app.resize(34, 10)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Enlarge to remove") && !app.contains("y remove peer")
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Stay && d.plan_reset().is_none()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.reset.is_none() && d.ctx.agent_id == "sess-42" && app.contains("D remove")
+        assert app.contains("Enter inspect") && app.contains("R reset") && app.contains("n add")
+        d.live.agents[0].session.status = "running"
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("D remove") && app.contains("x stop")
+    }
+}
