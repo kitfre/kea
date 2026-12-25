@@ -190,7 +190,6 @@ enum Request {
     SessionPermissionRespond { session_id: str, request_id: str, option_id: str },
     SessionCancel { session_id: str },
     SessionResume { session_id: str, retry_interrupted: bool },
-    SessionSetModel { session_id: str, model: str },
     SessionActivities { session_id: str, limit: Option<u64> },
     Conversation { session_id: str, handle: str, request: ConversationReq },
     SearchMessages { query: str, limit: Option<u64> },
@@ -352,7 +351,6 @@ enum Reply {
         editable: bool = false,
     },
     SessionStarted { session: Session },
-    SessionModelSet { session: Session },
     SessionActivities { session_id: str, activities: Vec<ActivityRecord> },
     Conversation { response: ConversationResp },
     SearchResults { hits: Vec<SearchHit> },
@@ -670,13 +668,6 @@ fn Client.resume(client: Client, session_id: str, retry_interrupted: bool) -> Se
     move session
 }
 
-fn Client.set_model(client: Client, session_id: str, model: str) -> Session
-    needs { Cant } fails { Problem } {
-    let reply = client.exchange(.SessionSetModel { session_id: session_id.clone(), model: model.clone() }, SLOW_RPC_NS)?
-    let .SessionModelSet { session } = move reply else { fail Problem { reason: "Unexpected model response" } }
-    move session
-}
-
 fn Client.activities(client: Client, session_id: str, limit: u64 = 20) -> Vec<ActivityRecord>
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.SessionActivities { session_id: session_id.clone(), limit: .Some(limit) })?
@@ -719,7 +710,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
     if kind == "ok" { changes.history = true; changes.resync = true; return }
     if kind == "channel_deleted" {
         let id = json.field("channel_id")?.as_str()?
-        if d.id() == id { d.disarm_hooks(); d.invalidate_repl(); d.check_upgrade(true) }
+        if d.id() == id { d.disarm_hooks(); d.invalidate_repl(); d.check_upgrade(true); d.check_models(true) }
         d.projects.reconcile(id, [])
         changes.rail = true
         return
@@ -793,7 +784,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let id = channel.field("id")?.as_str()?
         d.observe_reset(id)
         d.apply_room_reset(id, now_ns)
-        if id == active { d.check_upgrade(true) }
+        if id == active { d.check_upgrade(true); d.check_models(true) }
         if json.get_field("pruned_session_ids")? is .Some(ids) {
             for sid in ids.decode<Vec<str>>()? { let _ = d.live.remove_session(sid) }
         }
@@ -819,7 +810,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         if sess.channel is .Some(room) { d.observe_reset(room, sess.id) }
         let selected = sess.id == d.ctx.agent_id
         d.apply_agent_reset(move sess, now_ns)
-        if selected { d.check_upgrade(true) }
+        if selected { d.check_upgrade(true); d.check_models(true) }
         changes.live = true
     } else if event == "session_updated" {
         let sess = json.field("session")?.decode<Session>()?
@@ -827,6 +818,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let changed = d.live.upsert_session(move sess, now_ns)
         // A busy → idle pair can arrive together; revoke on the first frame.
         d.check_upgrade()
+        d.check_models()
         if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
         if in_active && changed && d.status.starts_with("Interrupt") { d.status = "" }
         if in_active || changed { changes.live = true }
@@ -834,6 +826,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let sid = json.field("session_id")?.as_str()?
         if d.apply_session_removal(sid) {
             d.check_upgrade()
+            d.check_models()
             if d.nav.sync_working(d.live.working_channels(d.nav.channels)) { changes.rail = true }
             changes.live = true
         }

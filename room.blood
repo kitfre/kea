@@ -27,7 +27,8 @@ enum Intent {
     Approval,
     Upgrade,
     Colon,
-    SetModel(u64),
+    LoadModels,
+    SetModel,
     LoadStatus,
     LoadBackup,
     SaveBackup,
@@ -256,6 +257,7 @@ fn Desk.switch_place(mut d: Desk, target: str) {
 
 fn Desk.reset_room_panels(mut d: Desk) {
     d.ctx.agent_id = ""
+    d.ctx.models = ModelPicker {}
     d.ctx.reset_activity()
     d.ctx.next_history = .None
     d.ctx.notice = ""
@@ -547,6 +549,8 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             } else if d.mode is .SpawnAgent {
                 d.ctx.spawn_field = 2
                 let _ = d.ctx.spawn_handle.paste(text)
+            } else if d.mode is .PickModel {
+                d.model_paste(text)
             } else if d.mode is .Search {
                 let _ = d.search.query.paste(text)
             } else if d.browsing() {

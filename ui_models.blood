@@ -1,0 +1,81 @@
+namespace blood_kea
+
+fn model_help(p: ModelPicker, width: u64) -> str {
+    if !p.shown { return "Esc back" }
+    if p.confirm { return if width >= 19 { "y switch  Esc back" } else { "y switch  Esc" } }
+    if width < 32 { return "↑↓  Enter  Esc" }
+    if p.choices[p.hits[p.cursor]].driver != p.driver { "↑↓ pick  Enter review  Esc back" }
+    else { "↑↓ pick  Enter apply  Esc back" }
+}
+
+priv fn model_review(mut v: tui.View<Intent>, sess: Session, target: ModelChoice, width: u64, rows: u64) -> bool {
+    let text = "Switch harness · @${terminal.sanitize_visible(agent_handle(sess))}\n${sess.driver} → ${target.driver}\n${target.id}"
+    let warning = text.len()
+    text.push("\nNew native conversation. Prior context may be shared.")
+    let lines = wrap_editor_lines(text, width)
+    if lines.len() > rows {
+        context_line(mut v, "Resize to review", amber())
+        return false
+    }
+    for line in lines {
+        context_line(mut v, text[line.start..line.end], if line.start < warning { sky() } else { amber() })
+    }
+    true
+}
+
+fn model_picker(mut v: tui.View<Intent>, mut p: ModelPicker, sess: Session, w: u64, rows: u64) {
+    let width = w.saturating_sub(2)
+    if width < 14 || rows < 3 { context_line(mut v, "Resize", amber()); return }
+    if p.confirm {
+        if p.cursor < p.hits.len() && !p.loading {
+            p.shown = model_review(mut v, sess, p.choices[p.hits[p.cursor]], width, rows)
+        }
+        return
+    }
+
+    let title = "MODEL · @${terminal.sanitize_visible(agent_handle(sess))}"
+    let header = wrap_editor_lines(title, width)
+    if header.len() + 2 > rows { context_line(mut v, "Resize", amber()); return }
+    for line in header { context_line(mut v, title[line.start..line.end], mint()) }
+    p.query.sync_scroll((w - 3).to_u16(), 1)
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text(" / ", tui.TextOptions { foreground: mint() })
+        tui.text_input(mut v, "model-search", mut p.query, "Model or harness…", tui.TextInputOptions {
+            height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+        })
+    }
+    if p.loading { context_line(mut v, "Loading model catalog…", soft()); return }
+    let available = rows - header.len() - 1
+    if !p.error.is_empty() {
+        context_line(mut v, make_preview(p.error, width), amber())
+        available -= 1
+    }
+    if p.cursor >= p.hits.len() {
+        if !p.choices.is_empty() { context_line(mut v, "No matching models", soft()) }
+        else if p.error.is_empty() { context_line(mut v, "No models available", soft()) }
+        return
+    }
+
+    // Labels can collide. Reserve the full driver and raw ID before paging
+    // the list, so a clipped or hidden destination never enables Enter.
+    let target = p.choices[p.hits[p.cursor]]
+    let detail = "${target.driver} / ${target.id}"
+    let lines = wrap_editor_lines(detail, width)
+    if lines.len() >= available { context_line(mut v, "Resize to see full model ID", amber()); return }
+    let count = available - lines.len()
+    let start = std.num.min(p.cursor.saturating_sub(count / 2), p.hits.len().saturating_sub(count))
+    for i in start..std.num.min(start + count, p.hits.len()) {
+        let choice = p.choices[p.hits[i]]
+        let selected = i == p.cursor
+        let current = current_model(sess, choice)
+        let lead = if selected { "›" } else { " " }
+        let mark = if current { "●" } else { " " }
+        let row = make_preview("${choice.driver} · ${choice.label}", w - 5)
+        v.text_untrusted("$lead $mark $row", tui.TextOptions {
+            width: .Fill, height: .Fixed(1), bold: selected, background: if selected { highlight() } else { panel() },
+            foreground: if selected { ink() } else if current { mint() } else { soft() },
+        })
+    }
+    for line in lines { context_line(mut v, detail[line.start..line.end], sky()) }
+    p.shown = true
+}

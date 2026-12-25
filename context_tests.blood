@@ -163,18 +163,28 @@ test "folded anonymous calls keep their identity as history refreshes and the li
 test "context focus: model picker never switches a replacement or newly busy session" {
     let d = Desk.new(.Some(fixture(1)))
     d.live.agents = [context_agent("a", "idle"), context_agent("b", "idle")]
-    for i in 0..2 { d.live.agents[i].session.available_models = [ModelOption { id: "x", label: "X" }] }
+    d.online = true
+    for i in 0..2 {
+        d.live.agents[i].session.driver = "pi"
+        d.live.agents[i].session.available_models = [ModelOption { id: "x", label: "X" }]
+    }
     let _ = d.key(tui.KeyEvent { code: 'a' })
-    let _ = d.key(tui.KeyEvent { code: 'm' })
-    assert d.mode is .PickModel
+    let ticket = load_picker(mut d)
+    d.finish_models(ticket, .Ok([]))
+    assert d.mode is .PickModel && d.ctx.models.hits.len() == 1
+    d.ctx.models.shown = true
     let _ = d.live.remove_session("a")
     d.ctx.clamp(d.live, d.id())
     assert d.ctx.agent_id == "b"
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
-    assert d.mode is .Context
-    let _ = d.key(tui.KeyEvent { code: 'm' })
-    assert d.mode is .PickModel
+    assert d.mode is .PickModel && d.ctx.models.agent_id.is_empty() && d.plan(.SetModel).is_none()
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Context
+    let next = load_picker(mut d)
+    d.finish_models(next, .Ok([]))
+    assert d.mode is .PickModel && d.ctx.models.hits.len() == 1
+    d.ctx.models.shown = true
     d.live.agents[0].session.status = "running"
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
-    assert d.mode is .Context
+    assert d.mode is .PickModel && d.ctx.models.agent_id.is_empty() && d.plan(.SetModel).is_none()
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Context
 }

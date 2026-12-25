@@ -1,13 +1,12 @@
 namespace blood_kea
 
-priv fn context_line(mut v: tui.View<Intent>, text: str, color: tui.Color) {
+fn context_line(mut v: tui.View<Intent>, text: str, color: tui.Color) {
     v.text_untrusted(" $text", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: color })
 }
 
 priv fn context_help(d: Desk, width: u64) -> str {
+    if d.mode is .PickModel { return model_help(d.ctx.models, width) }
     if !d.ctx.notice.is_empty() { return d.ctx.notice.clone() }
-    if d.mode is .PickModel && d.ctx.agent_id != d.ctx.model_agent_id { return "Agent changed · Esc back" }
-    if d.mode is .PickModel { return "j/k pick  Enter apply  Esc back" }
     if d.mode is .SpawnAgent { return "←→ pick  Tab next  Enter start" }
     if !d.inspecting() { return "a focus  A hide" }
     if d.ctx.agent_id.is_empty() { return "n add agent  Esc back" }
@@ -253,40 +252,24 @@ priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) {
     }
 }
 
-priv fn model_picker(mut v: tui.View<Intent>, d: Desk, sess: Session, w: u64, rows: u64) {
-    v.text_untrusted(" MODEL · @${agent_handle(sess)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
-    let count = rows.saturating_sub(1)
-    let n = sess.available_models.len()
-    let start = std.num.min(d.ctx.model_cursor.saturating_sub(count / 2), n.saturating_sub(count))
-    for i in start..std.num.min(start + count, n) {
-        let opt = sess.available_models[i]
-        let is_sel = i == d.ctx.model_cursor
-        let is_cur = sess.model is .Some(m) && m == opt.id
-        let lead = if is_sel { "›" } else { " " }
-        let mark = if is_cur { "●" } else { " " }
-        let bg = if is_sel { highlight() } else { panel() }
-        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-            v.text_untrusted("$lead $mark ${make_preview(opt.label, w.saturating_sub(6))}", tui.TextOptions {
-                width: .Fill, foreground: if is_sel { ink() } else if is_cur { mint() } else { soft() }, bold: is_sel,
-            })
-        }
-    }
-}
-
 fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { std.sys.Clock } {
     let rid = d.id()
     d.ctx.clamp(d.live, rid)
     let agents = d.ctx.room_agents(d.live, rid)
     let selected = d.ctx.selected_agent(d.live, rid)
-    let w = width.to_u64()
+    let w = std.num.min(width, v.cols).to_u64()
     let compaction = d.compaction_ready()
     let controls = d.mode is .Context && !d.ctx.in_history && v.rows >= 8 && !agents.is_empty()
     let height = v.rows.to_u64().saturating_sub(if controls { 2u64 } else { 1u64 })
     v.col(tui.Box { width: .Fixed(width), height: .Fill, background: panel(), clip: true }) { mut v =>
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
             if d.mode is .SpawnAgent { spawn_form(mut v, mut d, w) }
-            else if d.mode is .PickModel && d.ctx.agent_id == d.ctx.model_agent_id && selected is .Some(idx) {
-                model_picker(mut v, d, d.live.agents[idx].session, w, height)
+            else if d.mode is .PickModel {
+                d.ctx.models.shown = false
+                if d.model_target() is .Some(idx) {
+                    model_picker(mut v, mut d.ctx.models, d.live.agents[idx].session, w, height)
+                    if d.confirm_quit || d.reset.is_some() || d.line.is_some() { d.ctx.models.shown = false }
+                } else { context_line(mut v, "Agent changed or unavailable", amber()) }
             } else if d.mode is .Context && d.ctx.in_history && selected is .Some(idx) && d.room is .Some(room) {
                 if d.live.agents[idx].history is .Cold { d.ctx.next_history = .Some(idx) }
                 tool_history(mut v, mut d.ctx, d.live.agents[idx], room, d.live.replies, d.online, compaction, w, height)

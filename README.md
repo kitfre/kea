@@ -125,6 +125,22 @@ Code runs through Cant as you, in the first attached folder or the launch direct
 
 **Reset the REPL:** If Cant reports a lost workspace, press `Ctrl+R` in the REPL. Press `y` to confirm, or `Esc` to cancel. This clears your definitions, results, history and REPL pins for the current room workspace, not messages, notes or agents. Reset doesn’t undo external effects or rerun code.
 
+**Test a terminal from Janet:** In a module-capable Cant workspace rooted in this checkout, search for `test a terminal` and inspect [`terminal/wait-for`](.cant/modules/terminal.janet) before importing. Try it on a disposable process:
+
+```janet
+(import cant/terminal)
+(def id (get (pty/start ["/usr/bin/printf" "ready:tail"]) :id))
+(def hit (protect (terminal/wait-for id "ready:")))
+(pty/close id)
+hit  # [true "ready:"]
+```
+
+The helper reads raw PTY output through the first literal match, leaving later bytes for the next read. It doesn't interpret screen redraws. On EOF, timeout (5 seconds) or the 64 KiB limit, `protect` returns `[false result]` with `:reason` and partial `:output`. A timeout never resends input. After editing the helper, review the changes and run `(reload cant/terminal)` to pick them up. A failed reload keeps the last working version.
+
+**Private module drafts** are ordinary files outside the checkout, under `<Cant data dir>/modules/<workspace scope>/`. In Janet, `(modules/list)` shows full file paths without creating anything. `(modules/directory)` returns the folder path and creates the folder if needed, so it requires file write access. You can edit a draft in your editor, then review and reload it. Read the current revision again before saving or promoting through Cant. Drafts survive REPL reset, close and upgrade within the same workspace scope. Give experiments a different name from `terminal`: a draft and a checkout file with the same name block each other.
+
+**Promote** a reviewed draft to share it. Cant writes a new file under `.cant/modules/` and removes the private draft on success. It won’t overwrite a file, make a commit or keep two copies in sync.
+
 `blood check && blood test && blood lint *.blood` checks the app. See [REPORT.md](REPORT.md) for the experiment and trade-offs.
 
 For an example of testing without a daemon or provider CLIs, see [the worker test](worker_tests.blood). It runs a real background worker with `Cant.Scripted`, `UsageSources.Scripted` and `std.sys.Clock.Test`. Only the RPC transport and local data sources are simulated; the client still encodes requests, decodes replies and reconciles results. Advancing the clock tests quota expiry without sleeping.
@@ -133,13 +149,15 @@ For an example of testing without a daemon or provider CLIs, see [the worker tes
 
 Up to two small panes above the composer show who’s working, their latest completed action and what they’re doing now. Permission requests come first. Short screens collapse to one line; `A` toggles compact mode below 100 columns. At 100 columns or more `A` toggles the right sidebar instead. It opens by default at 132 columns and replaces the inline panes.
 
-In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. On an **interrupted** agent, `r` retries the original turn, so check what already ran first. `n` adds an agent and `m` picks a model.
+In Read mode, `a` opens the same stack of agent cards as the sidebar. Cards stay visible when agents go idle and show up to two recent actions. For generic `repl eval` calls, Kea recognizes common Janet actions locally. A label like `Run blood test` describes the request, not its result. `j`/`k` selects a card. `Tab` cycles agents. `x` interrupts the selected agent; `r` refreshes history or wakes a stopped agent. On an **interrupted** agent, `r` retries the original turn, so check what already ran first. `n` adds an agent.
+
+**Switch model or harness:** In `a`, select an idle agent and press `m`. Type a model, provider or harness, or combine them (`agy gem`). Use `↑`/`↓` to select a result. `Enter` switches models on the same harness. For a different harness, `Enter` opens a handoff review; check the target and press `y` to confirm or `Esc` to go back. The agent keeps its room and identity, but starts a new native conversation. Cant may pass prior context to the new harness. The catalog is global: Cant checks compatibility before it accepts the switch. Room defaults don’t change.
 
 **Upgrade an agent’s REPL:** Press `a`, select an idle or hibernated Janet agent, then press `U`. Check the room, handle, session ID and warnings. Press `y` to switch workspaces or `Esc` to cancel. If the whole preview doesn’t fit, enlarge the terminal first.
 
 Cant needs a clean saved workspace with no pending work, open PTYs or live `workspace/pin` data. Save any pins elsewhere before unpinning them. The first **Upgrade** parks the original workspace and starts fresh with the current tools. Press `U` again to review **Restore**. It reopens the original and parks any saved state from the newer workspace. Upgrading again reopens that saved state, or starts fresh if the agent never used the newer workspace.
 
-Definitions stay on their own side. REPL history, result IDs and output handles don’t transfer. Neither switch replays code, resets the conversation or changes the room. Both workspaces need compatible runners and saved state. **Reset or close discards both.** If the connection drops, open a new preview to check which workspace is active. Kea never retries the switch.
+Definitions stay on their own side. REPL history, result IDs and output handles don’t transfer. Neither switch replays code, resets the conversation or changes the room. Both workspaces need compatible runners and saved state. **Reset or close discards both REPL images**, not separately saved module drafts. If the connection drops, open a new preview to check which workspace is active. Kea never retries the switch.
 
 **Remove a peer:** Press `a`, select an idle or resumable peer’s card, then press `D`. Check the handle, room and session ID. Press `y` to permanently delete that session, its history and all bindings the peer owns outside `room/`, or `Esc` to cancel. Room chat, Notes, `room/*` bindings and other agents stay. Kea rechecks the peer before sending and never retries. If the outcome is unknown, check the room before trying again.
 

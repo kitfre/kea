@@ -1,0 +1,105 @@
+namespace blood_kea
+
+priv fn picker_desk() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.live.seed([Session { id: "s", handle: .Some("fern"), driver: "pi", status: "idle", channel: .Some("ch-7") }], 1)
+    assert d.key(tui.KeyEvent { code: 'a' }) == .Stay && d.ctx.agent_id == "s"
+    move d
+}
+
+fn load_picker(mut d: Desk) -> u64 {
+    let intent = d.key(tui.KeyEvent { code: 'm' })
+    assert intent == .LoadModels
+    let .Some(.LoadModels { ticket }) = d.plan(intent) else { assert false; return 0 }
+    assert d.mode is .PickModel && d.ctx.models.loading && d.plan(intent).is_none()
+    ticket
+}
+
+test "Models: live label wins, catalog aliases remain searchable and canonical current comes first" {
+    let d = picker_desk()
+    d.live.agents[0].session.model = .Some("alias")
+    d.live.agents[0].session.available_models = [
+        ModelOption { id: "first", label: "First" }, ModelOption { id: "opus", label: "Live" },
+    ]
+    let ticket = load_picker(mut d)
+    d.finish_models(ticket, .Ok([
+        ModelChoice { driver: "pi", id: "OPUS", label: "Claude", canonical: "alias", provider: "anthropic" },
+        ModelChoice { driver: "agy", id: "opus", label: "Claude", canonical: "alias", provider: "anthropic" },
+    ]))
+    assert d.ctx.models.choices.len() == 3 && d.ctx.models.hits[0] == 1
+    assert d.ctx.models.choices[1].label == "Live" && d.ctx.models.choices[1].id == "opus"
+    d.ctx.models.shown = true
+    d.model_paste("anthropic LIVE alias clde")
+    assert !d.ctx.models.shown && d.ctx.models.hits == [1u64]
+    assert d.key(tui.KeyEvent { code: 'z' }) == .Stay && d.ctx.models.hits.is_empty()
+}
+
+test "Models: a fuzzy term must match within one field" {
+    let d = picker_desk()
+    let ticket = load_picker(mut d)
+    d.finish_models(ticket, .Ok([
+        ModelChoice { driver: "agy", id: "ag-f1", label: "Foam", canonical: "sea-foam" },
+        ModelChoice { driver: "agy", id: "ag-r7", label: "Gemini Blue" },
+    ]))
+    d.model_paste("agy gem")
+    assert d.ctx.models.hits == [1u64]
+}
+
+test "Models: cancel and reopen, type and paste during loading, then review a harness handoff once" {
+    let d = picker_desk()
+    d.live.agents[0].session.status = "hibernated"
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let yes = tui.KeyEvent { code: 'y' }
+    let old = load_picker(mut d)
+    assert d.key(esc) == .Stay && d.mode is .Context
+    let fresh = load_picker(mut d)
+    assert fresh > old && d.key(tui.KeyEvent { code: 'j' }) == .Stay
+    assert d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"k AGY") == .Stay
+    d.finish_models(old, .Err(Problem { reason: "stale" }))
+    assert d.ctx.models.loading && d.ctx.models.error.is_empty() && d.key(enter) == .Stay
+    d.finish_models(fresh, .Ok([
+        ModelChoice { driver: "agy", id: "a", label: "Junk" },
+        ModelChoice { driver: "agy", id: "raw-k8", label: "JK" },
+        ModelChoice { driver: "pi", id: "raw-k8", label: "JK" },
+    ]))
+    assert d.ctx.models.query.text() == "jk AGY" && d.draft.is_empty()
+    assert d.ctx.models.hits == [1u64, 0u64] && d.key(enter) == .Stay && !d.ctx.models.confirm
+    d.ctx.models.shown = true
+    assert d.key(enter) == .Stay && d.ctx.models.confirm && !d.ctx.models.shown
+    assert d.key(yes) == .Stay && d.key(esc) == .Stay && !d.ctx.models.confirm && !d.ctx.models.shown
+    d.ctx.models.shown = true
+    assert d.key(enter) == .Stay && d.ctx.models.confirm
+    d.ctx.models.shown = true
+    assert d.key(enter) == .Stay && d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.input(.Paste { span: std.bytes.Span { off: 0, len: 1 } }, b"y") == .Stay && d.plan(.SetModel).is_none()
+    let send = d.key(yes)
+    assert send == .SetModel && d.key(yes) == .Stay
+    assert d.plan(send) is .Some(.SetModel { room_id: "ch-7", session_id: "s", driver: "agy", model_id: "raw-k8", .. })
+    assert d.mode is .Context && d.plan(send).is_none()
+}
+
+test "Models: dispatch rechecks target and paint even after Enter" {
+    for change in ["driver", "room", "resize", "busy"] {
+        let d = picker_desk()
+        let ticket = load_picker(mut d)
+        d.finish_models(ticket, .Ok([ModelChoice { driver: "pi", id: "x", label: "X" }]))
+        d.ctx.models.shown = true
+        let send = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert send == .SetModel
+        if change == "driver" { d.live.agents[0].session.driver = "agy" }
+        if change == "room" { d.live.agents[0].session.channel = .Some("other") }
+        if change == "resize" { d.ctx.models.shown = false }
+        if change == "busy" {
+            let batch = Changes {}
+            batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"s","channelId":"ch-7","driver":"pi","status":"running"}}"#, mut d, "me", 2)?
+            assert d.key(tui.KeyEvent { code: 'x' }) == .Stay && d.mode is .PickModel
+            batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"s","channelId":"ch-7","driver":"pi","status":"idle"}}"#, mut d, "me", 3)?
+            assert d.ctx.models.agent_id.is_empty() && d.key(tui.KeyEvent { code: 'q' }) == .Stay
+        }
+        assert d.plan(send).is_none()
+        d.ctx.models.shown = true
+        assert d.plan(send).is_none()
+    }
+}

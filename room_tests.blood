@@ -540,6 +540,7 @@ test "context cards open full-screen Activity with live tool details and agent m
 
 test "context panel guards model switch when busy, picks models when idle, and routes wake vs refresh" {
     let d = Desk.new(.Some(fixture(1)))
+    d.online = true
     let s1 = Session {
         id: "s-1", status: "running", driver: "agy", model: .Some("gemini-4-neon"),
         channel: .Some("ch-7"), handle: .Some("steward"), role: "steward",
@@ -557,15 +558,21 @@ test "context panel guards model switch when busy, picks models when idle, and r
     assert d.key(tui.KeyEvent { code: 'x' }) == .CancelAgent
     assert d.key(tui.KeyEvent { code: 'r' }) == .RefreshActivities
 
-    // When idle: 'm' opens inline PickModel positioned on current model (0), j -> 1, Enter -> SetModel(1).
+    // Even without a catalog, live options can still be applied after paint.
     d.live.agents[0].session.status = "idle"
-    assert d.key(tui.KeyEvent { code: 'm' }) == .Stay
-    assert d.mode is .PickModel && d.ctx.model_cursor == 0
-    let _ = d.key(tui.KeyEvent { code: 'j' })
-    assert d.ctx.model_cursor == 1
-    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .SetModel(1)
-    assert d.mode is .Context
-
+    let ticket = load_picker(mut d)
+    d.finish_models(ticket, .Err(Problem { reason: "Catalog unavailable" }))
+    assert d.mode is .PickModel && d.ctx.models.cursor == 0 && d.ctx.models.error.contains("unavailable")
+    d.ctx.models.shown = true
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert d.ctx.models.cursor == 1 && !d.ctx.models.shown
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    assert d.key(enter) == .Stay
+    d.ctx.models.shown = true
+    let apply = d.key(enter)
+    assert apply == .SetModel && d.key(enter) == .Stay
+    assert d.plan(apply) is .Some(.SetModel { session_id: "s-1", driver: "agy", model_id: "claude-opus-5-5", .. })
+    assert d.mode is .Context && d.plan(apply).is_none()
     // When hibernated/interrupted: 'r' routes to ResumeAgent.
     d.live.agents[0].session.status = "hibernated"
     assert d.key(tui.KeyEvent { code: 'r' }) == .ResumeAgent

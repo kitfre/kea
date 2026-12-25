@@ -1,0 +1,222 @@
+namespace blood_kea
+
+struct ModelPicker {
+    ticket: u64 = 0,
+    room_id: str = "",
+    agent_id: str = "",
+    driver: str = "",
+    loading: bool = false,
+    error: str = "",
+    query: tui.TextInputState = tui.TextInputState.single_line(),
+    choices: Vec<ModelChoice> = [],
+    fields: Vec<Vec<str>> = [], // Includes catalog aliases even when a live label wins.
+    current: Option<u64> = .None,
+    hits: Vec<u64> = [],
+    cursor: u64 = 0,
+    confirm: bool = false,
+    shown: bool = false,
+    armed: bool = false,
+}
+
+fn current_model(sess: Session, choice: ModelChoice) -> bool {
+    let .Some(id) = sess.model else { return false }
+    if id.is_empty() || sess.driver != choice.driver { return false }
+    let name = std.text.lower(id)
+    name == std.text.lower(choice.id) || name == std.text.lower(choice.canonical)
+}
+
+priv fn ModelPicker.add(mut p: ModelPicker, mut index: Map<str, u64>, move choice: ModelChoice) {
+    if !valid_model_id(choice.id) || !valid_model_id(choice.driver) { return }
+    let key = std.text.lower("${choice.driver}\n${choice.id}")
+    let fields: Vec<str> = [
+        std.text.lower(choice.driver), std.text.lower(choice.id), std.text.lower(choice.label),
+        std.text.lower(choice.canonical), std.text.lower(choice.provider),
+    ]
+    if index.lookup(key) is .Some(i) {
+        for field in move fields { p.fields[i].push(move field) }
+        if p.choices[i].canonical.is_empty() {
+            p.choices[i].canonical = move choice.canonical
+            p.choices[i].provider = move choice.provider
+        }
+        return
+    }
+    index.insert(move key, p.choices.len())
+    p.choices.push(move choice)
+    p.fields.push(move fields)
+}
+
+priv struct ModelRank { index: u64, contiguous: u64, score: i64 }
+
+priv fn ModelPicker.filter(mut p: ModelPicker) {
+    p.shown = false
+    p.cursor = 0
+    p.hits.clear()
+    let query = std.text.lower(p.query.text().trim())
+    if query.is_empty() {
+        if p.current is .Some(i) { p.hits.push(i) }
+        for i in 0..p.choices.len() { if p.current != .Some(i) { p.hits.push(i) } }
+        return
+    }
+    let words = query.replace("\t", " ").split(" ")
+    let ranks = Vec.new<ModelRank>()
+    for i in 0..p.fields.len() {
+        let rank = ModelRank { index: i, contiguous: 0, score: 0 }
+        let matches = for word in words {
+            if word.is_empty() { continue }
+            // Terms can use different fields, but "gem" can't take g from agy and em from sea-foam.
+            let best: Option<i64> = .None
+            let contiguous = false
+            for field in p.fields[i] {
+                let .Some(score) = tui.fuzzy_score(word, field) else { continue }
+                if field.contains(word) { contiguous = true }
+                if best is .Some(prev) && prev >= score { continue }
+                best = .Some(score)
+            }
+            let .Some(score) = best else { break false }
+            rank.score += score
+            if contiguous { rank.contiguous += 1 }
+        } else { true }
+        if matches { ranks.push(rank) }
+    }
+    ranks.sort_by { a, b =>
+        if a.contiguous != b.contiguous { return if a.contiguous > b.contiguous { .Less } else { .Greater } }
+        if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
+        if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    }
+    for rank in ranks { p.hits.push(rank.index) }
+}
+
+priv fn Desk.eligible_model_agent(d: Desk) -> Option<u64> {
+    let .Some(i) = d.live.find_agent(d.ctx.agent_id) else { return .None }
+    let sess = d.live.agents[i].session
+    if d.online && sess.channel is .Some(room) && !room.is_empty() && room == d.id()
+        && valid_model_id(sess.id) && valid_model_id(sess.driver)
+        && (sess.status == "idle" || resumable_status(sess.status)) { return .Some(i) }
+    .None
+}
+
+fn Desk.open_models(mut d: Desk) -> Intent {
+    let .Some(i) = d.eligible_model_agent() else {
+        d.ctx.notice = if !d.online { "Offline · model switch unavailable" }
+            else if d.live.find_agent(d.ctx.agent_id) is .Some(idx) && busy_status(d.live.agents[idx].session.status) {
+                "Agent busy · interrupt first (x)"
+            } else { "Model switch unavailable" }
+        return .Stay
+    }
+    let sess = d.live.agents[i].session
+    d.ctx.models = ModelPicker { room_id: d.id(), agent_id: sess.id.clone(), driver: sess.driver.clone(), loading: true }
+    d.ctx.notice = ""
+    d.mode = .PickModel
+    .LoadModels
+}
+
+fn Desk.model_target(d: Desk) -> Option<u64> {
+    let p = d.ctx.models
+    if !(d.mode is .PickModel) || p.agent_id != d.ctx.agent_id || p.room_id != d.id() { return .None }
+    let i = d.eligible_model_agent()?
+    if d.live.agents[i].session.driver == p.driver { .Some(i) } else { .None }
+}
+
+priv fn Desk.close_models(mut d: Desk, move notice: str) {
+    d.ctx.models = ModelPicker {}
+    d.mode = .Context
+    d.ctx.notice = move notice
+}
+
+// Check each event, not just the final frame of a busy → idle batch.
+fn Desk.check_models(mut d: Desk, reset: bool = false) {
+    // Keep focus until Esc: the next character of "codex" must not interrupt an agent.
+    if d.mode is .PickModel && !d.ctx.models.agent_id.is_empty() && (reset || d.model_target().is_none()) {
+        d.ctx.models = ModelPicker {}
+    }
+}
+
+fn Desk.plan_models(mut d: Desk) -> Option<Command> {
+    d.check_models()
+    if !(d.mode is .PickModel) || !d.ctx.models.loading || d.ctx.models.ticket != 0 { return .None }
+    d.ctx.model_ticket += 1
+    d.ctx.models.ticket = d.ctx.model_ticket
+    .Some(.LoadModels { ticket: d.ctx.model_ticket })
+}
+
+fn Desk.finish_models(mut d: Desk, ticket: u64, move reply: Result<Vec<ModelChoice>, Problem>) {
+    if ticket == 0 || ticket != d.ctx.models.ticket || !d.ctx.models.loading { return }
+    d.check_models()
+    let .Some(i) = d.model_target() else { return }
+    let sess = d.live.agents[i].session
+    let index = Map.new<str, u64>()
+    for m in sess.available_models {
+        let label = clean_one_line(m.label)
+        d.ctx.models.add(mut index, ModelChoice {
+            driver: sess.driver.clone(), id: m.id.clone(), label: if label.is_empty() { m.id.clone() } else { move label },
+        })
+    }
+    match move reply {
+        .Ok(catalog) => { for choice in move catalog { d.ctx.models.add(mut index, move choice) } },
+        .Err(problem) => d.ctx.models.error = clean_one_line(problem.reason),
+    }
+    for n in 0..d.ctx.models.choices.len() {
+        if current_model(sess, d.ctx.models.choices[n]) { d.ctx.models.current = .Some(n); break }
+    }
+    d.ctx.models.loading = false
+    d.ctx.models.filter()
+}
+
+fn Desk.model_paste(mut d: Desk, text: str) {
+    d.check_models()
+    if d.model_target().is_some() && !d.ctx.models.confirm && d.ctx.models.query.paste(text) { d.ctx.models.filter() }
+}
+
+fn Desk.model_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    d.check_models()
+    if key.code == terminal.KEY_ESCAPE {
+        if !d.ctx.models.confirm { d.close_models("") }
+        else { d.ctx.models.confirm = false; d.ctx.models.shown = false; d.ctx.models.armed = false }
+        return .Stay
+    }
+    if d.ctx.models.agent_id.is_empty() { return .Stay }
+    d.ctx.models.key(key)
+}
+
+priv fn ModelPicker.key(mut p: ModelPicker, key: tui.KeyEvent) -> Intent {
+    if p.armed { return .Stay }
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS && key.mods == 0
+    if p.confirm {
+        if !press || c != 'y' { return .Stay }
+    } else if c == terminal.KEY_UP || c == terminal.KEY_DOWN {
+        p.cursor = if c == terminal.KEY_UP { p.cursor.saturating_sub(1) }
+            else { std.num.min(p.cursor + 1, p.hits.len().saturating_sub(1)) }
+        p.shown = false
+        return .Stay
+    } else if c != terminal.KEY_ENTER {
+        if p.query.handle_key(key) is .Changed { p.filter() }
+        return .Stay
+    }
+    if !press || p.loading || !p.shown || p.cursor >= p.hits.len() { return .Stay }
+    if !p.confirm && p.choices[p.hits[p.cursor]].driver != p.driver {
+        p.confirm = true
+        p.shown = false
+        return .Stay
+    }
+    p.armed = true
+    .SetModel
+}
+
+fn Desk.plan_model_switch(mut d: Desk) -> Option<Command> {
+    d.check_models()
+    if !d.ctx.models.armed { return .None }
+    d.ctx.models.armed = false
+    let .Some(i) = d.model_target() else { return .None }
+    let p = d.ctx.models
+    if !p.shown || p.cursor >= p.hits.len() { return .None }
+    let choice = p.choices[p.hits[p.cursor]]
+    if (choice.driver != p.driver) != p.confirm { return .None }
+    let handle = agent_handle(d.live.agents[i].session)
+    let cmd = Command.SetModel {
+        room_id: p.room_id.clone(), session_id: p.agent_id.clone(), handle: handle.clone(),
+        driver: choice.driver.clone(), model_id: choice.id.clone(), label: choice.label.clone(),
+    }
+    d.close_models("Switching @$handle → ${choice.label}…")
+    .Some(move cmd)
+}

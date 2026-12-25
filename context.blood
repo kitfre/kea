@@ -19,8 +19,8 @@ struct Context {
     in_history: bool = false,
     next_history: Option<u64> = .None, // Live.agents index requested by the visible panel this frame.
     expanded: str = "",
-    model_agent_id: str = "",
-    model_cursor: u64 = 0,
+    models: ModelPicker = ModelPicker {},
+    model_ticket: u64 = 0,
     spawn_driver: u64 = 0,
     spawn_role: u64 = 0,
     spawn_handle: tui.TextInputState,
@@ -190,7 +190,11 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     let rid = d.id()
     let reading = d.ctx.in_history
+    if d.mode is .PickModel { return d.model_key(key) }
     // Reconciliation may select a replacement if the displayed agent just left.
+    if d.mode is .Context && c == 'm' && key.mods == 0 && key.kind == terminal.KEY_PRESS {
+        return d.open_models()
+    }
     if d.mode is .Context && !reading && c == 'p' && key.mods == 0 && key.kind == terminal.KEY_PRESS {
         return d.open_approval()
     }
@@ -241,35 +245,6 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             return .Stay
         }
         let _ = d.ctx.spawn_handle.handle_key(key)
-        return .Stay
-    }
-    if d.mode is .PickModel {
-        if c == terminal.KEY_ESCAPE { d.mode = .Context; d.ctx.notice = ""; return .Stay }
-        // A refresh or spawn can change the selection while the picker is open.
-        if d.ctx.agent_id != d.ctx.model_agent_id || agents.is_empty() {
-            d.ctx.notice = "Agent changed · reopen model picker"
-            d.mode = .Context
-            return .Stay
-        }
-        let sess = d.live.agents[agents[row]].session
-        let count = sess.available_models.len()
-        if busy_status(sess.status) || count == 0 || d.ctx.model_cursor >= count {
-            d.ctx.notice = "Model switch unavailable · reopen model picker"
-            d.mode = .Context
-            return .Stay
-        }
-        if c == terminal.KEY_UP || (key.mods == 0 && c == 'k') {
-            d.ctx.model_cursor = d.ctx.model_cursor.saturating_sub(1)
-            return .Stay
-        }
-        if c == terminal.KEY_DOWN || (key.mods == 0 && c == 'j') {
-            d.ctx.model_cursor = std.num.min(d.ctx.model_cursor + 1, count - 1)
-            return .Stay
-        }
-        if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
-            d.mode = .Context
-            return .SetModel(d.ctx.model_cursor)
-        }
         return .Stay
     }
     if key.mods & terminal.MOD_CTRL != 0 && (c == 'x' || c == 'X') {
@@ -338,28 +313,6 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .Stay }
         if resumable_status(d.live.agents[aidx].session.status) { return .ResumeAgent }
         return .RefreshActivities
-    }
-    if c == 'm' {
-        let .Some(aidx) = d.ctx.selected_agent(d.live, rid) else { return .Stay }
-        let sess = d.live.agents[aidx].session
-        if busy_status(sess.status) {
-            d.ctx.notice = "@${agent_handle(sess)} is busy · interrupt first (x)"
-            return .Stay
-        }
-        if sess.available_models.is_empty() {
-            d.ctx.notice = "No models listed for @${agent_handle(sess)}"
-            return .Stay
-        }
-        d.ctx.model_agent_id = sess.id.clone()
-        d.ctx.model_cursor = 0
-        if sess.model is .Some(cur) {
-            for i in 0..sess.available_models.len() {
-                if sess.available_models[i].id == cur { d.ctx.model_cursor = i; break }
-            }
-        }
-        d.ctx.notice = ""
-        d.mode = .PickModel
-        return .Stay
     }
     .Stay
 }

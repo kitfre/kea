@@ -149,6 +149,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             std.sys.IoError { .. } => {
                 desk.online = false
                 desk.check_upgrade()
+                desk.check_models(true)
                 desk.compaction = Compaction {}
                 desk.check_approval()
                 desk.check_colon()
@@ -309,21 +310,8 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
                 in_context: true,
             })
         },
-        .SetModel(idx) => {
-            let .Some(aidx) = d.ctx.selected_agent(d.live, d.id()) else { return .None }
-            let sess = d.live.agents[aidx].session
-            if idx >= sess.available_models.len() { return .None }
-            let choice = sess.available_models[idx]
-            let handle = agent_handle(sess)
-            d.ctx.notice = "Switching @$handle → ${choice.label}…"
-            .Some(.SetModel {
-                room_id: d.id(),
-                session_id: sess.id.clone(),
-                handle,
-                model_id: choice.id.clone(),
-                label: choice.label.clone(),
-            })
-        },
+        .LoadModels => d.plan_models(),
+        .SetModel => d.plan_model_switch(),
         .LoadStatus => .Some(.LoadStatus),
         .LoadBackup => {
             if d.cfg.backup is .Loading | .Saving { return .None }
@@ -577,6 +565,11 @@ priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: b
     true
 }
 
+priv fn Desk.invalidate_review(mut d: Desk) {
+    d.unshow_upgrade()
+    d.ctx.models.shown = false
+}
+
 // A lone Esc takes up to 25 ms to decode. Let an already-buffered cancel
 // win over a final transcript; wait_deadline wakes us to finish the key.
 fn Screen.voice_ready(screen: Screen, voice: VoiceState) -> bool {
@@ -644,7 +637,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         let woke = std.sys.Clock.now()
         if signaled || woke >= screen.size_due {
             // A confirmation can arrive in the same batch as a shrink, before repaint.
-            if screen.sync_size(host.size(), signaled) { d.unshow_upgrade() }
+            if screen.sync_size(host.size(), signaled) { d.invalidate_review() }
             screen.size_due = woke + SIZE_CHECK_NS
         }
         let n = if ready & terminal.WAIT_INPUT != 0 { host.read(host.now(), mut scratch) } else { 0i64 }
@@ -653,7 +646,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), std.sys.Clock.now(), mut screen.events)
         for event in screen.events {
             if event is .Resize { cols, rows, inband, .. } {
-                d.unshow_upgrade()
+                d.invalidate_review()
                 if !inband { screen.host_size = terminal.winsize_cells(cols.to_u16(), rows.to_u16()) }
                 let _ = screen.rt.route_event(event)
                 continue
@@ -674,7 +667,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let intent = d.resolve_usage(mut runtime, resolved, size)
             if intent is .Quit { return false }
             // Recheck at dispatch: a phone keyboard may shrink the PTY between size polls.
-            if intent is .Upgrade && screen.sync_size(host.size(), false) { d.unshow_upgrade() }
+            if (intent is .Upgrade | .SetModel) && screen.sync_size(host.size(), false) { d.invalidate_review() }
             if d.plan(intent) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)
             }

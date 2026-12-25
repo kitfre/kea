@@ -23,7 +23,8 @@ enum Command {
     CreateRoom { name: str, workspace: str },
     SpawnAgent { room_id: str, spec: SpawnSpec },
     ResumeAgent { room_id: str, session_id: str, handle: str, retry_interrupted: bool },
-    SetModel { room_id: str, session_id: str, handle: str, model_id: str, label: str },
+    LoadModels { ticket: u64 },
+    SetModel { room_id: str, session_id: str, handle: str, driver: str, model_id: str, label: str },
     LoadActivities { session_id: str, ticket: u64, announce: bool },
     LoadOlder { room_id: str, before_seq: u64 },
     RunSearch { room_id: str, query: str },
@@ -87,8 +88,8 @@ enum Outcome {
     AgentSpawnFailed { room_id: str, reason: str },
     AgentResumed { room_id: str, session: Session, notice: str },
     AgentResumeFailed { room_id: str, reason: str },
-    ModelSwitched { room_id: str, session: Session, notice: str },
-    ModelSwitchFailed { room_id: str, reason: str },
+    ModelsLoaded { ticket: u64, reply: Result<Vec<ModelChoice>, Problem> },
+    ModelNotice { room_id: str, notice: str },
     ActivitiesLoaded { session_id: str, ticket: u64, records: Vec<ActivityRecord>, announce: bool },
     ActivitiesFailed { session_id: str, ticket: u64, reason: str },
     OlderLoaded { room_id: str, page: HistoryPage, started_ns: u64 = 0 },
@@ -291,11 +292,18 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 emit_outcome(sink, waker, .AgentResumed { room_id, session: move session, notice })
             } catch { Problem { reason } => emit_outcome(sink, waker, .AgentResumeFailed { room_id, reason: "Wake @$handle failed: $reason" }) }
         },
-        .SetModel { room_id, session_id, handle, model_id, label } => {
-            try {
-                let session = client.set_model(session_id, model_id)?
-                emit_outcome(sink, waker, .ModelSwitched { room_id, session: move session, notice: "@$handle → $label" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .ModelSwitchFailed { room_id, reason: "Model switch failed: $reason" }) }
+        .LoadModels { ticket } => {
+            let reply = try client.model_catalog()
+            emit_outcome(sink, waker, .ModelsLoaded { ticket, reply: move reply })
+        },
+        .SetModel { room_id, session_id, handle, driver, model_id, label } => {
+            // The receipt acknowledges the request. Only the feed owns session state:
+            // its idle, error or removal may already supersede a starting receipt.
+            let notice = try {
+                let _ = client.set_model(session_id, driver, model_id)?
+                "Accepted: @$handle → $driver · $label"
+            } catch { Problem { reason } => "@$handle: $reason" }
+            emit_outcome(sink, waker, .ModelNotice { room_id, notice })
         },
         .LoadActivities { session_id, ticket, announce } => {
             try {
@@ -603,12 +611,9 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .AgentResumeFailed { room_id, reason } => {
             if d.id() == room_id { d.ctx.notice = reason }
         },
-        .ModelSwitched { room_id, session, notice } => {
-            let _ = d.live.upsert_session(move session, now_ns)
+        .ModelsLoaded { ticket, reply } => d.finish_models(ticket, move reply),
+        .ModelNotice { room_id, notice } => {
             if d.id() == room_id { d.ctx.notice = notice }
-        },
-        .ModelSwitchFailed { room_id, reason } => {
-            if d.id() == room_id { d.ctx.notice = reason }
         },
         .ActivitiesLoaded { session_id, ticket, records, announce } => {
             if d.live.find_agent(session_id) is .Some(i) && d.live.agents[i].history == .Loading(ticket) {
@@ -676,6 +681,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .SkillDocFailed { revision, reason } => { if revision == skill_revision { d.cfg.notice = "Skill read: $reason" } },
     }
     d.check_upgrade()
+    d.check_models()
     if skill_revision != d.cfg.skill_revision && d.mode is .Config && d.cfg.tab is .Skills {
         return d.load_skills()
     }

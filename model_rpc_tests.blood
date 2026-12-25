@@ -1,0 +1,71 @@
+namespace blood_kea
+
+test "Model RPC: expand every safe harness and switch by exact driver + rawId, not canonicalId" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        assert replies.try_send(r#"{"type":"models_list","models":[
+            {"canonicalId":"spark","label":"Spark","harnesses":[
+                {"driver":"pi","rawId":"labs/spark","provider":"labs","thinking":true},
+                {"driver":"agy","rawId":"spark-high"},
+                {"driver":"pi","rawId":"beta/spark","provider":"beta"},
+                {"driver":" ","rawId":"bad"},
+                {"driver":"agy","rawId":""},
+                {"driver":"pi","rawId":"bad\u001b[2J"},
+                {"driver":"pi","rawId":"bad","provider":"a\nb"}
+            ]},
+            {"canonicalId":"other","label":"Other"},
+            {"canonicalId":"bad","label":"A\u001b[2J","harnesses":[{"driver":"pi","rawId":"bad"}]}
+        ]}"#) is .Ok(_)
+        let options = client.model_catalog()?
+        let .Ok(list) = calls.try_recv() else { assert false; return }
+        assert list.line == "{\"type\":\"models_list\"}\n"
+        assert options.len() == 3
+        assert options[0].driver == "pi" && options[0].id == "labs/spark" && options[0].provider == "labs"
+        assert options[2].driver == "pi" && options[2].id == "beta/spark" && options[2].provider == "beta"
+        let pick = options[1]
+        assert pick.driver == "agy" && pick.id == "spark-high" && pick.provider.is_empty()
+        assert pick.canonical == "spark" && pick.label == "Spark"
+
+        assert replies.try_send(r#"{"type":"session_model_set","mode":"handoff",
+            "session":{"id":"s1","status":"idle","driver":"agy","model":"spark-high"}}"#) is .Ok(_)
+        let session = client.set_model("s1", pick.driver, pick.id)?
+        assert session.driver == "agy" && session.model is .Some("spark-high")
+        let .Ok(set) = calls.try_recv() else { assert false; return }
+        assert set.line == "{\"type\":\"session_set_model\",\"session_id\":\"s1\",\"driver\":\"agy\",\"model\":\"spark-high\"}\n"
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Model RPC: no invalid targets, no fallback or retry on rejection or uncertain receipt" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let .Err(_) = try client.set_model("s1", " ", "m") else { assert false; return }
+        let .Err(_) = try client.set_model("s1", "agy", "m\n") else { assert false; return }
+        assert calls.try_recv() is .Err(.Empty)
+        assert replies.try_send(r#"{"type":"error","message":"unknown request models_list"}"#) is .Ok(_)
+        let .Err(problem) = try client.model_catalog() else { assert false; return }
+        assert problem.reason.contains("unknown request") && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+
+        let rejected = r#"{"type":"error","message":"unsupported driver"}"#
+        for reply in [
+            rejected.clone(), r#"{"type":"ok"}"#, "",
+            r#"{"type":"session_model_set","session":{"id":"s2","status":"idle","driver":"agy","model":"m"}}"#,
+            r#"{"type":"session_model_set","session":{"id":"s1","status":"idle","driver":"pi","model":"m"}}"#,
+            r#"{"type":"session_model_set","session":{"id":"s1","status":"idle","driver":"agy","model":"other"}}"#,
+        ] {
+            assert replies.try_send(reply.clone()) is .Ok(_)
+            let .Err(failure) = try client.set_model("s1", "agy", "m") else { assert false; return }
+            if reply == rejected { assert failure.reason.contains("unsupported driver") }
+            else { assert failure.reason.contains("unconfirmed") }
+            assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
