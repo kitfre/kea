@@ -203,6 +203,14 @@ struct ReplyPosition {
     ordinal: u64,
 }
 
+// Stamped by Cant at send time; a handle alone is not unique across rooms.
+@derive(std.Json, Eq)
+struct MessageOrigin {
+    @std.Json(rename: "channelId") channel_id: str,
+    @std.Json(rename: "channelName") channel_name: Option<str> = .None,
+    @std.Json(rename: "isHub") is_hub: bool = false,
+}
+
 @derive(std.Json)
 struct Message {
     seq: u64,
@@ -211,6 +219,7 @@ struct Message {
     body: str,
     @std.Json(rename: "timestampMs") ms: u64,
     @std.Json(rename: "replyPosition") reply_position: Option<ReplyPosition> = .None,
+    origin: Option<MessageOrigin> = .None,
 }
 
 @derive(std.Json)

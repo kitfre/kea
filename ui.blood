@@ -121,6 +121,32 @@ priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, met
     }
 }
 
+priv fn visiting_byline(mut v: tui.View<Intent>, cols: u64, author: str, origin: MessageOrigin, time: str, fresh: bool) {
+    let handle = clean_one_line(author)
+    let name = clean_one_line(origin.channel_name ?? "")
+    let source = if name.is_empty() { clean_one_line(origin.channel_id) } else { move name }
+
+    // Keep both identities visible before spending space on the badge and time.
+    let divider = if cols >= 24 { " · from #" } else { " #" }
+    let width = cols.saturating_sub(5 + divider.str_width()) // four-cell rail and @
+    let labels = handle.str_width() + source.str_width()
+    let badge = if fresh && width >= labels + 6 { " ● NEW" } else { "" }
+    let available = width.saturating_sub(badge.str_width())
+    let suffix = if available >= labels + 3 + time.str_width() { " · $time" } else { "" }
+    let reserve = std.num.min(source.str_width(), available / 2)
+    let who = make_preview(handle, available - reserve)
+    let room = make_preview(source, available.saturating_sub(who.str_width()))
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        let accent = tui.Style { foreground: mint(), bold: true }
+        v.span(if fresh && badge.is_empty() { "● " } else { "  " }, accent)
+        v.span("▌ ", tinted(lavender()))
+        v.span("@$who", tui.Style { foreground: sky(), bold: true })
+        v.span("$divider$room", tinted(lavender()))
+        v.span(suffix, tinted(soft()))
+        if !badge.is_empty() { v.span(badge, accent) }
+    }
+}
+
 fn timeline(mut v: tui.View<Intent>, stream: Stream, room: Room, cols: u64) needs { std.sys.Clock } {
     let start = stream.painted_top
     let limit = std.num.min(stream.len(), start + stream.height)
@@ -140,6 +166,8 @@ fn timeline(mut v: tui.View<Intent>, stream: Stream, room: Room, cols: u64) need
                         v.text("  ▌ you  ${clock_label(msg.ms)}", tui.TextOptions {
                             width: .Fill, height: .Fixed(1), foreground: mint(), background: mine_bg(), bold: true,
                         })
+                    } else if msg.origin is .Some(origin) {
+                        visiting_byline(mut v, cols, msg.author, origin, clock_label(msg.ms), fresh)
                     } else { byline(mut v, cols, msg.author, clock_label(msg.ms), soft(), fresh) }
                 },
                 .LiveByline(author) => {
@@ -153,6 +181,11 @@ fn timeline(mut v: tui.View<Intent>, stream: Stream, room: Room, cols: u64) need
                     if mine {
                         let first = lead is .Some(head) && head.kind is .You
                         v.span(if first { "  ▌ you  " } else { "  ▌      " }, accent)
+                    } else if stream.visiting(i) {
+                        if fresh { v.span("● ", accent) }
+                        else if lead is .Some(head) && head.kind is .Followup { v.span("· ", tinted(soft())) }
+                        else { v.span("  ") }
+                        v.span("▌ ", tinted(lavender()))
                     } else if lead is .Some(next) && next.kind is .Followup {
                         if fresh { v.span("  ● ", accent) } else { v.span("  · ", tinted(soft())) }
                     } else {

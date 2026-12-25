@@ -62,6 +62,56 @@ test "new markers respect the conversation width without clipping a full followu
     }
 }
 
+test "a visiting steward keeps its room and rail through wraps without shifting copy" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(chat_room()))
+        let room = chat_room()
+        room.messages.push(Message { seq: 1, sender: "here", author: "steward", body: "Ready?", ms: 10_000 })
+        room.messages.push(Message {
+            seq: 2, sender: "there", author: "steward", body: std.text.repeat("雲", 16), ms: 11_000,
+            origin: .Some(MessageOrigin { channel_id: "ch-8", channel_name: .Some("orchard") }),
+        })
+        d.refresh(move room)
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(1) == "  @steward · ${clock_label(10_000)} ● NEW"
+        assert app.row(3) == "  ▌ @steward · from #orchard ● NEW"
+        let first = std.text.repeat("雲", 15)
+        assert app.row(4) == "  ▌ $first" && app.row(5) == "  ▌ 雲"
+        for row in 3u64..6 { assert terminal.cell_style(app.rt.grid, 2, row).fg == lavender().to_term() }
+        d.stream.pick_mouse(terminal.MOUSE_PRESS, 0, 4, 4)
+        d.stream.pick_mouse(terminal.MOUSE_RELEASE, 0, 7, 4)
+        assert d.stream.pick.text() == "雲雲"
+
+        app.resize(52, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(3) == "  ▌ @steward · from #orchard · ${clock_label(11_000)} ● NEW"
+    }
+}
+
+test "visiting bylines fall back to IDs and keep both labels in a narrow pane" {
+    provide { std.sys.Clock.Fixed } {
+        let room = chat_room()
+        room.messages.push(Message {
+            seq: 1, sender: "s", author: "steward", body: "Hi", ms: 10_000,
+            origin: .Some(MessageOrigin { channel_id: "ch-42", is_hub: true }),
+        })
+        room.messages.push(Message {
+            seq: 2, sender: "t", author: "\t雪雪雪雪雪雪", body: "Hello", ms: 11_000,
+            origin: .Some(MessageOrigin { channel_id: "ch-8", channel_name: .Some("\n花園 \t東") }),
+        })
+        let d = Desk.new(.Some(move room))
+        let app = tui.TestApp.new<Intent>(36, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(1) == "  ▌ @steward · from #ch-42 · ${clock_label(10_000)}"
+        assert app.row(3) == "  ▌ @雪雪雪雪雪雪 · from #花園 東"
+        app.resize(22, 14)
+        let _ = app.draw { mut v => draw(mut v, mut d, "local") }
+        assert app.row(3) == "  ▌ @雪雪雪… #花園 東"
+        assert app.row(4) == "  ▌ Hello"
+    }
+}
+
 test "a streaming reply after local text gets a gap only at twelve or more chat rows" {
     provide { std.sys.Clock.Fixed } {
         let room = chat_room()

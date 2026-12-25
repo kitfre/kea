@@ -183,6 +183,21 @@ test "acknowledging an earlier-positioned reply leaves its offscreen follow-up n
     assert !d.stream.is_new(7) && d.stream.is_new(6)
 }
 
+test "chat bursts stop when the same sender posts from a different room" {
+    let messages = std.json.Cursor.new(r#"[
+        {"seq":1,"from":"s","fromHandle":"fern","body":"Here","timestampMs":1},
+        {"seq":2,"from":"s","fromHandle":"fern","body":"Away","timestampMs":2,"origin":{"channelId":"ch-8","channelName":"grove","isHub":false}},
+        {"seq":3,"from":"s","fromHandle":"fern","body":"Still away","timestampMs":3,"origin":{"channelId":"ch-8","channelName":"grove","isHub":false}},
+        {"seq":4,"from":"s","fromHandle":"fern","body":"Elsewhere","timestampMs":4,"origin":{"channelId":"ch-9"}}
+    ]"#).decode<Vec<Message>>()?
+    let room = Room { id: "ch-7", name: "garden", visibility: "public", messages: move messages }
+    let stream = Stream {}
+    stream.layout(room, 40, 10)
+    assert !stream.visiting(1) && stream.row(2).content is .Byline(1)
+    assert stream.visiting(3) && stream.visiting(4) && stream.lead(4) is .Some(l) && l.kind is .Followup
+    assert stream.row(5).content is .Byline(3)
+}
+
 test "grouped messages remain individual jump targets across a live insertion and a five-minute break" {
     let room = fixture(1)
     room.messages[0].ms = 0

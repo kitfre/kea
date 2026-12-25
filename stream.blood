@@ -25,8 +25,11 @@ fn display_cmp(a: DisplayKey, b: DisplayKey) -> std.Ordering {
 @derive(Copy)
 struct HistItem { index: u64, key: DisplayKey }
 
+@derive(Copy, Eq)
+enum ChatRail { Plain, Mine, Visitor }
+
 @derive(Copy)
-struct Block { item: HistItem, start: u64, end: u64, mine: bool = false }
+struct Block { item: HistItem, start: u64, end: u64, rail: ChatRail = .Plain }
 
 // Each committed message has exactly one Start, even when its first body
 // line replaces the byline. Keep grouping out of cached Markdown: a live
@@ -36,7 +39,7 @@ enum LeadKind { Header, You, Yours, Followup }
 @derive(Copy)
 struct Lead { index: u64, kind: LeadKind, tail: bool = true }
 @derive(Copy)
-enum RowRef { Start(u64, Lead, bool), Hist(u64, bool), Live(u64) }
+enum RowRef { Start(u64, Lead, ChatRail), Hist(u64, ChatRail), Live(u64) }
 
 // Commit order can differ from display order: a reply anchored earlier may
 // finish after a follow-up. Remember exactly which arrivals still need a mark.
@@ -83,32 +86,36 @@ fn Stream.lead(stream: Stream, i: u64) -> Option<Lead> {
     if stream.order[i] is .Start(_, lead, _) { .Some(lead) } else { .None }
 }
 
-fn Stream.mine(stream: Stream, i: u64) -> bool {
+priv fn Stream.rail(stream: Stream, i: u64) -> ChatRail {
     match stream.order[i] {
-        .Start(_, _, mine) | .Hist(_, mine) => mine,
-        .Live(_) => false,
+        .Start(_, _, rail) | .Hist(_, rail) => rail,
+        .Live(_) => .Plain,
     }
 }
+
+fn Stream.mine(stream: Stream, i: u64) -> bool { stream.rail(i) is .Mine }
+fn Stream.visiting(stream: Stream, i: u64) -> bool { stream.rail(i) is .Visitor }
 
 priv fn Stream.append_message(mut s: Stream, room: Room, b: Block, previous: Option<u64>) -> u64 {
     let index = b.item.index
     let msg = room.messages[index]
     let kind = LeadKind.Header
     let body = b.end > b.start + 1
-    if body && previous is .Some(pos) && s.order[pos] is .Start(k, prior, mine) {
+    if body && previous is .Some(pos) && s.order[pos] is .Start(k, prior, rail) {
         let prev = room.messages[prior.index]
-        if msg.sender == prev.sender && msg.ms >= prev.ms && msg.ms - prev.ms < 300_000 {
-            s.order[pos] = .Start(k, Lead { index: prior.index, kind: prior.kind, tail: false }, mine)
+        if msg.sender == prev.sender && msg.origin == prev.origin
+            && msg.ms >= prev.ms && msg.ms - prev.ms < 300_000 {
+            s.order[pos] = .Start(k, Lead { index: prior.index, kind: prior.kind, tail: false }, rail)
             kind = .Followup
         }
     }
-    if b.mine && body {
+    if b.rail is .Mine && body {
         kind = if kind is .Header { .You } else { .Yours }
     }
     let first = if kind is .Header { b.start } else { b.start + 1 }
     let pos = s.order.len()
-    s.order.push(.Start(first, Lead { index, kind }, b.mine))
-    for k in first + 1..b.end { s.order.push(.Hist(k, b.mine)) }
+    s.order.push(.Start(first, Lead { index, kind }, b.rail))
+    for k in first + 1..b.end { s.order.push(.Hist(k, b.rail)) }
     pos
 }
 
@@ -138,10 +145,11 @@ fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replie
             // Block zero is the byline. Body offsets are in visible UTF-8, before wrapping.
             stream.history.push(Row { at: Anchor { seq: m.seq }, content: .Byline(item.index) })
             // The local gutter is nine cells instead of the usual four.
-            let mine = m.sender == session
-            let body_width = if mine { std.num.max(1u64, width.saturating_sub(5)) } else { width }
+            let rail = if m.sender == session { ChatRail.Mine }
+                else if m.origin.is_some() { ChatRail.Visitor } else { ChatRail.Plain }
+            let body_width = if rail is .Mine { std.num.max(1u64, width.saturating_sub(5)) } else { width }
             markdown(mut stream.history, m, body_width)
-            stream.history_blocks.push(Block { item, start, end: stream.history.len(), mine })
+            stream.history_blocks.push(Block { item, start, end: stream.history.len(), rail })
         }
         stream.live_dirty = true
     }
@@ -188,7 +196,7 @@ fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replie
             else if hi >= stream.history_blocks.len() { false }
             else { !(display_cmp(live_blocks[li].item.key, stream.history_blocks[hi].item.key) is .Less) }
         let b = if take_hist { stream.history_blocks[hi] } else { live_blocks[li] }
-        if spaced && !stream.order.is_empty() && stream.mine(stream.len() - 1) != b.mine {
+        if spaced && !stream.order.is_empty() && stream.mine(stream.len() - 1) != (b.rail is .Mine) {
             // Anchor a separator just before the following start, never as a start itself.
             let seq = if take_hist { stream.history[b.start].at.seq } else { stream.live_rows[b.start].at.seq }
             stream.order.push(.Live(stream.live_rows.len()))

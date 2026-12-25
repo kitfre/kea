@@ -97,7 +97,7 @@ In Config, scroll long sections with the mouse wheel or `PgUp`/`PgDn`. Navigatio
 
 Each backup applies across rooms. Saving edits only the selected backup (`sessions.fallback` or `llm.fallbackDriver` and `llm.fallbackModel`) in Cant's config (`CANT_CONFIG`, otherwise `$XDG_CONFIG_HOME/cant/config.json` or `~/.config/cant/config.json`). It doesn't change primary models or context rotation.
 
-In Read mode, drag across visible message text with the left mouse button. The highlight skips names, timestamps, sidebars and the mint rail. Press `y` or `Ctrl+C` to request a copy through your terminal (OSC 52, up to 64 KiB), or `Esc` to clear it. Without a selection, `Ctrl+C` requests a normal quit. If your terminal blocks clipboard writes, use its native selection shortcut (often Shift+drag).
+In Read mode, drag across visible message text with the left mouse button. The highlight skips names, timestamps and colored rails. Press `y` or `Ctrl+C` to request a copy through your terminal (OSC 52, up to 64 KiB), or `Esc` to clear it. Without a selection, `Ctrl+C` requests a normal quit. If your terminal blocks clipboard writes, use its native selection shortcut (often Shift+drag).
 
 Bracketed paste inserts text without submitting it. If Cant goes away, bkea keeps your draft and retries the connection every 1.5 seconds, never a send. When Cant is back, bkea refreshes the room and agent list without a keypress. It doesn’t start the daemon or retry interrupted turns on its own. If delivery was unconfirmed, check the stream before pressing Enter again.
 
@@ -108,6 +108,8 @@ With a Cant daemon that supports Pi progress messages, each update before a tool
 Posted messages render as Markdown. Headings, emphasis, task lists, quotes and alerts use Kea's Frappé palette. Named links get numbered destinations at the end of each message. Tables switch to labeled records on narrow terminals. Fenced code keeps its indentation and language label, without syntax highlighting or folding. The editor and the text sent to Cant stay literal.
 
 The active room loads its latest 80 messages on switch.
+
+**Cross-room posts:** A lavender bar and `@steward · from #garden` mark a visiting agent’s message in the destination chat. Your messages keep their mint bar. Cant supplies the source at send time, so two agents named `steward` stay distinguishable. With a compatible Cant daemon, stewards can post between active, ungrouped public rooms without joining. In groups, a public hub can post to its public siblings. DMs aren't mirrored into chat.
 
 ## Commands
 
