@@ -13,7 +13,7 @@ priv fn check_offer() -> ProjectActions {
         actions: [ProjectPlan { kind: .Check }] }
 }
 
-priv fn check_agent() -> ProjectCaller { ProjectCaller { room: "ch-7", id: "agent", handle: "fern" } }
+priv fn check_agent() -> ProjectCaller { ProjectCaller { driver: .Pi, room: "ch-7", id: "agent", handle: "fern" } }
 
 priv fn request_check() -> ProjectQuery { .Request { caller: check_agent(), offer: check_offer(), kind: .Check } }
 

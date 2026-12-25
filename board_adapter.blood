@@ -1,0 +1,195 @@
+namespace blood_kea
+
+const BOARD_CAPABILITIES: str = r#"[{
+    "toolName":"board/digest", "apiPath":["board","digest"],
+    "description":"Replace your room's Board brief. Pass the room/digest binding revision as expected_rev (0 only if absent). Re-read on conflict or unconfirmed write.",
+    "paramsSchema":{"type":"object","additionalProperties":false,"required":["expected_rev","direction"],"properties":{
+        "expected_rev":{"type":"integer","minimum":0},"direction":{"type":"string"},"verify":{"type":"string"},
+        "decisions":{"type":"array","items":{"type":"string"}},"openQuestions":{"type":"array","items":{"type":"string"}}}},
+    "resultSchema":{"type":"object","required":["key","rev"],"properties":{"key":{"type":"string"},"rev":{"type":"integer"}}}
+}, {
+    "toolName":"board/receipt", "apiPath":["board","receipt"],
+    "description":"Replace a receipt by id in your room as yourself (newest 64). Include all evidence; omitted checks and verdict are cleared. Re-read on conflict or unconfirmed write.",
+    "paramsSchema":{"type":"object","additionalProperties":false,"required":["id","summary"],"properties":{
+        "id":{"type":"string"},"summary":{"type":"string"},"verdict":{"type":"string"},"commit":{"type":"string"},
+        "context":{"type":"string"},"checks":{"type":"array","items":{"type":"string"}}}},
+    "resultSchema":{"type":"object","required":["key","rev"],"properties":{"key":{"type":"string"},"rev":{"type":"integer"}}}
+}, {
+    "toolName":"board/friction", "apiPath":["board","friction"],
+    "description":"Upsert a friction by id in your room as yourself (newest 64, defaults to open). Re-read on conflict or unconfirmed write.",
+    "paramsSchema":{"type":"object","additionalProperties":false,"required":["id","summary"],"properties":{
+        "id":{"type":"string"},"summary":{"type":"string"},"area":{"type":"string"},"impact":{"type":"string"},
+        "ref":{"type":"string"},"status":{"type":"string","enum":["open","fixed"]}}},
+    "resultSchema":{"type":"object","required":["key","rev"],"properties":{"key":{"type":"string"},"rev":{"type":"integer"}}}
+}]"#
+
+priv struct BoardBinding {
+    room_rev: u64, rev: u64 = 0, owner: str = "", doc: Option<str> = .None, value: std.json.Value = .Null,
+}
+
+priv fn board_binding(bytes: [u8], room: str, key: str) -> BoardBinding fails { Problem, std.json.Bad } {
+    let room_rev = room_env_rev(bytes, room)?
+    let snapshot = std.json.Cursor.new(bytes).field("snapshot")?
+    let book = BoardBinding { room_rev }
+    let .Some(bindings) = snapshot.get_field("bindings")? else { return move book }
+    loop {
+        let .Some(row) = bindings.next_elem()? else { break }
+        if row.field("key")?.as_str()? != key { continue }
+        let rev = row.field("rev")?.as_u64()?
+        if book.rev != 0 || rev == 0 || rev > room_rev || row.field("kind")?.as_str()? != "value" {
+            fail Problem { reason: "Invalid $key binding" }
+        }
+        book = BoardBinding { room_rev, rev, owner: row.field("ownerSessionId")?.as_str()?,
+            doc: row.opt_str("doc")?, value: std.json.Value.parse_bytes(row.field("value")?.raw()?)? }
+    }
+    move book
+}
+
+priv fn Client.board_rpc(client: Client, caller: ProjectCaller, key: str, move request: RoomEnvRpc)
+    -> BoardBinding needs { Cant } fails { Problem } {
+    let bytes = client.room_env_bytes(move request)?
+    try { board_binding(bytes.view_of(), caller.room, key)? } catch {
+        std.json.Bad { .. } => fail Problem { reason: "Malformed Board snapshot" },
+        Problem { reason } => fail Problem { reason: reason.replace("Notes changed", "Board changed") },
+    }
+}
+
+// Validate here too: adapter discovery schemas aren't an authorization or validation boundary.
+priv fn board_fields(name: str, args: std.json.Value, by: str) -> std.json.Value fails { Problem } {
+    let .Object { keys, values } = args else { fail Problem { reason: "Expected Board fields" } }
+    let allowed: Vec<str> = match name {
+        "digest" => ["expected_rev", "direction", "decisions", "openQuestions", "verify"],
+        "receipts" => ["id", "summary", "verdict", "checks", "commit", "context"],
+        _ => ["id", "summary", "area", "impact", "status", "ref"],
+    }
+    let seen = Set.new<str>()
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let field = keys.get(i)
+        let value = values.get(i)
+        if !allowed.contains(field) || !seen.insert(field.clone()) { fail Problem { reason: "Unexpected Board field: $field" } }
+        if field == "expected_rev" { continue }
+        if field == "decisions" || field == "openQuestions" || field == "checks" {
+            let .List { items } = value else { fail Problem { reason: "Expected string list: $field" } }
+            for j in 0..items.len() {
+                if !items.get(j).is_str() { fail Problem { reason: "Expected string list: $field" } }
+            }
+        } else {
+            let text = value.as_str() ?? fail Problem { reason: "Expected string: $field" }
+            if (field == "id" || field == "summary" || field == "direction") && clean_one_line(text).is_empty() {
+                fail Problem { reason: "Empty Board field: $field" }
+            }
+            if field == "id" && (text.len() > 128 || clean_one_line(text) != text) { fail Problem { reason: "Invalid Board id" } }
+            if field == "status" && text != "open" && text != "fixed" { fail Problem { reason: "Expected open or fixed" } }
+        }
+        out.push(field, value)
+    }
+    if name == "digest" {
+        if !seen.contains("direction") { fail Problem { reason: "Missing direction" } }
+    } else {
+        if !seen.contains("id") || !seen.contains("summary") { fail Problem { reason: "Missing id or summary" } }
+        out.push("by", .Str { value: by.clone() })
+        if name == "frictions" && !seen.contains("status") { out.push("status", .Str { value: "open" }) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+// Keep extensions and patch frictions. Replace the digest and receipt evidence:
+// an old verdict or check must never be credited to a new author.
+priv fn board_merge(fields: std.json.Value, old: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+    let .Object { keys, values } = old else { fail Problem { reason: "Expected Board object" } }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if name == "digest" && (key == "goal" || key == "verify" || key == "decisions"
+            || key == "openQuestions" || key == "open_questions") { continue }
+        if name == "receipts" && (key == "verdict" || key == "checks" || key == "commit"
+            || key == "context" || key == "metrics") { continue }
+        if fields.get_view(key).is_none() { out.push(key, values.get(i)) }
+    }
+    if fields is .Object { keys: names, values: patch } {
+        for i in 0..names.len() { out.push(names.get(i), patch.get(i)) }
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+priv fn board_upsert(book: BoardBinding, fields: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+    let rows = std.buf.new<std.json.Value>()
+    rows.push(fields.clone())
+    if book.rev != 0 {
+        let .List { items } = book.value else { fail Problem { reason: "Expected Board ledger" } }
+        let id = fields.get("id") ?? fail Problem { reason: "Missing Board id" }
+        let found = false
+        for i in 0..items.len() {
+            let row = items.get(i)
+            if row.get_view("id") is .Some(other) && other == id {
+                if found { fail Problem { reason: "Duplicate Board id" } }
+                found = true
+                rows.set(0, board_merge(fields, row, name)?)
+            } else if rows.len() < 64 { rows.push(row.clone()) }
+        }
+    }
+    .List { items: move rows }
+}
+
+// Cant can reorder object keys on the wire; Value equality alone includes key order.
+priv fn same_board_value(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        let .Object { keys: other, .. } = b else { return false }
+        if keys.len() != other.len() { return false }
+        for i in 0..keys.len() {
+            let .Some(value) = b.get_view(keys.get(i)) else { return false }
+            if !same_board_value(values.get(i), value) { return false }
+        }
+        return true
+    }
+    if a is .List { items } {
+        let .List { items: other } = b else { return false }
+        if items.len() != other.len() { return false }
+        for i in 0..items.len() {
+            if !same_board_value(items.get(i), other.get(i)) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+fn Client.board_tool(client: Client, caller: ProjectCaller, tool: str, args: std.json.Value)
+    -> std.json.Value needs { Cant } fails { Problem } {
+    let name = match tool {
+        "board/digest" => "digest", "board/receipt" => "receipts", "board/friction" => "frictions",
+        _ => fail Problem { reason: "Unknown Board tool" },
+    }
+    if caller.id.trim().is_empty() || caller.id == "human" || caller.id == client.session || caller.room.trim().is_empty() {
+        fail Problem { reason: "Invalid Board caller" }
+    }
+    let fields = board_fields(name, args, caller.handle)?
+    let expected = if name == "digest" {
+        (args.get("expected_rev") ?? .Null).as_u64() ?? fail Problem { reason: "Expected binding revision (0 for absent)" }
+    } else { 0 }
+    let key = "room/$name"
+    let book = client.board_rpc(caller, key, .RoomEnvSnapshot { channel: caller.room.clone(), session_id: caller.id.clone() })?
+    let value = if name == "digest" {
+        if expected != book.rev { fail Problem { reason: "Board changed · re-read $key" } }
+        if book.rev == 0 { fields.clone() } else { board_merge(fields, book.value, name)? }
+    } else { board_upsert(book, fields, name)? }
+
+    // The read and write are separate calls. Recheck membership before committing;
+    // do not follow a caller into a different room or retry a failed CAS.
+    let now = client.project_caller(caller.id)?
+    if now.room != caller.room || now.driver != caller.driver || now.handle != caller.handle {
+        fail Problem { reason: "Board caller changed" }
+    }
+    let saved = client.board_rpc(caller, key, .RoomEnvCompareAndSet {
+        channel: caller.room.clone(), session_id: caller.id.clone(), name, shared: true,
+        expected_rev: if book.rev == 0 { .None } else { .Some(book.rev) }, doc: book.doc.clone(), value: value.clone(),
+    })?
+    if saved.rev <= book.room_rev || saved.rev != saved.room_rev || saved.owner != caller.id || saved.doc != book.doc
+        || !same_board_value(value, saved.value) {
+        fail Problem { reason: "Board write unconfirmed · re-read $key" }
+    }
+    let ack = std.json.object()
+    ack.push("key", .Str { value: move key })
+    ack.push("rev", std.json.Value.from_u64(saved.rev))
+    std.json.ObjectBuilder.finish(move ack)
+}

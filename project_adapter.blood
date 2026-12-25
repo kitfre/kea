@@ -1,6 +1,6 @@
 namespace blood_kea
 
-// A scalar schema gives Janet one string argument, not a map of named fields.
+// A scalar schema gives each guest one string, not a map of named fields.
 priv const PROJECT_CAPABILITIES: str = r#"[{
     "toolName":"project/actions", "apiPath":["project","actions"],
     "description":"Kea read-only. Pass one string: a unique attached folder name, not a path. Returns evidence, cwd and action argv. Does not run commands.",
@@ -12,17 +12,17 @@ priv const PROJECT_CAPABILITIES: str = r#"[{
                 "properties":{"id":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}}}}}}}
 }, {
     "toolName":"project/check", "apiPath":["project","check"],
-    "description":"Start one Blood check immediately. Pass a unique attached folder name, not a path or flags. Returns running status and run_id. Poll project/result instead of starting again.",
+    "description":"Start one Blood check immediately. Pass a unique attached folder name, not a path or flags. Returns running status and run_id. Poll project.result; never retry a running or unconfirmed request.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
 }, {
     "toolName":"project/test", "apiPath":["project","test"],
-    "description":"Start Blood tests immediately. Pass a unique attached folder name, not a path or flags. Runs repository code. Poll project/result with the returned run_id instead of starting again.",
+    "description":"Start Blood tests immediately. Pass a unique attached folder name, not a path or flags. Runs repository code. Poll project.result with run_id; never retry a running or unconfirmed request.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
 }, {
     "toolName":"project/build", "apiPath":["project","build"],
-    "description":"Start a Blood release build immediately. Pass a unique attached folder name, not a path or flags. Poll project/result with the returned run_id for the new artifact path. Does not run or install it.",
+    "description":"Start a Blood release build immediately. Pass a unique attached folder name, not a path or flags. Poll project.result with run_id for the artifact path. Never retry an unconfirmed request. Does not run or install it.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
 }, {
@@ -35,6 +35,13 @@ priv const PROJECT_CAPABILITIES: str = r#"[{
             "artifact":{"type":["string","null"]},"message":{"type":"string"},"diagnostics":{"type":"array","items":{"type":"object","properties":{
                 "text":{"type":"string"},"file":{"type":["string","null"]},"line":{"type":["integer","null"]},"column":{"type":["integer","null"]}}}}}}}}
 }]"#
+
+fn kea_capabilities() -> Option<Vec<std.json.Value>> {
+    let capabilities = std.json.decode<Vec<std.json.Value>>(PROJECT_CAPABILITIES) ?? return .None
+    let board = std.json.decode<Vec<std.json.Value>>(BOARD_CAPABILITIES) ?? return .None
+    for tool in move board { capabilities.push(move tool) }
+    .Some(move capabilities)
+}
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
@@ -94,7 +101,7 @@ priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount) -> Proj
     defer std.os.close_quiet(move fd)
     let (pid, nonce) = std.sys.Fs.temp_seed(socket)
     let id = "bkea-projects-$pid-$nonce"
-    let capabilities = std.json.decode<Vec<std.json.Value>>(PROJECT_CAPABILITIES) ?? return .Offline
+    let capabilities = kea_capabilities() ?? return .Offline
     std.sys.Net.send(fd, json_line(ProjectWire.AttachAdapter {
         adapter_id: id.clone(), session_id: id.clone(), capabilities: move capabilities,
     }))?
@@ -173,6 +180,10 @@ priv fn project_value<T: std.Json>(id: str, move value: T) -> str {
 priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option<str>, args: std.json.Value)
     -> str needs { Cant, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
     let .Some(session) = sid else { fail Problem { reason: "Missing project caller" } }
+    if tool == "board/digest" || tool == "board/receipt" || tool == "board/friction" {
+        let caller = a.client.project_caller(session)?
+        return project_value(id, a.client.board_tool(caller, tool, args)?)
+    }
     let arg = args.as_str() ?? fail Problem { reason: "Expected one string" }
     if tool == "project/result" {
         let caller = a.client.project_caller(session)?

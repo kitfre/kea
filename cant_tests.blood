@@ -64,33 +64,40 @@ test "Cant: skill envelopes and slow session RPCs share the wire transport" {
     }
 }
 
-test "Cant: only Pi starts in attached non-ephemeral rooms get a project discovery hint" {
+test "Cant: supported room agents get Board hints; only attached rooms get Project hints" {
     let calls = std.sync.Channel.unbounded<CantCall>()
     defer std.sync.Channel.release(move calls)
     let replies = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies) } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        for kind in ["empty", "attached", "ephemeral", "agy"] {
+        for kind in ["empty", "ephemeral", "pi", "agy", "codex", "claude"] {
             let room = Room { id: "ch-7", name: "fixture-room", topic: "fixture-topic", visibility: "private",
                 ephemeral: kind == "ephemeral", messages: [] }
             if kind != "empty" { room.workspaces.push(ChannelWorkspace { path: "/repo/fixture-project" }) }
             assert replies.try_send(r#"{"type":"session_started","session":{"id":"agent","status":"idle"}}"#) is .Ok(_)
             let desk = Desk.new(.Some(move room))
-            if kind != "agy" { desk.ctx.spawn_driver = 1 }
+            desk.ctx.spawn_driver = match kind { "agy" => 0, "codex" => 2, "claude" => 3, _ => 1 }
             let .Some(.SpawnAgent { spec, .. }) = desk.plan(.SpawnAgent) else { assert false; return }
             let _ = client.start_session(spec)?
             let .Ok(call) = calls.try_recv() else { assert false; return }
             let wire = std.json.Cursor.new(call.line)
             assert wire.field("type")?.as_str()? == "session_start" && wire.get_field("workbench_skills")?.is_none()
-            if kind == "attached" {
-                let hint = wire.field("system_prompt")?.as_str()?
-                assert hint.contains("project.actions (read-only)") && hint.contains("start immediately")
-                assert hint.contains("project.check") && hint.contains("project.test") && hint.contains("project.build")
-                assert hint.contains("project.result") && hint.contains("run_id") && hint.contains("don't resubmit")
-                assert !hint.contains("fixture-") && !hint.contains("/repo") && !hint.contains("ch-7")
-            } else {
+            if kind == "ephemeral" || kind == "claude" {
                 assert wire.opt_str("system_prompt")?.is_none()
+            } else {
+                let hint = wire.field("system_prompt")?.as_str()?
+                assert hint.contains("board.digest") && hint.contains("board.friction") && hint.contains("board.receipt")
+                assert hint.contains("write shared room data")
+                assert !hint.contains("fixture-") && !hint.contains("/repo") && !hint.contains("ch-7")
+                if kind == "empty" {
+                    assert !hint.contains("project.")
+                } else {
+                    assert wire.field("driver")?.as_str()? == kind
+                    assert hint.contains("project.actions (read-only)") && hint.contains("start immediately")
+                    assert hint.contains("project.check") && hint.contains("project.test") && hint.contains("project.build")
+                    assert hint.contains("project.result") && hint.contains("run_id") && hint.contains("don't resubmit a running or unconfirmed")
+                }
             }
             assert calls.try_recv() is .Err(.Empty)
         }

@@ -238,8 +238,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             let role = spawn_role_name(d.ctx.spawn_role)
             let handle = d.ctx.spawn_handle.text().trim()
             let cwd = d.project_dir()
-            // Cant's managed adapter dispatch currently requires a Pi launch.
-            let system_prompt: Option<str> = if driver == "pi" { project_agent_hint(room) } else { .None }
+            let system_prompt = kea_agent_hint(room, driver)
             d.ctx.notice = "Starting $role ($driver)…"
             .Some(.SpawnAgent { room_id: room.id.clone(), spec: SpawnSpec {
                 driver, cwd, channel: room.id.clone(), handle, role, system_prompt,

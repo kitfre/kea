@@ -100,36 +100,92 @@ priv fn RoomRepl.recall(mut r: RoomRepl, older: bool) {
     r.notice = ""
 }
 
-priv fn repl_symbol(b: u8) -> bool {
-    is_handle_char(b) || b == '/' || b == '?' || b == '!' || b == '.' || b >= 128
+priv fn repl_names(guest: ReplGuest) -> Vec<str> {
+    match guest {
+        .Janet => ["def", "defn", "var", "let", "fn", "each", "map", "filter", "reduce", "get", "keys", "length",
+            "print", "string", "string/join", "string/split", "doc",
+            "files/read", "files/read-many", "files/list", "files/grep", "files/find",
+            "room/get", "room/list", "room/put", "peers/list", "channels/read", "channels/list", "system/run"],
+        .PsychoScript => ["let", "const", "var", "function", "return", "true", "false", "null", "undefined",
+            "inputs", "JSON.parse", "JSON.stringify", "Object.keys", "cant()",
+            "cant().files.read", "cant().files.readMany", "cant().files.list", "cant().files.grep", "cant().files.find",
+            "cant().room.get", "cant().room.list", "cant().room.set", "cant().peers.list", "cant().channels.read",
+            "cant().channels.list", "cant().system.exec"],
+        .Monty => ["def", "return", "from", "import", "True", "False", "None", "print", "len", "range", "str",
+            "dict", "list", "sorted", "inputs", "results.get", "results.last", "results.list", "cant.to_wire",
+            "files.read", "files.read_many", "files.list", "files.grep", "files.find",
+            "room.get", "room.list", "room.set", "peers.list", "channels.read", "channels.list", "system.run"],
+    }
+}
+
+priv fn repl_symbol(guest: ReplGuest, b: u8) -> bool {
+    repl_identifier(guest, b) || b == '.' || (guest is .Janet && (b == '-' || b == '/' || b == '?' || b == '!'))
+}
+
+// Only the leading, simple binding of a successful cell. Don't mine arbitrary
+// identifiers from expressions, strings, inner scopes, or reply text.
+priv fn repl_binding(guest: ReplGuest, code: str) -> Option<str> {
+    let heads: Vec<str> = match guest {
+        .Janet => ["(def ", "(defn ", "(var "],
+        .PsychoScript => ["let ", "const ", "var ", "function "],
+        .Monty => ["def ", ""],
+    }
+    for head in heads {
+        if !code.starts_with(head) { continue }
+        let start = head.len()
+        while start < code.len() && (code.byte(start) == ' ' || code.byte(start) == '\t') { start += 1 }
+        let i = start
+        while i < code.len() && i - start <= 128 {
+            let b = code.byte(i)
+            if guest is .Janet {
+                if !repl_symbol(guest, b) { break }
+            } else if !repl_identifier(guest, b) { break }
+            i += 1
+        }
+        if i == start || i - start > 128 || i == code.len() { return .None }
+        let name = code[start..i]
+        if guest is .Janet {
+            if code.byte(i) > ' ' && code.byte(i) != '[' { return .None }
+        } else {
+            if std.text.is_ascii_digit(code.byte(start)) { return .None }
+            while i < code.len() && (code.byte(i) == ' ' || code.byte(i) == '\t') { i += 1 }
+            if i == code.len() { return .None }
+            if head == "function " || head == "def " {
+                if code.byte(i) != '(' { return .None }
+            } else if code.byte(i) != '=' || i + 1 == code.len() || code.byte(i + 1) == '=' { return .None }
+        }
+        return .Some(name.clone())
+    }
+    .None
 }
 
 // Suggestions are local text, never an eval against the room environment.
 priv fn RoomRepl.complete(mut r: RoomRepl) {
+    let .Some(target) = r.target else { return }
+    let guest = target.guest
     let text = r.editor.text()
     let end = r.editor.caret()
     let start = end
-    while start > 0 && repl_symbol(text.byte(start - 1)) { start -= 1 }
-    if start == end || (end < text.len() && repl_symbol(text.byte(end))) {
+    while start > 0 && repl_symbol(guest, text.byte(start - 1)) { start -= 1 }
+    // The only call that can be part of an SDK name is the literal JS root.
+    if guest is .PsychoScript && start < end && text.byte(start) == '.' && text[0..start].ends_with("cant()") {
+        start -= "cant()".len()
+    }
+    if start == end || (end < text.len() && repl_symbol(guest, text.byte(end))) ||
+        (start > 0 && (repl_symbol(guest, text.byte(start - 1)) || text.byte(start - 1) == '/')) ||
+        repl_in_literal(guest, text, start, end) {
         r.notice = "Tab at the end of a name"
         return
     }
     let prefix = text[start..end]
     let matches = Vec.new<str>()
-    for name in ["def", "defn", "var", "let", "fn", "each", "map", "filter", "reduce", "get", "keys", "length",
-                 "print", "string", "string/join", "string/split", "doc",
-                 "files/read", "files/read-many", "files/list", "files/grep", "files/find",
-                 "room/get", "room/list", "room/put", "peers/list", "channels/read", "channels/list", "system/run"] {
+    for name in repl_names(guest) {
         if name.starts_with(prefix) { matches.push(name.clone()) }
     }
     for entry in r.history {
         if !(entry.reply is .Some(reply) && !reply.is_error) { continue }
-        for head in ["(def ", "(defn ", "(var "] {
-            if !entry.code.starts_with(head) { continue }
-            let i = head.len()
-            while i < entry.code.len() && repl_symbol(entry.code.byte(i)) { i += 1 }
-            let name = entry.code[head.len()..i]
-            if name.len() <= 128 && name.starts_with(prefix) && !matches.contains(name) { matches.push(name.clone()) }
+        if repl_binding(guest, entry.code) is .Some(name) && name.starts_with(prefix) && !matches.contains(name) {
+            matches.push(name.clone())
         }
     }
     if matches.is_empty() { r.notice = "No local matches"; return }
@@ -169,7 +225,7 @@ fn Desk.repl_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if plain && c == terminal.KEY_TAB {
-        if press && d.repl.target is .Some(target) && target.guest is .Janet { d.repl.complete() }
+        if press { d.repl.complete() }
         return .Stay
     }
     if c == terminal.KEY_ENTER && !press { return .Stay }

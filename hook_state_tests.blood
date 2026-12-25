@@ -233,7 +233,7 @@ test "hooks: agent results carry named tests, once notifications survive pause, 
     let d = watched_desk()
     let _ = d.toggle_hooks("/repo/demo", false)
     d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 0)
-    let caller = ProjectCaller { room: "ch-7", rev: 4, id: "pi", handle: "fern" }
+    let caller = ProjectCaller { driver: .Pi, room: "ch-7", rev: 4, id: "pi", handle: "fern" }
     let offer = ProjectActions { project: "demo", cwd: "/repo/demo", evidence: [], actions: [ProjectPlan { kind: .Test }] }
     assert d.projects.query("agent", .Request { caller, offer, kind: .Test }) is .Ok(_)
     let report = ProjectReport { status: "passed", tests: [HookTest { name: "demo.one", status: "passed" }] }

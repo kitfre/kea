@@ -1,0 +1,135 @@
+namespace blood_kea
+
+priv fn board_author() -> ProjectCaller {
+    ProjectCaller { id: "sid", room: "ch-9", driver: .Pi, handle: "pine" }
+}
+
+priv fn board_before(key: str, value: str) -> str {
+    "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-9\",\"rev\":8,\"bindings\":[{\"key\":\"room/$key\",\"kind\":\"value\",\"ownerSessionId\":\"old\",\"doc\":\"Keep\",\"rev\":3,\"value\":$value}]}}"
+}
+
+priv fn board_replies(replies: std.sync.Channel<str>, before: str, after: str) {
+    let session = Session { id: "sid", handle: .Some("pine"), driver: "pi", status: "idle", channel: .Some("ch-9") }
+    let room = Channel { id: "ch-9", name: .Some("fixture"), visibility: "public", kind: "room", members: ["sid"] }
+    assert replies.try_send(before.clone()) is .Ok(_)
+    assert replies.try_send(std.json.encode(Reply.Sessions { sessions: [move session] })) is .Ok(_)
+    assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)
+    assert replies.try_send(after.clone()) is .Ok(_)
+}
+
+priv fn board_cas(calls: std.sync.Channel<CantCall>) -> str {
+    let .Ok(get) = calls.try_recv() else { assert false; return "" }
+    assert get.line.contains("room_env_snapshot")
+    assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_)
+    let .Ok(set) = calls.try_recv() else { assert false; return "" }
+    assert set.line.contains("room_env_compare_and_set") && calls.try_recv() is .Err(.Empty)
+    for line in [get.line.clone(), set.line.clone()] {
+        let rpc = std.json.Cursor.new(line)
+        assert (rpc.str_or("session_id", "") ?? "") == "sid" && (rpc.str_or("channel", "") ?? "") == "ch-9"
+    }
+    move set.line
+}
+
+test "Board adapter: receipt replaces old evidence, preserves extensions and doc, and keeps newest 64" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "you" }
+        let kept = r#"{"id":"r1","summary":"kept"}"#
+        for i in 2u64..64 { kept.push(", {\"id\":\"r$i\",\"summary\":\"kept\"}") }
+        let old = r#"{"id":"r0","by":"oak","summary":"old","verdict":"pass","checks":["old test"],"commit":"abc","context":"old run","metrics":{"passed":2},"extra":{"n":9007199254740993}}"#
+        let next = r#"{"summary":"new","id":"r0","by":"pine","extra":{"n":9007199254740993}}"#
+        let rows = "$kept, $old, {\"id\":\"r64\",\"summary\":\"drop\"}"
+        let saved = "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-9\",\"rev\":12,\"bindings\":[{\"key\":\"room/receipts\",\"kind\":\"value\",\"rev\":12,\"ownerSessionId\":\"sid\",\"doc\":\"Keep\",\"value\":[$next,$kept]}]}}"
+        board_replies(replies, board_before("receipts", "[$rows]"), saved)
+        let args = std.json.Value.parse(r#"{"id":"r0","summary":"new"}"#)?
+        let ack = client.board_tool(board_author(), "board/receipt", args)?
+        assert ack.get("key")?.as_str() is .Some("room/receipts") && ack.get("rev")?.as_u64() is .Some(12)
+        let line = board_cas(calls)
+        let cas = std.json.Cursor.new(line)
+        assert cas.field("name")?.as_str()? == "receipts" && cas.field("shared")?.as_bool()?
+        assert cas.field("expected_rev")?.as_u64()? == 3 && cas.field("doc")?.as_str()? == "Keep"
+        let rows_out = cas.field("value")?
+        assert rows_out.index(0)?.field("by")?.as_str()? == "pine"
+        for key in ["verdict", "checks", "commit", "context", "metrics"] {
+            assert rows_out.index(0)?.get_field(key)?.is_none()
+        }
+        assert rows_out.index(0)?.field("extra")?.field("n")?.as_u64()? == 9007199254740993
+        assert rows_out.index(63)?.field("id")?.as_str()? == "r63" && !line.contains("r64")
+    }
+}
+
+test "Board adapter: absent friction defaults open, never retries conflicts or accepts a different value" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "you" }
+        let args = std.json.Value.parse(r#"{"id":"F7","summary":"slow"}"#)?
+        for response in [
+            r#"{"type":"error","message":"Conflict writing 'room/frictions'"}"#,
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-9","rev":1,"bindings":[{"key":"room/frictions","kind":"value","ownerSessionId":"sid","rev":1,"value":[]}]}}"#,
+        ] {
+            board_replies(replies, r#"{"type":"room_env","snapshot":{"channelId":"ch-9","rev":0}}"#, response)
+            try { let _ = client.board_tool(board_author(), "board/friction", args)?; assert false }
+            catch { Problem { reason } => assert reason.contains("Board") }
+            let line = board_cas(calls)
+            let cas = std.json.Cursor.new(line)
+            assert cas.opt_u64("expected_rev")? is .None
+            assert cas.field("value")?.index(0)?.field("status")?.as_str()? == "open"
+        }
+    }
+}
+
+test "Board adapter: digest replaces projected fields only at the supplied revision" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "you" }
+        let before = board_before("digest", r#"{"goal":"past","verify":"old","open_questions":["old?"],"ext":true}"#)
+        let args = std.json.Value.parse(r#"{"expected_rev":3,"direction":"next"}"#)?
+        for bad in [board_before("digest", "[]"), before.replace("ch-9", "ch-2"), before.replace("\"rev\":3", "\"rev\":4")] {
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            try { let _ = client.board_tool(board_author(), "board/digest", args)?; assert false } catch { Problem { .. } => {} }
+            assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        }
+        board_replies(replies, before, r#"{"type":"room_env","snapshot":{"channelId":"ch-9","rev":9,"bindings":[{"key":"room/digest","kind":"value","ownerSessionId":"sid","doc":"Keep","rev":9,"value":{"direction":"next","ext":true}}]}}"#)
+        let _ = client.board_tool(board_author(), "board/digest", args)?
+        let line = board_cas(calls)
+        assert !line.contains("goal") && !line.contains("verify") && !line.contains("open_questions") && line.contains("ext")
+        assert std.json.Cursor.new(line).field("expected_rev")?.as_u64()? == 3
+
+        let create = std.json.Value.parse(r#"{"expected_rev":0,"direction":"first"}"#)?
+        board_replies(replies, r#"{"type":"room_env","snapshot":{"channelId":"ch-9","rev":8}}"#,
+            r#"{"type":"room_env","snapshot":{"channelId":"ch-9","rev":9,"bindings":[{"key":"room/digest","kind":"value","ownerSessionId":"sid","rev":9,"value":{"direction":"first"}}]}}"#)
+        let _ = client.board_tool(board_author(), "board/digest", create)?
+        let created = board_cas(calls)
+        assert std.json.Cursor.new(created).opt_u64("expected_rev")? is .None
+    }
+}
+
+test "Board adapter: reject spoofing, arbitrary targets, malformed inputs and unknown tools before I/O" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "you" }
+        for bad in [r#"{"id":"a","summary":"x","by":"other"}"#, r#"{"id":"a","summary":"x","room":"ch-2"}"#,
+                    r#"{"id":"a","summary":"x","checks":[1]}"#, r#"{"id":"a","summary":" "}"#] {
+            let _ = client.board_tool(board_author(), "board/receipt", std.json.Value.parse(bad)?) ?? continue
+            assert false
+        }
+        let args = std.json.Value.parse(r#"{"direction":"next"}"#)?
+        for tool in ["board/digest", "board/notes"] {
+            let _ = client.board_tool(board_author(), tool, args) ?? continue
+            assert false
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}

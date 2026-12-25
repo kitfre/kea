@@ -149,21 +149,83 @@ test "room REPL: reject malformed mixed routes and separate single-guest workspa
     assert d.repl.target is .Some(t) && t.guest is .Monty && d.repl.editor.is_empty()
 }
 
-test "PsychoScript editor and history render plain source, without Janet hints" {
+test "room REPL: PsychoScript Tab completes a whole native call at a UTF-8 caret without running paste" {
+    let room = eval_room_fixture()
+    room.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
+    let d = Desk.new(.Some(move room), "/launch")
+    d.open_repl()
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let paste = std.bytes.of_str("'界';\n[cant().files.readM]")
+    assert d.input(.Paste { span: std.bytes.Span { off: 0, len: paste.len().to_u32() } }, paste) == .Stay
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "'界';\n[cant().files.readMany]"
+    assert d.repl.editor.caret() + 1 == d.repl.editor.text().len()
+    assert d.eval_ticket == 0 && d.repl.history.is_empty() && !d.repl.busy()
+    for code in ["files.re", "alcant().files.re", "obj.cant().files.re", "// cant().files.re", "`cant().files.re", "cant().project."] {
+        d.repl.editor.set_text(code.clone())
+        assert d.key(tab) == .Stay && d.repl.editor.text() == code
+    }
+    d.repl.editor.set_text("cant().room.geX")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "cant().room.geX"
+    d.repl.editor.set_text("const éclair = 1")
+    let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
+    d.finish_eval(ticket, ReplReply { text: "1", is_error: false })
+    d.repl.editor.set_text("éc")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "éclair"
+    let next = eval_room_fixture()
+    next.repl_epoch = .Some("mixed:v1:psychoscript:base:3")
+    d.refresh(move next)
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.open_repl()
+    d.repl.editor.set_text("éc")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "éc"
+}
+
+test "room REPL: Monty local Tab uses Python spellings and only successful simple bindings" {
+    let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.guest = "monty"
+    d.open_repl()
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    d.repl.paste("files.re")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "files.read" && d.repl.notice.contains("files.read_many")
+    d.repl.editor.set_text("system.r")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "system.run"
+    for code in ["status = 2", "stale == 1", "stamp.value = 3", "start = missing", "def step(x): return x"] {
+        d.repl.editor.set_text(code.clone())
+        let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
+        d.finish_eval(ticket, ReplReply { text: "", is_error: code.contains("missing") })
+    }
+    d.repl.editor.set_text("sta")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "status"
+    d.repl.editor.set_text("ste")
+    assert d.key(tab) == .Stay && d.repl.editor.text() == "step"
+    for code in ["# sta", "'''\nsta", "obj.sta", "files/re", "cant().files.re", "defn", "project."] {
+        d.repl.editor.set_text(code.clone())
+        assert d.key(tab) == .Stay && d.repl.editor.text() == code
+    }
+    assert d.eval_ticket == 5
+}
+
+test "PsychoScript colors draft and history and keeps completion and reset at 47 columns" {
     provide { std.sys.Clock.Fixed } {
         let room = eval_room_fixture()
         room.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
         let d = Desk.new(.Some(move room), "/launch")
         d.open_repl()
-        d.repl.paste("let n = 1")
+        d.repl.paste("let n = '//' /* comment */")
         let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
         d.finish_eval(ticket, ReplReply { text: "1", is_error: false })
-        d.repl.paste("let x = 2")
-        let app = tui.TestApp.new<Intent>(140, 16)
+        d.repl.paste("const x = cant().room.list({}) // ok")
+        let app = tui.TestApp.new<Intent>(47, 16)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("PsychoScript REPL") && !app.contains("Tab complete")
-        assert app.row(1).contains("let n") && terminal.cell_style(app.rt.grid, 3, 1).fg == ink().to_term()
-        assert app.row(14).contains("let x") && terminal.cell_style(app.rt.grid, 3, 14).fg == ink().to_term()
+        assert app.contains("PsychoScript REPL") && app.contains("Tab complete") && app.contains("Ctrl+R reset")
+        assert app.row(1).contains("let n") && terminal.cell_style(app.rt.grid, 3, 1).fg == lavender().to_term()
+        assert terminal.cell_style(app.rt.grid, 12, 1).fg == mint().to_term()
+        assert terminal.cell_style(app.rt.grid, 18, 1).fg == soft().to_term()
+        assert app.row(13).contains("const x") && terminal.cell_style(app.rt.grid, 3, 13).fg == lavender().to_term()
+        assert terminal.cell_style(app.rt.grid, 25, 13).fg == sky().to_term()
+        assert terminal.cell_style(app.rt.grid, 34, 13).fg == soft().to_term()
         d.repl.editor.set_text("files/re")
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
         assert d.repl.editor.text() == "files/re"

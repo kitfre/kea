@@ -67,11 +67,13 @@ test "project caller denies inactive, unbound, duplicate or unsupported sessions
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies) } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        for bad in ["missing", "unbound", "duplicate", "stopped", "driver"] {
+        for bad in ["missing", "unbound", "duplicate", "stopped", "driver", "unknown", "absent"] {
             let agent = Session { id: "agent", driver: "pi", status: "idle", channel: .Some("ch-7") }
             if bad == "unbound" { agent.channel = .None }
             if bad == "stopped" { agent.status = "stopped" }
-            if bad == "driver" { agent.driver = "agy" }
+            if bad == "driver" { agent.driver = "claude" }
+            if bad == "unknown" { agent.driver = "future" }
+            if bad == "absent" { agent.driver = "" }
             let sessions = Vec.new<Session>()
             if bad == "duplicate" { sessions.push(agent.clone()) }
             if bad != "missing" { sessions.push(move agent) }
@@ -85,7 +87,7 @@ test "project caller denies inactive, unbound, duplicate or unsupported sessions
             if bad == "closed" { ch.closed = true }
             if bad == "archived" { ch.archived_at = .Some(7) }
             if bad == "ephemeral" { ch.ephemeral = true }
-            if bad == "removed" { ch.members = ["kea-you"] }
+            if bad == "removed" { ch.visibility = "public"; ch.members = ["kea-you", "fern"] }
             assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
             assert replies.try_send(project_metadata(ch)) is .Ok(_)
             let denied = try { let _ = client.project_caller("agent")?; false } catch { Problem { .. } => true }
@@ -101,7 +103,7 @@ test "Project launch revalidates the requesting session, exact attachment and re
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern" }
+        let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern" }
         let root = "/code/blood-kea"
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text("$root/package.blood", "")?
@@ -111,6 +113,14 @@ test "Project launch revalidates the requesting session, exact attachment and re
         assert replies.try_send(r#"{"type":"sessions","sessions":[]}"#) is .Ok(_)
         let stale = try { client.validate_project("ch-7", root, .Some(caller.clone()), .Build)?; false } catch { Problem { .. } => true }
         assert stale
+
+        // Same session and room, but a different supported driver took over.
+        let switched = caller.clone()
+        switched.driver = .Codex
+        assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(ch)) is .Ok(_)
+        let handoff = try { client.validate_project("ch-7", root, .Some(move switched), .Check)?; false } catch { Problem { .. } => true }
+        assert handoff && replies.try_recv() is .Ok(_)
 
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
         let absolute = try { let _ = client.project_actions(caller, root)?; false } catch { Problem { .. } => true }

@@ -4,12 +4,7 @@ priv fn ReplGuest.label(guest: ReplGuest) -> str {
     match guest { .Janet => "Janet", .Monty => "Monty", .PsychoScript => "PsychoScript" }
 }
 
-priv fn repl_source(mut v: tui.View<Intent>, janet: bool, text: str, start: u64, end: u64) {
-    if janet { repl_code_line(mut v, text, start, end) }
-    else if start < end { v.text_untrusted(text[start..end], tui.TextOptions { foreground: ink() }) }
-}
-
-priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, enabled: bool, janet: bool) {
+priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, language: Option<ReplGuest>) {
     let text = input.text()
     let caret = input.caret()
     let focus = caret_visual_row(lines, caret, width)
@@ -18,20 +13,20 @@ priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: V
         let line = lines[i]
         v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel(), clip: true }) { mut v =>
             v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: mint(), bold: true })
-            if enabled && i == focus {
+            if language.is_some() && i == focus {
                 let at = std.num.clamp(caret, line.start, line.end)
                 let next = if at < line.end { std.text.cluster_bounded(text, at, line.end).end } else { at }
-                repl_source(mut v, janet, text, line.start, at)
+                repl_source(mut v, language, text, line.start, at)
                 v.text_untrusted(if at < next { text[at..next].clone() } else { " " },
                     tui.TextOptions { foreground: base(), background: mint() })
-                repl_source(mut v, janet, text, next, line.end)
-            } else { repl_source(mut v, janet, text, line.start, line.end) }
+                repl_source(mut v, language, text, next, line.end)
+            } else { repl_source(mut v, language, text, line.start, line.end) }
         }
     }
 }
 
 // Scroll code and reply as one document; never interpret output as markup.
-priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: u64, janet: bool) {
+priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: u64, language: Option<ReplGuest>) {
     if r.history.is_empty() {
         r.scroll = 0
         r.max_scroll = 0
@@ -53,7 +48,7 @@ priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: 
             if i < code.len() {
                 let line = code[i]
                 v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: sky() })
-                repl_source(mut v, janet, entry.code, line.start, line.end)
+                repl_source(mut v, language, entry.code, line.start, line.end)
             } else {
                 let line = result[i - code.len()]
                 let tint = if failed { rose() } else if entry.reply.is_none() { amber() } else { ink() }
@@ -64,14 +59,13 @@ priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: 
     }
 }
 
-priv fn repl_help(width: u64, multiline: bool, two: bool, janet: bool) -> str {
-    let tab = if janet { "  Tab complete" } else { "" }
-    if width >= 104 { return "Enter run  Alt+Enter newline$tab  ↑↓/Ctrl+P/N recall  PgUp/Dn scroll  Esc back" }
+priv fn repl_help(width: u64, multiline: bool, two: bool) -> str {
+    if width >= 104 { return "Enter run  Alt+Enter newline  Tab complete  ↑↓/Ctrl+P/N recall  PgUp/Dn scroll  Esc back" }
     let recall = if multiline { "Ctrl+P/N" } else { "↑↓" }
-    if width >= 93 { return "Enter run  Alt+Enter newline$tab  $recall recall  PgUp/Dn  Esc back" }
-    if width >= 75 { return "Enter run  Alt+Enter ↵$tab  $recall  PgDn  Esc" }
+    if width >= 93 { return "Enter run  Alt+Enter newline  Tab complete  $recall recall  PgUp/Dn  Esc back" }
+    if width >= 75 { return "Enter run  Alt+Enter ↵  Tab complete  $recall  PgDn  Esc" }
     if two { return "Enter run  Alt+Enter newline  Esc" }
-    if width >= 32 { "Enter run$tab  Esc" } else { "Enter run  Esc" }
+    if width >= 32 { "Enter run  Tab complete  Esc" } else { "Enter run  Esc" }
 }
 
 // Keep untrusted eval output off the screen while asking for confirmation.
@@ -95,7 +89,7 @@ priv fn confirm_repl_reset(mut v: tui.View<Intent>, name: str, guest: str) {
 fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
     let name = if d.room is .Some(room) { room.name.clone() } else { "" }
     let guest = if d.repl.target is .Some(target) { target.guest.label() } else { "Room" }
-    let janet = d.repl.target is .Some(target) && target.guest is .Janet
+    let language: Option<ReplGuest> = if d.repl.target is .Some(target) { .Some(target.guest) } else { .None }
     if d.repl.phase is .ConfirmReset { confirm_repl_reset(mut v, name, guest); return }
     let cols = v.cols.to_u64()
     let rows = v.rows.to_u64()
@@ -131,7 +125,7 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
         }
         if body > 0 {
             v.col(tui.Box { width: .Fill, height: .Fixed(body.to_u16()), clip: true }) { mut v =>
-                repl_entry(mut v, mut d.repl, index, width, janet)
+                repl_entry(mut v, mut d.repl, index, width, language)
             }
         }
         if notice {
@@ -139,17 +133,16 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
                 foreground: amber(), width: .Fill, height: .Fixed(1),
             })
         }
-        repl_prompt(mut v, d.repl.editor, lines, width, editor, enabled, janet)
+        repl_prompt(mut v, d.repl.editor, lines, width, editor, language)
         if footer {
             let multiline = d.repl.editor.line_count() > 1
-            let help = if enabled && !resetting { repl_help(cols, multiline, two, janet) } else { "Esc back" }
+            let help = if enabled && !resetting { repl_help(cols, multiline, two) } else { "Esc back" }
             let reset = if enabled && d.repl.phase is .Idle { "  Ctrl+R reset" } else { "" }
             if !two && 1 + help.str_width() + reset.len() <= cols { help.push(reset) }
             v.text(" $help", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
             if two {
                 let recall = if multiline { "Ctrl+P/N" } else if cols < 35 { "↑↓" } else { "↑↓ recall" }
-                let more = if !janet { " $recall  PgUp/Dn$reset" }
-                    else if cols >= 48 { " Tab complete  $recall  PgUp/Dn$reset" } else { " Tab  $recall  PgDn$reset" }
+                let more = if cols >= 47 { " Tab complete  $recall  PgUp/Dn$reset" } else { " Tab  $recall  PgDn$reset" }
                 v.text(more, tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
             }
         }

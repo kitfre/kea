@@ -59,23 +59,28 @@ Cant lists the attached paths in the agents’ room context. It doesn’t send t
 
 Use trusted checkouts. These commands run as you, on the current files, and can change local state. Quit waits for running work; limits are 4 seconds for Check, 2 minutes for Test and 3 minutes for Build. Reports are bounded summaries, not raw logs.
 
-**From an agent:** Just open `bkea` normally. No separate `projects` command. The Projects list shows `REPL Ready` in the window handling requests. Other windows show `Standby` and can take over when it closes. `Offline` retries automatically. Local actions don't require the agent adapter. In a managed Pi agent's Janet REPL:
+**From an agent:** Just open `bkea` normally. No separate `projects` command. The Projects list shows `REPL Ready` in the window handling requests. Other windows show `Standby` and can take over when it closes. `Offline` retries automatically. Local actions don't require the agent adapter. Search live REPL help for `project.actions` from a managed room agent. Use the binding for its guest ([Janet and Monty examples](PROJECTS.md#what-works-now)). In PsychoScript (Pi, Agy or Codex), use separate cells:
 
-```janet
-(capabilities/search "project.actions")
-(tools/project/actions "blood-kea")       # inspect, no execution
-(def req (tools/project/check "blood-kea"))  # or project/test or project/build
-(def id (req "run_id"))                  # running
-# Poll this ID later in the same session; don't resubmit:
-(def receipt (tools/project/result id))
-(receipt "status")
+```js
+cant().project.actions("blood-kea")             // inspect only
 ```
 
-**Agents don’t need a confirmation.** Check, Test and Build start as soon as Kea accepts the call, even when you’re viewing a different room. Only attach checkouts you trust and invite agents you trust to run code as you. `project/actions` only inspects; `project/result` only reads. The agent cannot supply a command, flags or an output path.
+```js
+const run = cant().project.check("blood-kea")  // start once
+run
+```
+
+```js
+cant().project.result(run.run_id)             // repeat only this read while running
+```
+
+Don't retry an unconfirmed start: check the run in Kea. Keep the ID, not a tool handle; call `cant()` afresh in each cell.
+
+**Agents don’t need a confirmation.** Check, Test and Build start as soon as Kea accepts the call, even when you’re viewing a different room. Only attach checkouts you trust and invite agents you trust to run code as you. `project.actions` only inspects; `project.result` only reads. The agent cannot supply a command, flags or an output path.
 
 Use `f` in the run's room and `Enter` on the folder to see the caller and result. No need to press `r`. Rerunning from the keyboard starts a separate local run. `d` on the folder list detaches the folder; it doesn’t stop a running command. Nothing posts to chat.
 
-Use a unique attached basename, not a path. Each call follows the agent's own room, not the foreground tab. The tool names are visible daemon-wide, but Kea checks direct Pi session membership and excludes quick chats. New Pi agents in regular rooms with folders get a discovery hint. There is one running project action per window; two receipts are kept in memory, and don't migrate on takeover. Consecutive automatic runs reuse one slot. See [PROJECTS.md](PROJECTS.md) for the wire format and limits.
+Use a unique attached basename, not a path. Each call follows the agent's own room, not the foreground tab. Kea checks direct session membership and excludes quick chats. New supported agents in regular rooms with folders get a discovery hint. There is one running project action per window; two receipts are kept in memory, and don't migrate on takeover. Consecutive automatic runs reuse one slot. See [PROJECTS.md](PROJECTS.md) for the wire format and limits.
 
 **Hooks:** In Projects (`f`), select a trusted Blood folder and press `h`, then `Space` to watch it. Save a root `.blood` file: the built-in Janet rules run Check after a quiet moment and alert you locally on failure. No configuration or daemon changes required; keep `cant-janet-runner` on `PATH`. `Esc` leaves the panel without stopping the watch. Reopen it for history, `Space` to pause/resume, or `r` while watching to reload. Changing rooms stops the watch. [Write your own rules](PROJECTS.md#local-janet-hooks) for tests and quota alerts.
 
@@ -154,6 +159,16 @@ Press `b` while reading a room. Switch with `Tab` / `Shift+Tab` or jump by numbe
 - **3 Ledger** lists receipts newest first. `j`/`k` selects a receipt. Wide terminals preview it beside the list. `Enter` opens the full summary, verdict and checks. `Esc` returns to the list.
 
 Use the wheel, arrows, `j`/`k`, `PgUp`/`PgDn` or `g`/`G` to move through Overview and receipt details. `r` refreshes. Overview and Ledger read live sessions and existing Cant bindings (`room/digest`, peer status and progress, `room/frictions`, `room/receipts`). Reading a receipt never reruns its checks.
+
+**From an agent:** With the [Kea adapter](PROJECTS.md#ownership-and-lifetime) connected, search live help for `board.receipt`, `board.friction` or `board.digest`. These write shared room data immediately, as the calling agent, even without an attached folder. For example, after verifying a change in PsychoScript:
+
+```js
+cant().board.receipt({id: "cli-check", summary: "CLI check passed", checks: ["blood check"]})
+```
+
+Use a distinct ID per receipt or friction. Each list keeps the newest 64 items, with updates moved to the front. Reusing a receipt ID replaces its author and evidence. Include all current checks, verdict, commit and context; old evidence and metrics are cleared.
+
+For a digest replacement, read `room/digest` with metadata first and pass its **binding** revision as `expected_rev` (0 only if absent). Each successful write returns `{key, rev}`. On conflict or missing confirmation, reread the binding and review before writing again.
 
 ## Notes
 

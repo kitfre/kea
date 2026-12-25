@@ -1,12 +1,19 @@
 # Programmable projects in Kea
 
-**Implemented:** automatic discovery and Blood Check, Test and Build, from the TUI or a managed Pi agent, plus [local Janet hooks](#local-janet-hooks). See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
+**Implemented:** automatic discovery and Blood Check, Test and Build, from the TUI or a managed room agent, plus [local Janet hooks](#local-janet-hooks). See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
 
-Kea owns detection, execution, parsing and display. Cant exposes five capabilities over a live adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
+Kea owns detection, execution, parsing and display. Cant exposes five Project tools and three [Board writes](README.md#board) over one global adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
 
 ## What works now
 
-Start `bkea` or `bkea attach <room>`. In a room agent's Janet REPL, external bindings live under `tools/` and use JSON string keys. Other guests or drivers aren't assumed to support this route. Use the binding returned by live help, not a cached function from a previous connection.
+Start `bkea` or `bkea attach <room>`. Search live help for `project.actions` in the agent's REPL. A managed PsychoScript launch supports Pi, Agy and Codex; Janet and Monty support Pi and Agy. Use the current binding, not a saved tool handle. A standalone JS REPL or a room route is not a managed launch.
+
+| Guest | Inspect only | Start one check | Poll with its ID |
+| --- | --- | --- | --- |
+| PsychoScript | `cant().project.actions("blood-kea")` | `const run = cant().project.check("blood-kea")` | `cant().project.result(run.run_id)` |
+| Monty | `project.actions("blood-kea")` | `run = project.check("blood-kea")` | `project.result(run["run_id"])` |
+
+In Janet, external tools live under `tools/` and results use JSON string keys. Run the start form only once:
 
 ```janet
 (capabilities/search "project.actions")
@@ -18,9 +25,8 @@ Start `bkea` or `bkea attach <room>`. In a room agent's Janet REPL, external bin
 # Later in the same agent session:
 (def r (tools/project/result run-id))
 (r "status")
-# On a failed test, or on compiler errors:
-((r "report") "failures")
-(->> ((r "report") "diagnostics") (group-by |($ "file")) keys)
+# Only after completion, if a report is present:
+(r "report")
 ```
 
 - **Actions** resolves a unique attached basename to `{project, cwd, evidence, actions}`. Kea checks the root path and marker metadata, not repository contents. `package.blood` and `workspace.blood` together still mean one set of recipes. No evidence means `actions: []`. Nothing runs. No caller-supplied path, flags or shell text.
@@ -31,7 +37,7 @@ Start `bkea` or `bkea attach <room>`. In a room agent's Janet REPL, external bin
 
 ```text
 TUI: f → Enter → choose → r ───────────────────────────┐
-Pi → Cant → project_adapter.blood → run / result ─────┴→ Desk (project_state.blood)
+Agent → Cant → project_adapter.blood → run / result ──┴→ Desk (project_state.blood)
     actions → project.blood                                │ dispatch once
                                                           ↓
                           worker → validate_project → ProjectRunner → parse by action
@@ -39,11 +45,13 @@ Pi → Cant → project_adapter.blood → run / result ─────┴→ Des
 
 **Connection.** `main.blood` forks the adapter alongside the interactive workers. The dedicated socket uses `AttachAdapter` with global scope and a unique ID. One Kea owns a nonblocking lock next to the resolved Cant socket. Others wait in Standby and retry. The empty lock file can remain after exit; ownership is the open descriptor, not the file's presence. Shutdown closes the answer channel and joins the task. Reconnect registers fresh capabilities, never replays a request. Takeover doesn't migrate runs. The old `bkea projects <room>` prototype is retired: stop any old instance to release its lock.
 
-**Routing.** Names are visible daemon-wide. Kea resolves `InvokeCapability.caller_session_id` against fresh live Pi sessions, direct `channelId` and current membership in an accessible, open, non-ephemeral room. No guest-provided session/room ID or fallback to `Desk.project_dir()`. Each agent sees its own attachments even when the human changes rooms. Managed dispatch in this Cant version uses `with_pi`; `SessionStart.system_prompt` carries a short conditional hint only for Pi starts in regular rooms with folders. Existing sessions can discover the binding without it.
+**Routing.** Global registration doesn't grant access. Use a launch-bound Cant host. It checks the managed launch, guest and driver at dispatch; a stopped session can't recall work already sent. Kea resolves `InvokeCapability.caller_session_id` against fresh active sessions and requires a direct `channelId`, current membership by ID and an open, non-ephemeral room visible to the Kea user. There’s no guest-supplied room or session, parent lookup or fallback to the foreground folder. In regular rooms, new supported agents get a Board discovery hint and, if folders are attached, a Project hint. Existing sessions can search without hints.
+
+**Board.** These are separate permissions: disabling `room.set` does not disable `board`. Disable `board` or individual paths such as `board.receipt` to restrict them. The adapter reads and writes as the caller in that same room, with no project required. For the receipt example in [README.md](README.md#board), Janet takes one JSON map, e.g. `(tools/board/receipt {"id" "cli-check" "summary" "CLI check passed"})`; Monty takes keyword arguments, e.g. `board.receipt(id="cli-check", summary="CLI check passed")`. These are alternative writes, not inspection calls.
 
 **Dispatch.** `Desk` owns a single running slot and the previous receipt in memory. A managed agent’s request returns a running receipt and dispatches one typed command; polling never dispatches work. Agent requests do not depend on the visible room, selection or any keystroke. The UI shows who started the run. Only the requesting session in the original room can poll it. Local runs use `r` on the displayed plan and aren’t shared with agents. A stale keypress can’t rerun a result that arrived after the last paint.
 
-**Execution.** The worker revalidates the caller, attachment revision (`workspacesRev`), path, markers and selected action immediately before spawn. Detach/reattach invalidates a run, even at the same path. The checkout is mutable, not a sandbox or snapshot. Commands run in the displayed directory with null stdin, bounded stdout/stderr (1 MiB each) and a time limit. Quit joins running work. The UI and REPL get summaries and up to eight findings, not a raw log.
+**Execution.** The worker revalidates the caller (including driver), attachment revision (`workspacesRev`), path, markers and selected action immediately before spawn. Detach/reattach invalidates a run, even at the same path. The checkout is mutable, not a sandbox or snapshot. Commands run in the displayed directory with null stdin, bounded stdout/stderr (1 MiB each) and a time limit. Quit joins running work. The UI and REPL get summaries and up to eight findings, not a raw log.
 
 - `blood check --json` (4 s): compiler diagnostics.
 - `blood test --json` (120 s): runs project code. Blood 0.0.19 counts cached passes in `passed`, not `executed`. Failed assertions include test names and details; refusals (including no matching tests) aren't passes.

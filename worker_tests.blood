@@ -81,7 +81,7 @@ test "agent project call dispatches once without input; expired calls and polls 
         let screen = Screen.new(80, 24, caps, tui.RunConfig {})
         let d = Desk.new(.None)
         d.projects.mount = .Ready
-        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern", rev: 3 }
+        let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern", rev: 3 }
         let offer = ProjectActions { project: "demo", cwd: "/code/demo", evidence: ["package.blood"],
             actions: [ProjectPlan { kind: .Test }] }
         let now = std.sys.Clock.now()

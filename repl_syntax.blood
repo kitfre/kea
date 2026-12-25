@@ -1,17 +1,11 @@
 namespace blood_kea
 
-// Janet strings use escapes in double quotes, or a matching run of backticks
-// for a raw string. Stop at the visible edge even if the string continues.
-priv fn repl_string_end(text: str, at: u64, end: u64) -> u64 {
+// Shared by rendering and Tab. Treat templates and f-strings as strings,
+// never as an invitation to complete an embedded expression.
+priv fn repl_string_end(guest: ReplGuest, text: str, at: u64, end: u64) -> u64 {
+    let quote = text.byte(at)
     let i = at + 1
-    if text.byte(at) == '"' {
-        while i < end {
-            i = std.bytes.find_byte2(text, i, end, '"', '\\')
-            if i == end { break }
-            if text.byte(i) == '"' { return i + 1 }
-            i += 2
-        }
-    } else {
+    if guest is .Janet && quote == '`' {
         while i < end && text.byte(i) == '`' { i += 1 }
         let width = i - at
         while i < end {
@@ -20,8 +14,81 @@ priv fn repl_string_end(text: str, at: u64, end: u64) -> u64 {
             while i < end && text.byte(i) == '`' { i += 1 }
             if i - tick == width { return i }
         }
+        return end
+    }
+    let triple = guest is .Monty && i + 1 < end && text.byte(i) == quote && text.byte(i + 1) == quote
+    if triple { i += 2 }
+    while i < end {
+        i = std.bytes.find_byte2(text, i, end, quote, '\\')
+        if i == end { break }
+        if text.byte(i) == '\\' { i += 2; continue }
+        if !triple { return i + 1 }
+        if i + 2 < end && text.byte(i + 1) == quote && text.byte(i + 2) == quote { return i + 3 }
+        i += 1
     }
     end
+}
+
+@derive(Copy)
+priv struct ReplLiteral { start: u64, end: u64, comment: bool }
+
+priv fn repl_literal(guest: ReplGuest, text: str, from: u64, end: u64) -> Option<ReplLiteral> {
+    let i = from
+    while i < end {
+        i = match guest {
+            .Janet => std.bytes.find_byte3(text, i, end, '"', '`', '#'),
+            .Monty => std.bytes.find_byte3(text, i, end, '"', '\'', '#'),
+            .PsychoScript => {
+                let stop = std.num.min(end, i + 512)
+                let quote = std.bytes.find_byte3(text, i, stop, '"', '\'', '`')
+                let next = std.bytes.find_byte(text, i, quote, '/')
+                if next == stop { i = stop; continue }
+                next
+            },
+        }
+        if i == end { break }
+        let start = i
+        let b = text.byte(i)
+        if b == '/' {
+            i += 1
+            if i == end { break }
+            if text.byte(i) == '*' {
+                i += 1
+                while i < end {
+                    i = std.bytes.find_byte(text, i, end, '*')
+                    if i + 1 >= end { i = end; break }
+                    i += 1
+                    if text.byte(i) == '/' { i += 1; break }
+                }
+                return .Some(ReplLiteral { start, end: i, comment: true })
+            }
+            if text.byte(i) != '/' { continue }
+        }
+        let comment = b == '#' || b == '/'
+        let stop = if comment { std.bytes.find_byte(text, i, end, '\n') }
+            else { repl_string_end(guest, text, start, end) }
+        return .Some(ReplLiteral { start, end: stop, comment })
+    }
+    .None
+}
+
+// Find the first string/comment intersecting a wrapped row or a completion.
+priv fn repl_first_literal(guest: ReplGuest, text: str, start: u64, end: u64) -> Option<ReplLiteral> {
+    let i = 0u64
+    while i < end {
+        let .Some(span) = repl_literal(guest, text, i, end) else { break }
+        if span.end > start { return .Some(move span) }
+        i = span.end
+    }
+    .None
+}
+
+fn repl_in_literal(guest: ReplGuest, text: str, start: u64, end: u64) -> bool {
+    repl_first_literal(guest, text, start, end).is_some()
+}
+
+fn repl_identifier(guest: ReplGuest, b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b >= 128 || (guest is .PsychoScript && b == '$')
 }
 
 priv fn repl_separator(b: u8) -> bool {
@@ -45,36 +112,67 @@ priv fn repl_word(text: str, at: u64, end: u64) -> tui.Color {
     if before > 0 && text.byte(before - 1) == '(' { sky() } else { ink() }
 }
 
+priv fn native_word(guest: ReplGuest, text: str, at: u64, end: u64) -> tui.Color {
+    let last = end
+    while last < text.len() && repl_identifier(guest, text.byte(last)) { last += 1 }
+    if at == 0 || text.byte(at - 1) != '.' {
+        let keyword = match guest {
+            .PsychoScript => match text[at..last] {
+                "let" | "const" | "var" | "function" | "return" | "if" | "else" | "for" | "while" | "of" |
+                "in" | "break" | "continue" | "try" | "catch" | "throw" | "new" | "typeof" | "true" | "false" |
+                "null" | "undefined" => true, _ => false,
+            },
+            .Monty => match text[at..last] {
+                "def" | "return" | "if" | "elif" | "else" | "for" | "while" | "in" | "not" | "and" | "or" |
+                "is" | "break" | "continue" | "try" | "except" | "raise" | "from" | "import" | "as" | "lambda" |
+                "True" | "False" | "None" => true, _ => false,
+            },
+            .Janet => false,
+        }
+        if keyword { return lavender() }
+    }
+    if last < text.len() && text.byte(last) == '(' { sky() } else { ink() }
+}
+
+// Context cards call this only for Janet code and Janet result values.
 fn repl_code_line(mut v: tui.View<Intent>, text: str, start: u64, end: u64) {
+    repl_source(mut v, .Some(.Janet), text, start, end)
+}
+
+fn repl_source(mut v: tui.View<Intent>, language: Option<ReplGuest>, text: str, start: u64, end: u64) {
     if start >= end { return }
+    let .Some(guest) = language else {
+        v.text_untrusted(text[start..end], tui.TextOptions { foreground: ink() })
+        return
+    }
     let plain = start
-    let i = 0u64
+    let i = start
+    let literal = repl_first_literal(guest, text, start, end)
     while i < end {
-        // Before this row only quotes and comments can change lexical state.
-        if i < start { i = std.bytes.find_byte3(text, i, start, '"', '`', '#') }
         let at = i
-        let b = text.byte(i)
-        let color = if b == '#' {
-            i = std.bytes.find_byte(text, at, end, '\n')
-            soft()
-        } else if b == '"' || b == '`' {
-            i = repl_string_end(text, at, end)
-            mint()
-        } else if repl_separator(b) {
-            i += 1
-            continue
-        } else {
+        let color = if literal is .Some(span) && span.start <= i {
+            i = span.end
+            let tint = if span.comment { soft() } else { mint() }
+            literal = repl_literal(guest, text, i, end)
+            tint
+        } else if guest is .Janet {
+            if repl_separator(text.byte(i)) { i += 1; continue }
             let first = at
             if at == start {
                 while first > 0 && !repl_separator(text.byte(first - 1)) { first -= 1 }
             }
             while i < end && !repl_separator(text.byte(i)) { i += 1 }
             repl_word(text, first, i)
+        } else {
+            if !repl_identifier(guest, text.byte(i)) { i += 1; continue }
+            let first = at
+            while first > 0 && repl_identifier(guest, text.byte(first - 1)) { first -= 1 }
+            while i < end && repl_identifier(guest, text.byte(i)) { i += 1 }
+            native_word(guest, text, first, i)
         }
-        if i <= start || color == ink() { continue }
-        let left = std.num.max(start, at)
-        if plain < left { v.text_untrusted(text[plain..left], tui.TextOptions { foreground: ink() }) }
-        v.text_untrusted(text[left..i], tui.TextOptions { foreground: color })
+        if color == ink() { continue }
+        if plain < at { v.text_untrusted(text[plain..at], tui.TextOptions { foreground: ink() }) }
+        v.text_untrusted(text[at..i], tui.TextOptions { foreground: color })
         plain = i
     }
     if plain < end { v.text_untrusted(text[plain..end], tui.TextOptions { foreground: ink() }) }

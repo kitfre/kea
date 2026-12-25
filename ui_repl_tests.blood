@@ -80,3 +80,28 @@ test "phone REPL scrolls recalled errors, keeps suggestions and clamps after res
         assert app.contains("Esc back") && !app.contains("Enter run") && !app.contains("second-call")
     }
 }
+
+test "Monty REPL preserves multiline strings, caret and hints at 47 columns" {
+    provide { std.sys.Clock.Fixed } {
+        let room = fixture(1)
+        room.repl_epoch = .Some("epoch")
+        let d = Desk.new(.Some(move room), "/work/demo")
+        d.guest = "monty"
+        d.open_repl()
+        d.repl.history.push(ReplEntry { code: "if True: pass", reply: .Some(ReplReply { text: "None", is_error: false }) })
+        d.repl.paste("print('''a\n#界''') # note")
+        let app = tui.TestApp.new<Intent>(47, 12)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Monty REPL") && app.contains("Tab complete") && app.contains("Ctrl+P/N")
+        assert terminal.cell_style(app.rt.grid, 6, 1).fg == lavender().to_term()
+        assert terminal.cell_style(app.rt.grid, 3, 8).fg == sky().to_term()
+        assert app.row(9).contains("#界''') # note")
+        assert terminal.cell_style(app.rt.grid, 3, 9).fg == mint().to_term()
+        assert terminal.cell_style(app.rt.grid, 11, 9).fg == soft().to_term()
+        assert terminal.cell_style(app.rt.grid, 17, 9).bg == mint().to_term()
+        d.invalidate_repl()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("Tab") && !app.contains("Monty") && app.contains("#界''') # note")
+        assert terminal.cell_style(app.rt.grid, 3, 10).fg == ink().to_term()
+    }
+}

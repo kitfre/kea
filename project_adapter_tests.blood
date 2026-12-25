@@ -69,18 +69,18 @@ test "project adapter: one start per named action; polling rechecks caller witho
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
         let adapter = ProjectAdapter { client, sink, waker, answers }
-        let sessions = r#"{"type":"sessions","sessions":[{"id":"agent","status":"idle","driver":"pi","channelId":"ch-7"}]}"#
         let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room" }
         room.members = ["agent"]
         room.workspaces = [ChannelWorkspace { path: "/code/api" }]
-        let metadata = std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })
+        let metadata = std.json.encode(Reply.ChannelMessages { channel: room.clone(), messages: [] })
         std.sys.Fs.make_dir_all("/code/api")?
         std.sys.write_text("/code/api/package.blood", "")?
         assert answers.try_send(ProjectAnswer { call_id: "old", reply: .Err(Problem { reason: "late" }) }) is .Ok(_)
         for expected in [ProjectKind.Check, .Test, .Build] {
             let tool = match expected { .Check => "project/check", .Test => "project/test", .Build => "project/build" }
             let id = "ask-${expected.title()}"
-            assert replies.try_send(sessions.clone()) is .Ok(_)
+            let driver = match expected { .Check => "pi", .Test => "agy", .Build => "codex" }
+            assert replies.try_send(adapter_session(driver)) is .Ok(_)
             assert replies.try_send(metadata.clone()) is .Ok(_)
             assert replies.try_send(metadata.clone()) is .Ok(_)
             let started = ProjectReceipt { run_id: id.clone(), action: expected.id(), status: "running" }
@@ -96,11 +96,11 @@ test "project adapter: one start per named action; polling rechecks caller witho
             }
             assert deadline == std.sys.Clock.now() + 1_000_000_000
             assert call_id == id && caller.room == "ch-7" && caller.id == "agent" && offer.cwd == "/code/api"
-            assert kind == expected && offer.plan(kind).is_some()
+            assert kind == expected && offer.plan(kind).is_some() && project_driver(driver) == .Some(caller.driver)
             assert sink.try_recv() is .Err(.Empty)
         }
 
-        assert replies.try_send(move sessions) is .Ok(_)
+        assert replies.try_send(adapter_session("codex")) is .Ok(_)
         assert replies.try_send(move metadata) is .Ok(_)
         let running = ProjectReceipt { run_id: "ask-Build", action: "blood.build", status: "running" }
         assert answers.try_send(ProjectAnswer { call_id: "poll", reply: .Ok(move running) }) is .Ok(_)
@@ -112,6 +112,82 @@ test "project adapter: one start per named action; polling rechecks caller witho
         let .Ok(.ProjectCall { call_id: key, query: .Result { caller, run_id }, .. }) = sink.try_recv() else { assert false; return }
         assert key == "poll" && caller.id == "agent" && caller.room == "ch-7" && run_id == "ask-Build"
         assert sink.try_recv() is .Err(.Empty)
-        assert replies.try_recv() is .Err(.Empty)
+        room.members.clear()
+        assert replies.try_send(adapter_session("codex")) is .Ok(_)
+        assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)
+        let denied = adapter.response(.InvokeCapability {
+            call_id: "again", tool_name: "project/result", caller_session_id: .Some("agent"), args: .Str("ask-Build"),
+        })?
+        assert !std.json.Cursor.new(denied).field("ok")?.as_bool()?
+        assert sink.try_recv() is .Err(.Empty) && replies.try_recv() is .Err(.Empty)
+    }
+}
+
+priv fn adapter_session(driver: str) -> str {
+    let session = Session { id: "agent", driver: driver.clone(), status: "idle", channel: .Some("ch-7") }
+    std.json.encode(Reply.Sessions { sessions: [move session] })
+}
+
+test "Kea registers Project and Board tools under their exact guest paths" {
+    let .Some(capabilities) = kea_capabilities() else { assert false; return }
+    let names = Vec.new<str>()
+    for tool in capabilities {
+        let json = std.json.encode(tool)
+        let row = std.json.Cursor.new(json)
+        let api = row.field("apiPath")?.decode<Vec<str>>()?
+        let name = row.field("toolName")?.as_str()?
+        assert std.text.join(api, "/") == name
+        let shape = row.field("paramsSchema")?.field("type")?.as_str()?
+        assert shape == (if api[0] == "board" { "object" } else { "string" })
+        names.push(move name)
+    }
+    names.sort()
+    assert names == ["board/digest", "board/friction", "board/receipt", "project/actions", "project/build",
+        "project/check", "project/result", "project/test"]
+}
+
+test "Board adapter: fresh member can write without a project; no caller means no RPC" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let input = std.json.Value.parse(r#"{"id":"r1","summary":"Verified"}"#)?
+        let missing = adapter.response(.InvokeCapability {
+            call_id: "missing", tool_name: "board/receipt", args: input.clone(),
+        })?
+        assert !std.json.Cursor.new(missing).field("ok")?.as_bool()? && calls.try_recv() is .Err(.Empty)
+        let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room", members: ["agent"] }
+        let metadata = std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })
+        assert replies.try_send(adapter_session("agy")) is .Ok(_)
+        assert replies.try_send(metadata.clone()) is .Ok(_)
+        assert replies.try_send(r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":0}}"#) is .Ok(_)
+        assert replies.try_send(adapter_session("agy")) is .Ok(_)
+        assert replies.try_send(move metadata) is .Ok(_)
+        assert replies.try_send(r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":1,"bindings":[{"key":"room/receipts","kind":"value","rev":1,"ownerSessionId":"agent","value":[{"id":"r1","by":"agent","summary":"Verified"}]}]}}"#) is .Ok(_)
+        let result = adapter.response(.InvokeCapability {
+            call_id: "write", tool_name: "board/receipt", caller_session_id: .Some("agent"), args: move input,
+        })?
+        let reply = std.json.Cursor.new(result)
+        assert reply.field("ok")?.as_bool()? && reply.field("call_id")?.as_str()? == "write"
+        assert reply.field("value")?.field("key")?.as_str()? == "room/receipts"
+        for tag in ["list_sessions", "channel_read", "room_env_snapshot", "list_sessions", "channel_read", "room_env_compare_and_set"] {
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            let rpc = std.json.Cursor.new(call.line)
+            assert rpc.field("type")?.as_str()? == tag
+            if tag.starts_with("room_env") {
+                assert rpc.field("session_id")?.as_str()? == "agent" && rpc.field("channel")?.as_str()? == "ch-7"
+            }
+        }
+        assert calls.try_recv() is .Err(.Empty) && sink.try_recv() is .Err(.Empty)
     }
 }

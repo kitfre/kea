@@ -158,7 +158,7 @@ test "a running agent Check points f to the exact folder, with no manual action 
     provide { std.sys.Clock.Fixed } {
         let d = project_desk()
         d.projects.mount = .Ready
-        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern" }
+        let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern" }
         let offer = ui_project_offer()
         offer.cwd = "/fork/blood-kea"
         let _ = d.projects.query("check-1", .Request { caller, offer, kind: .Check })
@@ -250,7 +250,7 @@ test "a fast agent Test replaces a painted local Check without accepting a stale
     provide { std.sys.Clock.Fixed } {
         let d = ui_check_desk()
         let app = tui.TestApp.new<Intent>(36, 14)
-        let caller = ProjectCaller { id: "agent", room: "ch-7", handle: "fern" }
+        let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern" }
         let _ = d.key(tui.KeyEvent { code: 'f' })
         let _ = d.plan(.Project(.Inspect))
         d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))

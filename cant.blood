@@ -587,9 +587,13 @@ struct SpawnSpec {
     system_prompt: Option<str> = .None,
 }
 
-fn project_agent_hint(room: Room) -> Option<str> {
-    if room.ephemeral || room.workspaces.is_empty() { return .None }
-    .Some("Kea Projects: search live REPL help for project.actions (read-only), project.check, project.test, project.build and project.result. Check, Test and Build start immediately and can run repository code. Pass only a unique attached folder name, not a path or flags. Poll project.result with the returned run_id; don't resubmit a running action. If unavailable, use repository guidance.")
+fn kea_agent_hint(room: Room, driver: str) -> Option<str> {
+    if room.ephemeral || project_driver(driver).is_none() { return .None }
+    let hint = "Kea Board: search live REPL help for board.receipt, board.friction and board.digest. These write shared room data immediately. Re-read on conflict or missing confirmation."
+    if !room.workspaces.is_empty() {
+        hint.push("\nKea Projects: search for project.actions (read-only), project.check, project.test, project.build and project.result. Check, Test and Build start immediately and can run repository code. Pass only a unique attached folder name, not a path or flags. Poll project.result with the returned run_id; don't resubmit a running or unconfirmed action. If the tools are absent, follow repository guidance.")
+    }
+    .Some(move hint)
 }
 
 fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
@@ -669,7 +673,7 @@ struct Changes {
     resync: bool = false, notes: bool = false, board: bool = false,
 }
 
-priv fn board_binding(key: str) -> bool {
+priv fn affects_board(key: str) -> bool {
     let part = key.split_once("/") ?? return false
     if part.before == "room" { return part.after == "digest" || part.after == "frictions" || part.after == "receipts" }
     !part.before.is_empty() && part.before.len() <= 64 && (part.after == "status" || part.after == "progress")
@@ -718,7 +722,7 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
         let key = change.field("key")?.as_str()?
         let rev = change.field("rev")?.as_u64()?
         if d.mode is .Board {
-            if rev > d.board.book.rev && board_binding(key) { changes.board = true }
+            if rev > d.board.book.rev && affects_board(key) { changes.board = true }
         } else if key == "room/notes" && rev > d.notes.book.rev {
             d.notes.observed = std.num.max(d.notes.observed, rev)
             d.notes.stale = true

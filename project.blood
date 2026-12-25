@@ -33,8 +33,17 @@ fn ProjectActions.plan(offer: ProjectActions, kind: ProjectKind) -> Option<Proje
     .None
 }
 
+// Cant checks the live launch and guest/driver pairing at dispatch. Keep the
+// driver we observed so a handoff cannot inherit a queued command.
+@derive(Copy, Eq)
+enum ProjectDriver { Pi, Agy, Codex }
+
+fn project_driver(name: str) -> Option<ProjectDriver> {
+    match name { "pi" => .Some(.Pi), "agy" => .Some(.Agy), "codex" => .Some(.Codex), _ => .None }
+}
+
 @derive(Eq)
-struct ProjectCaller { id: str, room: str, handle: str, rev: u64 = 0 }
+struct ProjectCaller { id: str, room: str, handle: str, driver: ProjectDriver, rev: u64 = 0 }
 
 priv fn Client.project_session(client: Client, sid: str) -> ProjectCaller needs { Cant } fails { Problem } {
     if sid.trim().is_empty() { fail Problem { reason: "Missing project caller" } }
@@ -43,19 +52,19 @@ priv fn Client.project_session(client: Client, sid: str) -> ProjectCaller needs 
     for session in sessions {
         if session.id != sid { continue }
         let active = session.status == "idle" || busy_status(session.status)
-        if found.is_some() || !active || session.driver != "pi" {
-            fail Problem { reason: "Invalid project caller" }
-        }
+        if found.is_some() || !active { fail Problem { reason: "Invalid project caller" } }
+        let .Some(driver) = project_driver(session.driver) else { fail Problem { reason: "Invalid project driver" } }
         let .Some(room) = session.channel else { fail Problem { reason: "Unbound project caller" } }
         let handle = if session.handle is .Some(h) && !h.trim().is_empty() { h.clone() } else { sid.clone() }
-        found = .Some(ProjectCaller { id: sid.clone(), room: room.clone(), handle })
+        found = .Some(ProjectCaller { id: sid.clone(), room: room.clone(), handle, driver })
     }
     let .Some(caller) = move found else { fail Problem { reason: "Unknown project caller" } }
     move caller
 }
 
-// ChannelRead is a peek, not proof of membership. Ask for the minimum history
-// and keep the metadata (including memberIds) that Client.read projects away.
+// Keep the Kea user's access check: project results can reach the local UI.
+// A successful peek isn't proof of membership, especially in public rooms.
+// Keep memberIds from the reply instead of projecting them away via Client.read.
 priv fn Client.project_room(client: Client, id: str, member: str) -> Channel needs { Cant } fails { Problem } {
     if id.trim().is_empty() { fail Problem { reason: "Missing project room" } }
     let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: id.clone(), limit: 1 })
@@ -102,7 +111,7 @@ fn Client.validate_project(client: Client, room_id: str, path: str, caller: Opti
     if caller is .Some(requester) {
         if requester.rev != rev { fail Problem { reason: "Project attachment changed" } }
         let fresh = client.project_session(requester.id)?
-        if requester.room != room_id || fresh.room != room_id || fresh.handle != requester.handle {
+        if requester.room != room_id || fresh.room != room_id || fresh.handle != requester.handle || fresh.driver != requester.driver {
             fail Problem { reason: "Project caller changed" }
         }
         member = requester.id.clone()
