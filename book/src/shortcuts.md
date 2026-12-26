@@ -32,12 +32,33 @@ g / t        Top / follow new messages
 p            Load older messages if available
 /            Search messages (Tab for scope)
 y            Copy selected text
+o            Open File Peek for links in view
 c            Channels
-Tab          Return to previous room
+Tab          Previous room or focus File Peek split
 [ / ]        Previous / next room
 ?            Quick Ask (Tab for Recent)
 :help        Browse commands
 q            Quit Kea
+```
+
+## File Peek
+
+In Read mode, press `o` to open a file linked in a visible message.
+If that message has several files, use `j` or `k` and `Enter` to pick
+one. In Read or Write you can also click a file link or its footnote
+once to open it directly.
+
+```text
+j / k        Scroll down / up
+PgUp / PgDn  Move one page
+g / G        Top / bottom
+/            Search the file (Enter to find)
+n / N        Next / previous match
+r            Markdown / raw source
+|            Split / floating window (120+ columns)
+Tab          Switch focus between split and chat
+e            Open in $VISUAL or $EDITOR
+Esc / q      Close File Peek
 ```
 
 ## Write
