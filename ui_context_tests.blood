@@ -53,6 +53,9 @@ test "phone context follows whole panes and gives the inspected call its own vie
         d.live.agents[11].session.status = "interrupted"
         let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
         assert app.contains("r retry turn  m model  n add") && !app.contains("r wake")
+        d.live.agents[11].session.status = "stopped"
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+        assert app.contains("r refresh  n add") && !app.contains("r wake") && !app.contains("m model")
     }
 }
 

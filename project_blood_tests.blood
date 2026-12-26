@@ -127,3 +127,18 @@ test "Blood build: check-stage JSON, no compiler-supplied artifact, distinguish 
     let tool = parse_build(.Exited { code: 2, stdout: r#"{"ok":false,"error":"no entry"}"#, stderr: "" })
     assert tool.status == "error" && tool.message == "no entry"
 }
+
+test "Blood check/build: preserve early-stage diagnostics, stage name and error messages" {
+    let load_err = r#"{"route":"query-v2","stage":"load","ok":false,"diagnostics":["[load] rejected syntax_error: bad token at main.blood:2:9\n --> main.blood:2:9\n  |\n2 | fn bad( {"]}"#
+    let rc = parse_check(.Exited { code: 1, stdout: load_err.clone(), stderr: "" })
+    assert rc.status == "failed" && rc.exit_code == .Some(1) && rc.message == "Blood check failed at stage load"
+    assert rc.diagnostics.len() == 1 && rc.diagnostics[0].file == .Some("main.blood") && rc.diagnostics[0].line == .Some(2) && rc.diagnostics[0].column == .Some(9)
+    let rb = parse_build(.Exited { code: 1, stdout: load_err.clone(), stderr: "" })
+    assert rb.status == "failed" && rb.message == "Blood build failed at stage load" && rb.diagnostics.len() == 1
+    let b2 = parse_build(.Exited { code: 2, stdout: load_err, stderr: "" })
+    assert b2.status == "error" && b2.message == "Unexpected Blood build stage (load)" && b2.diagnostics.len() == 1
+    let fake_pass = parse_check(.Exited { code: 0, stdout: r#"{"stage":"load","ok":true,"diagnostics":[]}"#, stderr: "" })
+    assert fake_pass.status == "error" && fake_pass.message == "Unexpected Blood check stage (load)"
+    let refused = parse_check(.Exited { code: 1, stdout: r#"{"route":"query-v2","ok":false,"error":"workspace_refused","message":"package.blood: 2:7: expected newline"}"#, stderr: "" })
+    assert refused.status == "error" && refused.message == "workspace_refused: package.blood: 2:7: expected newline"
+}

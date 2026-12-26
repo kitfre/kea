@@ -45,7 +45,7 @@ fn Context.shown(ctx: Context, cols: u16) -> bool {
 }
 
 fn resumable_status(status: str) -> bool {
-    status == "stopped" || status == "hibernated" || status == "error" || status == "interrupted"
+    status == "hibernated" || status == "error" || status == "interrupted"
 }
 
 fn activity_key(item: ActivityItem, idx: u64) -> str {
@@ -56,10 +56,11 @@ fn activity_key(item: ActivityItem, idx: u64) -> str {
 
 priv fn attention(status: str) -> u64 {
     if status == "waiting_permission" { return 0 }
-    if busy_status(status) { 1 } else { 2 }
+    if busy_status(status) { return 1 }
+    if status == "stopped" { 3 } else { 2 }
 }
 
-// Permission requests first; within each group prefer the steward.
+// Permission requests, busy, live/recoverable, then stopped; within each group prefer the steward.
 fn Context.room_agents(ctx: Context, live: Live, channel: str) -> Vec<u64> {
     let _ = ctx
     let out = Vec.new<u64>()

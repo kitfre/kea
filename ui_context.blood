@@ -280,6 +280,7 @@ fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool)
             let action = if st == "waiting_permission" { "p review  x stop" }
                 else if st == "interrupted" { "r retry turn  m model" }
                 else if resumable_status(st) { "r wake  m model" }
+                else if st == "stopped" { "r refresh" }
                 else if interruptible_status(st) { "x stop  r refresh" }
                 else if busy_status(st) { "r refresh" } else { "m model  r refresh" }
             let keys = "$action  n add"

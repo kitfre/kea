@@ -38,7 +38,7 @@ fn peer_removal_block(s: Session, room: str, handle: str) -> str {
         return "Peer changed · removal cancelled"
     }
     if s.role != "peer" { return "Only peers can be removed" }
-    if s.status != "idle" && !resumable_status(s.status) { return "Peer busy · wait before removing" }
+    if s.status != "idle" && s.status != "stopped" && !resumable_status(s.status) { return "Peer busy · wait before removing" }
     ""
 }
 

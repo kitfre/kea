@@ -23,7 +23,7 @@ struct CheckDiagnostic {
 
 // Json defaults a missing Vec to empty. Require an explicit array, even for a pass.
 @derive(std.Json)
-priv struct BloodCheck { ok: bool, diagnostics: Option<Vec<str>>, stage: str = "check", error: str = "" }
+priv struct BloodCheck { ok: bool, diagnostics: Option<Vec<str>>, stage: str = "check", error: str = "", message: str = "" }
 
 priv fn check_excerpt(raw: str, limit: u64) -> str {
     if raw.len() <= limit { return terminal.sanitize(raw) }
@@ -63,28 +63,43 @@ priv fn parse_compiler(move capture: ProjectCapture, verb: str) -> ProjectReport
     }
 }
 
+priv fn push_diagnostics(mut report: ProjectReport, rows: Vec<str>) {
+    let shown = std.num.min(rows.len(), 8u64)
+    for i in 0..shown { report.diagnostics.push(check_diagnostic(rows[i])) }
+    if shown < rows.len() {
+        if !report.message.is_empty() { report.message.push(". ") }
+        report.message.push("Showing $shown of ${rows.len()} diagnostics")
+    }
+}
+
 priv fn compiler_result(verb: str, code: i32, stdout: str, stderr: str) -> ProjectReport {
     let report = ProjectReport { status: "error", exit_code: .Some(code) }
     if (try std.json.decode<BloodCheck>(stdout)) is .Ok(reply) {
+        let stage = check_excerpt(reply.stage.trim(), 64)
         if !reply.error.is_empty() {
-            report.message = check_excerpt(reply.error, 512)
+            let detail = if reply.message.is_empty() { reply.error.clone() }
+                else { "${reply.error}: ${reply.message}" }
+            report.message = check_excerpt(detail, 512)
+            if reply.diagnostics is .Some(rows) { push_diagnostics(mut report, rows) }
             return move report
         }
         let .Some(rows) = reply.diagnostics else {
             report.message = "Missing Blood $verb diagnostics"
             return move report
         }
-        if reply.stage != "check" { report.message = "Unexpected Blood $verb stage"; return move report }
-        if reply.ok && code == 0 && rows.is_empty() { report.status = "passed"; return move report }
-        if !reply.ok && code != 0 && (verb == "check" || code == 1) { report.status = "failed" }
-        else { report.message = "Inconsistent Blood $verb result" }
-        let shown = std.num.min(rows.len(), 8u64)
-        for i in 0..shown { report.diagnostics.push(check_diagnostic(rows[i])) }
-        if shown < rows.len() {
-            if !report.message.is_empty() { report.message.push(". ") }
-            report.message.push("Showing $shown of ${rows.len()} diagnostics")
+        if reply.stage == "check" {
+            if reply.ok && code == 0 && rows.is_empty() { report.status = "passed"; return move report }
+            if !reply.ok && code != 0 && (verb == "check" || code == 1) { report.status = "failed" }
+            else { report.message = "Inconsistent Blood $verb result" }
+        } else if !reply.ok && code != 0 && (verb == "check" || code == 1) && !rows.is_empty() && !stage.is_empty() {
+            report.status = "failed"
+            report.message = "Blood $verb failed at stage $stage"
+        } else {
+            report.message = if stage.is_empty() { "Unexpected Blood $verb stage" }
+                else { "Unexpected Blood $verb stage ($stage)" }
         }
-        if shown > 0 { return move report }
+        push_diagnostics(mut report, rows)
+        if !report.diagnostics.is_empty() || reply.stage != "check" { return move report }
     }
     let detail = if stderr.trim().is_empty() { check_excerpt(stdout, 512) } else { check_excerpt(stderr, 512) }
     if report.message.is_empty() { report.message = "No usable Blood $verb diagnostics" }

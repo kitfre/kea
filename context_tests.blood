@@ -188,3 +188,33 @@ test "context focus: model picker never switches a replacement or newly busy ses
     assert d.mode is .PickModel && d.ctx.models.agent_id.is_empty() && d.plan(.SetModel).is_none()
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Context
 }
+
+test "context focus: stopped agents sort last and never wake or open model picker" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    let old_steward = context_agent("old-s", "stopped")
+    old_steward.session.role = "steward"
+    old_steward.session.handle = .Some("steward")
+    let err_steward = context_agent("cur-s", "error")
+    err_steward.session.role = "steward"
+    err_steward.session.handle = .Some("steward")
+    let peer = context_agent("peer", "hibernated")
+    peer.session.driver = "pi"
+    old_steward.session.driver = "pi"
+    err_steward.session.driver = "pi"
+    d.live.agents = [old_steward, peer, err_steward]
+
+    // Recoverable steward first, then hibernated peer, then permanently stopped steward last.
+    assert d.ctx.room_agents(d.live, d.id()) == [2u64, 1, 0]
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    assert d.ctx.agent_id == "cur-s"
+    assert d.key(tui.KeyEvent { code: 'r' }) == .ResumeAgent
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.ctx.agent_id == "peer"
+    assert d.key(tui.KeyEvent { code: 'r' }) == .ResumeAgent
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.ctx.agent_id == "old-s"
+    assert d.key(tui.KeyEvent { code: 'r' }) == .RefreshActivities
+    assert d.key(tui.KeyEvent { code: 'm' }) == .Stay && d.mode is .Context
+    assert d.ctx.notice == "Model switch unavailable"
+}
