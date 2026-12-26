@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // Never offer replacement on a truncated review. Match Kea's combined 32 KiB limit.
 priv fn prompt_review_too_large(p: RoomPrompts) -> bool {
@@ -15,7 +15,7 @@ fn Client.prompt_page(client: Client, target: ColonTarget) -> ColonPage needs { 
     let stored = ch.prompts ?? RoomPrompts {}
     let defaults = default_room_prompts()
     if stored == defaults {
-        return ColonPage { title, body: "Room prompts already match bkea defaults." }
+        return ColonPage { title, body: "Room prompts already match Kea defaults." }
     }
     if prompt_review_too_large(stored) {
         return ColonPage { title, body: "Stored prompts exceed 32 KiB. Cannot review safely; nothing changed." }
@@ -38,11 +38,11 @@ fn Client.prompt_page(client: Client, target: ColonTarget) -> ColonPage needs { 
             summary.push("\n$layer · replaced")
             for line in old.split("\n") { detail.push("\n− ${terminal.sanitize_visible(line)}") }
         }
-        detail.push("\n$layer · bkea default\n+ ${new.replace("\n", "\n+ ")}")
+        detail.push("\n$layer · Kea default\n+ ${new.replace("\n", "\n+ ")}")
     }
     let warning = if replaces {
-        "Replace prompts with bkea defaults?\nCustom instructions will be lost in replaced layers."
-    } else { "Add missing room prompts from bkea defaults?" }
+        "Replace prompts with Kea defaults?\nCustom instructions will be lost in replaced layers."
+    } else { "Add missing room prompts from Kea defaults?" }
     ColonPage {
         title, body: "$warning\n$summary\n\nFor new agents. No agents restart. Avoid concurrent edits: the final check and write are separate.",
         detail, apply: .Some(.RefreshPrompts(move stored)),
@@ -55,7 +55,7 @@ fn Client.apply_prompts(client: Client, target: ColonTarget, move expected: Room
     let ch = client.colon_room(target)?
     let current = ch.prompts ?? RoomPrompts {}
     if current == defaults {
-        return ColonPage { title: "Prompts already current · ${target.room}", body: "Room prompts already match bkea defaults." }
+        return ColonPage { title: "Prompts already current · ${target.room}", body: "Room prompts already match Kea defaults." }
     }
     // Cant normalizes empty prompts to absent. Compare all layers, including
     // unchanged ones: ChannelSetPrompts replaces the entire set, without CAS.
@@ -66,5 +66,5 @@ fn Client.apply_prompts(client: Client, target: ColonTarget, move expected: Room
     if saved.id != target.room || saved.repl_epoch != target.epoch || !(saved.prompts is .Some(p) && p == defaults) {
         fail Problem { reason: "Cant did not confirm the reviewed room and prompts" }
     }
-    ColonPage { title: "Prompts updated · ${target.room}", body: "Stored bkea defaults for new agents. No agents restarted." }
+    ColonPage { title: "Prompts updated · ${target.room}", body: "Stored Kea defaults for new agents. No agents restarted." }
 }

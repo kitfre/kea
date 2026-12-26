@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // A scalar schema gives each guest one string, not a map of named fields.
 priv const PROJECT_CAPABILITIES: str = r#"[{
@@ -123,7 +123,7 @@ priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoin
     needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
     fails { Problem, std.sys.IoError } {
     let socket = std.sys.Fs.resolve(a.client.socket)?
-    let lock = try { std.os.lock_file("$socket.bkea-projects.lock")? } catch {
+    let lock = try { std.os.lock_file("$socket.kea-projects.lock")? } catch {
         std.os.Errno { code } => return if code == std.os.EAGAIN { .Standby } else { .Offline },
     }
     defer std.os.close_quiet(move lock)
@@ -132,7 +132,7 @@ priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoin
     // Do not let a stalled writer block shutdown.
     std.sys.Net.set_nonblocking(fd, true)?
     let (pid, nonce) = std.sys.Fs.temp_seed(socket)
-    a.listen(mut mount, fd, endpoint, "bkea-projects-$pid-$nonce")?
+    a.listen(mut mount, fd, endpoint, "kea-projects-$pid-$nonce")?
     .Offline
 }
 

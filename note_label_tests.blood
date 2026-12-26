@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 priv layer Cant.LabelTimeout: Cant {
     fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
@@ -24,7 +24,7 @@ test "note label: fixed unbound Janet program keeps hostile text as data and tid
         let wire = std.json.Cursor.new(call.line)
         assert wire.field("type")?.as_str()? == "repl" && wire.get_field("route")? is .None
         let key = wire.field("key")?
-        assert key.field("sessionId")?.as_str()? == "kea-you:bkea-note-label:ch-7"
+        assert key.field("sessionId")?.as_str()? == "kea-you:kea-note-label:ch-7"
         assert key.field("language")?.as_str()? == "janet" && key.field("cwd")?.as_str()? == "/"
         assert key.field("workerDriver")?.as_str()? == "agy" && key.get_field("env")? is .None
         let req = wire.field("request")?
@@ -37,7 +37,7 @@ test "note label: fixed unbound Janet program keeps hostile text as data and tid
         let _ = client.generate_note_label("ch-8", "${prefix}字")?
         let .Ok(second) = calls.try_recv() else { assert false; return }
         let other = std.json.Cursor.new(second.line)
-        assert other.field("key")?.field("sessionId")?.as_str()? == "kea-you:bkea-note-label:ch-8"
+        assert other.field("key")?.field("sessionId")?.as_str()? == "kea-you:kea-note-label:ch-8"
         let next = other.field("request")?
         assert next.field("code")?.as_str()? == code && next.field("inputs")?.field("note")?.as_str()? == prefix
     }
@@ -64,7 +64,7 @@ test "note label: recover a lost helper once, never replay a submitted eval" {
         assert retry.line == first.line && calls.try_recv() is .Err(.Empty)
         let wire = std.json.Cursor.new(reset.line)
         assert wire.field("type")?.as_str()? == "repl" && wire.get_field("route")? is .None
-        assert wire.field("key")?.field("sessionId")?.as_str()? == "kea-you:bkea-note-label:ch-7"
+        assert wire.field("key")?.field("sessionId")?.as_str()? == "kea-you:kea-note-label:ch-7"
         let op = wire.field("request")?
         assert op.field("op")?.as_str()? == "reset" && op.get_field("inputs")? is .None && op.get_field("code")? is .None
 

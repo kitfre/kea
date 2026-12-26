@@ -15,7 +15,7 @@ use std::{
 };
 
 const STORAGE: &str = "Cannot write installation files; check permissions and free space";
-const FOREIGN: &str = "Target directory is not a matching Blood Kea install";
+const FOREIGN: &str = "Target directory is not a matching Kea install";
 const CANCELLED: &str = "Setup cancelled";
 const BAD_ARCHIVE: &str = "Invalid download archive";
 
@@ -56,7 +56,7 @@ impl Recipe {
     }
 
     fn marker(&self) -> String {
-        format!(".blood-kea-{}", self.local)
+        format!(".kea-{}", self.local)
     }
 
     pub(crate) fn root(&self) -> Result<PathBuf, String> {
@@ -69,7 +69,7 @@ impl Recipe {
         let data = absolute("XDG_DATA_HOME")
             .or_else(|| absolute("HOME").map(|p| p.join(".local/share")))
             .ok_or("No absolute user data directory")?;
-        Ok(data.join("blood-kea").join(self.local))
+        Ok(data.join("kea").join(self.local))
     }
 
     fn names(&self) -> impl Iterator<Item = &'static str> {
@@ -79,7 +79,7 @@ impl Recipe {
     // Bind the receipt to the actual files. A replacement, even of the same size,
     // is no longer ours to delete. No model reads on the status path.
     fn receipt(&self, dir: &Path) -> io::Result<String> {
-        let mut text = format!("blood-kea {} v1\n", self.local);
+        let mut text = format!("kea {} v1\n", self.local);
         for name in self.names() {
             let m = fs::symlink_metadata(dir.join(name))?;
             if !m.is_file()
@@ -524,7 +524,7 @@ mod tests {
     #[test]
     fn publishes_only_selected_files_and_removes_nothing_else() {
         let base = tempfile::tempdir().unwrap();
-        let dir = base.path().join("data/blood-kea/sample");
+        let dir = base.path().join("data/kea/sample");
         let job = TestJob::default();
         SAMPLE
             .stage(&dir, &job, |tmp| {

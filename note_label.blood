@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // One unbound workspace per room, never the user's REPL. The only model input
 // is data in inputs.note, not interpolated source or a room mount.
@@ -52,7 +52,7 @@ fn Client.generate_note_label(client: Client, room: str, text: str) -> NoteLabel
     let note = std.text.from_utf8_slice(trimmed[0..trimmed.floor_char_boundary(4096)]) ?? {
         fail Problem { reason: "Invalid note text" }
     }
-    let key = LabelKey { session_id: "${client.session}:bkea-note-label:$room" }
+    let key = LabelKey { session_id: "${client.session}:kea-note-label:$room" }
     let line = std.json.encode(LabelRequest {
         key: key.clone(), request: .Eval { code: LABEL_PROGRAM, inputs: LabelInputs { note: move note } },
     })

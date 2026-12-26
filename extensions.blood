@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // Runtime failures and local preference failures have different recoveries.
 struct Extensions {
@@ -21,8 +21,8 @@ priv fn Extensions.prefs(e: Extensions) -> ExtensionPrefs {
 }
 
 priv fn extension_dir() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") { return "$dir/blood-kea" }
-    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { return "$home/.config/blood-kea" }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") { return "$dir/kea" }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { return "$home/.config/kea" }
     ""
 }
 

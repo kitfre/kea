@@ -14,7 +14,7 @@ binary under `/tmp`. Managed agents can request the same actions with
 A hook is a rule that reacts to an event. Press `f` in a room and `h`
 on a folder to see Hooks. The built-in rules run Check after you save
 a Blood file and show a notice if Check fails. You can supply your own
-rules in `~/.config/blood-kea/hooks.janet`.
+rules in `~/.config/kea/hooks.janet`.
 
 ## Recognize a failed check
 

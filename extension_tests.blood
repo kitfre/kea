@@ -1,12 +1,12 @@
-namespace blood_kea
+namespace kea
 
 test "extension preferences survive restart without overwriting stale or invalid files" {
     provide { std.sys.Env.Test, std.sys.SystemFs } {
-        let tmp = std.r#test.TempDir.with_prefix("blood-kea-extensions")?
+        let tmp = std.r#test.TempDir.with_prefix("kea-extensions")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.Env.Test.set("HOME", tmp.path())
         std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.join("xdg")?)
-        let path = tmp.join("xdg/blood-kea/extensions.json")?
+        let path = tmp.join("xdg/kea/extensions.json")?
         let e = Extensions.load()
         assert e.enabled && !e.voice && e.compaction && e.notice.is_empty() && !std.sys.Fs.exists(path)?
         let stale = Extensions.load()
@@ -62,7 +62,7 @@ test "extension preferences survive restart without overwriting stale or invalid
         std.sys.Env.Test.unset("XDG_CONFIG_HOME")
         let fallback = Extensions.load()
         fallback.toggle()
-        assert !Extensions.load().enabled && std.sys.Fs.exists(tmp.join(".config/blood-kea/extensions.json")?)?
+        assert !Extensions.load().enabled && std.sys.Fs.exists(tmp.join(".config/kea/extensions.json")?)?
     }
 }
 

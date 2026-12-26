@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // Only this numeric projection can reach disk. In particular, never serialize the
 // statusLine envelope: it can include local paths, session IDs and workspace info.
@@ -44,7 +44,7 @@ priv fn claude_cache_dir(home: str, create: bool) -> std.os.DirFd needs { std.os
     if !home.starts_with("/") { fail std.os.Errno { code: std.os.EINVAL } }
     let dir = std.os.DirFd.open_dir_nofollow(home)?
     errdefer std.os.DirFd.close_quiet(move dir)
-    for name in [".cache", "blood-kea"] {
+    for name in [".cache", "kea"] {
         if create { let _ = dir.mkdir_at_bytes(name, 0o700) ?? () }
         let next = dir.open_dir_at_nofollow(name)?
         std.os.DirFd.close_quiet(std.mem.replace(mut dir, move next))

@@ -2,24 +2,24 @@
 
 **Implemented:** automatic discovery and Blood Check, Test and Build, from the TUI or a managed room agent, plus [local Janet hooks](#local-janet-hooks). See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
 
-Kea owns detection, execution, parsing and display. Cant exposes five Project tools and three [Board writes](README.md#board) over one global adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
+Kea owns detection, execution, parsing and display. Cant exposes five Project tools and three [Board writes](README.md#board-and-notes) over one global adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
 
 ## What works now
 
-Start `bkea` or `bkea attach <room>`. Search live help for `project.actions` in the agent's REPL. A managed PsychoScript launch supports Pi, Agy and Codex; Janet and Monty support Pi and Agy. Use the current binding, not a saved tool handle. A standalone JS REPL or a room route is not a managed launch.
+Start `kea` or `kea attach <room>`. Search live help for `project.actions` in the agent's REPL. A managed PsychoScript launch supports Pi, Agy and Codex; Janet and Monty support Pi and Agy. Use the current binding, not a saved tool handle. A standalone JS REPL or a room route is not a managed launch.
 
 | Guest | Inspect only | Start one check | Poll with its ID |
 | --- | --- | --- | --- |
-| PsychoScript | `cant().project.actions("blood-kea")` | `const run = cant().project.check("blood-kea")` | `cant().project.result(run.run_id)` |
-| Monty | `project.actions("blood-kea")` | `run = project.check("blood-kea")` | `project.result(run["run_id"])` |
+| PsychoScript | `cant().project.actions("kea")` | `const run = cant().project.check("kea")` | `cant().project.result(run.run_id)` |
+| Monty | `project.actions("kea")` | `run = project.check("kea")` | `project.result(run["run_id"])` |
 
 In Janet, external tools live under `tools/` and results use JSON string keys. Run the start form only once:
 
 ```janet
 (capabilities/search "project.actions")
-(def info (tools/project/actions "blood-kea"))
+(def info (tools/project/actions "kea"))
 (info "actions")   # blood.check, blood.test, blood.build
-(def req (tools/project/test "blood-kea"))   # or project/check, project/build
+(def req (tools/project/test "kea"))   # or project/check, project/build
 (def run-id (req "run_id"))
 
 # Later in the same agent session:
@@ -43,11 +43,13 @@ Agent → Cant → project_adapter.blood → run / result ──┴→ Desk (pro
                           worker → validate_project → ProjectRunner → parse by action
 ```
 
-**Connection.** `main.blood` forks the adapter alongside the interactive workers. The dedicated socket uses `AttachAdapter` with global scope and a unique ID. One Kea owns a nonblocking lock next to the resolved Cant socket. Others wait in Standby and retry. The empty lock file can remain after exit; ownership is the open descriptor, not the file's presence. Shutdown closes the answer channel and joins the task. Reconnect registers fresh capabilities, never replays a request. Takeover doesn't migrate runs. The old `bkea projects <room>` prototype is retired: stop any old instance to release its lock.
+**Connection.** `ProjectAdapter` in `project_adapter.blood` runs only over a Unix socket. With `--url` or `CANT_URL` over TCP, Kea skips the local adapter. You can still run actions from the Projects panel.
+
+The dedicated socket uses `AttachAdapter` with global scope and a unique ID. One Kea owns a nonblocking lock next to the resolved Cant socket. Others wait in Standby and retry. The empty lock file can remain after exit; ownership is the open descriptor, not the file's presence. Shutdown closes the answer channel and joins the task. Reconnect registers fresh capabilities, never replays a request. Takeover doesn't migrate runs.
 
 **Routing.** Global registration doesn't grant access. Use a launch-bound Cant host. It checks the managed launch, guest and driver at dispatch; a stopped session can't recall work already sent. Kea resolves `InvokeCapability.caller_session_id` against fresh active sessions and requires a direct `channelId`, current membership by ID and an open, non-ephemeral room visible to the Kea user. There’s no guest-supplied room or session, parent lookup or fallback to the foreground folder. In regular rooms, new supported agents get a Board discovery hint and, if folders are attached, a Project hint. Existing sessions can search without hints.
 
-**Board.** These are separate permissions: disabling `room.set` does not disable `board`. Disable `board` or individual paths such as `board.receipt` to restrict them. The adapter reads and writes as the caller in that same room, with no project required. For the receipt example in [README.md](README.md#board), Janet takes one JSON map, e.g. `(tools/board/receipt {"id" "cli-check" "summary" "CLI check passed"})`; Monty takes keyword arguments, e.g. `board.receipt(id="cli-check", summary="CLI check passed")`. These are alternative writes, not inspection calls.
+**Board.** These are separate permissions: disabling `room.set` does not disable `board`. Disable `board` or individual paths such as `board.receipt` to restrict them. The adapter reads and writes as the caller in that same room, with no project required. To record a receipt, Janet takes one JSON map, e.g. `(tools/board/receipt {"id" "cli-check" "summary" "CLI check passed"})`; Monty takes keyword arguments, e.g. `board.receipt(id="cli-check", summary="CLI check passed")`. These are alternative writes, not inspection calls.
 
 **Dispatch.** `Desk` owns a single running slot and the previous receipt in memory. A managed agent’s request returns a running receipt and dispatches one typed command; polling never dispatches work. Agent requests do not depend on the visible room, selection or any keystroke. The UI shows who started the run. Only the requesting session in the original room can poll it. Local runs use `r` on the displayed plan and aren’t shared with agents. A stale keypress can’t rerun a result that arrived after the last paint.
 
@@ -74,7 +76,7 @@ Preserve the text. Extract optional file and 1-based line/column from a recogniz
 
 - `Esc` leaves the panel. `Space` pauses or resumes from a new baseline; already dispatched commands finish normally. While watching, `r` rereads the rules and resets history and one-shot IDs. Fix a load error and press `Space` to try again.
 - The watch belongs to **one exact room, attachment revision and folder per window**, not to a basename or an agent. Watching another folder replaces it. Changing rooms, changing attachments, losing the feed or quitting stops it. A fresh window starts off. Use the Projects **Ready** window to observe agent actions; other windows don't receive its results.
-- Kea reads `$XDG_CONFIG_HOME/blood-kea/hooks.janet` (default `~/.config/blood-kea/hooks.janet`) on start, resume and reload. Absent means built-in Check on save and notify on failed Check. A file **replaces** the defaults; invalid rules stop the watch. Kea never loads hooks from a repository. Review [examples/hooks.janet](examples/hooks.janet) before copying: it can run **Test**, which executes checkout code as you.
+- Kea reads `$XDG_CONFIG_HOME/kea/hooks.janet` (default `~/.config/kea/hooks.janet`) on start, resume and reload. Absent means built-in Check on save and notify on failed Check. A file **replaces** the defaults; invalid rules stop the watch. Kea never loads hooks from a repository. Review [examples/hooks.janet](examples/hooks.janet) before copying: it can run **Test**, which executes checkout code as you.
 
 A file is a Janet expression returning a tuple of rules. This one checks edits and notifies once on the first successful Check:
 
@@ -141,17 +143,17 @@ For this checkout I should be able to teach Kea a new action and make it the def
 ```json
 {
   "actions": {
-    "local.release": { "argv": ["blood", "build", "--release", "-o", "bkea"] }
+    "local.release": { "argv": ["blood", "build", "--release", "-o", "kea"] }
   },
   "defaults": { "build": "local.release" }
 }
 ```
 
-Now `(project/build "blood-kea")` and **Build** both propose the release command. `blood.build` still means the built-in action. Use a provider only when a new detector or parser is needed.
+Now `(project/build "kea")` and **Build** both propose the release command. `blood.build` still means the built-in action. Use a provider only when a new detector or parser is needed.
 
 ## Later cuts
 
-| Cut | Smallest demo and decision | Likely Blood Kea footprint |
+| Cut | Smallest demo and decision | Likely Kea footprint |
 | --- | --- | --- |
 | **2 · Prove extensibility** | Add Cargo and Just. Exercise a real Cargo + Just collision, a remembered choice disappearing and an explicitly selected nested root. Add a custom action without touching Cant or REPL signatures. | New `project_cargo.blood`, `project_just.blood`, `project_prefs.blood`; extend provider, UI and fixture tests. ~300–550 lines. |
 | **3 · Make results travel** | Pipe failed tests into a private view. Run a built binary through a PTY worker. Change the binary underneath it and prove we don't test the wrong artifact. | Kea result, artifact and view modules; no new language-specific Cant calls. |

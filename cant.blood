@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 struct Client { socket: str, handle: str, session: str, cwd: str = ".", config_path: str = "", home: str = "" }
 struct Problem { reason: str }
@@ -371,7 +371,7 @@ struct Room {
     older_cursor: Option<u64> = .None,
 }
 
-// Match Rust Kea's stable local human identity, not the invoking agent session.
+// Use a stable local human identity, independent of the invoking agent session.
 fn session_id(user: str) -> str {
     let slug = ""
     for c in user.chars() {

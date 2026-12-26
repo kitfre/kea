@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 fn fixture(first: u64) -> Room {
     let messages = Vec.new<Message>()
@@ -53,13 +53,13 @@ fn choice(id: str, name: str) -> Channel {
 
 test "filter prefers exact matches; refresh tracks selection by ID without opening a room" {
     let d = Desk.new()
-    d.nav.update([choice("ch-7", "kea"), choice("ch-2", "blood-kea")], "")
+    d.nav.update([choice("ch-7", "kea"), choice("ch-2", "demo-kea")], "")
     assert d.nav.selected() == "ch-2"
     let _ = d.key(tui.KeyEvent { code: '/' })
     for c in "KeA".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
     assert d.nav.selected() == "ch-7"
     let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
-    d.nav.update([choice("ch-1", "a-kea"), choice("ch-7", "kea"), choice("ch-2", "blood-kea")], "")
+    d.nav.update([choice("ch-1", "a-kea"), choice("ch-7", "kea"), choice("ch-2", "demo-kea")], "")
     assert d.nav.selected() == "ch-2"
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Open(1)
     assert d.room.is_none()
@@ -251,7 +251,7 @@ test "activity requires a working member and never moves the selection" {
     assert d.nav.working.is_empty()
 }
 
-test "a Cant send keeps Rust Kea's identity and encodes literal text as one frame" {
+test "a Cant send keeps the local human identity and encodes literal text as one frame" {
     let request = Request.ChannelSend {
         session_id: session_id("Fern.Field"), handle: "Fern.Field", target: "ch-7", body: "a\n\"b\"",
     }
@@ -267,7 +267,7 @@ test "up arrow scrolls row by row without DECSTBM hardware scroll bands" {
     provide { std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(60, 8, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(60, 8, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-other") }
         let bottom = d.stream.top()
         assert bottom == 5
@@ -300,7 +300,7 @@ test "streaming replies render markdown inline, keep a paused reader anchored, a
         d.nav.update([choice("ch-7", "garden")], "ch-7")
         d.nav.channels[0].members = ["sess-1"]
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(70, 12, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(70, 12, caps, tui.RunConfig { title: "Kea" })
 
         // Agent starts running and reports a tool activity, then streams markdown tokens anchored after seq 14.
         let c1 = Changes {}
@@ -397,7 +397,7 @@ test "unified Ctrl+X and x interrupt drafts, queued messages, and active turns w
         assert d.mode is .Read && d.live.has_queued("ch-7")
 
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(80, 12, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(80, 12, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
         let frame = screen.rt.out.to_str()?
         assert frame.contains("queued for @steward") && frame.contains("run now")
@@ -517,7 +517,7 @@ test "context cards open full-screen Activity with live tool details and agent m
 
         // The wide sidebar shows cards only until the selected agent is inspected.
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(140, 18, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(140, 18, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(2_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
         let f1 = screen.rt.capture_text()
         assert f1.contains("AGENTS (1)") && f1.contains("@steward") && !f1.contains("ACTIVITY")
@@ -688,7 +688,7 @@ test "search toggles room vs all-room scope, selects hits, and seeks straight to
         assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .JumpHit(0)
 
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(80, 14, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(80, 14, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
         let frame = screen.rt.out.to_str()?
         assert frame.contains("[all rooms]") && frame.contains("#woods")
@@ -750,7 +750,7 @@ test "composer soft-wraps long paragraphs at word boundaries and grows height au
         let _ = d.key(tui.KeyEvent { code: 'i' })
         let _ = d.draft.paste("typing a long sentence that wraps cleanly inside a narrow terminal")
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(36, 14, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(36, 14, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
         let frame = screen.rt.out.to_str()?
         assert frame.contains("typing a long") && frame.contains("wraps cleanly") && frame.contains("terminal")
@@ -872,20 +872,20 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         let _ = d.apply(.SkillsLoaded {
             revision: 0,
             entries: [
-                SkillEntry { name: "kea-apps", description: .Some("UI prototypes"), origin: .Workbench, effective_enabled: true },
+                SkillEntry { name: "kea-extensions", description: .Some("Wasm extensions"), origin: .Workbench, effective_enabled: true },
                 SkillEntry { name: "local-tool", description: .Some("Harness skill"), origin: .HarnessLocal { driver: "agy" }, effective_enabled: false },
             ],
             notice: "",
         }, 1)
         assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleSkill(0)
         assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .ReadSkill(0)
-        let _ = d.apply(.SkillDocLoaded { revision: 0, doc: SkillDoc { name: "kea-apps", origin_label: "workbench", markdown: "# Kea Apps\n\nHello **world**." } }, 2)
+        let _ = d.apply(.SkillDocLoaded { revision: 0, doc: SkillDoc { name: "kea-extensions", origin_label: "workbench", markdown: "# Kea Extensions\n\nHello **world**." } }, 2)
 
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(100, 18, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(100, 18, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
         let frame = screen.rt.out.to_str()?
-        assert frame.contains("SKILL · kea-apps") && frame.contains("Hello ")
+        assert frame.contains("SKILL · kea-extensions") && frame.contains("Hello ")
 
         // Wire check for Cant SkillRequest::List scope JSON shape: {"room":"ch-7"}.
         let wire = std.json.encode(SkillsWire {
@@ -932,7 +932,7 @@ test "usage screen orders sessions by context occupancy, renders metrics, and ju
         assert d.resolve_usage(mut runtime, tab, size) == .Stay
         assert d.usage.dashboard.page is .Sessions
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(120, 18, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(120, 18, caps, tui.RunConfig { title: "Kea" })
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
         let frame = screen.rt.out.to_str()?
         assert frame.contains("85% 850k/1.0M") && frame.contains("auto-rotate 80%") && frame.contains("6 tools")
@@ -982,7 +982,7 @@ test "short config panels show both rollover models without scrolling" {
         }), 0)
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         for width in [40u16, 65u16] {
-            let screen = Screen.new(width, 10, caps, tui.RunConfig { title: "Blood Kea" })
+            let screen = Screen.new(width, 10, caps, tui.RunConfig { title: "Kea" })
             let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }
             let frame = screen.rt.out.to_str()?
             assert frame.contains("gpt-6.3-astra") && frame.contains("gpt-6-luna")
@@ -997,7 +997,7 @@ test "config scroll follows selections, pages independently, and clamps on resiz
         room.prompts.common = .Some("First\nTwo\nThree\nFour\nFive\nSix\nSeven\nEight\nNine\nLast line")
         let d = Desk.new(.Some(move room))
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(65, 10, caps, tui.RunConfig { title: "Blood Kea" })
+        let screen = Screen.new(65, 10, caps, tui.RunConfig { title: "Kea" })
         let _ = d.key(tui.KeyEvent { code: ',' })
         for _ in 0..13u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
         let _ = screen.rt.render(0) { mut v => draw(mut v, mut d, "kea-you") }

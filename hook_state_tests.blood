@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 priv fn watched_desk() -> Desk {
     let room = fixture(1)
@@ -6,7 +6,7 @@ priv fn watched_desk() -> Desk {
     room.workspaces_rev = 4
     let d = Desk.new(.Some(move room))
     d.projects.mount = .Ready
-    d.extensions.dir = "/config/blood-kea"
+    d.extensions.dir = "/config/kea"
     move d
 }
 
@@ -164,7 +164,7 @@ test "hooks: a second save between polls restarts debounce instead of launching 
 test "hooks: debounced edits during Check produce one follow-up, only the fresh pass can trigger Test" {
     let d = watched_desk()
     let .Some(.Hook { ticket, job: .Load { config, .. } }) = d.toggle_hooks("/repo/demo", false) else { assert false; return }
-    assert config == "/config/blood-kea/hooks.janet" && d.hooks.active && d.hooks.loading
+    assert config == "/config/kea/hooks.janet" && d.hooks.active && d.hooks.loading
     d.finish_hook(ticket, .Ok(watch_load()), 0)
     assert !d.hooks.loading && d.tick_hooks(399_000_000).is_none()
     watch_scan(mut d, 400, 1)

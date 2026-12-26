@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 priv fn routing_desk() -> Desk {
     let room = fixture(1)
@@ -63,9 +63,9 @@ test "agent Build targets its own room even while viewing another; reattach disc
     let _ = d.plan(.Project(.Inspect))
     let caller = check_agent()
     caller.rev = 1
-    let request = ProjectQuery.Request { caller: caller.clone(), offer: action_offer("/tmp/bkea-build-3-1"), kind: .Build }
+    let request = ProjectQuery.Request { caller: caller.clone(), offer: action_offer("/tmp/kea-build-3-1"), kind: .Build }
     let .Ok((receipt, .Some(.RunProject { plan, room, path, rev, .. }))) = d.projects.query("build", move request) else { assert false; return }
-    assert receipt.action == "blood.build" && plan.output() == "/tmp/bkea-build-3-1/app"
+    assert receipt.action == "blood.build" && plan.output() == "/tmp/kea-build-3-1/app"
     assert room == "ch-7" && rev == 1 && path == "/repo/demo" && d.projects.running("ch-7") && !d.projects.running("ch-8")
     assert d.projects.detail is .Some(detail) && detail.kind == .Check && d.projects.run_for("ch-8", path, 0).is_none()
     let changes = Changes {}
@@ -91,15 +91,15 @@ test "local Build keeps the reviewed output, locks selection and gets a new path
     d.cfg.room_cursor = 3
     let _ = d.plan(.Project(.Inspect))
     let ticket = d.projects.ticket
-    d.projects.inspected(ticket, .Ok(action_offer("/tmp/bkea-build-1-1")))
+    d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-1")))
     d.cfg.project_shown = d.project_review()
     assert d.cfg.project_shown.is_some()
     d.cfg.scroll.top = 3
     let _ = d.plan(.Project(.Previous))
     assert d.cfg.project_shown.is_none() && d.cfg.scroll.top == 0
-    d.projects.inspected(ticket, .Ok(action_offer("/tmp/bkea-build-1-2")))
+    d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-2")))
     let .Some(.RunProject { run_id, plan, path, caller: .None, .. }) = d.plan(.Project(.Run)) else { assert false; return }
-    assert path == "/repo/demo" && plan.kind == .Build && plan.output() == "/tmp/bkea-build-1-1/app"
+    assert path == "/repo/demo" && plan.kind == .Build && plan.output() == "/tmp/kea-build-1-1/app"
     assert d.projects.current is .Some(r) && r.receipt.action == "blood.build"
     let _ = d.plan(.Project(.Next))
     assert d.projects.detail is .Some(detail) && detail.kind == .Build
@@ -108,10 +108,10 @@ test "local Build keeps the reviewed output, locks selection and gets a new path
     let _ = d.plan(.Project(.Next))
     assert d.projects.detail is .Some(detail) && detail.kind == .Build
     let _ = d.plan(.Project(.Refresh))
-    d.projects.inspected(ticket, .Ok(action_offer("/tmp/bkea-build-1-1")))
+    d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-1")))
     assert d.plan(.Project(.Run)).is_none()
-    d.projects.inspected(d.projects.ticket, .Ok(action_offer("/tmp/bkea-build-1-3")))
-    assert d.plan(.Project(.Run)) is .Some(.RunProject { plan: fresh, .. }) && fresh.output() == "/tmp/bkea-build-1-3/app"
+    d.projects.inspected(d.projects.ticket, .Ok(action_offer("/tmp/kea-build-1-3")))
+    assert d.plan(.Project(.Run)) is .Some(.RunProject { plan: fresh, .. }) && fresh.output() == "/tmp/kea-build-1-3/app"
 }
 
 test "agent Test replaces a fresh local selection, never falls back to Check or revives a detached detail" {
@@ -121,7 +121,7 @@ test "agent Test replaces a fresh local selection, never falls back to Check or 
     let _ = d.key(tui.KeyEvent { code: 'f' })
     d.cfg.room_cursor = 3
     let _ = d.plan(.Project(.Inspect))
-    let offer = action_offer("/tmp/bkea-build-2-1")
+    let offer = action_offer("/tmp/kea-build-2-1")
     d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
     let _ = d.plan(.Project(.Run))
     let .Some(local) = d.projects.current else { assert false; return }
@@ -161,11 +161,11 @@ test "receipt eviction never uncovers the original Build plan or a late inspecti
     d.cfg.room_cursor = 3
     let _ = d.plan(.Project(.Inspect))
     let ticket = d.projects.ticket
-    let offer = action_offer("/tmp/bkea-build-4-1")
+    let offer = action_offer("/tmp/kea-build-4-1")
     d.projects.inspected(ticket, .Ok(offer.clone()))
     let _ = d.plan(.Project(.Previous))
     let .Some(.RunProject { run_id, plan, .. }) = d.plan(.Project(.Run)) else { assert false; return }
-    assert plan.kind == .Build && plan.output() == "/tmp/bkea-build-4-1/app" && d.projects.ticket != ticket
+    assert plan.kind == .Build && plan.output() == "/tmp/kea-build-4-1/app" && d.projects.ticket != ticket
     d.projects.finished(run_id, .Ok(ProjectReport { status: "passed" }))
     let other = check_agent()
     other.room = "ch-8"

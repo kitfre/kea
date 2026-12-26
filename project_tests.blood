@@ -1,10 +1,10 @@
-namespace blood_kea
+namespace kea
 
 priv const PROJECT_SESSIONS: str = r#"{"type":"sessions","sessions":[{"id":"agent","status":"running","driver":"pi","handle":"fern","channelId":"ch-7"}]}"#
 
 priv fn project_channel() -> Channel {
     Channel { id: "ch-7", name: .Some("demo"), kind: "room", visibility: "private", members: ["kea-you", "agent"],
-        workspaces: [ChannelWorkspace { path: "/code/cant" }, ChannelWorkspace { path: "/code/blood-kea" }] }
+        workspaces: [ChannelWorkspace { path: "/code/cant" }, ChannelWorkspace { path: "/code/kea" }] }
 }
 
 priv fn project_metadata(channel: Channel) -> str {
@@ -17,11 +17,11 @@ test "project actions: fresh Pi room membership, exact project, one set of recip
     let replies = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
-        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/code/blood-kea" }
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/code/kea" }
         let room = project_metadata(project_channel())
-        std.sys.Fs.make_dir_all("/code/blood-kea")?
-        std.sys.write_text("/code/blood-kea/package.blood", "")?
-        std.sys.write_text("/code/blood-kea/workspace.blood", "")?
+        std.sys.Fs.make_dir_all("/code/kea")?
+        std.sys.write_text("/code/kea/package.blood", "")?
+        std.sys.write_text("/code/kea/workspace.blood", "")?
         std.sys.Fs.make_dir_all("/code/cant/extensions")?
         std.sys.write_text("/code/cant/extensions/package.blood", "")?
         std.sys.Fs.make_dir_all("/code/cant/package.blood")?
@@ -31,14 +31,14 @@ test "project actions: fresh Pi room membership, exact project, one set of recip
         let caller = client.project_caller("agent")?
         assert caller.id == "agent" && caller.handle == "fern" && caller.room == "ch-7"
         assert replies.try_send(room.clone()) is .Ok(_)
-        let found = client.project_actions(caller, "blood-kea")?
-        assert found.project == "blood-kea" && found.cwd == "/code/blood-kea"
+        let found = client.project_actions(caller, "kea")?
+        assert found.project == "kea" && found.cwd == "/code/kea"
         assert found.evidence == ["package.blood", "workspace.blood"]
         assert found.actions.len() == 3 && found.actions[0].kind == .Check
         assert found.actions[0].build_dir.is_empty() && found.actions[0].argv() == ["blood", "check", "--json"]
         assert found.plan(.Test) is .Some(t) && t.build_dir.is_empty() && t.argv() == ["blood", "test", "--json"]
         let .Some(build) = found.plan(.Build) else { assert false; return }
-        assert build.output().starts_with("/tmp/bkea-build-") && build.output().ends_with("/app")
+        assert build.output().starts_with("/tmp/kea-build-") && build.output().ends_with("/app")
         assert build.argv() == ["blood", "build", "--release", "--json", "-o", build.output()]
         assert (try std.sys.Fs.lstat(build.build_dir)) is .Err(_)
         assert replies.try_send(room.clone()) is .Ok(_)
@@ -104,7 +104,7 @@ test "Project launch revalidates the requesting session, exact attachment and re
     provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
         let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern" }
-        let root = "/code/blood-kea"
+        let root = "/code/kea"
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text("$root/package.blood", "")?
         let ch = project_channel()
@@ -126,13 +126,13 @@ test "Project launch revalidates the requesting session, exact attachment and re
         let absolute = try { let _ = client.project_actions(caller, root)?; false } catch { Problem { .. } => true }
         assert absolute
         let changed = ch.clone()
-        changed.workspaces[1].path = "/other/blood-kea"
+        changed.workspaces[1].path = "/other/kea"
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
         let swapped = try { client.validate_project("ch-7", root, .None, .Check)?; false } catch { Problem { .. } => true }
         assert swapped
         changed.workspaces.push(ChannelWorkspace { path: root.clone() })
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
-        let ambiguous = try { let _ = client.project_actions(caller, "blood-kea")?; false } catch { Problem { .. } => true }
+        let ambiguous = try { let _ = client.project_actions(caller, "kea")?; false } catch { Problem { .. } => true }
         assert ambiguous
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
         client.validate_project("ch-7", root, .None, .Check)?
@@ -158,7 +158,7 @@ test "Project actions bind discovery and launch to the attachment revision even 
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let root = "/code/blood-kea"
+        let root = "/code/kea"
         std.sys.Fs.make_dir_all(root)?
         std.sys.write_text("$root/package.blood", "")?
         let ch = project_channel()
@@ -173,7 +173,7 @@ test "Project actions bind discovery and launch to the attachment revision even 
 
         ch.workspaces_rev = 7
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        let discovery = try { let _ = client.project_actions(caller, "blood-kea")?; false } catch { Problem { .. } => true }
+        let discovery = try { let _ = client.project_actions(caller, "kea")?; false } catch { Problem { .. } => true }
         assert discovery
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
         let local = try { client.validate_project("ch-7", root, .None, .Build, 5)?; false } catch { Problem { .. } => true }

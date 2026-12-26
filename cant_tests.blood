@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 struct CantCall { socket: str, line: str, timeout_ns: u64 }
 
@@ -209,7 +209,7 @@ test "Cant v2: sequenced channel_deleted revokes hooks, REPL and project attachm
 
 test "Cant v2: live HTTP RPC over Unix and loopback TCP decodes success and daemon errors uniformly" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Cant.Live } {
-        let tmp = std.r#test.TempDir.with_prefix("bkea-rpc")?
+        let tmp = std.r#test.TempDir.with_prefix("kea-rpc")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("cant.sock")?
         let unix = std.sys.Unix.listen(path, 1)?
@@ -248,7 +248,7 @@ test "Cant v2: live HTTP RPC over Unix and loopback TCP decodes success and daem
 
 test "Cant v2: subscribe sends a masked cold or warm sync and keeps pipelined frames" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        let tmp = std.r#test.TempDir.with_prefix("bkea-sync")?
+        let tmp = std.r#test.TempDir.with_prefix("kea-sync")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let client = Client { socket: tmp.join("cant.sock")?, session: "s", handle: "h" }
         let listener = std.sys.Unix.listen(client.socket, 1)?

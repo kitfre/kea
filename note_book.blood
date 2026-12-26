@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 @derive(Copy, Eq)
 enum NoteTone { Amber, Lavender, Mint, Sky, Soft }
@@ -216,7 +216,7 @@ priv fn put_note_field(row: std.json.Value, key: str, value: std.json.Value) -> 
 }
 
 // A projection may skip malformed tags. Never use that as evidence the wire
-// field is empty or safe to overwrite. Null, as in Rust Kea, means missing.
+// field is empty or safe to overwrite. Null means missing.
 priv fn labelled_row(row: std.json.Value, card: NoteCard, label: NoteLabel, fill_missing: bool)
     -> Option<std.json.Value> fails { Problem } {
     if row.get_view("title") is .Some(old) && !old.is_null() && !old.is_str() {

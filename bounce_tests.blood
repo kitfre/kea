@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 priv const BOUNCE_ROOM: str = r#"{"type":"channels","channels":[{"id":"ch-7","name":"demo","kind":"room","visibility":"private","memberIds":["a","b","c"]}]}"#
 priv const BOUNCE_PREVIEW: str = r#"{"type":"channel_bounce_plan","channel_id":"ch-7","revision":" opaque ","agents":[
@@ -40,8 +40,9 @@ test "Bounce: only confirmation sends the exact revision and both source documen
         assert wire.field("type")?.as_str()? == "channel_bounce"
         assert wire.field("channel_id")?.as_str()? == "ch-7" && wire.field("revision")?.as_str()? == " opaque "
         let docs = wire.field("documents")?.decode<Vec<str>>()?
-        assert docs == workbench_skills() && docs.len() == 2
-        assert docs[0].len() == 42755 && docs[1].len() == 6245
+        assert docs == workbench_skills() && docs.len() == 1
+        assert docs[0].starts_with("---\nname: kea-extensions\ndescription: ")
+        assert docs[0].contains("\n---\n") && docs[0].contains("kea_v3")
         assert calls.try_recv() is .Err(.Empty)
     }
 }

@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // The cursor belongs to the filtered list, never to the send destination.
 struct Navigator {
@@ -85,7 +85,7 @@ fn Navigator.filter(mut n: Navigator, prefer: str) {
         let ch = n.channels[i]
         let name = std.text.lower(ch.label())
         if !needle.is_empty() && !name.contains(needle) && !ch.id.contains(needle) { continue }
-        // A typed “kea” should beat “blood-kea”; a list refresh keeps the chosen ID.
+        // A typed “kea” should beat “demo-kea”; a list refresh keeps the chosen ID.
         let exact = !needle.is_empty() && (name == needle || ch.id == needle)
         if ch.id == prefer || (prefer.is_empty() && exact) { n.cursor = n.visible.len() }
         n.visible.push(i)

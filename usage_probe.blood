@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 @derive(Copy)
 enum ProbeKind { Codex, Agy }
@@ -40,7 +40,7 @@ fn probe_program(kind: ProbeKind, program: str, timeout_ns: u64) -> ProbeResult
 priv fn probe_stdout(mut child: std.sys.IoChild, kind: ProbeKind, deadline: u64) -> ProbeResult
     needs { std.sys.Clock } fails { std.sys.IoError } {
     if kind is .Codex {
-        let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"blood_kea","title":"Blood Kea","version":"0.1.0"}}}"#
+        let init = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"kea","title":"Kea","version":"0.1.0"}}}"#
         child.write_all("$init\n")?
     }
     let bytes = std.bytes.Bytes.new()

@@ -1,9 +1,9 @@
-namespace blood_kea
+namespace kea
 
 priv fn project_desk() -> Desk {
     let room = fixture(1)
-    room.workspaces.push(ChannelWorkspace { path: "/code/blood-kea" })
-    room.workspaces.push(ChannelWorkspace { path: "/fork/blood-kea" })
+    room.workspaces.push(ChannelWorkspace { path: "/code/kea" })
+    room.workspaces.push(ChannelWorkspace { path: "/fork/kea" })
     Desk.new(.Some(move room))
 }
 
@@ -13,7 +13,7 @@ test "chat project hint yields to room, visibility and status on a phone" {
         d.online = true
         let app = tui.TestApp.new<Intent>(90, 14)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.row(0).contains("#garden · private") && app.row(0).contains("f ◆ blood-kea +1")
+        assert app.row(0).contains("#garden · private") && app.row(0).contains("f ◆ kea +1")
         assert app.row(0).ends_with("● live") && !app.row(0).contains("/code/")
         d.online = false
         app.resize(36, 14)
@@ -46,12 +46,12 @@ test "Projects shows distinct paths, the primary folder and the trailing attach 
         d.daemon = .Some(DaemonStatus { version: "test" })
         let app = tui.TestApp.new<Intent>(100, 20)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Projects (2)") && app.contains("› ◆ blood-kea · Primary")
+        assert app.contains("Projects (2)") && app.contains("› ◆ kea · Primary")
         assert app.contains("New agents start here") && app.contains("files stay on disk") && app.contains("0 REPLs")
         for _ in 0..2u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
         app.resize(36, 14)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("/code/blood-kea") && app.contains("/fork/blood-kea")
+        assert app.contains("/code/kea") && app.contains("/fork/kea")
         assert app.contains("› + Attach folder") && app.row(13).contains("d Detach")
     }
 }
@@ -102,7 +102,7 @@ priv fn ui_project_offer() -> ProjectActions {
         actions: [
             ProjectPlan { kind: .Check },
             ProjectPlan { kind: .Test },
-            ProjectPlan { kind: .Build, build_dir: "/tmp/bkea-build-12-34" },
+            ProjectPlan { kind: .Build, build_dir: "/tmp/kea-build-12-34" },
         ] }
 }
 
@@ -160,7 +160,7 @@ test "a running agent Check points f to the exact folder, with no manual action 
         d.projects.mount = .Ready
         let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern" }
         let offer = ui_project_offer()
-        offer.cwd = "/fork/blood-kea"
+        offer.cwd = "/fork/kea"
         let _ = d.projects.query("check-1", .Request { caller, offer, kind: .Check })
         let app = tui.TestApp.new<Intent>(36, 14)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
@@ -173,7 +173,7 @@ test "a running agent Check points f to the exact folder, with no manual action 
         app.resize(36, 9)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert app.contains("Check · Running") && app.contains("Requested by @fern")
-        assert app.contains("/fork/blood-kea") && !app.contains("Run once") && !app.contains("Decline")
+        assert app.contains("/fork/kea") && !app.contains("Run once") && !app.contains("Decline")
         let detach = tui.KeyEvent { code: 'd' }
         assert d.key(tui.KeyEvent { code: 'r' }) == .Stay && d.key(detach) == .Stay
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
@@ -185,7 +185,7 @@ test "a running agent Check points f to the exact folder, with no manual action 
         next.workspaces_rev += 1
         d.refresh(move next)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("/fork/blood-kea") && !app.contains("Check · Passed")
+        assert app.contains("/fork/kea") && !app.contains("Check · Passed")
     }
 }
 
@@ -198,14 +198,14 @@ test "when a project disappears, d cannot detach the next folder until Esc and r
         let app = tui.TestApp.new<Intent>(36, 14)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         let room = fixture(1)
-        room.workspaces = [ChannelWorkspace { path: "/fork/blood-kea" }]
+        room.workspaces = [ChannelWorkspace { path: "/fork/kea" }]
         d.refresh(move room)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         let detach = tui.KeyEvent { code: 'd' }
         assert app.contains("Attachment changed") && d.key(detach) == .Stay
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("/fork/blood-kea") && d.key(detach) == .RemoveWorkspace(0)
+        assert app.contains("/fork/kea") && d.key(detach) == .RemoveWorkspace(0)
     }
 }
 
@@ -234,10 +234,10 @@ test "project arrows on a phone require the new action and build output to be pa
         assert d.key(r) == .Stay && app.contains("PgDn")
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("blood build --release --json -o") && app.contains("/tmp/bkea-build-12-34/app")
+        assert app.contains("blood build --release --json -o") && app.contains("/tmp/kea-build-12-34/app")
         let start = d.key(r)
         let .Some(.RunProject { plan, path, run_id, .. }) = d.plan(start) else { assert false; return }
-        assert plan.kind is .Build && plan.output() == "/tmp/bkea-build-12-34/app" && path == "/code/probe"
+        assert plan.kind is .Build && plan.output() == "/tmp/kea-build-12-34/app" && path == "/code/probe"
         assert d.key(right) == .Stay
         d.projects.finished(run_id, .Ok(ProjectReport { status: "passed", exit_code: .Some(0), artifact: .Some(plan.output()) }))
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }

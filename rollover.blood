@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // Cant stores managed sessions and small-agent calls in separate config sections.
 @derive(Copy, Eq)
@@ -126,7 +126,7 @@ priv fn save_backup(path: str, target: BackupTarget, expected: Option<Backup>, n
     needs { std.sys.Fs } fails { Problem, std.sys.IoError, std.json.Bad } {
     let dir = std.path.parent(path) ?? "."
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
-    // Use Rust Kea's sibling config.lock and re-read inside it.
+    // Lock the sibling config.lock and re-read the config under the lock.
     let lock = std.path.with_extension(path, "lock") ?? "$path.lock"
     std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking) {
         let root = read_config(path)?

@@ -6,7 +6,7 @@ Each time you ask for the next number it adds one. What happens to
 that number when you make the terminal narrower?
 
 Kea runs the extension as a guest in a sandbox with no imports.
-The host, `bkea`, owns the terminal and handles all access to files
+The host, `kea`, owns the terminal and handles all access to files
 and the network. Between calls it keeps the guest's state as bytes.
 Only the guest knows what those bytes mean.
 

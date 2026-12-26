@@ -59,9 +59,9 @@ code. On the page, `]` opens the next chapter, Channels & Rooms.
 
 ## Leave a draft in a room
 
-From a shell, run `bkea` with Cant running locally to open Home.
+From a shell, run `kea` with Cant running locally to open Home.
 You can also go straight to
-a room by name or ID, for example `bkea attach garden`.
+a room by name or ID, for example `kea attach garden`.
 
 If you're in the book, press `q` on the page to close it. At Home,
 pick a channel with `j` or `k` and press `Enter`. You start in Read

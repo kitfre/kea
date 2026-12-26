@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 priv fn voice_status(mut v: tui.View<Intent>, s: VoiceState, width: u64) {
     if !s.title.is_empty() { extension_text(mut v, width, s.title, sky()) }
@@ -54,14 +54,14 @@ fn draw_voice_setup(mut v: tui.View<Intent>, s: VoiceState, width: u64) {
     let heading = if remove { "  REMOVE VOICE" } else { "  INSTALL VOICE" }
     v.text(heading, tui.TextOptions { height: .Fixed(1), foreground: amber(), bold: true })
     if remove {
-        extension_text(mut v, width, "Delete only Blood Kea’s managed recognizer and model (~690 MiB). Removal cannot be cancelled once confirmed.", ink())
+        extension_text(mut v, width, "Delete only Kea’s managed recognizer and model (~690 MiB). Removal cannot be cancelled once confirmed.", ink())
     } else {
         extension_text(mut v, width, "Linux x86_64 · sherpa-onnx-microphone + Nemotron 3.5 0.6B int8", ink())
         extension_text(mut v, width, "Uses your microphone on demand for local dictation. No system service.", ink())
         extension_text(mut v, width, "Download ~867 MiB from k2-fsa/sherpa-onnx on GitHub. Both archives are SHA-256 verified.", ink())
         extension_text(mut v, width, "Model license: NVIDIA Nemotron. Allow 1.3 GB free (~690 MiB installed).", ink())
     }
-    extension_text(mut v, width, "Location: $$XDG_DATA_HOME/blood-kea/voice (default ~/.local/share/blood-kea/voice)", soft())
+    extension_text(mut v, width, "Location: $$XDG_DATA_HOME/kea/voice (default ~/.local/share/kea/voice)", soft())
     extension_text(mut v, width, "The Voice switch and existing speech service stay unchanged.", soft())
     extension_text(mut v, width, if remove { "Remove managed Voice?" } else { "Download and install?" }, amber())
 }

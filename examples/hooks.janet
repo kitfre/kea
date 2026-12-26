@@ -1,4 +1,4 @@
-# Review before copying to ~/.config/blood-kea/hooks.janet. This replaces
+# Review before copying to ~/.config/kea/hooks.janet. This replaces
 # the built-ins. Space starts watching only the folder selected in Projects.
 (def tell-me-when-green
   (fn [name]
@@ -15,12 +15,12 @@
    (fn [{:project project :status status}]
      (if (= status :passed)
        # Test executes checkout code. Remove this branch to just check.
-       (if (= project "blood-kea") [:run :blood.test])
+       (if (= project "kea") [:run :blood.test])
        [:notify (string project ": Check " status)])))
 
  (hooks/once :test/finished :regression
    (tell-me-when-green
-     "blood_kea.receipt eviction never uncovers the original Build plan or a late inspection"))
+     "kea.receipt eviction never uncovers the original Build plan or a late inspection"))
 
  (hooks/on :usage/changed :low-quota
    (fn [{:provider provider :remaining remaining}]

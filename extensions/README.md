@@ -1,4 +1,4 @@
-# Blood Kea extensions
+# Kea extensions
 
 Three Wasm guests ship with the client. [Usage](usage/usage.blood) and [Compaction](compaction/compaction.blood) are on by default; [Voice](voice/voice.blood) is opt-in. The native Config → 5 Extensions tab remains usable even if the guest fails. The app and this workspace share `sdk/` and `bridge/`. The build script compiles the guests first, then embeds `usage.wasm`, `compaction.wasm` and `voice.wasm` in the Rust static library and builds an independent counter demo. Rebuild the client from the repository root after running the script.
 

@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 @derive(Copy, Eq)
 enum ProjectKind { Check, Test, Build }
@@ -160,7 +160,7 @@ fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Pro
         let (pid, nonce) = std.sys.Fs.temp_seed(path)
         actions.push(ProjectPlan { kind: .Check })
         actions.push(ProjectPlan { kind: .Test })
-        actions.push(ProjectPlan { kind: .Build, build_dir: "/tmp/bkea-build-$pid-$nonce" })
+        actions.push(ProjectPlan { kind: .Build, build_dir: "/tmp/kea-build-$pid-$nonce" })
     }
     ProjectActions { project, cwd: path.clone(), evidence, actions }
 }

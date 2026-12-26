@@ -1,4 +1,4 @@
-namespace blood_kea
+namespace kea
 
 // Mixed policy and the daemon primary are separate commands on Cant's wire.
 @derive(std.Json, Copy, Eq)
@@ -203,7 +203,7 @@ priv fn Client.primary_page(client: Client, target: ColonTarget, args: str) -> C
         ] }
     }
     if args == primary.guest { return ColonPage { title, body: "Already running $args. No change." } }
-    let warning = if other == "monty" { "\nEphemeral Monty has no room REPL or switch back in bkea." } else { "" }
+    let warning = if other == "monty" { "\nEphemeral Monty has no room REPL or switch back in Kea." } else { "" }
     ColonPage {
         title, body: "Switch ${primary.guest} → $other and restart Cant for everyone?\nChanges the saved primary for the entire daemon, not just this channel.$warning",
         apply: .Some(.Lang(.Switch { target: target.clone(), primary })),
