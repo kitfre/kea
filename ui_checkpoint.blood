@@ -63,6 +63,12 @@ fn Desk.checkpoint_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     .Stay
 }
 
+// Cant may report the most recently created checkpoint rather than the active one.
+fn CheckpointStats.matches(stats: CheckpointStats, sess: Session) -> bool {
+    let .Some(id) = sess.active_checkpoint_id else { return true }
+    stats.checkpoint_id.is_empty() || stats.checkpoint_id == id
+}
+
 fn pressure_color(reading: CompactionReading) -> tui.Color {
     match reading.plan.pressure { .Normal => mint(), .Warning => amber(), .Due => rose() }
 }

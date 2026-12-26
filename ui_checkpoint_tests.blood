@@ -62,12 +62,50 @@ test "agent cards and history show the effective window without changing pane he
         let app = tui.TestApp.new<Intent>(36, 18)
         let _ = d.key(tui.KeyEvent { code: 'a' })
         let _ = app.draw { mut v => context_panel(mut v, mut d, 36, true) }
-        assert app.row(1).contains("@fern") && app.row(4).contains("ctx ~75%/80% warning")
+        assert app.row(1).contains("@fern") && app.row(4).contains("ctx ~75%/80% warning ↻") && !app.contains("rotated")
         assert app.row(4).ends_with("╯") && app.row(5).contains("@ash")
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
         let _ = app.draw { mut v => context_panel(mut v, mut d, 36, true) }
-        assert app.contains("~75% 75k/100k warning") && app.contains("CP cp-live · last seed 851")
+        assert app.contains("~75% 75k/100k warning") && app.contains("↻ cp-live · last seed 851")
+        d.extensions.compaction = false
+        d.live.agents[0].compaction = .None
+        d.live.agents[0].session.active_checkpoint_id = .None
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 36, true) }
+        assert app.contains("↻ manual · cp-previous · 851 seed")
     }
+}
+
+test "live rotation fits the four-row border and returns to a quiet mark on the next turn" {
+    let d = checkpoint_desk()
+    let app = tui.TestApp.new<Intent>(28, 4)
+    let _ = app.draw { mut v => activity_pane(mut v, d.live.agents[0], 28, false) }
+    assert app.row(3) == "╰─ ctx ~75%/80% warning ↻ ─╯"
+    let batch = Changes {}
+    batch.frame(r#"{"kind":"event","seq":1,"event":{"event":"session_updated","session":{"id":"fern","channelId":"ch-7","status":"running","activeCheckpointId":"cp-new","lastCheckpointStats":{"checkpointId":"cp-new","trigger":"auto_threshold","seedTokens":11200},"contextUsage":{"usedTokens":75000,"contextWindow":100000}}}}"#, mut d, "me", 2)?
+    assert d.live.agents[0].rotated_live
+    let _ = app.draw { mut v => activity_pane(mut v, d.live.agents[0], 28, false) }
+    assert app.row(3) == "╰─ ~75% warning ↻ rotated ─╯"
+    app.resize(46, 5)
+    let _ = app.draw { mut v =>
+        v.col(tui.Box.fill()) { mut v =>
+            activity_pane(mut v, d.live.agents[0], 46, false)
+            activity_compact(mut v, d.live.agents[0], 46, 0)
+        }
+    }
+    assert app.row(3).contains("warning ↻ rotated · 11k") && app.row(4).contains("~75% ↻")
+    d.live.agents[0].session.last_checkpoint_stats = .Some(CheckpointStats { checkpoint_id: "cp-previous", seed_tokens: 851 })
+    let _ = app.draw { mut v => activity_pane(mut v, d.live.agents[0], 46, false) }
+    assert app.row(3).ends_with("warning ↻ rotated ─╯")
+    d.live.agents[0].compaction = .None
+    batch.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_updated","session":{"id":"fern","channelId":"ch-7","status":"running","activeCheckpointId":"cp-new"}}}"#, mut d, "me", 3)?
+    assert !d.live.agents[0].rotated_live
+    let _ = app.draw { mut v =>
+        v.col(tui.Box.fill()) { mut v =>
+            activity_pane(mut v, d.live.agents[0], 46, false)
+            activity_compact(mut v, d.live.agents[0], 46, 0)
+        }
+    }
+    assert app.row(3).ends_with(" ↻ ─╯") && app.row(4).contains("↻") && !app.contains("rotated")
 }
 
 test "rotation cap is staged, visible before apply, and restricted to the owning room" {

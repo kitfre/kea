@@ -64,25 +64,35 @@ priv fn action_row(mut v: tui.View<Intent>, width: u64, edge: tui.Color, step: A
 
 // Use the border, not a fifth row or a slot in the activity history.
 priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge: tui.Color) {
-    let .Some(r) = a.compaction else {
+    let space = width.saturating_sub(6)
+    let mark = if a.session.active_checkpoint_id.is_none() { "" } else if a.compaction.is_some() { " ↻" } else { "↻" }
+    if space < 3 || (a.compaction.is_none() && mark.is_empty()) {
         v.text("╰${std.text.repeat("─", width.saturating_sub(2))}╯", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: edge })
         return
     }
-    let pct = context_percent(a.session)
-    let limit = if r.plan.limit is .Some(p) { "/$p%" } else { "" }
-    let state = if r.plan.pressure is .Normal { "" } else { " ${pressure_label(r)}" }
-    let label = "ctx $pct$limit$state"
-    let space = width.saturating_sub(6)
-    if label.len() > space { label = "$pct$state" }
-    if a.session.active_checkpoint_id is .Some(cp) {
-        let suffix = " · ${clean_one_line(cp)}"
-        if label.str_width() + suffix.str_width() <= space { label.push(suffix) }
+    let fresh = if a.rotated_live { " rotated" } else { "" }
+    let label = ""
+    if a.compaction is .Some(r) {
+        let pct = context_percent(a.session)
+        let limit = if r.plan.limit is .Some(p) { "/$p%" } else { "" }
+        let state = if r.plan.pressure is .Normal { "" } else { " ${pressure_label(r)}" }
+        label = "ctx $pct$limit$state"
+        if label.str_width() + mark.str_width() + fresh.len() > space { label = "$pct$state" }
+        label = make_preview(label, space.saturating_sub(mark.str_width()))
     }
-    let badge = make_preview(label, space)
-    let rule = std.text.repeat("─", width.saturating_sub(badge.str_width() + 5))
+    let remaining = space.saturating_sub(label.str_width())
+    if a.rotated_live && mark.str_width() + fresh.len() <= remaining {
+        mark.push(fresh)
+        if a.session.last_checkpoint_stats is .Some(stats) && stats.matches(a.session) {
+            let seed = " · ${token_label(stats.seed_tokens)}"
+            if mark.str_width() + seed.str_width() <= remaining { mark.push(seed) }
+        }
+    }
+    let rule = std.text.repeat("─", width.saturating_sub(label.str_width() + mark.str_width() + 5))
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.span("╰$rule ", tinted(edge))
-        v.span(badge, tui.Style { foreground: pressure_color(r), bold: r.alert })
+        if a.compaction is .Some(r) { v.span(label, tui.Style { foreground: pressure_color(r), bold: r.alert }) }
+        v.span(mark, tinted(sky()))
         v.span(" ─╯", tinted(edge))
     }
 }
@@ -151,7 +161,8 @@ fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u6
     let space = available.saturating_sub(badge.str_width())
     let waiting = a.session.status == "waiting_permission"
     let cue = if a.compaction.is_some() && space >= 30 { " ${context_percent(a.session)}" } else { "" }
-    space -= cue.len()
+    let mark = if a.session.active_checkpoint_id.is_some() && space >= 30 { " ↻" } else { "" }
+    space = space.saturating_sub(cue.str_width() + mark.str_width())
     let label = if waiting && space < 34 { " · Permission" }
                 else if a.replying && a.session.status == "running" { " is replying" }
                 else { " · ${face.label}" }
@@ -163,6 +174,7 @@ fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u6
         v.span(prefix, tinted(face.color))
         v.span("$line$dur", tinted(if waiting { amber() } else { ink() }))
         if a.compaction is .Some(r) { v.span(cue, tui.Style { foreground: pressure_color(r), bold: r.alert }) }
+        v.span(mark, tinted(sky()))
         v.span(badge, tinted(soft()))
     }
 }

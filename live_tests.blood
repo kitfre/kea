@@ -4,6 +4,27 @@ priv fn live_session(status: str, id: str = "a", room: str = "one") -> Session {
     Session { id: id.clone(), channel: .Some(room.clone()), status: status.clone() }
 }
 
+test "live: only an observed checkpoint change survives as a rotation notice" {
+    let live = Live {}
+    let sess = live_session("idle")
+    live.seed([sess.clone()], 1)
+    sess.active_checkpoint_id = .Some("cp-1")
+    let _ = live.upsert_session(sess.clone(), 2)
+    let _ = live.upsert_session(sess.clone(), 3)
+    assert live.agents[0].rotated_live
+    live.seed([sess.clone()], 4)
+    assert !live.agents[0].rotated_live
+    sess.active_checkpoint_id = .Some("cp-2")
+    let _ = live.upsert_session(sess.clone(), 5, true)
+    assert !live.agents[0].rotated_live
+    sess.active_checkpoint_id = .Some("cp-3")
+    let _ = live.upsert_session(sess.clone(), 6)
+    assert live.agents[0].rotated_live
+    sess.status = "stopped"
+    let _ = live.upsert_session(move sess, 7)
+    assert !live.agents[0].rotated_live
+}
+
 test "live: finish deadlines are room-local, future only and independent of real busy state" {
     let live = Live {}
     live.seed([live_session("running"), live_session("starting", "b"), live_session("running", "c", "two")], 1)

@@ -39,6 +39,7 @@ struct AgentState {
     history: ActivityHistory = .Cold,
     compaction: Option<CompactionReading> = .None,
     compaction_due: bool = false,
+    rotated_live: bool = false,
 }
 
 struct QueuedTarget {
@@ -169,13 +170,17 @@ priv fn new_agent(move sess: Session, now_ns: u64) -> AgentState {
 
 // Session snapshots and feed updates share a single turn boundary. A finish
 // is a display deadline, never a substitute for the actual busy status.
-priv fn AgentState.observe(mut a: AgentState, move sess: Session, now_ns: u64) {
+priv fn AgentState.observe(mut a: AgentState, move sess: Session, now_ns: u64, live_update: bool) {
     if a.session.channel != sess.channel {
         a = new_agent(move sess, now_ns)
         return
     }
     // A new checkpoint re-arms the cue even if token counts haven't changed.
-    if a.session.active_checkpoint_id != sess.active_checkpoint_id { a.compaction_due = false }
+    let changed = a.session.active_checkpoint_id != sess.active_checkpoint_id
+    if changed { a.compaction_due = false }
+    // Snapshots restore the checkpoint, never the transient rotation notice.
+    a.rotated_live = live_update && sess.status != "stopped" && sess.active_checkpoint_id.is_some()
+        && (changed || (a.rotated_live && sess.status != "running"))
     let prev = a.session.status
     let busy = busy_status(sess.status)
     // A refresh may have missed the intermediate idle event. The last
@@ -211,7 +216,7 @@ fn Live.seed(mut live: Live, move sessions: Vec<Session>, now_ns: u64) {
     for sess in move sessions {
         if live.find_agent(sess.id) is .Some(i) {
             let a = live.agents.swap_remove(i) ?? continue
-            a.observe(move sess, now_ns)
+            a.observe(move sess, now_ns, false)
             next.push(move a)
         } else { next.push(new_agent(move sess, now_ns)) }
     }
@@ -277,6 +282,7 @@ fn Live.prune_empty_queued(mut live: Live) {
 
 priv fn AgentState.clear_activity(mut a: AgentState) {
     a.history = .Cold
+    a.rotated_live = false
     a.items.clear()
     a.activity = ""
     a.finished_until = 0
@@ -299,7 +305,7 @@ fn Live.upsert_session(mut live: Live, move sess: Session, now_ns: u64, reset: b
     let moved = existing is .Some(i) && live.agents[i].session.channel != sess.channel
     let reply_cleared = if !now_busy || moved || reset { live.clear_reply(sess.id) } else { false }
     if existing is .Some(i) {
-        live.agents[i].observe(move sess, now_ns)
+        live.agents[i].observe(move sess, now_ns, true)
         if reset { live.agents[i].clear_activity() }
     } else { live.agents.push(new_agent(move sess, now_ns)) }
     reply_cleared || moved || prev_busy != now_busy || claimed_turn
