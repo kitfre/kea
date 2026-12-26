@@ -1,0 +1,309 @@
+namespace blood_kea
+
+struct BookSnippet { title: str, janet: str, monty: str, js: str }
+struct BookChapter { slug: str, title: str, section: str, body: str, snippets: Vec<BookSnippet> = [] }
+
+fn BookSnippet.code(s: BookSnippet, guest: ReplGuest) -> str {
+    match guest { .Janet => s.janet.clone(), .PsychoScript => s.js.clone(), .Monty => s.monty.clone() }
+}
+
+// The page and its search index use the same text as the loader. Only the
+// selected language is visible/searchable; changing it never evaluates code.
+fn BookChapter.render(ch: BookChapter, guest: ReplGuest) -> str {
+    let body = ch.body.clone()
+    for i in 0..ch.snippets.len() {
+        let s = ch.snippets[i]
+        let n = i + 1
+        let header = "**Snippet $n — ${s.title}** (${guest.label()} · press $n to load)"
+        body = body.replace("{{snippet:$i}}", "$header\n\n```${guest.id()}\n${s.code(guest)}\n```")
+    }
+    move body
+}
+
+const BOOK_DOCK: u16 = 84
+const BOOK_RAIL: u16 = 32
+
+struct Book {
+    return_mode: Mode = .Channels,
+    chapters: Vec<BookChapter> = [],
+    chapter: u64 = 0,
+    guest: ReplGuest = .Janet,
+    next_snippet: u64 = 0,
+    repl_open: bool = false,
+    repl: RoomRepl = RoomRepl.new(),
+    parked: Map<str, RoomRepl> = Map.new<str, RoomRepl>(),
+    cursor: u64 = 0,
+    toc: bool = false,
+    docked: bool = false,
+    rows: Vec<Row> = [],
+    width: u64 = 0,
+    page: u64 = 1,
+    top: u64 = 0,
+    editor: tui.TextInputState = tui.TextInputState.single_line(),
+    searching: bool = false,
+    query: str = "",
+    hits: Vec<Anchor> = [],
+    hit: u64 = 0,
+}
+
+fn Desk.open_book(mut d: Desk, chapter: u64) -> Intent {
+    let guest = d.primary_guest ?? .Janet
+    d.book = Book { return_mode: d.mode, chapters: book_chapters(), chapter, cursor: chapter, guest }
+    d.mode = .Book
+    d.book.layout(d.cols, d.rows)
+    .Stay
+}
+
+fn Book.bottom(b: Book) -> u64 { b.rows.len().saturating_sub(b.page) }
+
+// Markdown anchors count bytes of rendered text within a block, before wrapping.
+// Use the chapter index as the sequence number, never a chat stream position.
+fn Book.row_at(b: Book, at: Anchor) -> u64 {
+    let found = 0u64
+    for i in 0..b.rows.len() {
+        let row = b.rows[i].at
+        if row.block > at.block || (row.block == at.block && row.offset > at.offset) { break }
+        found = i
+    }
+    found
+}
+
+priv fn Book.wrap(mut b: Book) {
+    b.rows.clear()
+    markdown_body(mut b.rows, b.chapter, b.chapters[b.chapter].render(b.guest), b.width)
+}
+
+fn Book.layout(mut b: Book, cols: u16, rows: u16) {
+    let docked = cols >= BOOK_DOCK
+    if b.docked && !docked { b.toc = false }
+    b.docked = docked
+    let pane = if docked { cols - BOOK_RAIL } else { cols }
+    let width = std.num.max(1u64, pane.to_u64().saturating_sub(2))
+    b.page = std.num.max(1u64, rows.to_u64().saturating_sub(2))
+    if b.width != width {
+        let anchor = if b.top < b.rows.len() { b.rows[b.top].at } else { Anchor { seq: b.chapter } }
+        b.width = width
+        b.wrap()
+        b.top = b.row_at(anchor)
+    }
+    b.top = std.num.min(b.top, b.bottom())
+}
+
+priv fn Book.show(mut b: Book, chapter: u64) {
+    b.toc = false
+    b.cursor = chapter
+    if chapter == b.chapter { return }
+    b.chapter = chapter
+    b.next_snippet = 0
+    b.top = 0
+    b.wrap()
+}
+
+priv fn Book.jump(mut b: Book, index: u64) {
+    b.hit = index
+    let at = b.hits[index]
+    b.show(at.seq)
+    b.top = std.num.min(b.bottom(), b.row_at(at).saturating_sub(b.page / 3))
+}
+
+// Markdown.prefix emits a separate run per list/quote marker (or indent).
+// These decorate the row but aren't part of its block-relative byte offsets.
+priv fn book_body_start(line: RichLine) -> u64 {
+    let start = 0u64
+    for run in line.runs {
+        let part = line.text[run.start..run.end]
+        if !part.ends_with(" ") { break }
+        if part.ends_with(". ") {
+            let _ = std.num.parse_u64(part[0..part.len() - 2]) ?? break
+        } else if part != "• " && part != "│ " && part != "☑ " && part != "☐ " && !part.trim().is_empty() { break }
+        start = run.end
+    }
+    start
+}
+
+// Search visible Markdown (including the title heading), not markup. Render
+// once per confirmed query without viewport wraps so a split phrase still hits.
+priv fn Book.find(mut b: Book) {
+    b.query = b.editor.text().trim()
+    b.hits.clear()
+    b.hit = 0
+    if b.query.is_empty() { return }
+    let needle = std.text.lower(b.query)
+    let lines = Vec.new<Row>()
+    for i in 0..b.chapters.len() {
+        let chapter = b.chapters[i]
+        lines.clear()
+        markdown_body(mut lines, i, chapter.render(b.guest), 4096)
+
+        for row in lines {
+            let .Body(line) = row.content else { continue }
+            let text = std.text.lower(line.text[book_body_start(line)..line.text.len()])
+            let from = 0u64
+            while from < text.len() {
+                let start = std.bytes.find(text, from, text.len(), needle)
+                if start == text.len() { break }
+                let at = row.at
+                at.offset += start
+                b.hits.push(at)
+                from = start + needle.len()
+            }
+        }
+    }
+    if b.hits.is_empty() { return }
+    let first = 0u64
+    while first < b.hits.len() && b.hits[first].seq < b.chapter { first += 1 }
+    b.jump(first % b.hits.len())
+}
+
+priv fn Book.navigate(mut b: Book, c: u32, shift: bool) {
+    let last = if b.toc { b.chapters.len() - 1 } else { b.bottom() }
+    let pos = if b.toc { b.cursor } else { b.top }
+    let next = if c == 'G' || (shift && c == 'g') { last }
+        else if shift { return }
+        else if c == 'g' { 0u64 }
+        else if c == 'j' || c == terminal.KEY_DOWN { pos + 1 }
+        else if c == 'k' || c == terminal.KEY_UP { pos.saturating_sub(1) }
+        else if c == terminal.KEY_PAGE_DOWN { pos + b.page }
+        else if c == terminal.KEY_PAGE_UP { pos.saturating_sub(b.page) }
+        else { return }
+    if b.toc { b.cursor = std.num.min(last, next) } else { b.top = std.num.min(last, next) }
+}
+
+priv fn Book.load_snippet(mut b: Book, index: u64) {
+    let snippets = b.chapters[b.chapter].snippets
+    if index >= snippets.len() { return }
+    b.next_snippet = (index + 1) % snippets.len()
+    b.repl_open = true
+    b.repl.editor.set_text(snippets[index].code(b.guest))
+    b.repl.cursor = .None
+    b.repl.scratch = .None
+    b.repl.notice = ""
+}
+
+priv fn Book.finish(mut b: Book, move reply: ReplReply) {
+    // Restore a rejected submission for editing, but don't replace a new draft
+    // or a snippet the user loaded while the worker was away.
+    if reply.is_error && b.repl.phase is .Evaluating && b.repl.editor.is_empty() && b.repl.cursor.is_none() {
+        let last = b.repl.history.len() - 1
+        b.repl.editor.set_text(b.repl.history[last].code.clone())
+    }
+    b.repl.finish(move reply, .Some(b.guest))
+}
+
+priv fn Book.cycle_language(mut b: Book) {
+    let next = match b.guest { .Janet => ReplGuest.PsychoScript, .PsychoScript => ReplGuest.Monty, .Monty => ReplGuest.Janet }
+    // A dispatched command is not cancellable. Retire the pending entry before
+    // parking this guest so switching back never leaves a permanent spinner.
+    if b.repl.busy() {
+        b.repl.completion_names.clear()
+        b.finish(ReplReply { text: "Switched language · result unconfirmed", is_error: true })
+    }
+    let editor = b.parked.remove(next.id()) ?? RoomRepl.new()
+    b.parked.insert(b.guest.id(), std.mem.replace(mut b.repl, move editor))
+    b.guest = next
+    b.next_snippet = 0
+    b.query = ""
+    b.hits.clear()
+    let at = b.rows[b.top].at
+    b.wrap()
+    b.top = std.num.min(b.row_at(at), b.bottom())
+}
+
+// Plain requests may confirm the daemon's primary, never select a secondary.
+// A late Ping changes the permission to run, not the text under the caret.
+fn Desk.book_preview(d: Desk) -> Option<ReplGuest> {
+    if d.primary_guest is .Some(primary) && d.book.guest != primary { .Some(primary) } else { .None }
+}
+
+fn Desk.plan_book_repl(mut d: Desk, intent: Intent) -> Option<Command> {
+    if !(d.mode is .Book) || !d.book.repl_open || d.book_preview().is_some() { return .None }
+    if !d.online {
+        if d.book.repl.phase is .ConfirmReset { d.book.repl.phase = .Idle }
+        d.book.repl.notice = "Offline · Cant unavailable"
+        return .None
+    }
+    let guest = d.book.guest
+    let request = match intent {
+        .Eval => {
+            let .Some(code) = d.book.repl.submit(.Some(guest)) else { return .None }
+            ReplOp.Eval { code: move code }
+        },
+        .ResetRepl => {
+            if !d.book.repl.start_reset(.Some(guest)) { return .None }
+            ReplOp.Reset
+        },
+        _ => return .None,
+    }
+    d.book_ticket += 1
+    .Some(.BookRepl { ticket: d.book_ticket, guest, cwd: d.default_cwd.clone(), request: move request })
+}
+
+fn Desk.finish_book_repl(mut d: Desk, ticket: u64, guest: ReplGuest, move reply: ReplReply) {
+    if d.mode is .Book && d.book_ticket == ticket && d.book.guest == guest && d.book.repl.busy() {
+        d.book.finish(move reply)
+    }
+}
+
+fn Desk.book_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS
+    let shift = key.mods == terminal.MOD_SHIFT
+    if d.book.searching {
+        if c == terminal.KEY_ESCAPE || c == terminal.KEY_ENTER {
+            if press {
+                d.book.searching = false
+                if c == terminal.KEY_ENTER { d.book.find() }
+            }
+        } else { let _ = d.book.editor.handle_key(key) }
+        return .Stay
+    }
+    if d.book.repl_open {
+        if !(d.book.repl.phase is .ConfirmReset) {
+            if press && key.mods == terminal.MOD_CTRL && c == 'l' {
+                d.book.cycle_language()
+                return .Stay
+            }
+            // A semicolon in code is literal (notably in PsychoScript).
+            if key.mods == 0 && (c == terminal.KEY_ESCAPE || (c == ';' && d.book.repl.editor.is_empty())) {
+                if press { d.book.repl_open = false }
+                return .Stay
+            }
+        }
+        if d.book_preview().is_some() && ((key.mods == 0 && c == terminal.KEY_ENTER) || (key.mods == terminal.MOD_CTRL && c == 'r')) {
+            return .Stay
+        }
+        let guest = d.book.guest
+        return d.book.repl.input(key, .Some(guest))
+    }
+    if key.mods != 0 && !shift { return .Stay }
+    if press && !shift && c == 'l' { d.book.cycle_language(); return .Stay }
+    if press && !shift && c == ';' { d.book.toc = false; d.book.repl_open = true; return .Stay }
+    if press && !shift && !d.book.toc {
+        if c == 's' { d.book.load_snippet(d.book.next_snippet); return .Stay }
+        if c >= '1' && c <= '9' { d.book.load_snippet((c - '1').to_u64()); return .Stay }
+    }
+    if press && !shift && (c == 'q' || c == terminal.KEY_ESCAPE) {
+        if c == terminal.KEY_ESCAPE && d.book.toc && !d.book.docked { d.book.toc = false }
+        else {
+            d.mode = d.book.return_mode
+            d.book = Book {}
+        }
+    } else if press && !shift && c == '/' {
+        d.book.editor.clear()
+        d.book.searching = true
+    } else if press && !shift && (c == terminal.KEY_TAB || c == 't') {
+        d.book.toc = !d.book.toc
+        d.book.cursor = d.book.chapter
+    } else if press && !shift && c == terminal.KEY_ENTER && d.book.toc {
+        d.book.show(d.book.cursor)
+    } else if !shift && c == '[' && d.book.chapter > 0 {
+        d.book.show(d.book.chapter - 1)
+    } else if !shift && c == ']' && d.book.chapter + 1 < d.book.chapters.len() {
+        d.book.show(d.book.chapter + 1)
+    } else if (c == 'n' || c == 'N') && !d.book.hits.is_empty() {
+        let count = d.book.hits.len()
+        let step = if shift || c == 'N' { count - 1 } else { 1u64 }
+        d.book.jump((d.book.hit + step) % count)
+    } else { d.book.navigate(c, shift) }
+    .Stay
+}

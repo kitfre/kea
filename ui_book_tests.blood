@@ -1,0 +1,222 @@
+namespace blood_kea
+
+test "Book: wide contents dock, phone drawer, reflow and end clamp survive a round trip" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        let app = tui.TestApp.new<Intent>(120, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let wide = d.book.rows.len()
+        assert d.book.docked && app.contains("Contents") && app.contains("Welcome & Core Loop")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        let _ = d.key(tui.KeyEvent { code: 'G' })
+        assert d.book.cursor + 1 == d.book.chapters.len() && d.book.chapter == 0
+        app.resize(50, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !d.book.docked && !d.book.toc && !app.contains("Contents")
+        assert app.row(1).contains("Welcome & Core Loop") && app.contains("Try leaving")
+        assert d.book.rows.len() > wide
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        assert d.book.top > 0
+        let _ = d.key(tui.KeyEvent { code: 'G' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.top == d.book.bottom() && app.contains("quitting")
+        app.resize(120, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.docked && d.book.rows.len() == wide && d.book.top == d.book.bottom()
+        assert app.contains("Contents") && app.contains("quitting")
+        app.resize(50, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: 't' })
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Contents") && app.contains("› Channels & Rooms") && !app.contains("quitting")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !d.book.toc && d.book.top == 0 && app.contains("Channels & Rooms") && !app.contains("Contents")
+    }
+}
+
+test "Book: at 30 columns a bullet does not displace the marked search line" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        let app = tui.TestApp.new<Intent>(30, 12)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book ask")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        for c in "/any".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.chapters[d.book.chapter].slug == "ask" && !d.book.hits.is_empty()
+        let mark = d.book.row_at(d.book.hits[d.book.hit])
+        assert mark >= d.book.top && mark < d.book.top + d.book.page
+        let line = app.row(mark - d.book.top + 1)
+        assert line.starts_with("›") && line.contains("any")
+    }
+}
+
+test "Book: Home suggests the guide and points an unknown chapter back to the list" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        let app = tui.TestApp.new<Intent>(50, 16)
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("unknown")
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Home: :book")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book missing")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.line.is_some() && d.mode is .Channels && app.contains("Unknown chapter · try :book")
+    }
+}
+
+test "Book: search reaches a wrapped body from a title and back; misses and Esc preserve the page" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        d.mode = .Book
+        d.book = Book { chapters: [
+            BookChapter { slug: "one", title: "Needle", section: "Test", body: "# Needle\n\nFirst chapter" },
+            BookChapter { slug: "two", title: "Two", section: "Test", body: "# Two\n\n${std.text.repeat("middle text ", 95)}**NEEDLE** found" },
+        ] }
+        let app = tui.TestApp.new<Intent>(50, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        for c in "/nEeDLe".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+        let _ = d.key(enter)
+        assert d.book.hits.len() == 2 && d.book.chapter == 0 && !d.book.searching
+        let _ = d.key(tui.KeyEvent { code: 'n' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.chapter == 1 && d.book.top > 0 && app.contains("NEEDLE") && app.contains("2/2")
+        let _ = d.key(tui.KeyEvent { code: 'N' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.chapter == 0 && d.book.top == 0 && app.contains("First chapter")
+        for c in "/absent".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+        let _ = d.key(enter)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("No matches") && d.book.hits.is_empty() && d.book.chapter == 0
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        let _ = d.key(tui.KeyEvent { code: '/' })
+        let _ = d.key(esc)
+        assert d.mode is .Book && !d.book.searching && d.book.toc
+        let _ = d.key(esc)
+        assert d.mode is .Book && !d.book.toc
+        let _ = d.key(esc)
+        assert d.mode is .Channels && d.room.is_none()
+    }
+}
+
+test "Book scratch: Home keeps editable text offline and on a guest rejection, without a room route" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), std.sys.Clock.Fixed } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/fallback" }
+        let d = Desk.new()
+        let app = tui.TestApp.new<Intent>(50, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book")
+        let _ = d.key(enter)
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        let _ = d.key(tui.KeyEvent { code: '1' })
+        let input = d.book.repl.editor.text()
+        assert d.book.guest is .Monty && input == d.book.chapters[0].snippets[0].monty
+        let offline = d.key(enter)
+        assert d.plan(offline).is_none() && d.book.repl.editor.text() == input && d.book.repl.history.is_empty()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Offline") && app.contains(input) && calls.try_recv() is .Err(.Empty)
+        d.online = true
+        let eval = d.key(enter)
+        let .Some(.BookRepl { ticket, guest, cwd, request }) = d.plan(eval) else { assert false; return }
+        assert replies.try_send(r#"{"type":"error","message":"Monty is inactive"}"#) is .Ok(_)
+        let reply = client.repl_scratch(guest, cwd, move request)
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        assert call.line.contains("kea-you-book-monty") && call.line.contains("/fallback")
+        let _ = d.apply(.BookRepl { ticket, guest, reply: move reply }, 2)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Monty is inactive") && d.book.repl.editor.text() == input
+        assert d.mode is .Book && d.room.is_none() && d.repl.history.is_empty()
+    }
+}
+
+test "Book scratch: split to phone and back keeps output, recall and editor; Esc unwinds reset then page" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        d.online = true
+        let app = tui.TestApp.new<Intent>(120, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.open_book(0)
+        let _ = d.key(tui.KeyEvent { code: ';' })
+        d.book.repl.paste("(+ 1 2)")
+        let eval = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let .Some(.BookRepl { ticket, guest, .. }) = d.plan(eval) else { assert false; return }
+        let _ = d.apply(.BookRepl { ticket, guest, reply: ReplReply { text: "result 3", is_error: false } }, 1)
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+        assert d.book.repl.editor.text() == "(+ 1 2)"
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+        d.book.repl.paste("next draft")
+        for cols in [120u16, 50u16, 30u16, 120u16] {
+            app.resize(cols, if cols == 120 { 34u16 } else if cols == 50 { 16u16 } else { 12u16 })
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert app.contains("Janet scratch REPL") && app.contains("next draft") && app.contains("result 3")
+            assert app.contains("Contents") == (cols == 120)
+        }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let ctrl_r = tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }
+        let _ = d.key(ctrl_r)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Reset Janet scratch?")
+        let _ = d.key(esc)
+        assert d.book.repl_open && d.book.repl.phase is .Idle && d.book.repl.editor.text() == "next draft"
+        let _ = d.key(esc)
+        assert !d.book.repl_open && d.mode is .Book
+        let _ = d.key(tui.KeyEvent { code: ';' })
+        assert d.book.repl.editor.text() == "next draft"
+        let _ = d.key(ctrl_r)
+        let reset = d.key(tui.KeyEvent { code: 'y' })
+        let .Some(.BookRepl { ticket: reset_ticket, request: .Reset, .. }) = d.plan(reset) else { assert false; return }
+        let _ = d.apply(.BookRepl { ticket: reset_ticket, guest, reply: ReplReply { text: "ok", is_error: false } }, 2)
+        assert d.book.repl.history.is_empty() && d.book.repl.editor.text() == "next draft"
+        let _ = d.key(esc)
+        let _ = d.key(esc)
+        assert d.mode is .Channels && d.room.is_none()
+    }
+}
+
+test "Book scratch: a Janet daemon labels PsychoScript preview-only and never runs or resets it" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        d.online = true
+        let _ = d.apply(.Primary { guest: "janet", started_ns: 1 }, 2)
+        let app = tui.TestApp.new<Intent>(120, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.open_book(0)
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("PsychoScript preview")
+        let _ = d.key(tui.KeyEvent { code: '1' })
+        let _ = d.key(tui.KeyEvent { code: 'x' })
+        let edited = d.book.repl.editor.text()
+        assert edited.ends_with("x")
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("PsychoScript · preview only") && app.contains("Daemon runs Janet")
+        assert !app.contains("Enter run") && !app.contains("Ctrl+R reset")
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay && d.plan(.Eval).is_none()
+        assert d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }) == .Stay && d.plan(.ResetRepl).is_none()
+        assert d.book.repl.phase is .Idle && d.book.repl.editor.text() == edited && d.book.repl.history.is_empty()
+        assert d.book_ticket == 0 && d.eval_ticket == 0 && d.primary_guest == .Some(.Janet)
+        app.resize(30, 12)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("preview only") && app.contains("Runs Janet") && app.contains(edited)
+    }
+}

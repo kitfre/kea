@@ -495,9 +495,10 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tok
 }
 
 @derive(Copy)
-enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, BoardPage, AskPage, ReplPage }
+enum Stage { Channels, ContextOnly, Conversation, SplitLeft, SplitRight, ThreeCol, ConfigPage, UsagePage, NotesPage, BoardPage, AskPage, ReplPage, BookPage }
 
 fn Desk.stage(d: Desk, cols: u16) -> Stage {
+    if d.mode is .Book { return .BookPage }
     if d.mode is .Config { return .ConfigPage }
     if d.mode is .Usage { return .UsagePage }
     if d.mode is .Repl { return .ReplPage }
@@ -523,6 +524,7 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
 
 fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     d.cols = v.cols
+    d.rows = v.rows
     draw_scene(mut v, mut d, session)
     if d.confirm_quit { draw_quit(mut v, d) }
     else if d.reset.is_some() { draw_reset(mut v, mut d) }
@@ -537,6 +539,11 @@ priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { s
     let cols = v.cols
     let screen = ui.tokens.Area.new(0, 0, cols, v.rows)
     let stage = d.stage(cols)
+    if stage is .BookPage {
+        let preview = d.book_preview()
+        draw_book(mut v, mut d.book, preview)
+        return
+    }
     if stage is .ConfigPage {
         draw_config(mut v, mut d)
         return

@@ -1,7 +1,7 @@
 namespace blood_kea
 
 @derive(Copy)
-enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search, Config, Usage, Notes, Board, Ask, Promote, Repl }
+enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search, Config, Usage, Notes, Board, Ask, Promote, Repl, Book }
 @derive(Copy, Eq)
 enum Intent {
     Stay,
@@ -80,11 +80,14 @@ struct Desk {
     voice: VoiceState = VoiceState {},
     notes: Notes,
     board: Board = Board {},
+    book: Book = Book {},
     ask: Ask,
     repl: RoomRepl,
     guest: str = "janet",
+    primary_guest: Option<ReplGuest> = .None,
     guest_started_ns: u64 = 0,
     eval_ticket: u64 = 0,
+    book_ticket: u64 = 0,
     daemon: Option<DaemonStatus> = .None,
     saved: Map<str, Place>,
     stream: Stream = Stream {},
@@ -105,6 +108,7 @@ struct Desk {
     reset: Option<ResetPrompt> = .None,
     reset_at: Map<str, u64>,
     cols: u16 = 0,
+    rows: u16 = 0,
     default_cwd: str = "",
 }
 
@@ -365,6 +369,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.open_command_line()
         return .Stay
     }
+    if d.mode is .Book { return d.book_key(key) }
     if d.mode is .Repl {
         if d.repl.target.is_none() && c != terminal.KEY_ESCAPE { return .Stay }
         return d.repl_key(key)
@@ -532,6 +537,9 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
             if d.line.is_some() {
                 d.command_paste(text)
+            } else if d.mode is .Book {
+                if d.book.searching { let _ = d.book.editor.paste(text) }
+                else if d.book.repl_open { d.book.repl.paste(text) }
             } else if d.mode is .Repl {
                 if d.repl.target.is_some() { d.repl.paste(text) }
             } else if d.mode is .Ask | .Promote {
@@ -578,9 +586,18 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 return .Stay
             }
             if d.mode is .Ask | .Promote { return .Stay }
-            if d.mode is .Notes | .Board {
+            if d.mode is .Notes | .Board | .Book {
                 if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     let code: u32 = if kind == terminal.MOUSE_SCROLL_DOWN { 'j' } else { 'k' }
+                    if d.mode is .Book {
+                        if d.book.searching { return .Stay }
+                        if d.book.repl_open {
+                            if kind == terminal.MOUSE_SCROLL_UP { d.book.repl.scroll = d.book.repl.scroll.saturating_sub(3) }
+                            else { d.book.repl.scroll = std.num.min(d.book.repl.max_scroll, d.book.repl.scroll + 3) }
+                            return .Stay
+                        }
+                        return d.book_key(tui.KeyEvent { code })
+                    }
                     if d.mode is .Board { return d.board_key(tui.KeyEvent { code }) }
                     if !d.notes.editing() { return d.notes_key(tui.KeyEvent { code }) }
                 }

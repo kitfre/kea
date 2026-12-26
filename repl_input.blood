@@ -28,8 +28,13 @@ fn RoomRepl.paste(mut r: RoomRepl, text: str) {
     if r.editor.paste(text) { r.notice = "" }
 }
 
-fn RoomRepl.submit(mut r: RoomRepl) -> Option<str> {
-    if !(r.phase is .Idle) || r.target.is_none() { return .None }
+// Scratch callers supply a language, never a fabricated room route.
+fn RoomRepl.language(r: RoomRepl, scratch: Option<ReplGuest> = .None) -> Option<ReplGuest> {
+    if r.target is .Some(target) { .Some(target.guest) } else { scratch }
+}
+
+fn RoomRepl.submit(mut r: RoomRepl, scratch: Option<ReplGuest> = .None) -> Option<str> {
+    if !(r.phase is .Idle) || r.language(scratch).is_none() { return .None }
     let code = r.editor.text()
     if code.trim().is_empty() { return .None }
     if r.history.len() >= 24 { r.history.drop_front(1) }
@@ -44,14 +49,14 @@ fn RoomRepl.submit(mut r: RoomRepl) -> Option<str> {
     .Some(move code)
 }
 
-fn RoomRepl.start_reset(mut r: RoomRepl) -> bool {
-    if !(r.phase is .ConfirmReset) || r.target.is_none() { return false }
+fn RoomRepl.start_reset(mut r: RoomRepl, scratch: Option<ReplGuest> = .None) -> bool {
+    if !(r.phase is .ConfirmReset) || r.language(scratch).is_none() { return false }
     r.phase = .Resetting
     r.notice = ""
     true
 }
 
-fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
+fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply, scratch: Option<ReplGuest> = .None) {
     if r.phase is .Resetting {
         r.phase = .Idle
         if reply.is_error {
@@ -73,11 +78,11 @@ fn RoomRepl.finish(mut r: RoomRepl, move reply: ReplReply) {
     }
     if !(r.phase is .Evaluating) || r.history.is_empty() { return }
     // Keep only the latest successful snapshot, never a catalog per history entry.
-    if !reply.is_error && r.target is .Some(target) {
+    if !reply.is_error && r.language(scratch) is .Some(guest) {
         r.completion_names.clear()
         let names = std.mem.take(mut reply.completion_names)
         for name in move names {
-            if safe_repl_name(target.guest, name) { r.completion_names.push(move name) }
+            if safe_repl_name(guest, name) { r.completion_names.push(move name) }
         }
     }
     if reply.lost { r.notice = "Ctrl+R reset · workspace lost" }
@@ -190,9 +195,7 @@ priv fn repl_binding(guest: ReplGuest, code: str) -> Option<str> {
 }
 
 // Suggestions are local text, never an eval against the room environment.
-priv fn RoomRepl.complete(mut r: RoomRepl) {
-    let .Some(target) = r.target else { return }
-    let guest = target.guest
+priv fn RoomRepl.complete(mut r: RoomRepl, guest: ReplGuest) {
     let text = r.editor.text()
     let end = r.editor.caret()
     let start = end
@@ -231,40 +234,49 @@ priv fn RoomRepl.complete(mut r: RoomRepl) {
 }
 
 fn Desk.repl_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.kind != terminal.KEY_RELEASE && key.mods == 0 && key.code == terminal.KEY_ESCAPE && !(d.repl.phase is .ConfirmReset) {
+        d.mode = .Read
+        return .Stay
+    }
+    let language = d.repl.language()
+    d.repl.input(key, language)
+}
+
+// The enclosing scene owns Esc. The editor only consumes it during reset review.
+fn RoomRepl.input(mut r: RoomRepl, key: tui.KeyEvent, language: Option<ReplGuest>) -> Intent {
     if key.kind == terminal.KEY_RELEASE { return .Stay }
     let c = key.code
     let plain = key.mods == 0
     let ctrl = key.mods == terminal.MOD_CTRL
     let press = key.kind == terminal.KEY_PRESS
-    if d.repl.phase is .ConfirmReset {
+    if r.phase is .ConfirmReset {
         if plain && press && c == 'y' { return .ResetRepl }
-        if plain && (c == terminal.KEY_ESCAPE || c == 'n') { d.repl.phase = .Idle }
+        if plain && (c == terminal.KEY_ESCAPE || c == 'n') { r.phase = .Idle }
         return .Stay
     }
     if ctrl && c == 'r' {
-        if press && d.repl.phase is .Idle && d.repl.target.is_some() { d.repl.phase = .ConfirmReset }
+        if press && r.phase is .Idle && language.is_some() { r.phase = .ConfirmReset }
         return .Stay
     }
-    if plain && c == terminal.KEY_ESCAPE { d.mode = .Read; return .Stay }
     if plain && (c == terminal.KEY_PAGE_UP || c == terminal.KEY_PAGE_DOWN) {
-        let step = std.num.max(1u64, d.repl.page)
-        d.repl.scroll = if c == terminal.KEY_PAGE_UP { d.repl.scroll.saturating_sub(step) }
-                        else { std.num.min(d.repl.max_scroll, d.repl.scroll.saturating_add(step)) }
+        let step = std.num.max(1u64, r.page)
+        r.scroll = if c == terminal.KEY_PAGE_UP { r.scroll.saturating_sub(step) }
+                   else { std.num.min(r.max_scroll, r.scroll.saturating_add(step)) }
         return .Stay
     }
     if (ctrl && (c == 'p' || c == 'n')) ||
-        (plain && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) && d.repl.editor.line_count() == 1) {
-        d.repl.recall(c == 'p' || c == terminal.KEY_UP)
+        (plain && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) && r.editor.line_count() == 1) {
+        r.recall(c == 'p' || c == terminal.KEY_UP)
         return .Stay
     }
     if plain && c == terminal.KEY_TAB {
-        if press { d.repl.complete() }
+        if press && language is .Some(guest) { r.complete(guest) }
         return .Stay
     }
     if c == terminal.KEY_ENTER && !press { return .Stay }
-    match d.repl.editor.handle_key(key) {
-        .Submit => if press && d.repl.phase is .Idle { return .Eval },
-        .Changed => d.repl.notice = "",
+    match r.editor.handle_key(key) {
+        .Submit => if press && r.phase is .Idle { return .Eval },
+        .Changed => r.notice = "",
         _ => {},
     }
     .Stay

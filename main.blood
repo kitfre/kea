@@ -157,6 +157,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                 // A submitted request, however, still owns its one reply.
                 if desk.reset is .Some(prompt) && !prompt.pending { desk.reset = .None }
                 desk.guest = ""
+                desk.primary_guest = .None
                 desk.guest_started_ns = std.sys.Clock.now()
                 desk.invalidate_repl()
                 desk.disarm_hooks()
@@ -214,7 +215,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .Quit | .Stay | .CopySelection => .None,
         .Reload => .Some(.ReloadChannels),
         .SubmitAsk => d.plan_ask(),
-        .Eval | .ResetRepl => d.plan_repl(intent),
+        .Eval | .ResetRepl => if d.mode is .Book { d.plan_book_repl(intent) } else { d.plan_repl(intent) },
         .CompleteFolder => d.request_folders(),
         .Project(action) => d.plan_project(action),
         .Hooks { reload } => {
@@ -496,7 +497,7 @@ const SIZE_CHECK_NS: u64 = 500_000_000
 fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
-    if stage is .ConfigPage | .NotesPage | .BoardPage | .AskPage | .ReplPage { return 0 }
+    if stage is .ConfigPage | .NotesPage | .BoardPage | .AskPage | .ReplPage | .BookPage { return 0 }
     let now = std.sys.Clock.now()
     // Reclaim the last finished pane even when no spinner or input remains.
     if screen.finish_due != 0 && now >= screen.finish_due { screen.rt.mark_dirty() }

@@ -1,0 +1,211 @@
+namespace blood_kea
+
+test "Book: a chapter command leaves the room, draft and paused chat untouched; Home needs no room" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.cols = 80
+    d.rows = 16
+    d.layout(60, 4)
+    d.stream.seek(3)
+    d.draft.set_text("unsent")
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste(":book ask")
+    assert d.key(enter) == .Stay && d.line.is_none() && d.mode is .Book
+    assert d.book.chapters[d.book.chapter].slug == "ask"
+    let _ = d.key(tui.KeyEvent { code: ']' })
+    assert d.book.chapters[d.book.chapter].slug != "ask"
+    let _ = d.key(tui.KeyEvent { code: '[' })
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 4 } }, b"text")
+    let _ = d.input(.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0, col: 2, row: 4, mods: 0 }, b"")
+    assert d.book.top == 1
+    let _ = d.key(tui.KeyEvent { code: '/' })
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"rooms")
+    let _ = d.key(enter)
+    assert !d.book.hits.is_empty()
+    let _ = d.key(esc)
+    assert d.mode is .Read && d.id() == "ch-7" && d.draft.text() == "unsent" && d.stream.top() == 3
+
+    let home = Desk.new()
+    home.cols = 50
+    home.rows = 16
+    let _ = home.key(tui.KeyEvent { code: ':' })
+    home.command_paste("bo")
+    let _ = home.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert home.line is .Some(line) && line.editor.text() == "book "
+    assert home.key(enter) == .Stay && home.mode is .Book && home.book.chapter == 0
+    let _ = home.key(esc)
+    assert home.mode is .Channels && home.room.is_none()
+    let _ = home.key(tui.KeyEvent { code: ':' })
+    home.command_paste("book ext")
+    let _ = home.key(enter)
+    assert home.mode is .Book && home.book.chapters[home.book.chapter].slug == "extensions"
+    assert home.key(tui.KeyEvent { code: 'q' }) == .Stay && home.mode is .Channels
+}
+
+test "Book: late navigation cannot redirect a search paste and Enter into chat" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.cols = 50
+    d.rows = 16
+    d.online = true
+    d.draft.set_text("unsent")
+    let _ = d.open_book(0)
+    let _ = d.key(tui.KeyEvent { code: '/' })
+    let other = fixture(1)
+    other.id = "ch-8"
+    let _ = d.apply(.RoomOpened { room: move other }, 1)
+    let _ = d.apply(.RoomOpenFailed { id: "ch-8", reason: "closed" }, 2)
+    assert d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"rooms") == .Stay
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+    assert d.mode is .Book && !d.book.searching && d.book.query == "rooms"
+    assert d.id() == "ch-7" && d.draft.text() == "unsent"
+}
+
+test "Book: live messages and session updates refresh behind the search editor" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.draft.set_text("still mine")
+        let app = tui.TestApp.new<Intent>(50, 16)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book rooms")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = d.key(tui.KeyEvent { code: '/' })
+        let _ = d.key(tui.KeyEvent { code: 'q' })
+        let batch = Changes {}
+        batch.frame(r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7"},"last_message":{"seq":6,"from":"agent","fromHandle":"fern","body":"line 6","timestampMs":1800000}}"#, mut d, "me", 10)?
+        batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"agent","channelId":"ch-7","status":"running"}}"#, mut d, "me", 11)?
+        let room = fixture(2)
+        room.unread = 1
+        let _ = d.apply(.RoomRefreshed { room: move room, started_ns: 12 }, 13)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert batch.history && d.has_seq(6) && d.live.has_busy("ch-7") && d.nav.unread("ch-7", 1) == 1
+        assert d.mode is .Book && app.contains("Kea Book") && d.book.chapters[d.book.chapter].slug == "rooms"
+        assert d.book.top == 1 && d.book.searching && d.book.editor.text() == "q" && d.draft.text() == "still mine"
+    }
+}
+
+test "Book scratch: edit before Enter, run on its own wire, complete locally and return to the paused room" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let capture = ProjectCapture.Error("No project expected")
+    let script = UsageScript {}
+    provide {
+        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/launch" }
+        let d = Desk.new(.Some(fixture(1)), "/launch")
+        d.cols = 120
+        d.rows = 34
+        d.online = true
+        d.draft.set_text("still here")
+        d.repl.editor.set_text("room code")
+        d.layout(60, 4)
+        d.stream.seek(3)
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book repl")
+        let _ = d.key(enter)
+        assert d.key(tui.KeyEvent { code: '1' }) == .Stay && d.book.repl_open
+        assert d.book.repl.editor.text() == d.book.chapters[d.book.chapter].snippets[0].janet
+        assert d.book.repl.history.is_empty() && calls.try_recv() is .Err(.Empty)
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })
+        let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 7 } }, b"timings")
+        let edited = d.book.repl.editor.text()
+        assert edited.ends_with("\ntimings")
+        let intent = d.key(enter)
+        let .Some(cmd) = d.plan(intent) else { assert false; return }
+        assert cmd is .BookRepl { guest: .Janet, .. } && d.eval_ticket == 0
+        assert replies.try_send(r#"{"type":"repl","status":"ok","isError":false,"text":"sample reply","completionNames":["orchard/pick"]}"#) is .Ok(_)
+        execute_command(client, move cmd, outcomes, wake.waker())
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let wire = std.json.Cursor.new(call.line)
+        assert wire.field("type")?.as_str()? == "repl" && wire.get_field("route")?.is_none()
+        let key = wire.field("key")?
+        assert key.field("sessionId")?.as_str()? == "kea-you-book-janet" && key.field("cwd")?.as_str()? == "/launch"
+        assert key.field("language")?.as_str()? == "janet" && key.field("workerDriver")?.as_str()? == "agy"
+        assert wire.field("request")?.field("code")?.as_str()? == edited
+        let .Ok(outcome) = outcomes.try_recv() else { assert false; return }
+        let _ = d.apply(move outcome, 1)
+        let app = tui.TestApp.new<Intent>(120, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("sample reply") && app.contains("Janet scratch REPL") && app.contains("Kea Book")
+        d.book.repl.paste("orchard/p")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        assert d.book.repl.editor.text() == "orchard/pick"
+        let _ = d.key(esc)
+        assert d.mode is .Book && !d.book.repl_open && d.book.repl.history.len() == 1
+        let _ = d.key(esc)
+        assert d.mode is .Read && d.id() == "ch-7" && d.draft.text() == "still here" && d.stream.top() == 3
+        assert d.repl.editor.text() == "room code" && d.repl.history.is_empty() && d.eval_ticket == 0
+    }
+}
+
+test "Book scratch: a guest switch rerenders snippets and rejects the previous guest's late result" {
+    let d = Desk.new()
+    d.online = true
+    d.cols = 120
+    d.rows = 34
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste("book repl")
+    let _ = d.apply(.Primary { guest: "janet", started_ns: 0 }, 0)
+    let _ = d.key(enter)
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    let eval = d.key(enter)
+    let .Some(.BookRepl { ticket, guest: .Janet, .. }) = d.plan(eval) else { assert false; return }
+    let _ = d.key(tui.KeyEvent { code: 'l', mods: terminal.MOD_CTRL })
+    assert d.book.guest is .PsychoScript && d.book.repl_open && d.book.repl.history.is_empty()
+    let js = false
+    for row in d.book.rows {
+        if row.content is .Body(line) {
+            if line.text.contains("const timings") { js = true }
+            assert !line.text.contains("(def timings") && !line.text.contains("{{snippet:")
+        }
+    }
+    assert js
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: '1' })
+    assert d.book.repl.editor.text() == d.book.chapters[d.book.chapter].snippets[0].js
+    // Only a newly observed primary can enable the preview's scratch request.
+    let _ = d.apply(.Primary { guest: "psychoscript", started_ns: 1 }, 1)
+    let js_eval = d.key(enter)
+    let .Some(.BookRepl { ticket: current, guest: .PsychoScript, .. }) = d.plan(js_eval) else { assert false; return }
+    let stale = ReplReply { text: "old", is_error: false, completion_names: ["cant().wrong"] }
+    let _ = d.apply(.BookRepl { ticket, guest: .Janet, reply: move stale }, 2)
+    assert d.book.repl.busy() && d.book.repl.history[0].reply.is_none() && d.book.repl.completion_names.is_empty()
+    let _ = d.apply(.BookRepl { ticket: current, guest: .PsychoScript, reply: ReplReply { text: "24", is_error: false } }, 3)
+    assert d.book.repl.history[0].reply is .Some(result) && result.text == "24"
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.book.repl.editor.text() == d.book.chapters[d.book.chapter].snippets[1].js
+}
+
+test "Book scratch: a detected Monty primary wins over a stale Ping and opens directly on a runnable example" {
+    let d = Desk.new()
+    d.online = true
+    d.cols = 50
+    d.rows = 16
+    let _ = d.apply(.Primary { guest: "monty", started_ns: 10 }, 11)
+    let _ = d.apply(.Primary { guest: "janet", started_ns: 9 }, 12)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste("book repl")
+    let _ = d.key(enter)
+    assert d.primary_guest == .Some(.Monty) && d.book.guest is .Monty && d.book_preview().is_none()
+    let _ = d.key(tui.KeyEvent { code: '1' })
+    let code = d.book.chapters[d.book.chapter].snippets[0].monty.clone()
+    assert d.book.repl.editor.text() == code
+    let eval = d.key(enter)
+    assert d.plan(eval) is .Some(.BookRepl { guest: .Monty, request: .Eval { code: sent }, .. }) && sent == code
+}

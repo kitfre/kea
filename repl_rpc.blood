@@ -32,6 +32,27 @@ priv struct ReplRpc {
     key: ReplKey, request: ReplOp, route: ReplRoute,
 }
 
+@derive(std.Json)
+priv struct ScratchRpc {
+    @std.Json(rename: "type") kind: str = "repl",
+    key: ReplKey, request: ReplOp,
+}
+
+// Never attach the reader to a room, even when it opened over one. Cant
+// keys these workspaces by the launch directory and a per-language session.
+fn Client.repl_scratch(client: Client, guest: ReplGuest, cwd: str, move request: ReplOp) -> ReplReply needs { Cant } {
+    let action = if request is .Reset { "Reset" } else { "Eval" }
+    let dir = if cwd.starts_with("/") { cwd.clone() } else if client.cwd.starts_with("/") { client.cwd.clone() } else { "/" }
+    let rpc = ScratchRpc {
+        key: ReplKey {
+            session_id: "${client.session}-book-${guest.id()}", cwd: move dir, language: guest.id(),
+            worker_driver: if guest is .PsychoScript { "pi" } else { "agy" },
+        },
+        request,
+    }
+    client.send_repl(move rpc, action)
+}
+
 fn Client.repl_room(client: Client, move target: ReplTarget, move request: ReplOp) -> ReplReply needs { Cant } {
     let action = if request is .Reset { "Reset" } else { "Eval" }
     if client.session != session_id(client.handle) {
@@ -48,6 +69,10 @@ fn Client.repl_room(client: Client, move target: ReplTarget, move request: ReplO
         request,
         route: ReplRoute { channel_id: target.room, epoch: target.epoch },
     }
+    client.send_repl(move rpc, action)
+}
+
+priv fn Client.send_repl<T: std.Json>(client: Client, move rpc: T, action: str) -> ReplReply needs { Cant } {
     // Either operation may already have taken effect. Never retry.
     let reply = try { client.exchange_json(move rpc, SLOW_RPC_NS)? } catch {
         Problem { reason } => return ReplReply { text: "$action unconfirmed · ${clean_one_line(reason)}", is_error: true },

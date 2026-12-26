@@ -1,9 +1,9 @@
 namespace blood_kea
 
 // The same closed list drives completion and dispatch. A prefix is never an
-// executable command unless the user explicitly selects a suggestion.
+// executable command. Only a chapter argument may be a unique prefix.
 @derive(Copy)
-enum LineAction { Help, Shortcut(u32), Bounce, Refresh, Lang, Checkpoint }
+enum LineAction { Help, Book(u64), Shortcut(u32), Bounce, Refresh, Lang, Checkpoint }
 struct LineChoice { name: str, hint: str, action: LineAction }
 struct CommandLine {
     editor: tui.TextInputState,
@@ -54,6 +54,14 @@ fn command_choices(query: str, room: bool, compaction: bool) -> Vec<LineChoice> 
         items.push(LineChoice { name: "config", hint: ",  Configuration", action: .Shortcut(',') })
         items.push(LineChoice { name: "usage", hint: "u  Usage", action: .Shortcut('u') })
     }
+    items.push(LineChoice { name: "book", hint: "Read the Kea book", action: .Book(0) })
+    if query.starts_with("book") {
+        let chapters = book_chapters()
+        for i in 0..chapters.len() {
+            let chapter = chapters[i]
+            items.push(LineChoice { name: "book ${chapter.slug}", hint: chapter.title.clone(), action: .Book(i) })
+        }
+    }
     items.push(LineChoice { name: "help", hint: "Browse available commands", action: .Help })
     items.push(LineChoice { name: "quit", hint: "q  Quit Kea", action: .Shortcut('q') })
     items.retain { item => item.name.starts_with(query) }
@@ -93,16 +101,17 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         } else if count > 0 && key.kind == terminal.KEY_PRESS {
             let i = line.selected ?? 0
             if c == terminal.KEY_TAB {
-                // Tab descends one word at a time; Enter can still run a bare :lang.
+                // Tab descends one word at a time; Enter can still run :book or :lang.
                 if line.selected.is_none() && count > 1 && items[0].name == query && line.editor.text().ends_with(" ") { i = 1 }
                 let name = items[i].name
-                let more = name == "lang" || name == "lang channel" || name == "lang default"
+                let more = name == "book" || name == "lang" || name == "lang channel" || name == "lang default"
                 line.editor.set_text(if more { "$name " } else { name.clone() })
                 line.edited()
-            } else if line.selected.is_some() || items[i].name == query {
+            } else if line.selected.is_some() || items[i].name == query || (count == 1 && query.starts_with("book ")) {
                 match items[i].action {
                     .Help => { line.editor.clear(); line.edited(); line.notice = "Commands · type to filter" },
                     .Shortcut(code) => return d.mode_key(tui.KeyEvent { code }),
+                    .Book(index) => return d.open_book(index),
                     .Checkpoint => return d.open_checkpoint(),
                     .Bounce => return d.start_colon(.Bounce),
                     .Refresh => return d.start_colon(.RefreshPrompts),

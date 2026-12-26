@@ -1,6 +1,6 @@
 namespace blood_kea
 
-priv fn ReplGuest.label(guest: ReplGuest) -> str {
+fn ReplGuest.label(guest: ReplGuest) -> str {
     match guest { .Janet => "Janet", .Monty => "Monty", .PsychoScript => "PsychoScript" }
 }
 
@@ -30,7 +30,7 @@ priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: 
     if r.history.is_empty() {
         r.scroll = 0
         r.max_scroll = 0
-        if r.target.is_none() {
+        if language.is_none() {
             v.text_untrusted(" ${clean_one_line(r.notice)}", tui.TextOptions { foreground: amber(), width: .Fill })
         } else { v.text("  No evaluations yet", tui.TextOptions { foreground: soft() }) }
         return
@@ -88,56 +88,76 @@ priv fn confirm_repl_reset(mut v: tui.View<Intent>, name: str, guest: str) {
 
 fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
     let name = if d.room is .Some(room) { room.name.clone() } else { "" }
-    let guest = if d.repl.target is .Some(target) { target.guest.label() } else { "Room" }
-    let language: Option<ReplGuest> = if d.repl.target is .Some(target) { .Some(target.guest) } else { .None }
-    if d.repl.phase is .ConfirmReset { confirm_repl_reset(mut v, name, guest); return }
-    let cols = v.cols.to_u64()
+    if d.repl.phase is .ConfirmReset {
+        let guest = if d.repl.target is .Some(target) { target.guest.label() } else { "Room" }
+        confirm_repl_reset(mut v, name, guest)
+        return
+    }
     let rows = v.rows.to_u64()
+    draw_repl_pane(mut v, mut d.repl, rows, .Room(move name))
+}
+
+enum ReplPane { Room(str), Scratch(ReplGuest, Option<ReplGuest>) }
+
+fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, rows: u64, pane: ReplPane) {
+    let scratch = pane is .Scratch(_, _)
+    let language: Option<ReplGuest> = if pane is .Scratch(g, _) { .Some(g) } else { r.language() }
+    let preview: Option<ReplGuest> = if pane is .Scratch(_, primary) { primary } else { .None }
+    let guest = if language is .Some(g) { g.label() } else { "Room" }
+    let cols = v.cols.to_u64()
     let width = std.num.max(1u64, cols.saturating_sub(4))
-    let lines = wrap_editor_lines(d.repl.editor.text(), width)
+    let lines = wrap_editor_lines(r.editor.text(), width)
     let editor = std.num.min(lines.len(), std.num.clamp(rows / 3, 1u64, 8u64))
     let header = rows >= 4
     let footer = rows >= 3
-    let enabled = d.repl.target.is_some()
-    let resetting = d.repl.phase is .Resetting
-    let two = enabled && !resetting && rows >= 8 && cols >= 34 && cols < 75
-    let notice = enabled && !d.repl.notice.is_empty() && rows >= 5
+    let enabled = language.is_some()
+    let resetting = r.phase is .Resetting
+    let two = enabled && preview.is_none() && !resetting && rows >= 8 && cols >= 34 && cols < 75
+    let notice = enabled && !r.notice.is_empty() && rows >= 5
     let extra = (if header { 1u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 })
         + (if two { 1u64 } else { 0u64 }) + (if notice { 1u64 } else { 0u64 })
     let body = rows.saturating_sub(editor + extra)
-    d.repl.page = std.num.max(1u64, body)
-    let count = d.repl.history.len()
+    r.page = std.num.max(1u64, body)
+    let count = r.history.len()
     let latest = count.saturating_sub(1)
-    let index = std.num.min(d.repl.cursor ?? latest, latest)
+    let index = std.num.min(r.cursor ?? latest, latest)
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
         if header {
-            let cwd = if d.repl.target is .Some(target) { " · ${target.cwd}" } else { "" }
+            let cwd = if r.target is .Some(target) { " · ${target.cwd}" } else { "" }
             let badge = if resetting { " Resetting… " }
-                else if d.repl.phase is .Evaluating { " Running… " }
+                else if r.phase is .Evaluating { " Running… " }
                 else if count > 0 { " ${index + 1}/$count" } else { "" }
-            let title = " $guest REPL "
-            let scope = make_preview("#$name$cwd", cols.saturating_sub(title.len() + badge.str_width()))
+            let title = if preview.is_some() { " $guest · preview only " }
+                else if scratch { " $guest scratch REPL " } else { " $guest REPL " }
+            if scratch && title.len() + badge.str_width() > cols && !r.busy() { badge = "" }
+            let scope = if pane is .Room(name) { make_preview("#$name$cwd", cols.saturating_sub(title.len() + badge.str_width())) } else { "" }
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
-                v.text(title, tui.TextOptions { foreground: mint(), bold: true })
+                v.text(title, tui.TextOptions { foreground: if preview.is_some() { amber() } else { mint() }, bold: true })
                 v.text_untrusted(scope, tui.TextOptions { foreground: ink(), width: .Fill })
-                v.text(badge, tui.TextOptions { foreground: if d.repl.busy() { amber() } else { sky() } })
+                v.text(badge, tui.TextOptions { foreground: if r.busy() { amber() } else { sky() } })
             }
         }
         if body > 0 {
             v.col(tui.Box { width: .Fill, height: .Fixed(body.to_u16()), clip: true }) { mut v =>
-                repl_entry(mut v, mut d.repl, index, width, language)
+                repl_entry(mut v, mut r, index, width, language)
             }
         }
         if notice {
-            v.text_untrusted(" ${make_preview(d.repl.notice, cols.saturating_sub(1))}", tui.TextOptions {
+            v.text_untrusted(" ${make_preview(r.notice, cols.saturating_sub(1))}", tui.TextOptions {
                 foreground: amber(), width: .Fill, height: .Fixed(1),
             })
         }
-        repl_prompt(mut v, d.repl.editor, lines, width, editor, language)
+        repl_prompt(mut v, r.editor, lines, width, editor, language)
         if footer {
-            let multiline = d.repl.editor.line_count() > 1
-            let help = if enabled && !resetting { repl_help(cols, multiline, two) } else { "Esc back" }
-            let reset = if enabled && d.repl.phase is .Idle { "  Ctrl+R reset" } else { "" }
+            let multiline = r.editor.line_count() > 1
+            let help = if preview is .Some(primary) {
+                    if cols >= 50 { "Daemon runs ${primary.label()}  Ctrl+L language  Esc page" }
+                    else { "Runs ${primary.label()}  ^L switch" }
+                } else if scratch && cols >= 75 { "Enter run  Alt+Enter newline  Tab complete  Ctrl+L language  Esc page" }
+                else if scratch && cols >= 44 { "Enter run  Ctrl+L language  Esc page" }
+                else if scratch { "Enter run  ^L lang  Esc page" }
+                else if enabled && !resetting { repl_help(cols, multiline, two) } else { "Esc back" }
+            let reset = if enabled && preview.is_none() && r.phase is .Idle { "  Ctrl+R reset" } else { "" }
             if !two && 1 + help.str_width() + reset.len() <= cols { help.push(reset) }
             v.text(" $help", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
             if two {
