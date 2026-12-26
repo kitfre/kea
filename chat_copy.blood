@@ -9,6 +9,8 @@ struct ChatPick {
     pane: PickPane = PickPane {},
     lines: Vec<Option<PickLine>> = [],
     dragging: bool = false,
+    dragged: bool = false,
+    clicked: Option<str> = .None,
     origin: u64 = 0,
     tip: u64 = 0,
 }
@@ -60,8 +62,9 @@ fn Stream.pick_view(mut s: Stream, left: u64, top: u64, cols: u64) {
     if s.pick.pane != pane || !s.pick_valid() { s.pick = ChatPick { pane } }
 }
 
-fn Stream.pick_mouse(mut s: Stream, kind: u8, button: u8, col: u32, row: u32) {
-    if button != 0 { return }
+fn Stream.pick_mouse(mut s: Stream, kind: u8, button: u8, col: u32, row: u32, mods: u8 = 0) {
+    // Modifiers block a click, never the rest of an existing gesture.
+    if button != 0 || (kind == terminal.MOUSE_PRESS && mods != 0) { return }
     let p = s.pick.pane
     let x = col.to_u64().saturating_sub(p.left)
     let y = row.to_u64().saturating_sub(p.top)
@@ -86,8 +89,20 @@ fn Stream.pick_mouse(mut s: Stream, kind: u8, button: u8, col: u32, row: u32) {
         s.pick.tip = if row.to_u64() < p.top { 0 } else {
             std.num.min(y, p.height) * p.cols + std.num.min(x, p.cols - 1)
         }
+        if kind == terminal.MOUSE_DRAG { s.pick.dragged = true }
         if kind == terminal.MOUSE_RELEASE { s.pick.dragging = false }
-        if !s.pick_valid() || (!s.pick.dragging && !s.pick.selected()) { s.deselect() }
+        if !s.pick_valid() { s.deselect(); return }
+        if !s.pick.dragging && !s.pick.selected() {
+            // A drag can return to its origin. A clamped tip can also land
+            // there on release outside the pane. Neither is a click.
+            let click = mods == 0 && !s.pick.dragged && x < p.cols && y < p.height
+                && col.to_u64() >= p.left && row.to_u64() >= p.top
+            s.deselect()
+            let i = p.first + y
+            if click && s.row(i).content is .Body(line) {
+                s.pick.clicked = line.link_at_byte(pick_byte(line.text, x - pick_gutter(s.mine(i))))
+            }
+        }
     }
 }
 

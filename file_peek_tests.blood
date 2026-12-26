@@ -1,0 +1,98 @@
+namespace blood_kea
+
+test "file peek rebases both halves of a quoted link, its tag and every hanging footnote row" {
+    let dest = "file:///tmp/notes.blood#L10-L15"
+    let rows = Vec.new<Row>()
+    markdown_body(mut rows, 7, "> [abcdef**ghijk**]($dest)", 10)
+    let body = 0u64
+    let notes = 0u64
+    for row in rows {
+        let .Body(line) = row.content else { continue }
+        if line.text.is_empty() { continue }
+        let start = if line.footnote { 0u64 } else { "│ ".len() }
+        if line.footnote { notes += 1 }
+        else {
+            body += 1
+            assert line.link_at_byte(0).is_none()
+            if body == 2 { assert line.text.ends_with("[1]") }
+        }
+        assert line.link_at_byte(start) is .Some(url) && url == dest
+        let link = line.link_at_byte(line.text.len() - 1) ?? ""
+        assert parse_file_target(link, "/repo", "/home") is .Some(t) && t.start_line == 10 && t.end_line == 15
+        assert line.link_at_byte(line.text.len()).is_none()
+    }
+    assert body == 2 && notes > 1
+    assert collect_file_targets(rows, 7, "/repo", "/home").len() == 1
+}
+
+test "file peek parses local targets, not web links, commands or timestamps" {
+    let .Some(md) = parse_file_target("file:///tmp/my%20file.md#L5", "/repo", "/me") else { assert false; return }
+    assert md.path == "/tmp/my file.md" && md.start_line == 5 && md.label == "my file.md:L5"
+    assert parse_file_target("file://localhost/tmp/a+b#L3-7", "", "") is .Some(u) && u.path == "/tmp/a+b" && u.end_line == 7
+    assert parse_file_target("~/a.rs:42-60", "/repo", "/me") is .Some(home) && home.path == "/me/a.rs" && home.label == "a.rs:L42-60"
+    assert parse_file_target("../src/a.md", "/repo/book", "") is .Some(doc) && doc.path == "/repo/src/a.md"
+    for bad in ["12:30", "https://example.com", "mailto:a@b.com", "conversation://ch-1", "file://remote/a", "file:///a%00b", "word", "cat foo.rs", "a.rs:0"] {
+        assert parse_file_target(bad, "/repo", "/me").is_none()
+    }
+}
+
+test "file peek picker puts numbered targets before code and autolinks, deduplicating resolved locations" {
+    let rows = Vec.new<Row>()
+    markdown_body(mut rows, 3, "`cant.blood:42` [one](a.rs) [two](b.md) <file:///tmp/foo> `12:30` `./a.rs`", 90)
+    markdown_body(mut rows, 4, "`another.md`", 90)
+    let targets = collect_file_targets(rows, 3, "/repo", "")
+    assert targets.len() == 4
+    assert targets[0].path == "/repo/a.rs" && targets[1].path == "/repo/b.md"
+    assert targets[2].path == "/repo/cant.blood" && targets[2].start_line == 42 && targets[3].path == "/tmp/foo"
+}
+
+test "file peek ignores stale results and preserves the editor line independently of scroll context" {
+    let p = FilePeek {}
+    let a = p.open_target(FileTarget { path: "/a" })
+    let b = p.open_target(FileTarget { path: "/b", start_line: 6 })
+    p.apply_loaded(a, FilePeekData { error: "old error" })
+    assert p.loading && p.error.is_empty()
+    p.layout(40, 5)
+    p.apply_loaded(b, FilePeekData { lines: ["1", "2", "3", "4", "Needle", "6", "7", "needle"] })
+    assert !p.loading && p.scroll == 2 && p.current_line() == 6
+    p.search_editor.set_text("needle")
+    p.find()
+    assert p.hits == [4u64, 7u64] && p.current_line() == 5
+    p.next_hit()
+    assert p.scroll == 3 && p.current_line() == 8
+    p.next_hit(false)
+    assert p.current_line() == 5
+    let c = p.open_target(FileTarget { path: "/c" })
+    p.close()
+    p.apply_loaded(c, FilePeekData { error: "too late" })
+    assert !p.open && p.error.is_empty()
+}
+
+test "file peek reads bounded regular UTF-8, dropping hazards without losing source line breaks" {
+    provide { std.sys.MemFs } {
+        let target = FileTarget { path: "/peek.MD" }
+        assert !read_file_peek(target).error.is_empty()
+        assert !read_file_peek(FileTarget { path: "/" }).error.is_empty()
+        std.sys.Fs.write(target.path, [0u8, 97u8])?
+        assert read_file_peek(target).binary
+        std.sys.Fs.write(target.path, [255u8])?
+        assert read_file_peek(target).binary
+        std.sys.write_text(target.path, "# Hi\r\n\r\n\x1b[31mhello world\n")?
+        let data = read_file_peek(target)
+        assert data.is_markdown && !data.truncated && data.lines == ["# Hi", "", "hello world"]
+        let p = FilePeek {}
+        let ticket = p.open_target(target)
+        p.apply_loaded(ticket, move data)
+        p.layout(6, 1)
+        let narrow = p.md_rows.len()
+        p.layout(40, 1)
+        assert !p.raw && narrow > p.md_rows.len()
+        p.seek(p.bottom())
+        p.toggle_raw()
+        assert p.raw && p.current_line() == 3 && p.scroll == 2
+        let prefix = std.text.repeat("x", FILE_PEEK_MAX_BYTES - 1)
+        std.sys.write_text(target.path, "${prefix}界")?
+        let cut = read_file_peek(target)
+        assert cut.truncated && !cut.binary && cut.source == prefix
+    }
+}

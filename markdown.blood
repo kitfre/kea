@@ -15,6 +15,7 @@ struct Markdown {
     at: Anchor,
     prefixes: Vec<Prefix> = [],
     notes: Vec<str> = [],
+    source_lines: bool = false,
     gap: bool = false,
 }
 
@@ -59,14 +60,17 @@ fn code_wrap(text: str, width: u64, mut cursor: u64) -> ui.tokens.TextLine {
     ui.tokens.TextLine { start, end, cols }
 }
 
-fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: bool = false) {
+fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: bool = false, footnote: str = "") {
     let width = m.available()
     let cursor = 0u64
     let i = 0u64
+    let j = 0u64
     while cursor <= line.text.len() {
+        let before = cursor
         let part = if literal { code_wrap(line.text, width, mut cursor) }
                    else { ui.tokens.next_wrapped_line(line.text, width, mut cursor) }
         let row = m.prefix(rows.len())
+        let prefix = row.text.len()
         // A two-cell cluster can be the only thing on a one-cell line.
         if part.cols > width { row.add("…", tinted(soft())) }
         while i < line.runs.len() {
@@ -78,17 +82,38 @@ fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: b
             if run.end > part.end { break }
             i += 1
         }
+        // Both offsets are bytes, not columns: a quote marker occupies
+        // four UTF-8 bytes, even though it only takes two cells.
+        while j < line.links.len() {
+            let link = line.links[j]
+            if link.start >= part.end { break }
+            let a = std.num.max(link.start, part.start)
+            let b = std.num.min(link.end, part.end)
+            if a < b {
+                if part.cols > width { row.link(prefix, row.text.len(), link.dest) }
+                else { row.link(prefix + a - part.start, prefix + b - part.start, link.dest) }
+            }
+            if link.end > part.end { break }
+            j += 1
+        }
+        if !footnote.is_empty() {
+            row.footnote = true
+            row.link(0, row.text.len(), footnote)
+        }
         let at = m.at
         at.offset += part.start
+        if m.source_lines {
+            m.at.seq += std.bytes.count_byte(line.text[before..std.num.min(cursor, line.text.len())], '\n')
+        }
         rows.push(Row { at, content: .Body(move row) })
     }
     m.at.offset += line.text.len() + 1
 }
 
-fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: tui.Color) {
+fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: tui.Color, footnote: str = "") {
     let line = RichLine {}
     line.add(text, tinted(color))
-    m.emit(mut rows, line)
+    m.emit(mut rows, line, false, footnote)
 }
 
 fn Markdown.close(mut m: Markdown, mut rows: Vec<Row>, count: u64) {
@@ -180,6 +205,7 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
             m.plain(mut rows, if lang.is_empty() { "▾ code" } else { "▾ $lang" }, soft())
             let body = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
             for line in body.lines() {
+                if m.source_lines { m.at.seq += 1 }
                 let code = RichLine {}
                 code.add(clean(line), tinted(mint()))
                 m.emit(mut rows, code, true)
@@ -190,7 +216,10 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
         },
         .Raw { text } => {
             let body = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
-            for line in body.lines() { m.plain(mut rows, clean(line), ink()) }
+            for line in body.lines() {
+                m.plain(mut rows, clean(line), ink())
+                if m.source_lines { m.at.seq += 1 }
+            }
         },
         .EndQuote { .. } | .EndItem | .EndList { .. } => {},
     }
@@ -200,20 +229,34 @@ fn markdown(mut rows: Vec<Row>, msg: Message, width: u64) {
     markdown_body(mut rows, msg.seq, msg.body, width)
 }
 
-fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64) {
-    let m = Markdown { width, at: Anchor { seq } }
+// For a standalone file, anchor rows to source lines rather than message IDs.
+fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64, source_lines: bool = false) {
+    let m = Markdown { width, at: Anchor { seq }, source_lines }
+    let offset = 0u64
+    let number = 1u64
     md.parse_events(body, .Gfm) { batch, mut parser =>
-        for i in 0..batch.events.len { m.block(mut rows, batch, i, mut parser) }
+        for i in 0..batch.events.len {
+            if source_lines {
+                let start = std.num.min(batch.sources[i].start, body.len())
+                if start > offset {
+                    number += std.bytes.count_byte(body[offset..start], '\n')
+                    offset = start
+                }
+                m.at.seq = number
+            }
+            m.block(mut rows, batch, i, mut parser)
+        }
     }
     if !m.notes.is_empty() { m.emit(mut rows, RichLine {}) }
     for i in 0..m.notes.len() {
         m.at.block += 1
         m.at.offset = 0
         let marker = "[${i + 1}] "
+        let dest = m.notes[i].clone()
         if marker.str_width() + 1 < width {
             m.prefixes.push(Prefix { marker, color: soft(), start: rows.len() })
-            m.plain(mut rows, m.notes[i], soft())
+            m.plain(mut rows, dest, soft(), dest)
             m.prefixes.clear()
-        } else { m.plain(mut rows, "$marker${m.notes[i]}", soft()) }
+        } else { m.plain(mut rows, "$marker$dest", soft(), dest) }
     }
 }

@@ -2,6 +2,7 @@ namespace blood_kea
 
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
+    LoadPeek { ticket: u64, target: FileTarget },
     Repl { ticket: u64, target: ReplTarget, request: ReplOp },
     BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: ReplOp },
     Hook { ticket: u64, job: HookJob },
@@ -48,6 +49,7 @@ enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), 
 
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
+    PeekLoaded { ticket: u64, data: FilePeekData },
     Evaluated { ticket: u64, reply: ReplReply },
     BookRepl { ticket: u64, guest: ReplGuest, reply: ReplReply },
     Hook { ticket: u64, reply: Result<HookReply, Problem> },
@@ -164,6 +166,10 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
     // started before the reset must not repopulate chat or search results.
     let started_ns = std.sys.Clock.now()
     match cmd {
+        .LoadPeek { ticket, target } => {
+            let data = read_file_peek(target)
+            emit_outcome(sink, waker, .PeekLoaded { ticket, data: move data })
+        },
         .BookRepl { ticket, guest, cwd, request } => {
             let reply = client.repl_scratch(guest, cwd, move request)
             emit_outcome(sink, waker, .BookRepl { ticket, guest, reply: move reply })
@@ -464,6 +470,18 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     }
     let skill_revision = d.cfg.skill_revision
     match outcome {
+        .PeekLoaded { ticket, data } => {
+            // Opening a different target clears the file. An editor refresh
+            // keeps the previous source in place until this ticket returns.
+            if d.peek.loading && d.peek.ticket == ticket && !d.peek.lines.is_empty() {
+                let line = d.peek.current_line()
+                let raw = d.peek.raw
+                d.peek.width = 0 // reflow once, after restoring the source position
+                d.peek.apply_loaded(ticket, move data)
+                d.peek.source_line = std.num.clamp(line, 1u64, std.num.max(1u64, d.peek.lines.len()))
+                d.peek.raw = raw
+            } else { d.peek.apply_loaded(ticket, move data) }
+        },
         .Evaluated { ticket, reply } => d.finish_eval(ticket, move reply),
         .BookRepl { ticket, guest, reply } => d.finish_book_repl(ticket, guest, move reply),
         .ProjectMount(mount) => {

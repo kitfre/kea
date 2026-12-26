@@ -30,6 +30,7 @@ fn main() -> u8 {
             let room: Option<Room> = if target.is_empty() { .None } else { .Some(client.read(target)?) }
 
             let desk = Desk.new(move room, client.cwd)
+            desk.home = client.home.clone()
             // A live REPL needs the daemon's primary, not the default for local desks.
             desk.guest = ""
             desk.ask.profile = AskProfile.load() ?? AskProfile {}
@@ -90,7 +91,7 @@ fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
 }
 
 fn run(client: Client, mut desk: Desk)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
             std.tasks.Tasks, Cant, UsageSources, ProjectRunner, HookRunner, kea_host.Wasm, Voice } fails { Problem } {
     let config = tui.RunConfig { title: "Blood Kea" }
@@ -164,7 +165,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                  mut desk: Desk, client: Client,
                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
                  answers: std.sync.Channel<ProjectAnswer>)
-    needs { std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
     let runtime = ExtensionRuntime { plugin: .None }
     defer ExtensionRuntime.close(move runtime)
@@ -220,6 +221,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
 // Keep the replay baseline, including the open REPL route and history. Only
 // resync_required revokes it. Confirmations and partial token streams expire.
 fn Desk.feed_lost(mut d: Desk) {
+    d.peek.close()
     d.online = false
     d.check_upgrade()
     d.check_models(true)
@@ -346,7 +348,11 @@ fn Desk.load_skills(mut d: Desk) -> Option<Command> {
 // non-blocking UI feedback (status line, in-flight guard, local jumps).
 fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
     match intent {
-        .Quit | .Stay | .CopySelection => .None,
+        .Quit | .Stay | .CopySelection | .EditPeek => .None,
+        .LoadPeek => {
+            let .Some(target) = d.peek.target else { return .None }
+            .Some(.LoadPeek { ticket: d.peek.ticket, target: target.clone() })
+        },
         .Reload => .Some(.ReloadChannels),
         .SubmitAsk => d.plan_ask(),
         .Eval | .ResetRepl => {
@@ -720,13 +726,67 @@ fn Screen.voice_ready(screen: Screen, voice: VoiceState) -> bool {
     voice.job.is_some()
 }
 
+// Treat editor settings as a program and optional simple arguments. Never
+// interpolate a path from chat into a shell command.
+fn peek_editor(visual: str, editor: str, path: str, line: u64) -> Option<std.sys.Command> {
+    let setting = if visual.trim().is_empty() { editor.trim() } else { visual.trim() }
+    if setting.is_empty() { return .None }
+    let argv = Vec.new<str>()
+    for arg in setting.replace("\t", " ").split(" ") { if !arg.is_empty() { argv.push(arg.clone()) } }
+    // Keep relative filenames such as -note.txt and +cmd out of option parsing.
+    let file = if path.starts_with("/") || path.starts_with("./") || path.starts_with("../") { path.clone() } else { "./$path" }
+    let name = std.path.file_name(argv[0]) ?? ""
+    if name == "hx" || name == "code" || name == "zed" {
+        if name != "hx" { argv.push("-g") }
+        argv.push("$file:$line")
+    } else {
+        if name == "vi" || name == "vim" || name == "nvim" || name == "nano" || name == "emacs" || name == "less" || name == "kak" {
+            argv.push("+$line")
+        }
+        argv.push(move file)
+    }
+    .Some(std.sys.argv_command(argv))
+}
+
+priv fn Screen.edit_peek(mut screen: Screen, mut host: terminal.Host, mut d: Desk) -> bool
+    needs { std.sys.Env, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let .Some(target) = d.peek.target else { return false }
+    let visual = std.sys.Env.var("VISUAL") ?? ""
+    let editor = std.sys.Env.var("EDITOR") ?? ""
+    let .Some(cmd) = peek_editor(visual, editor, target.path, d.peek.current_line()) else {
+        d.peek_notice = r#"Set $VISUAL or $EDITOR"#
+        return false
+    }
+    // Release the linear host before launching the foreground process. A new
+    // runtime forgets the old grid and negotiated mouse/keyboard modes.
+    let old = std.mem.replace(mut host, terminal.Host.from_fds(-1, -1))
+    let restored = terminal.Host.close(move old) == 0
+    // run_status redirects stdin to /dev/null. Keep all three descriptors
+    // and the terminal's foreground process group for interactive editors.
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let ok = restored && try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        std.sys.IoChild.wait(move child)? == .Code(0)
+    } catch { std.sys.IoError { .. } => false }
+    let config = tui.RunConfig { title: "Blood Kea" }
+    let _ = terminal.Host.close(std.mem.replace(mut host, tui.open_host(config)))
+    let size = host.size()
+    screen = Screen.new(size.ws_col, size.ws_row, terminal.caps_from_env(), config)
+    if !ok { d.peek_notice = "Editor failed"; return false }
+    d.peek.ticket += 1
+    d.peek.loading = true
+    true
+}
+
 // Wait on the terminal, background workers (WAIT_WAKE), and Cant feed together.
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                mut d: Desk, mut runtime: ExtensionRuntime, client: Client,
                cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
                answers: std.sync.Channel<ProjectAnswer>, until: Until) -> bool
     needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
-            std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
+            std.sys.Fs, std.sys.Env, std.sys.Process, kea_host.Wasm, Voice } {
     let (extra, deadline) = match until {
         .Feed(fd) => (fd.raw_fd(), 0u64),
         .Retry(at) => (-1i32, at),
@@ -793,6 +853,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         if n < 0 { return false }
         screen.events.clear()
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), std.sys.Clock.now(), mut screen.events)
+        let edit = false
         for event in screen.events {
             if event is .Resize { cols, rows, inband, .. } {
                 d.invalidate_review()
@@ -802,6 +863,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             }
             screen.rt.mark_dirty()
             let input = d.input(event, screen.rt.rx.view_of())
+            if input is .EditPeek { edit = true; break }
             if input is .CopySelection {
                 let text = d.stream.pick.text()
                 d.stream.deselect()
@@ -820,6 +882,9 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             if d.plan(intent) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)
             }
+        }
+        if edit && screen.edit_peek(mut host, mut d) {
+            if d.plan(.LoadPeek) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
         }
         drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         if ready & terminal.WAIT_EXTRA != 0 { return true }

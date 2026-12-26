@@ -1,0 +1,324 @@
+namespace blood_kea
+
+struct FileTarget { path: str, start_line: u64 = 0, end_line: u64 = 0, label: str = "" }
+
+fn RichLine.link_at_byte(line: RichLine, byte: u64) -> Option<str> {
+    for link in line.links {
+        if byte >= link.start && byte < link.end { return .Some(link.dest.clone()) }
+    }
+    .None
+}
+
+priv fn file_extension(name: str) -> bool {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return false }
+    if dot == 0 || dot + 1 == name.len() || !std.text.is_ascii_alpha(name.byte(dot + 1)) { return false }
+    for i in dot + 2..name.len() { if !std.text.is_ascii_alnum(name.byte(i)) { return false } }
+    true
+}
+
+priv fn file_line_number(text: str) -> u64 {
+    for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { return 0 } }
+    std.num.parse_u64(text) ?? 0
+}
+
+fn parse_file_target(raw: str, base_dir: str, home: str) -> Option<FileTarget> {
+    if terminal.has_term_hazard(raw) { return .None }
+    let text = raw.trim()
+    let uri = text.starts_with("file://")
+    let first = 0u64
+    if uri {
+        if text.starts_with("file://localhost/") { first = 16 }
+        else if text.starts_with("file:///") { first = 7 }
+        else { return .None }
+    }
+    let end = text.len()
+    let anchor = end
+    if std.bytes.rfind_byte(text, '#') is .Some(i) {
+        if !text[i..end].starts_with("#L") { return .None }
+        end = i
+        anchor = i + 2
+    } else if !uri && std.bytes.rfind_byte(text, ':') is .Some(i) {
+        end = i
+        anchor = i + 1
+    }
+    let start_line = 0u64
+    let end_line = 0u64
+    if end < text.len() {
+        let dash = std.bytes.find_byte(text, anchor, text.len(), '-')
+        start_line = file_line_number(text[anchor..dash])
+        if start_line == 0 { return .None }
+        if dash < text.len() {
+            let next = if text[dash + 1..text.len()].starts_with("L") { dash + 2 } else { dash + 1 }
+            end_line = file_line_number(text[next..text.len()])
+            if end_line < start_line { return .None }
+        }
+    }
+    let name = text[first..end].clone()
+    if name.is_empty() || name.contains(":") || name.contains("?") || name.contains("#") { return .None }
+    let path = ""
+    if uri {
+        std.url.decode_segment(name, mut path) ?? return .None
+    } else if name.starts_with("~/") {
+        if home.is_empty() { return .None }
+        path = std.path.join(home, name[2..name.len()].clone())
+    } else if name.starts_with("/") {
+        path = move name
+    } else {
+        // Don't turn commands, timestamps or identifiers into paths.
+        if name.contains(" ") || name.contains("@") || name.starts_with("~") { return .None }
+        if !name.contains("/") && !file_extension(name) { return .None }
+        path = std.path.join(base_dir, name)
+    }
+    if terminal.has_term_hazard(path) { return .None }
+    let resolved = std.path.normalize(path)
+    let label = std.path.file_name(resolved) ?? return .None
+    if start_line > 0 { label.push(":L$start_line") }
+    if end_line > 0 { label.push("-$end_line") }
+    .Some(FileTarget { path: move resolved, start_line, end_line, label: move label })
+}
+
+// Footnote rows come first, in the same order as the displayed [N] tags.
+// Code references and autolinks without a note follow in reading order.
+fn collect_file_targets(rows: Vec<Row>, seq: u64, base_dir: str, home: str) -> Vec<FileTarget> {
+    let targets = Vec.new<FileTarget>()
+    let seen = Set.new<str>()
+    for notes in [true, false] {
+        for row in rows {
+            if row.at.seq != seq { continue }
+            let .Body(line) = row.content else { continue }
+            if line.footnote != notes { continue }
+            for link in line.links {
+                if !seen.insert(link.dest.clone()) { continue }
+                let .Some(target) = parse_file_target(link.dest, base_dir, home) else { continue }
+                let duplicate = false
+                for prior in targets {
+                    if prior.path == target.path && prior.start_line == target.start_line && prior.end_line == target.end_line {
+                        duplicate = true
+                        break
+                    }
+                }
+                if !duplicate { targets.push(move target) }
+            }
+        }
+    }
+    move targets
+}
+
+fn visible_file_targets(stream: Stream, base_dir: str, home: str) -> Vec<FileTarget> {
+    let top = stream.painted_top
+    let end = std.num.min(stream.len(), top + stream.height)
+    let previous: Option<u64> = .None
+    for j in 0..end.saturating_sub(top) {
+        let i = if stream.reading.is_some() { top + j } else { end - 1 - j }
+        let at = stream.row(i).at
+        if at.gap || (previous is .Some(seq) && seq == at.seq) { continue }
+        previous = .Some(at.seq)
+        let targets = match stream.order[i] {
+            .Live(_) => collect_file_targets(stream.live_rows, at.seq, base_dir, home),
+            _ => collect_file_targets(stream.history, at.seq, base_dir, home),
+        }
+        if !targets.is_empty() { return move targets }
+    }
+    []
+}
+
+const FILE_PEEK_MAX_BYTES: u64 = 262144
+
+struct FilePeekData {
+    error: str = "",
+    binary: bool = false,
+    truncated: bool = false,
+    is_markdown: bool = false,
+    source: str = "",
+    lines: Vec<str> = [],
+}
+
+fn read_file_peek(target: FileTarget) -> FilePeekData needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(target.path, .ReadNonBlock) ?? return FilePeekData { error: "Cannot open file" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) ?? return FilePeekData { error: "Cannot inspect file" }
+    if !(meta.kind is .File) { return FilePeekData { error: "Not a regular file" } }
+
+    // Probe one byte beyond the cap, including for files whose stat size is stale.
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= FILE_PEEK_MAX_BYTES {
+        let remaining = FILE_PEEK_MAX_BYTES + 1 - bytes.len()
+        let n = std.sys.Fs.read_some_max(fd, mut bytes, remaining) ?? return FilePeekData { error: "Cannot read file" }
+        if n == 0 { break }
+    }
+    let truncated = bytes.len() > FILE_PEEK_MAX_BYTES
+    let end = if truncated { std.bytes.utf8_safe_prefix_len(bytes, FILE_PEEK_MAX_BYTES) } else { bytes.len() }
+    let data = bytes.view_of()
+    if std.bytes.find_byte(data, 0, end, 0u8) < end { return FilePeekData { binary: true, truncated } }
+    let text = std.text.from_utf8_slice(data[0..end]) ?? return FilePeekData { binary: true, truncated }
+    let name = std.text.ascii_lower_str(target.path)
+    let is_markdown = name.ends_with(".md") || name.ends_with(".markdown")
+    // Clean one source line at a time: even unterminated escapes can't eat later lines.
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if terminal.has_term_hazard(lines[i]) { lines[i] = terminal.sanitize(lines[i].replace("\t", "    ")) }
+    }
+    let source = std.text.join(lines, "\n")
+    FilePeekData { truncated, is_markdown, source: move source, lines: move lines }
+}
+
+struct FilePeek {
+    open: bool = false,
+    focused: bool = false,
+    floating: bool = false,
+    picker: Vec<FileTarget> = [],
+    picker_cursor: u64 = 0,
+    target: Option<FileTarget> = .None,
+    loading: bool = false,
+    ticket: u64 = 0,
+    error: str = "",
+    binary: bool = false,
+    truncated: bool = false,
+    is_markdown: bool = false,
+    raw: bool = false,
+    source: str = "",
+    lines: Vec<str> = [],
+    md_rows: Vec<Row> = [],
+    scroll: u64 = 0,
+    page: u64 = 1,
+    width: u64 = 0,
+    // An anchor/search hit may be several rows below the top of the viewport.
+    source_line: u64 = 1,
+    searching: bool = false,
+    search_editor: tui.TextInputState = tui.TextInputState.single_line(),
+    query: str = "",
+    hits: Vec<u64> = [],
+    hit: u64 = 0,
+}
+
+fn FilePeek.close(mut p: FilePeek) {
+    p = FilePeek { ticket: p.ticket, floating: p.floating }
+}
+
+fn FilePeek.open_picker(mut p: FilePeek, move targets: Vec<FileTarget>) {
+    p.close()
+    p.picker = move targets
+    p.open = !p.picker.is_empty()
+    p.focused = p.open
+}
+
+fn FilePeek.open_target(mut p: FilePeek, target: FileTarget) -> u64 {
+    p.close()
+    p.ticket += 1
+    p.open = true
+    p.focused = true
+    p.loading = true
+    p.target = .Some(target.clone())
+    p.ticket
+}
+
+fn FilePeek.apply_loaded(mut p: FilePeek, ticket: u64, move data: FilePeekData) {
+    if !p.loading || ticket != p.ticket { return }
+    p.loading = false
+    p.error = move data.error
+    p.binary = data.binary
+    p.truncated = data.truncated
+    p.is_markdown = data.is_markdown
+    p.source = move data.source
+    p.lines = move data.lines
+    let start = if p.target is .Some(target) { target.start_line } else { 0u64 }
+    // An explicit line reference is a source location, not a rendered block.
+    p.raw = p.is_markdown && start > 0
+    p.source_line = std.num.max(1u64, std.num.min(start, p.lines.len()))
+    p.scroll = p.source_line.saturating_sub(4)
+    if p.width > 0 { p.reflow() }
+}
+
+fn FilePeek.current_line(p: FilePeek) -> u64 { p.source_line }
+
+priv fn FilePeek.rendered(p: FilePeek) -> bool { p.is_markdown && !p.raw }
+
+fn FilePeek.bottom(p: FilePeek) -> u64 {
+    let count = if p.rendered() { p.md_rows.len() } else { p.lines.len() }
+    count.saturating_sub(p.page)
+}
+
+priv fn FilePeek.line_at(p: FilePeek, row: u64) -> u64 {
+    if p.rendered() && row < p.md_rows.len() {
+        return std.num.max(1u64, std.num.min(p.md_rows[row].at.seq, p.lines.len()))
+    }
+    row + 1
+}
+
+fn FilePeek.seek(mut p: FilePeek, row: u64) {
+    p.scroll = std.num.min(row, p.bottom())
+    p.source_line = p.line_at(p.scroll)
+}
+
+priv fn FilePeek.reflow(mut p: FilePeek) {
+    p.md_rows.clear()
+    if p.rendered() {
+        markdown_body(mut p.md_rows, 1, p.source, p.width, true)
+        // First visual row of the requested source line, or the closest
+        // following block when Markdown suppressed a blank line.
+        p.scroll = 0
+        while p.scroll + 1 < p.md_rows.len() && p.md_rows[p.scroll].at.seq < p.source_line { p.scroll += 1 }
+    } else {
+        let context = std.num.min(3u64, p.page - 1)
+        p.scroll = (p.source_line - 1).saturating_sub(context)
+    }
+    p.scroll = std.num.min(p.scroll, p.bottom())
+    p.index_hits()
+}
+
+fn FilePeek.layout(mut p: FilePeek, cols: u64, rows: u64) {
+    let width = std.num.max(1u64, cols)
+    let page = std.num.max(1u64, rows)
+    if width == p.width && page == p.page { return }
+    let rewrap = p.width == 0 || (p.rendered() && width != p.width)
+    p.width = width
+    p.page = page
+    if rewrap { p.reflow() }
+    else { p.scroll = std.num.min(p.scroll, p.bottom()) }
+}
+
+fn FilePeek.toggle_raw(mut p: FilePeek) {
+    if !p.is_markdown { return }
+    p.raw = !p.raw
+    if p.width > 0 { p.reflow() }
+}
+
+priv fn FilePeek.index_hits(mut p: FilePeek) {
+    p.hits.clear()
+    p.hit = 0
+    if p.query.is_empty() { return }
+    let needle = std.text.lower(p.query)
+    if p.rendered() {
+        for i in 0..p.md_rows.len() {
+            if p.md_rows[i].content is .Body(line) && std.text.lower(line.text).contains(needle) { p.hits.push(i) }
+        }
+    } else {
+        for i in 0..p.lines.len() {
+            if std.text.lower(p.lines[i]).contains(needle) { p.hits.push(i) }
+        }
+    }
+    for i in 0..p.hits.len() {
+        if p.hits[i] >= p.scroll { p.hit = i; break }
+    }
+}
+
+priv fn FilePeek.show_hit(mut p: FilePeek) {
+    if p.hits.is_empty() { return }
+    let row = p.hits[p.hit]
+    p.source_line = p.line_at(row)
+    p.scroll = std.num.min(row.saturating_sub(p.page / 3), p.bottom())
+}
+
+fn FilePeek.find(mut p: FilePeek) {
+    p.query = p.search_editor.text().trim()
+    p.index_hits()
+    p.show_hit()
+}
+
+fn FilePeek.next_hit(mut p: FilePeek, forward: bool = true) {
+    let n = p.hits.len()
+    if n == 0 { return }
+    let step = if forward { 1u64 } else { n - 1 }
+    p.hit = (p.hit + step) % n
+    p.show_hit()
+}

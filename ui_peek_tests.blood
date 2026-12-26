@@ -1,0 +1,125 @@
+namespace blood_kea
+
+priv fn peek_desk(body: str) -> Desk {
+    Desk.new(.Some(Room { id: "ch-7", name: "garden", visibility: "private", messages: [
+        Message { seq: 1, sender: "me", author: "me", body: body.clone(), ms: 1 },
+    ] }), "/repo")
+}
+
+priv fn peek_pointer(mut d: Desk, kind: u8, x: u32, y: u32, mods: u8 = 0) -> Intent {
+    d.input(.Mouse { kind, button: 0, col: x, row: y, mods }, b"")
+}
+
+test "file peek: modifier changes cannot turn a drag or modified release into a click" {
+    provide { std.sys.Clock.Fixed } {
+        let d = peek_desk("[inspect](file:///repo/source.blood)")
+        let app = tui.TestApp.new<Intent>(140, 20)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        for mods in [terminal.MOD_CTRL, terminal.MOD_SHIFT] {
+            let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1, mods)
+            assert !d.stream.pick.dragging
+            let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1)
+            let _ = peek_pointer(mut d, terminal.MOUSE_DRAG, 38, 1, mods)
+            assert d.stream.pick.selected()
+            let _ = peek_pointer(mut d, terminal.MOUSE_DRAG, 33, 1, mods)
+            assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 33, 1) == .Stay
+            assert !d.peek.open && !d.stream.pick.dragging
+            let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1)
+            assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 33, 1, mods) == .Stay
+            assert !d.peek.open && !d.stream.pick.dragging
+        }
+        let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1)
+        assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 33, 1) == .LoadPeek
+    }
+}
+
+test "file peek: only clean clicks follow links; second click uses the repainted split, even while writing" {
+    provide { std.sys.Clock.Fixed } {
+        let pad = std.text.repeat("x", 56)
+        let d = peek_desk("[anchor](file:///repo/a.blood#L10-L15) $pad [notes](file:///repo/b.md)")
+        d.ctx.dock = .Closed
+        let app = tui.TestApp.new<Intent>(140, 20)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(1).contains("notes")
+        let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1)
+        let _ = peek_pointer(mut d, terminal.MOUSE_DRAG, 36, 1)
+        assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 36, 1) == .Stay
+        assert d.stream.pick.text() == "anch" && !d.peek.open
+        let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1)
+        let _ = peek_pointer(mut d, terminal.MOUSE_DRAG, 36, 1)
+        let _ = peek_pointer(mut d, terminal.MOUSE_DRAG, 33, 1)
+        assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 33, 1) == .Stay && !d.peek.open
+        let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 33, 1)
+        assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 33, 1) == .LoadPeek
+        assert d.plan(.LoadPeek) is .Some(.LoadPeek { target, .. }) && target.start_line == 10 && target.end_line == 15
+        let first = d.peek.ticket
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.stream.pick.pane.left == 0 && d.stream.pick.pane.cols == 78 && d.stream.width == 72
+        assert app.contains("a.blood:L10-15") && d.peek.focused
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        assert d.mode is .Write && d.draft.text() == "j" && !d.peek.focused
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.row(2).contains("notes")
+        let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 10, 2)
+        assert peek_pointer(mut d, terminal.MOUSE_RELEASE, 10, 2) == .LoadPeek
+        assert d.peek.target is .Some(t) && t.path == "/repo/b.md" && d.peek.focused
+        let _ = d.apply(.PeekLoaded { ticket: first, data: FilePeekData { error: "old" } }, 0)
+        assert d.peek.loading && d.peek.error.is_empty()
+        let second = d.peek.ticket
+        d.feed_lost()
+        let _ = d.apply(.PeekLoaded { ticket: second, data: FilePeekData { error: "old" } }, 0)
+        assert !d.peek.open && d.peek.error.is_empty() && d.draft.text() == "j"
+    }
+}
+
+test "file peek: picker, wheel, modal resize and room change preserve focus boundaries" {
+    provide { std.sys.Clock.Fixed } {
+        let d = peek_desk("`one.blood:8` and `two.blood:4`")
+        let app = tui.TestApp.new<Intent>(120, 10)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.key(tui.KeyEvent { code: 'o' }) == .Stay && d.peek.picker.len() == 2
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("[2] two.blood:4")
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .LoadPeek
+        let lines = Vec.new<str>()
+        for i in 1..41 { lines.push("source $i") }
+        let _ = d.apply(.PeekLoaded { ticket: d.peek.ticket, data: FilePeekData { lines: move lines } }, 0)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("two.blood:L4") && app.contains("4 │ source 4") && d.peek.current_line() == 4
+        let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 1, 1)
+        let _ = peek_pointer(mut d, terminal.MOUSE_SCROLL_DOWN, 100, 1)
+        assert !d.peek.focused && d.peek.scroll == 3
+        for width in [100u16, 64u16] {
+            app.resize(width, 10)
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert d.peek.focused && app.contains("two.blood:L4")
+        }
+        d.open(Room { id: "other", name: "elsewhere", visibility: "private", messages: [] })
+        assert !d.peek.open
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.key(tui.KeyEvent { code: 'o' }) == .Stay && d.status == "No file links in view"
+    }
+}
+
+test "file peek: editor paths are operands, not editor options or commands" {
+    assert peek_editor("", "vim", "-note.txt", 3) is .Some(v) && v.args[1] == "./-note.txt"
+    assert peek_editor("", "hx", "+file.txt", 3) is .Some(h) && h.args[0] == "./+file.txt:3"
+    assert peek_editor("", "code", "-note.txt", 3) is .Some(c) && c.args[1] == "./-note.txt:3"
+    assert peek_editor("", "other", "+file.txt", 3) is .Some(t) && t.args[0] == "./+file.txt"
+    for path in ["/abs/path.blood", "./-note.txt", "../+file.txt"] {
+        assert peek_editor("", "nvim", path, 3) is .Some(cmd) && cmd.args[1] == path
+    }
+}
+
+test "file peek: editor argv uses VISUAL first, with one literal path argument" {
+    let path = "/a dir/b;test"
+    assert peek_editor(" ", "", path, 7).is_none()
+    assert peek_editor("/bin/nvim -f", "hx", path, 7) is .Some(v) && v.program == "/bin/nvim"
+        && v.args.len() == 3 && v.args[0] == "-f" && v.args[1] == "+7" && v.args[2] == path
+    assert peek_editor("", "hx", path, 7) is .Some(h) && h.args.len() == 1 && h.args[0] == "/a dir/b;test:7"
+    assert peek_editor("", "code", path, 7) is .Some(c) && c.args[0] == "-g" && c.args[1] == "/a dir/b;test:7"
+    assert peek_editor("", "true", path, 7) is .Some(t) && t.args.len() == 1 && t.args[0] == path
+}

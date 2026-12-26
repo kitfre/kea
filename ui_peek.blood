@@ -1,0 +1,220 @@
+namespace blood_kea
+
+// Peek borrows focus, not the room's mode or editor. A pinned split can
+// coexist with both Read and Write; a picker or smaller window is modal.
+fn Desk.peek_visible(d: Desk) -> bool {
+    (d.mode is .Read | .Write) && d.peek.open
+}
+
+fn Desk.peek_split(d: Desk, cols: u16) -> bool {
+    cols >= 120 && d.peek_visible() && d.peek.picker.is_empty() && !d.peek.floating
+}
+
+priv fn peek_left(cols: u16) -> u16 { (cols.to_u64() * 56 / 100).to_u16() }
+
+fn Desk.open_peek(mut d: Desk, target: FileTarget) -> Intent {
+    d.peek_notice = ""
+    let _ = d.peek.open_target(target)
+    .LoadPeek
+}
+
+const NO_FILE_LINKS: str = "No file links in view"
+
+fn Desk.pick_file(mut d: Desk) -> Intent {
+    let targets = visible_file_targets(d.stream, d.project_dir(), d.home)
+    if targets.is_empty() { d.status = NO_FILE_LINKS; return .Stay }
+    if targets.len() == 1 { return d.open_peek(targets[0]) }
+    d.peek.open_picker(move targets)
+    .Stay
+}
+
+priv fn FilePeek.step_picker(mut p: FilePeek, down: bool) {
+    if down { p.picker_cursor = std.num.min(p.picker.len() - 1, p.picker_cursor + 1) }
+    else { p.picker_cursor = p.picker_cursor.saturating_sub(1) }
+}
+
+fn Desk.peek_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS
+    let shift = key.mods == terminal.MOD_SHIFT
+    d.peek_notice = ""
+    if d.peek.searching {
+        if c == terminal.KEY_ESCAPE || c == terminal.KEY_ENTER {
+            d.peek.searching = false
+            if c == terminal.KEY_ENTER { d.peek.find() }
+        } else { let _ = d.peek.search_editor.handle_key(key) }
+        return .Stay
+    }
+    if key.mods != 0 && !shift { return .Stay }
+    if press && (c == terminal.KEY_ESCAPE || c == 'q') { d.peek.close(); return .Stay }
+    let up = c == 'k' || c == terminal.KEY_UP
+    let down = c == 'j' || c == terminal.KEY_DOWN
+    if !d.peek.picker.is_empty() {
+        if up || down { d.peek.step_picker(down) }
+        if press && (c == terminal.KEY_ENTER || (c >= '1' && c <= '9')) {
+            let i = if c == terminal.KEY_ENTER { d.peek.picker_cursor } else { (c - '1').to_u64() }
+            if i < d.peek.picker.len() {
+                let target = d.peek.picker[i].clone()
+                return d.open_peek(target)
+            }
+        }
+        return .Stay
+    }
+    if press && c == terminal.KEY_TAB && d.peek_split(d.cols) {
+        d.peek.focused = !d.peek.focused
+    } else if press && d.cols >= 120 && (c == '|' || (shift && c == '\\')) {
+        d.peek.floating = !d.peek.floating
+    } else if !d.peek.loading && d.peek.error.is_empty() && !d.peek.binary {
+        if up { d.peek.seek(d.peek.scroll.saturating_sub(1)) }
+        else if down { d.peek.seek(d.peek.scroll + 1) }
+        else if c == terminal.KEY_PAGE_UP { d.peek.seek(d.peek.scroll.saturating_sub(d.peek.page)) }
+        else if c == terminal.KEY_PAGE_DOWN { d.peek.seek(d.peek.scroll + d.peek.page) }
+        else if c == 'G' || (shift && c == 'g') || c == terminal.KEY_END { d.peek.seek(d.peek.bottom()) }
+        else if c == 'g' || c == terminal.KEY_HOME { d.peek.seek(0) }
+        else if press && c == '/' { d.peek.search_editor.clear(); d.peek.searching = true }
+        else if c == 'n' || c == 'N' { d.peek.next_hit(c == 'n' && !shift) }
+        else if press && c == 'r' && d.peek.is_markdown { d.peek.toggle_raw() }
+        else if press && c == 'e' { return .EditPeek }
+    }
+    .Stay
+}
+
+// The wheel follows the pointer, not keyboard focus. Keep delivering drags
+// and releases to chat even when they cross the divider.
+fn Desk.peek_mouse(mut d: Desk, kind: u8, button: u8, col: u32) -> bool {
+    if !d.peek_visible() { return false }
+    let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    let split = d.peek_split(d.cols)
+    let right = !split || col.to_u64() >= peek_left(d.cols).to_u64()
+    if wheel && right {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        if !d.peek.picker.is_empty() { d.peek.step_picker(down) }
+        else { d.peek.seek(if down { d.peek.scroll + 3 } else { d.peek.scroll.saturating_sub(3) }) }
+        return true
+    }
+    if kind == terminal.MOUSE_PRESS && button == 0 {
+        d.peek.focused = right
+        if right { d.stream.deselect() }
+        else { d.peek.searching = false }
+    }
+    !split || (right && !d.stream.pick.dragging)
+}
+
+priv fn peek_label(target: FileTarget, header: bool) -> str {
+    if header { target.label.clone() } else { target.label.replace(":L", ":") }
+}
+
+priv fn peek_picker(mut v: tui.View<Intent>, p: FilePeek, screen: ui.tokens.Area) {
+    let width = std.num.min(66u16, screen.w)
+    let page = std.num.min(std.num.min(9u64, p.picker.len()), screen.h.to_u64().saturating_sub(4))
+    let start = std.num.min(p.picker_cursor.saturating_sub(page / 2), p.picker.len() - page)
+    v.overlay("file-picker", tui.Overlay {
+        width: .Fixed(width), height: .Fixed(std.num.min(screen.h, page.to_u16() + 4)), background: panel(),
+        border: .Rounded, border_color: mint(), backdrop_alpha: 128,
+    }) { mut v =>
+        v.text(" File Peek", tui.TextOptions { foreground: mint(), height: .Fixed(1), bold: true })
+        for i in start..start + page {
+            let selected = p.picker_cursor == i
+            let title = peek_label(p.picker[i], false)
+            v.text_untrusted(" [${i + 1}] $title", tui.TextOptions {
+                height: .Fixed(1), width: .Fill, foreground: if selected { mint() } else { ink() },
+                background: if selected { highlight() } else { panel() }, bold: selected,
+            })
+        }
+        v.text(" 1–9 open   j/k select   Enter open   Esc cancel", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+    }
+}
+
+fn peek_window(mut v: tui.View<Intent>, mut d: Desk, screen: ui.tokens.Area) {
+    d.peek.focused = true
+    if !d.peek.picker.is_empty() { peek_picker(mut v, d.peek, screen); return }
+    let w = std.num.min(104u16, screen.w - 8)
+    let h = if screen.h >= 12 { screen.h - 4 } else { screen.h }
+    v.overlay("file-peek", tui.Overlay {
+        width: .Fixed(w), height: .Fixed(h), background: base(),
+        border: .Rounded, border_color: mint(), backdrop_alpha: 128,
+    }) { mut v =>
+        draw_peek(mut v, mut d.peek, d.peek_notice, w - 2, h.to_u64().saturating_sub(2).to_u16(), false)
+    }
+}
+
+fn draw_peek_split(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { std.sys.Clock } {
+    let left = peek_left(screen.w)
+    let right = screen.w - left - 1
+    v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        conversation(mut v, mut d, session, ui.tokens.Area.new(0, 0, left, screen.h), false)
+        v.col(tui.Box { width: .Fixed(1), height: .Fill, background: panel() }) { mut v =>
+            for _ in 0..screen.h.to_u64() { v.text("│", tui.TextOptions { foreground: soft(), height: .Fixed(1) }) }
+        }
+        v.col(tui.Box { width: .Fixed(right), height: .Fill, clip: true }) { mut v =>
+            draw_peek(mut v, mut d.peek, d.peek_notice, right, screen.h, true)
+        }
+    }
+}
+
+priv fn peek_body(mut v: tui.View<Intent>, p: FilePeek, target: FileTarget) {
+    let mark = if p.hit < p.hits.len() { p.hits[p.hit] } else { MAX_U64 }
+    let md = p.is_markdown && !p.raw
+    let count = if md { p.md_rows.len() } else { p.lines.len() }
+    let digits = "${p.lines.len()}".len()
+    for i in p.scroll..std.num.min(count, p.scroll + p.page) {
+        let n = i + 1
+        let anchored = !md && target.start_line > 0 && n >= target.start_line && n <= std.num.max(target.start_line, target.end_line)
+        let bg = if i == mark { highlight() } else if anchored { base().tint(amber(), 22) } else { base() }
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
+            if md {
+                v.span(if i == mark { "›" } else { " " }, tinted(amber()))
+                if p.md_rows[i].content is .Body(line) {
+                    for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
+                }
+            } else {
+                let pad = std.text.repeat(" ", digits - "$n".len())
+                v.span(" $pad$n │ ", tinted(if anchored || i == mark { amber() } else { soft() }))
+                v.span(p.lines[i], tinted(ink()))
+            }
+        }
+    }
+}
+
+priv fn peek_footer(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u16, split: bool) {
+    if p.searching {
+        p.search_editor.sync_scroll(if w > 3 { w - 3 } else { 1u16 }, 1)
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+            v.text(" / ", tui.TextOptions { foreground: mint() })
+            tui.text_input(mut v, "peek-search", mut p.search_editor, "Find in file", tui.TextInputOptions {
+                height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+            })
+        }
+        return
+    }
+    let hint = if !notice.is_empty() { notice.clone() }
+        else if !p.focused { "Tab focus file" }
+        else if !p.hits.is_empty() { "${p.hit + 1}/${p.hits.len()}   n/N next/prev   / find   Esc close" }
+        else if !p.query.is_empty() { "No matches   / find   Esc close" }
+        else {
+            let pane = if split { "  Tab chat  | float" } else if v.cols >= 120 { "  | split" } else { "" }
+            let mode = if p.is_markdown { "  r toggle" } else { "" }
+            "/ find  e edit$mode$pane  Esc close"
+        }
+    v.text_untrusted(" $hint", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(),
+        foreground: if notice.is_empty() { soft() } else { amber() } })
+}
+
+fn draw_peek(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u16, h: u16, split: bool) {
+    let .Some(target) = p.target else { return }
+    p.layout(std.num.max(1u64, w.to_u64().saturating_sub(2)), std.num.max(1u64, h.to_u64().saturating_sub(2)))
+    let mode = if !p.is_markdown { "" } else if p.raw { " · Raw" } else { " · Markdown" }
+    let tail = if p.truncated { " · truncated" } else { "" }
+    let title = peek_label(target, true)
+    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        v.text_untrusted(" $title$mode$tail", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(),
+            foreground: if p.focused { mint() } else { soft() }, bold: true })
+        v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+            if p.loading { v.text(" Loading…", tui.TextOptions { foreground: soft() }) }
+            else if !p.error.is_empty() { v.text_untrusted(" ${p.error}", tui.TextOptions { foreground: amber() }) }
+            else if p.binary { v.text(" Binary file", tui.TextOptions { foreground: soft() }) }
+            else { peek_body(mut v, p, target) }
+        }
+        peek_footer(mut v, mut p, notice, w, split)
+    }
+}

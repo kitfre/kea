@@ -423,6 +423,7 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
         let label = " ── $mode → $destination "
         let commands = "  : commands "
         if d.mode is .Read && label.str_width() + commands.len() <= cols { label.push(commands) }
+        if d.mode is .Read && label.str_width() + 8 <= cols { label.push(" o peek ") }
         move label
     }
     let rule = std.text.repeat("─", cols.saturating_sub(lead.str_width() + 1))
@@ -431,7 +432,7 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
         let editor_w = std.num.max(8u64, cols.saturating_sub(4))
         v.row(tui.Box { width: .Fill, height: .Fixed(input_h.to_u16()) }) { mut v =>
             v.text(" › ", tui.TextOptions { foreground: mint(), bold: true })
-            draw_wrapped_editor(mut v, d.draft, "Write a message…", editor_w, input_h, true)
+            draw_wrapped_editor(mut v, d.draft, "Write a message…", editor_w, input_h, !d.peek.focused)
         }
     }
     let help = hints(d, cols < 60)
@@ -468,7 +469,7 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tok
     let activity_h = d.activity_height(available, cols, agents.len())
     let height = std.num.max(1u64, available.saturating_sub(activity_h))
     d.layout(width, height, session)
-    if d.mode is .Read && !d.voice.recording() {
+    if (d.mode is .Read | .Write) && !d.voice.recording() {
         d.stream.pick_view(pane.x.to_u64(), pane.y.to_u64() + (if show_older { 2u64 } else { 1u64 }), cols)
     }
     v.col(tui.Box { background: base(), width: .Fill, height: .Fill }) { mut v =>
@@ -506,7 +507,7 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.mode is .Board { return .BoardPage }
     if d.mode is .Ask { return .AskPage }
     if d.mode is .Context && d.ctx.in_history { return .ContextOnly }
-    if d.quick_chat() { return .Conversation }
+    if d.quick_chat() || d.peek_split(cols) { return .Conversation }
     if d.room.is_none() { return .Channels }
     if cols >= 132 {
         if d.ctx.shown(cols) { return .ThreeCol }
@@ -576,11 +577,20 @@ priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { s
         context_panel(mut v, mut d, cols, false)
         return
     }
-    // Only a visible, following timeline catches up. A full-screen picker
+    if d.peek_visible() && d.peek.picker.is_empty() && cols < 76 {
+        d.peek.focused = true
+        draw_peek(mut v, mut d.peek, d.peek_notice, screen.w, screen.h, false)
+        return
+    }    // Only a visible, following timeline catches up. A full-screen picker
     // and a paused reader keep their unread counts, even during a refresh.
     if d.room is .Some(room) && d.stream.reading.is_none() && d.nav.unread(room.id, room.unread) > 0 {
         d.nav.seen.insert(room.id.clone(), room.unread)
     }
+    if d.peek_split(cols) {
+        draw_peek_split(mut v, mut d, session, screen)
+        return
+    }
+
     match stage {
         .ThreeCol => {
             let left = 24u16
@@ -610,4 +620,5 @@ priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { s
             else { conversation(mut v, mut d, session, screen, false) }
         },
     }
+    if d.peek_visible() { peek_window(mut v, mut d, screen) }
 }

@@ -7,6 +7,8 @@ enum Intent {
     Stay,
     Send,
     CopySelection,
+    LoadPeek,
+    EditPeek,
     Interrupt,
     InterruptAndSend,
     Quit,
@@ -91,6 +93,9 @@ struct Desk {
     daemon: Option<DaemonStatus> = .None,
     saved: Map<str, Place>,
     stream: Stream = Stream {},
+    peek: FilePeek = FilePeek {},
+    peek_notice: str = "",
+    home: str = "",
     mode: Mode,
     draft: tui.TextInputState,
     status: str = "",
@@ -253,6 +258,7 @@ fn Desk.apply_channel_meta(mut d: Desk, move ch: Channel) {
 // Commit only after a successful read. Keep the editor (including its caret
 // and undo history) and anchor, but never cache another room's rendered rows.
 fn Desk.switch_place(mut d: Desk, target: str) {
+    d.peek.close()
     d.history_read = FeedRead {}
     let next = d.saved.remove(target) ?? Place { draft: tui.TextInputState.multiline() }
     if d.room is .Some(old) {
@@ -342,8 +348,8 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.approval.is_some() && !ctrl_c { return d.approval_key(key) }
     if d.reset is .Some(prompt) && !(prompt.pending && ctrl_c) { return d.reset_key(key) }
     if d.voice.recording() { return d.voice_key(key) }
-    if d.mode is .Read && d.stream.pick.selected() {
-        if ctrl_c || (key.mods == 0 && c == 'y') {
+    if (d.mode is .Read | .Write) && d.stream.pick.selected() {
+        if ctrl_c || (d.mode is .Read && key.mods == 0 && c == 'y') {
             return if key.kind == terminal.KEY_PRESS { .CopySelection } else { .Stay }
         }
         if c == terminal.KEY_ESCAPE { d.stream.deselect(); return .Stay }
@@ -362,6 +368,8 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 
 fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
+    if d.status == NO_FILE_LINKS { d.status = "" }
+    if d.peek_visible() && (d.peek.focused || c == terminal.KEY_TAB) { return d.peek_key(key) }
     if (d.mode is .Read | .Channels) && !d.ask.active() && key.kind == terminal.KEY_PRESS
         && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && (c == ':' || (c == ';' && key.mods == terminal.MOD_SHIFT)) {
         d.open_command_line()
@@ -490,6 +498,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.mods != 0 { return .Stay }
     let c = key.code
+    if c == 'o' && key.kind == terminal.KEY_PRESS { return d.pick_file() }
     if c == 'p' && d.has_older() { return .LoadOlder }
     if c == 'x' && key.kind == terminal.KEY_PRESS { return .Interrupt }
     let top = d.stream.top()
@@ -535,6 +544,8 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
             if d.line.is_some() {
                 d.command_paste(text)
+            } else if d.peek_visible() && d.peek.focused {
+                if d.peek.searching { let _ = d.peek.search_editor.paste(text) }
             } else if d.mode is .Book {
                 if d.book.searching { let _ = d.book.editor.paste(text) }
                 else if d.book.repl_focus { d.book.repl.paste(text) }
@@ -570,11 +581,17 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             .Stay
         },
         .Mouse { kind, button, col, row, mods, .. } => {
-            if d.mode is .Read && !d.voice.recording() {
+            if (d.mode is .Read | .Write) && !d.voice.recording() {
+                if d.peek_mouse(kind, button, col) { return .Stay }
                 if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     d.stream.deselect()
                 } else {
-                    if mods == 0 { d.stream.pick_mouse(kind, button, col, row) }
+                    d.stream.pick_mouse(kind, button, col, row, mods)
+                    if std.mem.replace(mut d.stream.pick.clicked, .None) is .Some(link) {
+                        if parse_file_target(link, d.project_dir(), d.home) is .Some(target) {
+                            return d.open_peek(target)
+                        }
+                    }
                     return .Stay
                 }
             }

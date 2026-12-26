@@ -3,7 +3,16 @@ namespace blood_kea
 // Wrap the visible text as a whole, even when a word crosses a style boundary.
 @derive(Copy)
 struct Run { start: u64, end: u64, style: tui.Style }
-struct RichLine { text: str = "", runs: Vec<Run> = [] }
+struct LinkSpan { start: u64, end: u64, dest: str }
+struct RichLine { text: str = "", runs: Vec<Run> = [], links: Vec<LinkSpan> = [], footnote: bool = false }
+
+// A wrapped link retains its destination on every row. Don't duplicate an
+// arbitrarily long URI (e.g. a data URL) for every screenful of its text.
+fn RichLine.link(mut line: RichLine, start: u64, end: u64, dest: str) {
+    if start < end && !dest.is_empty() && dest.len() <= 4096 {
+        line.links.push(LinkSpan { start, end, dest: dest.clone() })
+    }
+}
 
 fn RichLine.add(mut line: RichLine, text: str, style: tui.Style) {
     if text.is_empty() { return }
@@ -55,7 +64,12 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) {
         .Code { text } => {
             let code = t.style
             code.foreground = amber()
-            t.line.add(clean(text), code)
+            let start = t.line.text.len()
+            let value = clean(text)
+            t.line.add(value, code)
+            if t.url.is_empty() && parse_file_target(value, "/", "/").is_some() {
+                t.line.link(start, t.line.text.len(), value)
+            }
         },
         .Open { tag } => {
             t.stack.push(t.style)
@@ -68,11 +82,19 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) {
         .Close { .. } => t.style = t.stack.pop() ?? t.style,
         .Image { .. } => t.image_depth = 1,
         .EndImage => {},
-        .Autolink { text, .. } => {
+        .Autolink { kind, text, .. } => {
             let link = t.style
             link.foreground = sky()
             link.underline = true
-            t.line.add(clean(text), link)
+            let start = t.line.text.len()
+            let value = clean(text)
+            t.line.add(value, link)
+            let dest = match kind {
+                .Email => "mailto:$value",
+                .Www => "http://$value",
+                _ => move value,
+            }
+            t.line.link(start, t.line.text.len(), dest)
         },
         .Link { dest, .. } => {
             t.stack.push(t.style)
@@ -85,11 +107,14 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) {
             if t.label == t.line.text.len() { t.line.add(t.url, t.style) }
             t.style = t.stack.pop() ?? t.style
             let label = t.line.text[t.label..t.line.text.len()]
-            if t.url.is_empty() || label == t.url || "mailto:$label" == t.url { return }
-            let i = 0u64
-            while i < notes.len() && notes[i] != t.url { i += 1 }
-            if i == notes.len() { notes.push(t.url.clone()) }
-            t.line.add("[${i + 1}]", tinted(soft()))
+            if !t.url.is_empty() && label != t.url && "mailto:$label" != t.url {
+                let i = 0u64
+                while i < notes.len() && notes[i] != t.url { i += 1 }
+                if i == notes.len() { notes.push(t.url.clone()) }
+                t.line.add("[${i + 1}]", tinted(soft()))
+            }
+            t.line.link(t.label, t.line.text.len(), t.url)
+            t.url = ""
         },
     }
 }
