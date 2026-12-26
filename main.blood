@@ -19,13 +19,15 @@ fn main() -> u8 {
     } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "claude-statusline" { return claude_statusline() }
-        if args.len() > 2 || (!args.is_empty() && args[0] != "attach") {
-            std.sys.Stdio.eprintln("usage: bkea [attach [channel-name-or-id] | claude-statusline]")
-            return if args.len() == 1 && args[0] == "--help" { 0u8 } else { 2u8 }
-        }
+        let usage = "usage: bkea [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id]] | claude-statusline"
+        if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(usage); return 0u8 }
         let client = local_client()
+        let target = attach_args(mut client, args, std.sys.Env.var("CANT_URL") ?? "") ?? {
+            std.sys.Stdio.eprintln(usage)
+            return 2u8
+        }
         try {
-            let room: Option<Room> = if args.len() == 2 { .Some(client.read(args[1])?) } else { .None }
+            let room: Option<Room> = if target.is_empty() { .None } else { .Some(client.read(target)?) }
 
             let desk = Desk.new(move room, client.cwd)
             // A live REPL needs the daemon's primary, not the default for local desks.
@@ -37,6 +39,37 @@ fn main() -> u8 {
             Problem { reason } => { std.sys.Stdio.eprintln(terminal.sanitize(reason)); 1u8 },
         }
     }
+}
+
+// An explicit endpoint overrides the environment, including --socket over CANT_URL.
+fn attach_args(mut client: Client, args: Vec<str>, env_url: str) -> Option<str> {
+    let url = env_url.trim()
+    let explicit = false
+    let attach = false
+    let target = ""
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--url" || arg == "--socket" {
+            i += 1
+            if explicit || i >= args.len() || args[i].trim().is_empty() { return .None }
+            explicit = true
+            if arg == "--url" { url = args[i].clone() }
+            else {
+                if args[i].contains("://") { return .None }
+                url = ""
+                client.socket = args[i].clone()
+            }
+        } else if !attach && arg == "attach" { attach = true }
+        else if attach && target.is_empty() && !arg.starts_with("--") && !arg.is_empty() { target = arg.clone() }
+        else { return .None }
+        i += 1
+    }
+    if !url.is_empty() {
+        let _ = CantEndpoint.parse_url(url) ?? return .None
+        client.socket = move url
+    }
+    .Some(move target)
 }
 
 fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
@@ -57,7 +90,7 @@ fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
 }
 
 fn run(client: Client, mut desk: Desk)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
             std.tasks.Tasks, Cant, UsageSources, ProjectRunner, HookRunner, kea_host.Wasm, Voice } fails { Problem } {
     let config = tui.RunConfig { title: "Blood Kea" }
@@ -103,33 +136,55 @@ fn run(client: Client, mut desk: Desk)
     }
 }
 
+// A close may follow valid frames in the same read. Commit their effects and
+// cursor before reconnecting, even when the next receive fails.
+fn Changes.drain(mut changes: Changes, fd: std.os.Fd, mut pending: std.bytes.Bytes,
+                 mut desk: Desk, session: str)
+    needs { std.sys.Random, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    while !changes.disconnected {
+        let frame = try { v2_ws_recv(fd, mut pending, 0, V2_MAX_BYTES)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return,
+            std.sys.IoError { .. } => WsFrame.Closed,
+        }
+        match move frame {
+            .Closed => changes.disconnected = true,
+            .Text(bytes) => {
+                changes.frame(bytes, mut desk, session, std.sys.Clock.now()) ?? {
+                    // Never acknowledge an undecodable event, or endlessly replay it.
+                    changes.feed_epoch = .None
+                    changes.feed_seq = .None
+                    changes.disconnected = true
+                }
+            },
+        }
+    }
+}
+
 priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                  mut desk: Desk, client: Client,
                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
                  answers: std.sync.Channel<ProjectAnswer>)
-    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
     let runtime = ExtensionRuntime { plugin: .None }
     defer ExtensionRuntime.close(move runtime)
     defer Voice.shutdown()
     desk.reload_usage(mut runtime)
+    let feed_epoch: Option<str> = .None
+    let feed_seq: Option<u64> = .None
     loop {
         // Only the subscription is scoped to a connection. Keep the same
         // terminal, scroll anchor, and draft through any number of disconnects.
         try {
-            let feed = client.subscribe()?
+            let (feed, pending) = client.subscribe(feed_epoch, feed_seq)?
             defer std.os.close_quiet(move feed)
-            let pending = std.bytes.Bytes.new()
-            while screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Feed(feed.borrow())) {
-                let changes = changed(feed, mut pending, mut desk, client.session, std.sys.Clock.now())?
-                if changes.resync || (changes.history && !desk.online) {
-                    desk.online = true
-                    dispatch(cmd_ch, .Sync { active_room: desk.id() })
-                } else if changes.history {
-                    if desk.room is .Some(room) {
-                        dispatch(cmd_ch, .ReadRoom { id: room.id.clone(), open: false })
-                    }
-                }
+            loop {
+                let changes = Changes { feed_epoch: feed_epoch.clone(), feed_seq }
+                changes.drain(feed, mut pending, mut desk, client.session)
+                // Wait for synced before snapshotting: resync_required and synced
+                // can straddle reads, and live tailing must already have begun.
+                changes.resync = changes.resync && changes.synced
+                if desk.feed_command(changes, std.sys.Clock.now()) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 // Don't replace a revision underneath a marked queue or editor.
                 if desk.mode is .Notes && (changes.notes || changes.resync) && desk.notes.work is .Idle {
                     if !desk.notes.editing() && desk.notes.marked.is_empty() {
@@ -140,36 +195,115 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                 if changes.live { desk.stream.live_dirty = true }
                 desk.check_approval()
                 desk.check_colon()
-                if changes.history || changes.rail || changes.live || changes.resync || changes.notes || changes.board {
+                if changes.history || changes.rail || changes.live || changes.synced || changes.notes || changes.board || !desk.online {
                     screen.rt.mark_dirty()
                 }
+                feed_epoch = move changes.feed_epoch
+                feed_seq = changes.feed_seq
+                if changes.disconnected {
+                    if feed_seq.is_none() { feed_epoch = .None }
+                    fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" }
+                }
+                if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Feed(feed.borrow())) { return }
             }
-            return
         } catch {
             std.sys.IoError { .. } => {
-                desk.online = false
-                desk.check_upgrade()
-                desk.check_models(true)
-                desk.compaction = Compaction {}
-                desk.check_approval()
-                desk.check_colon()
-                // A confirmation must not survive a change of connection.
-                // A submitted request, however, still owns its one reply.
-                if desk.reset is .Some(prompt) && !prompt.pending { desk.reset = .None }
-                desk.guest = ""
-                desk.primary_guest = .None
-                desk.guest_started_ns = std.sys.Clock.now()
-                desk.invalidate_repl()
-                desk.disarm_hooks()
-                desk.live.clear_all()
-                desk.nav.working.clear()
-                desk.stream.live_dirty = true
+                desk.feed_lost()
                 screen.rt.mark_dirty()
             },
         }
         let retry = std.sys.Clock.now() + 1_500_000_000
         if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Retry(retry)) { return }
     }
+}
+
+// Keep the replay baseline, including the open REPL route and history. Only
+// resync_required revokes it. Confirmations and partial token streams expire.
+fn Desk.feed_lost(mut d: Desk) {
+    d.online = false
+    d.check_upgrade()
+    d.check_models(true)
+    d.compaction = Compaction {}
+    d.check_approval()
+    d.check_colon()
+    if d.reset is .Some(prompt) && !prompt.pending { d.reset = .None }
+    if d.repl.phase is .ConfirmReset { d.repl.phase = .Idle }
+    if d.book.repl.phase is .ConfirmReset { d.book.repl.phase = .Idle }
+    d.disarm_hooks()
+    d.live.replies.clear()
+    d.stream.live_dirty = true
+}
+
+// Replay is unavailable. Reads started before this boundary may include
+// messages from a reset room. Discard those pages, never the user's drafts.
+fn Desk.discard_baseline(mut d: Desk, now_ns: u64) {
+    d.feed_lost()
+    d.feed_boundary_ns = now_ns
+    d.snapshot_read = FeedRead {}
+    d.history_read = FeedRead {}
+    d.live.clear_all()
+    d.nav.working.clear()
+    d.guest = ""
+    d.primary_guest = .None
+    d.guest_started_ns = now_ns
+    if std.mem.replace(mut d.room, .None) is .Some(room) {
+        room.clear_chat()
+        d.room = .Some(move room)
+    }
+    if std.mem.replace(mut d.ask.parked, .None) is .Some(room) {
+        room.clear_chat()
+        d.ask.parked = .Some(move room)
+    }
+    d.stream = Stream {}
+    d.ask.backdrop = Stream {}
+    d.search.hits.clear()
+    d.search.filter(d.id())
+    d.sync_repl()
+}
+
+// The cursor acknowledges events, not the HTTP reads they made necessary.
+// Keep each obligation until a matching success. Retry only these reads, up
+// to three times per connection, and resume unfinished work at the next sync.
+struct FeedRead {
+    pending: bool = false, since_ns: u64 = 0, retry_ns: u64 = 0, retries: u64 = 0,
+}
+
+fn FeedRead.due(r: FeedRead, now_ns: u64) -> bool { r.retry_ns != 0 && now_ns >= r.retry_ns }
+
+fn FeedRead.start(mut r: FeedRead, now_ns: u64, fresh: bool) {
+    r.pending = true
+    r.since_ns = now_ns
+    r.retry_ns = 0
+    if fresh { r.retries = 0 }
+}
+
+fn FeedRead.finish(mut r: FeedRead, started_ns: u64, ok: bool, now_ns: u64) {
+    if !r.pending || started_ns < r.since_ns { return }
+    if ok { r.pending = false; r.retry_ns = 0 }
+    else if r.retries < 3 {
+        r.retries += 1
+        r.retry_ns = now_ns + r.retries * 1_000_000_000
+    }
+}
+
+fn Desk.feed_command(mut d: Desk, batch: Changes, now_ns: u64) -> Option<Command> {
+    if batch.synced { d.online = true }
+    if !d.online {
+        // A replay can span multiple reads before its sync boundary.
+        if batch.history { d.history_read.start(now_ns, true) }
+        return .None
+    }
+    let snapshot = (batch.synced && (batch.resync || d.snapshot_read.pending)) || d.snapshot_read.due(now_ns)
+    let history = batch.history || (batch.synced && (batch.resync || d.history_read.pending)) || d.history_read.due(now_ns)
+    let active_room = if history { d.id() } else { "" }
+    if !active_room.is_empty() { d.history_read.start(now_ns, batch.synced || batch.history) }
+    if snapshot {
+        d.snapshot_read.start(now_ns, batch.synced)
+        d.snapshot_overtaken = false
+        return .Some(.Sync { active_room })
+    }
+    if !active_room.is_empty() { return .Some(.ReadRoom { id: move active_room, open: false }) }
+    .None
 }
 
 // Batch all matching frames into one read, or one follow-up if already loading.
@@ -215,7 +349,15 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .Quit | .Stay | .CopySelection => .None,
         .Reload => .Some(.ReloadChannels),
         .SubmitAsk => d.plan_ask(),
-        .Eval | .ResetRepl => if d.mode is .Book { d.plan_book_repl(intent) } else { d.plan_repl(intent) },
+        .Eval | .ResetRepl => {
+            if d.mode is .Book { return d.plan_book_repl(intent) }
+            if !d.online {
+                if d.repl.phase is .ConfirmReset { d.repl.phase = .Idle }
+                d.repl.notice = "Offline · Cant unavailable"
+                return .None
+            }
+            d.plan_repl(intent)
+        },
         .CompleteFolder => d.request_folders(),
         .Project(action) => d.plan_project(action),
         .Hooks { reload } => {
@@ -593,6 +735,12 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     while host.is_tty() {
         drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
+        if d.online && (d.snapshot_read.retry_ns != 0 || d.history_read.retry_ns != 0) {
+            if d.feed_command(Changes {}, std.sys.Clock.now()) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
+            for retry in [d.snapshot_read.retry_ns, d.history_read.retry_ns] {
+                if retry != 0 && (wake_at == 0 || retry < wake_at) { wake_at = retry }
+            }
+        }
         if d.hooks.active {
             if d.tick_hooks(std.sys.Clock.now()) is .Some(cmd) {
                 if cmd is .RunProject { .. } { screen.rt.mark_dirty() }

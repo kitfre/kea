@@ -61,7 +61,7 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
         },
     }
     // The reset may already have committed. Never retry, including on EOF.
-    let bytes = Cant.exchange(client.socket, json_line(rpc), SLOW_RPC_NS) ?? {
+    let bytes = Cant.exchange(client.socket, std.json.encode(rpc), SLOW_RPC_NS) ?? {
         fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant unavailable" }
     }
     if bytes.is_empty() { fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant disconnected" } }

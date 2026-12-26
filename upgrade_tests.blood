@@ -83,13 +83,13 @@ test "Upgrade: do not follow a same-name replacement, or a busy then idle agent 
     assert d.key(tui.KeyEvent { code: 'U', kind: terminal.KEY_REPEAT }) == .Stay && d.upgrade.is_none()
     let ticket = preview_agent(mut d)
     let batch = Changes {}
-    batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"s1","handle":"fern","channelId":"ch-7","status":"running"}}"#, mut d, "me", 3)?
-    batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"s1","handle":"fern","channelId":"ch-7","status":"idle"}}"#, mut d, "me", 4)?
+    batch.frame(r#"{"kind":"event","seq":1,"event":{"event":"session_updated","session":{"id":"s1","handle":"fern","channelId":"ch-7","status":"running"}}}"#, mut d, "me", 3)?
+    batch.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_updated","session":{"id":"s1","handle":"fern","channelId":"ch-7","status":"idle"}}}"#, mut d, "me", 4)?
     offer_restore(mut d, ticket)
     assert d.upgrade.is_none()
     let fresh = preview_agent(mut d)
     offer_restore(mut d, fresh)
-    batch.frame(r#"{"type":"event","event":"session_reset","session":{"id":"s1","handle":"fern","channelId":"ch-7","status":"idle"}}"#, mut d, "me", 5)?
+    batch.frame(r#"{"kind":"event","seq":3,"event":{"event":"session_reset","session":{"id":"s1","handle":"fern","channelId":"ch-7","status":"idle"}}}"#, mut d, "me", 5)?
     assert d.upgrade.is_none()
     d.live.seed([Session { id: "s2", handle: .Some("fern"), channel: .Some("ch-7"), status: "idle" }], 6)
     assert d.key(tui.KeyEvent { code: 'u', mods: terminal.MOD_SHIFT }) == .Stay && d.upgrade.is_none()

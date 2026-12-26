@@ -43,7 +43,7 @@ fn Desk.apply_agent_reset(mut d: Desk, move session: Session, now_ns: u64) {
     d.stream.live_dirty = true
 }
 
-priv fn Room.clear_chat(mut r: Room) {
+fn Room.clear_chat(mut r: Room) {
     // Sequence numbers keep increasing across a reset. Leaving even one old
     // message would let Desk.refresh prepend it as a loaded history page.
     r.messages.clear()

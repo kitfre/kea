@@ -36,19 +36,26 @@ priv const PROJECT_CAPABILITIES: str = r#"[{
                 "text":{"type":"string"},"file":{"type":["string","null"]},"line":{"type":["integer","null"]},"column":{"type":["integer","null"]}}}}}}}}
 }]"#
 
+priv const ATTACH_ID: str = "attach-1"
+
 @derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-priv enum ProjectWire<T: std.Json> {
-    AttachAdapter {
-        adapter_id: str, session_id: str, scope: str = "global", capabilities: Vec<T>, rotation_policy_v1: bool = true,
-    },
-    AdapterResult { call_id: str, ok: bool, value: Option<T> = .None, error: Option<str> = .None },
+priv struct AttachAdapter {
+    @std.Json(rename: "type") kind: str = "attach_adapter",
+    adapter_id: str, session_id: str, scope: str = "global",
+    capabilities: Vec<std.json.Value>, rotation_policy_v1: bool = true,
 }
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
-enum ProjectFrame {
+enum ProjectAck {
     AdapterAttached { adapter_id: str, rejected_capabilities: Vec<std.json.Value> = [], rotation_policy_v1: bool = false },
+    Error,
+}
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum ProjectFrame {
+    Response { id: str, response: ProjectAck },
     RotationPolicyV1 {
         call_id: str, session_id: str, channel_id: str, driver: str,
         used_tokens: u64, effective_window: u64, threshold: u64,
@@ -67,11 +74,14 @@ struct ProjectAdapter {
 
 fn project_loop(client: Client, sink: std.sync.Channel<Outcome>, waker: terminal.Waker,
                 answers: std.sync.Channel<ProjectAnswer>)
-    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+    // Never advertise this machine's projects to a remote daemon or take a lock for a URL.
+    let endpoint = client.endpoint() ?? return
+    if endpoint is .Http { .. } { return }
     let adapter = ProjectAdapter { client, sink, waker, answers }
     let mount = ProjectMount.Offline
     while !answers.is_closed() {
-        let next = adapter.serve(mut mount) ?? ProjectMount.Offline
+        let next = adapter.serve(mut mount, endpoint) ?? ProjectMount.Offline
         adapter.publish(mut mount, next)
         // A late receipt is obsolete after disconnect. Never retry a guest call.
         let _ = answers.recv_timeout(1_000_000_000)
@@ -89,15 +99,18 @@ fn project_attach(id: str) -> Option<str> {
     let capabilities = std.json.decode<Vec<std.json.Value>>(PROJECT_CAPABILITIES) ?? return .None
     let board = std.json.decode<Vec<std.json.Value>>(BOARD_CAPABILITIES) ?? return .None
     for tool in move board { capabilities.push(move tool) }
-    .Some(json_line(ProjectWire.AttachAdapter {
+    let request = AttachAdapter {
         adapter_id: id.clone(), session_id: id.clone(), capabilities: move capabilities,
-    }))
+    }
+    .Some(std.json.encode(WsRequest { id: ATTACH_ID, request: move request }))
 }
 
 // A policy callback is negotiated per connection, never mounted as a guest tool.
 fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, ack: ProjectFrame) -> Option<bool>
     needs { terminal.TermWakeSys } {
-    let .AdapterAttached { adapter_id, rejected_capabilities, rotation_policy_v1 } = ack else { return .None }
+    let .Response { id: request_id, response } = ack else { return .None }
+    if request_id != ATTACH_ID { return .None }
+    let .AdapterAttached { adapter_id, rejected_capabilities, rotation_policy_v1 } = response else { return .None }
     if adapter_id != id || !rejected_capabilities.is_empty() { return .None }
     a.publish(mut mount, .Ready)
     if rotation_policy_v1 { emit_outcome(a.sink, a.waker, .RotationReady(true)) }
@@ -106,55 +119,52 @@ fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, 
 
 // One live connection. Cant replaces equal IDs and queues duplicate global names;
 // hold the resolved socket's lock until close and never unlink the lock inode.
-priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount) -> ProjectMount
-    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, terminal.TermWakeSys }
-    fails { Problem, std.sys.IoError, std.os.Errno } {
+priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoint: CantEndpoint) -> ProjectMount
+    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
+    fails { Problem, std.sys.IoError } {
     let socket = std.sys.Fs.resolve(a.client.socket)?
     let lock = try { std.os.lock_file("$socket.bkea-projects.lock")? } catch {
         std.os.Errno { code } => return if code == std.os.EAGAIN { .Standby } else { .Offline },
     }
     defer std.os.close_quiet(move lock)
-    // Unix.connect can block on a full backlog. Don't wait on connect or a stalled writer.
-    let fd = std.os.unix_connect_nonblocking(a.client.socket)?
-    defer std.os.close_quiet(move fd)
+    let fd = endpoint.connect(FAST_RPC_NS)?
+    defer std.sys.Net.close_quiet(move fd)
+    // Do not let a stalled writer block shutdown.
+    std.sys.Net.set_nonblocking(fd, true)?
     let (pid, nonce) = std.sys.Fs.temp_seed(socket)
-    let id = "bkea-projects-$pid-$nonce"
-    let attach = project_attach(id) ?? return .Offline
-    std.sys.Net.send(fd, attach)?
-    let pending = std.bytes.Bytes.new()
-    let ack = a.frame(fd, mut pending, true)?
-    let rotation_ready = a.attached(mut mount, id, ack) ?? return .Offline
-    while !a.answers.is_closed() {
-        let frame = a.frame(fd, mut pending, false)?
-        std.sys.Net.send(fd, a.response(move frame, rotation_ready)?)?
-    }
+    a.listen(mut mount, fd, endpoint, "bkea-projects-$pid-$nonce")?
     .Offline
 }
 
+// A dedicated socket binds the adapter with a request, never a feed sync.
+fn ProjectAdapter.listen(a: ProjectAdapter, mut mount: ProjectMount, fd: std.os.Fd, endpoint: CantEndpoint, id: str)
+    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
+    fails { Problem, std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    v2_ws_handshake(fd, endpoint.host_header(), endpoint.path("/v2/ws"), mut pending, FAST_RPC_NS)?
+    let attach = project_attach(id) ?? return
+    v2_ws_send_text(fd, attach)?
+    let ack = a.frame(fd, mut pending, true)?
+    let rotation_ready = a.attached(mut mount, id, ack) ?? return
+    while !a.answers.is_closed() {
+        let frame = a.frame(fd, mut pending, false)?
+        v2_ws_send_text(fd, a.response(move frame, rotation_ready)?)?
+    }
+}
+
 fn ProjectAdapter.frame(a: ProjectAdapter, fd: std.os.Fd, mut pending: std.bytes.Bytes, registering: bool)
-    -> ProjectFrame needs { std.os.Libc, std.sys.Clock } fails { Problem, std.sys.IoError } {
-    // Unlimited idle time, bounded handshake and partial frames. read_fd_within
-    // lends the worker slot while waiting. Preserve pipelined calls after the newline.
+    -> ProjectFrame needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    // Unlimited idle time, bounded registration and partial frames. Poll for shutdown.
     let start = std.sys.Clock.now()
     while !a.answers.is_closed() {
-        let end = std.bytes.find_byte_opt(pending.view_of(), '\n') ?? pending.len()
-        if end > 65536 { fail Problem { reason: "Oversized Cant project frame" } }
-        if end < pending.len() {
-            let frame = std.json.decode_bytes<ProjectFrame>(pending.view_of()[0..end]) ?? {
-                fail Problem { reason: "Malformed Cant project frame" }
-            }
-            pending.consume(end + 1)
-            return move frame
-        }
         if !registering && pending.is_empty() { start = std.sys.Clock.now() }
         if std.sys.Clock.now() - start >= FAST_RPC_NS { break }
-        let n = try {
-            std.sys.read_fd_within(fd.borrow().raw_fd(), "projects", mut pending, 150_000_000, false)?
-        } catch {
+        let frame = try { v2_ws_recv(fd, mut pending, 150_000_000, V2_MAX_BYTES)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => continue,
             _ => ?,
         }
-        if n == 0 { break }
+        let .Text(bytes) = move frame else { break }
+        return std.json.decode_bytes<ProjectFrame>(bytes) ?? fail Problem { reason: "Malformed Cant project frame" }
     }
     fail Problem { reason: "Cant project adapter disconnected" }
 }
@@ -207,8 +217,8 @@ priv struct WireProjectAction { id: str, argv: Vec<str> }
 priv struct WireProjectActions { project: str, cwd: str, evidence: Vec<str>, actions: Vec<WireProjectAction> }
 
 priv fn project_value<T: std.Json>(id: str, move value: T) -> str {
-    let result: ProjectWire<T> = .AdapterResult { call_id: id.clone(), ok: true, value: .Some(move value) }
-    json_line(result)
+    let json = std.json.Value.parse(std.json.encode(value)) ?? return adapter_error(id.clone(), "Invalid adapter result")
+    std.json.encode(WsAdapterResult { call_id: id.clone(), ok: true, value: .Some(move json) })
 }
 
 priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option<str>, args: std.json.Value)
@@ -248,8 +258,7 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
 }
 
 priv fn adapter_error(move id: str, move reason: str) -> str {
-    let error: ProjectWire<str> = .AdapterResult { call_id: move id, ok: false, error: .Some(move reason) }
-    json_line(error)
+    std.json.encode(WsAdapterResult { call_id: move id, ok: false, error: .Some(move reason) })
 }
 
 fn ProjectAdapter.response(a: ProjectAdapter, move frame: ProjectFrame, rotation_ready: bool = false) -> str

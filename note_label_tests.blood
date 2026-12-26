@@ -20,7 +20,7 @@ test "note label: fixed unbound Janet program keeps hostile text as data and tid
         assert label.title == "Plan: small change" && label.tags == ["design", "note-labels", "tui"]
         let .Ok(call) = calls.try_recv() else { assert false; return }
         assert call.socket == "fixture" && call.timeout_ns == 20_000_000_000
-        assert call.line.ends_with("\n") && !call.line.trim().contains("\n")
+        assert !call.line.contains("\n")
         let wire = std.json.Cursor.new(call.line)
         assert wire.field("type")?.as_str()? == "repl" && wire.get_field("route")? is .None
         let key = wire.field("key")?

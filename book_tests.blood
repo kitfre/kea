@@ -74,8 +74,8 @@ test "Book: live messages and session updates refresh behind the search editor" 
         let _ = d.key(tui.KeyEvent { code: '/' })
         let _ = d.key(tui.KeyEvent { code: 'q' })
         let batch = Changes {}
-        batch.frame(r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7"},"last_message":{"seq":6,"from":"agent","fromHandle":"fern","body":"line 6","timestampMs":1800000}}"#, mut d, "me", 10)?
-        batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"agent","channelId":"ch-7","status":"running"}}"#, mut d, "me", 11)?
+        batch.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-7"},"last_message":{"seq":6,"from":"agent","fromHandle":"fern","body":"line 6","timestampMs":1800000}}}"#, mut d, "me", 10)?
+        batch.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_updated","session":{"id":"agent","channelId":"ch-7","status":"running"}}}"#, mut d, "me", 11)?
         let room = fixture(2)
         room.unread = 1
         let _ = d.apply(.RoomRefreshed { room: move room, started_ns: 12 }, 13)

@@ -32,7 +32,7 @@ test "Cant: a send requires its own room confirmation and reports transport and 
             let .Ok(call) = calls.try_recv() else { assert false; return }
             assert call.socket == "fixture" && call.timeout_ns == FAST_RPC_NS
             let wire = call.line.trim()
-            assert call.line == "$wire\n" && !wire.contains("\n")
+            assert call.line == wire && !wire.contains("\n")
             let row = std.json.Cursor.new(call.line)
             assert row.field("target")?.as_str()? == "ch-7"
             assert row.field("body")?.as_str()? == "first\nsecond"
@@ -100,6 +100,185 @@ test "Cant: supported room agents get Board hints; only attached rooms get Proje
                 }
             }
             assert calls.try_recv() is .Err(.Empty)
+        }
+    }
+}
+// Unmasked server text for the feed and adapter socket fixtures.
+fn server_text(mut wire: std.bytes.Bytes, text: str) {
+    wire.push_byte(0x81)
+    if text.len() < 126 { wire.push_byte(text.len().to_u8()) }
+    else { wire.push_byte(126); wire.push_u16_be(text.len().to_u16()) }
+    wire.push_str(text)
+}
+
+priv fn fixture_read(peer: std.os.Fd, mut pending: std.bytes.Bytes) needs { std.os.Libc } fails { std.sys.IoError } {
+    assert std.sys.read_fd_within(peer.borrow().raw_fd(), "fixture", mut pending, V2_TEST_NS, false)? > 0
+}
+
+priv fn read_upgrade(peer: std.os.Fd, mut pending: std.bytes.Bytes) needs { std.os.Libc } fails { std.sys.IoError } {
+    let end = 0u64
+    loop {
+        end = std.bytes.find(pending, 0, pending.len(), "\r\n\r\n")
+        if end < pending.len() { break }
+        fixture_read(peer, mut pending)?
+    }
+    let head = pending.to_str_range(0, end) ?? ""
+    assert head.starts_with("GET /v2/ws HTTP/1.1\r\nHost: localhost\r\n") && head.contains("Upgrade: websocket")
+    pending.consume(end + 4)
+}
+
+// Independent client-frame decoder: require masks, retain pipelined replies.
+priv fn client_frame(peer: std.os.Fd, mut pending: std.bytes.Bytes, flags: u8) -> str
+    needs { std.os.Libc } fails { std.sys.IoError, std.Malformed } {
+    while pending.len() < 4 { fixture_read(peer, mut pending)? }
+    assert pending.view_of()[0] == flags && pending.view_of()[1] >= 128
+    let size = pending.view_of()[1] & 127
+    assert size < 127
+    let start = if size == 126 { 4u64 } else { 2u64 }
+    let length = if size == 126 { std.bytes.load_u16_be(pending, 2).to_u64() } else { size.to_u64() }
+    let end = start + 4 + length
+    while pending.len() < end { fixture_read(peer, mut pending)? }
+    let text = std.bytes.Bytes.new()
+    for i in 0..length { text.push_byte(pending.view_of()[start + 4 + i] ^ pending.view_of()[start + i % 4]) }
+    pending.consume(end)
+    text.to_str()?
+}
+
+test "Cant v2: endpoint flags override CANT_URL and Unix fallback" {
+    let client = Client { socket: "/tmp/fixture", session: "s", handle: "h" }
+    assert attach_args(mut client, [], "") == .Some("") && client.endpoint()? is .Unix("/tmp/fixture")
+    assert attach_args(mut client, ["attach", "garden"], "http://localhost:7420") == .Some("garden")
+    assert client.endpoint()?.host_header() == "localhost:7420"
+    assert attach_args(mut client, ["--socket", "/tmp/local"], "http://localhost:7420").is_some()
+    assert client.endpoint()? is .Unix("/tmp/local")
+    assert attach_args(mut client, ["--url", "http://127.0.0.1:8000/cant", "attach", "ch-1"], "") == .Some("ch-1")
+    assert client.endpoint()?.path("/v2/rpc") == "/cant/v2/rpc"
+    assert attach_args(mut client, ["--url"], "").is_none()
+    assert attach_args(mut client, ["--url", "http://localhost", "--socket", "s"], "").is_none()
+    assert attach_args(mut client, [], "https://localhost").is_none()
+}
+
+test "Cant v2: cold sync, warm replay, split resync and ephemeral deltas preserve the durable frontier" {
+    let d = Desk.new(.Some(eval_room_fixture()))
+    let cold = Changes {}
+    cold.frame(r#"{"kind":"synced","epoch":"e1","seq":0}"#, mut d, "you", 1)?
+    assert cold.synced && cold.resync && cold.feed_epoch == .Some("e1") && cold.feed_seq == .Some(0)
+    d.online = true
+    d.primary_guest = .Some(.Janet)
+    d.open_repl()
+    d.repl.paste("42")
+    d.repl.phase = .ConfirmReset
+    d.hooks.active = true
+    d.live.seed([Session { id: "b", status: "running", channel: .Some("ch-7") }], 1)
+    d.feed_lost()
+    assert !d.online && !d.hooks.active && d.repl.phase is .Idle && d.plan(.Eval).is_none()
+    assert d.guest == "janet" && d.primary_guest == .Some(.Janet) && d.repl.target.is_some()
+    let warm = Changes { feed_epoch: move cold.feed_epoch, feed_seq: cold.feed_seq }
+    warm.frame(r#"{"kind":"event","seq":4,"event":{"event":"session_updated","session":{"id":"a","channelId":"ch-7","status":"running"}}}"#, mut d, "you", 2)?
+    assert warm.feed_seq == .Some(4) && d.live.find_agent("a").is_some()
+    warm.frame(r#"{"kind":"synced","epoch":"e1","seq":9}"#, mut d, "you", 3)?
+    assert warm.synced && !warm.resync && warm.feed_seq == .Some(9)
+    assert d.live.find_agent("b").is_some() && d.repl.target.is_some() && d.repl.editor.text() == "42"
+    let gap = Changes { feed_epoch: move warm.feed_epoch, feed_seq: warm.feed_seq }
+    gap.frame(r#"{"kind":"resync_required","epoch":"e2","earliest_seq":1,"latest_seq":2,"reason":"epoch_changed"}"#, mut d, "you", 4)?
+    assert gap.resync && !gap.synced && gap.feed_epoch == .Some("e2") && gap.feed_seq.is_none() && d.live.agents.is_empty()
+    assert d.guest.is_empty() && d.primary_guest.is_none() && d.repl.target.is_none()
+    let boundary = Changes { feed_epoch: move gap.feed_epoch, feed_seq: gap.feed_seq }
+    boundary.frame(r#"{"kind":"synced","epoch":"e2","seq":2}"#, mut d, "you", 5)?
+    boundary.frame(r#"{"kind":"event","event":{"event":"session_delta","session_id":"a","text":"hi"}}"#, mut d, "you", 6)?
+    assert boundary.synced && boundary.resync && boundary.feed_seq == .Some(2)
+    boundary.frame(r#"{"kind":"error","message":"Invalid sync"}"#, mut d, "you", 7)?
+    assert boundary.disconnected && d.status == "Invalid sync"
+}
+
+test "Cant v2: sequenced channel_deleted revokes hooks, REPL and project attachment" {
+    let d = Desk.new(.Some(eval_room_fixture()))
+    d.open_repl()
+    assert d.repl.target.is_some()
+    d.hooks.active = true
+    d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
+    assert d.nav.selected() == "ch-7"
+    d.projects.detail = .Some(ProjectDetail { room: "ch-7", path: "/first", kind: .Check })
+    let changes = Changes {}
+    changes.frame(r#"{"kind":"event","seq":82,"event":{"event":"channel_deleted","channel_id":"ch-7"}}"#, mut d, "you", 1)?
+    assert changes.rail && changes.feed_seq == .Some(82)
+    assert d.nav.channels.len() == 1 && d.nav.selected() == "ch-8"
+    assert !d.hooks.active && d.repl.target.is_none() && d.room is .Some(room) && room.repl_epoch.is_none()
+    assert d.projects.detail is .Some(detail) && detail.detached
+}
+
+test "Cant v2: live HTTP RPC over Unix and loopback TCP decodes success and daemon errors uniformly" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Cant.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bkea-rpc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("cant.sock")?
+        let unix = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move unix)
+        let tcp = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tcp)
+        let port = std.sys.Net.local_port(tcp)?
+        for address in [path.clone(), "http://127.0.0.1:$port"] {
+            let client = Client { socket: address.clone(), session: "s", handle: "h" }
+            let host = if address == path { "localhost" } else { "127.0.0.1:$port" }
+            for status in ["200 OK", "409 Conflict", "400 Bad Request", "413 Payload Too Large"] {
+                scope {
+                    let task = fork { try client.sessions() }
+                    errdefer std.tasks.Task.cancel(move task)
+                    let peer = if address == path { std.sys.Unix.accept(unix)? } else { std.sys.Net.accept(tcp)? }
+                    defer std.sys.Net.close_quiet(move peer)
+                    let received = std.bytes.Bytes.new()
+                    let body = r#"{"type":"list_sessions"}"#
+                    while std.bytes.find(received, 0, received.len(), body) == received.len() {
+                        fixture_read(peer, mut received)?
+                    }
+                    let request = received.to_str()?
+                    assert request.starts_with("POST /v2/rpc HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nIdempotency-Key: ")
+                    assert request.ends_with("\r\n\r\n$body")
+                    let response = if status == "200 OK" { r#"{"type":"sessions","sessions":[]}"# }
+                        else { "{\"type\":\"error\",\"message\":\"$status\"}" }
+                    std.sys.Net.send(peer, "HTTP/1.1 $status\r\nContent-Length: ${response.len()}\r\n\r\n$response")?
+                    let result = std.tasks.Task.join_ok(move task)
+                    if status == "200 OK" { assert result is .Ok(sessions) && sessions.is_empty() }
+                    else { assert result is .Err(problem) && problem.reason == status }
+                }
+            }
+        }
+    }
+}
+
+test "Cant v2: subscribe sends a masked cold or warm sync and keeps pipelined frames" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bkea-sync")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let client = Client { socket: tmp.join("cant.sock")?, session: "s", handle: "h" }
+        let listener = std.sys.Unix.listen(client.socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        for warm in [false, true] {
+            let epoch: Option<str> = if warm { .Some("epoch") } else { .None }
+            let since: Option<u64> = if warm { .Some(0) } else { .None }
+            scope {
+                let task = fork {
+                    provide { V2ExampleKeys } {
+                        let (fd, pending) = client.subscribe(epoch, since)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        let frame = v2_ws_recv(fd, mut pending, V2_TEST_NS, V2_MAX_BYTES)?
+                        assert frame is .Text(text) && std.bytes.cmp(text, "after upgrade") is .Equal
+                    }
+                }
+                errdefer std.tasks.Task.cancel(move task)
+                let peer = std.sys.Unix.accept(listener)?
+                defer std.sys.Net.close_quiet(move peer)
+                let pending = std.bytes.Bytes.new()
+                read_upgrade(peer, mut pending)?
+                let response = std.bytes.Bytes.from_vec(std.bytes.of_str(V2_SWITCH))
+                server_text(mut response, "after upgrade")
+                std.sys.Net.send(peer, response)?
+                let text = client_frame(peer, mut pending, 0x81)?
+                let sync = std.json.decode<WsSync>(text)?
+                assert sync.kind == "sync" && sync.epoch == epoch && sync.since == since
+                assert sync.include_channel_updates && !sync.include_channels && !sync.include_output
+                assert std.tasks.Task.join(move task) is .Ok(_)
+            }
         }
     }
 }

@@ -32,7 +32,7 @@ test "room reset receipt clears the cached history window before refresh, preser
     assert d.project_dir() == "/garden" && d.draft.text() == "unsent"
     assert d.repl.history.is_empty() && d.board.book.goal.is_empty() && d.notes.book.rev == 0
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#, mut d, "you", 2)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_reset","channel":{"id":"ch-7"}}}"#, mut d, "you", 2)?
     let _ = d.apply(.RoomRefreshed { room: fixture(5), started_ns: 1 }, 3)
     assert !d.has_seq(5)
     let _ = d.apply(.RoomRefreshed { room: fixture(80), started_ns: 3 }, 4)
@@ -52,7 +52,7 @@ test "room reset broadcast wins: reject stale reads, keep unsaved note and do no
     d.notes.work = .Saving
     let ticket = d.notes.ticket
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"},"pruned_session_ids":["gone"],"reset_sessions":[{"id":"fern","channelId":"ch-7","status":"hibernated"}]}"#, mut d, "you", 2)?
+    changes.frame(r#"{"kind":"event","seq":2,"event":{"event":"channel_reset","channel":{"id":"ch-7"},"pruned_session_ids":["gone"],"reset_sessions":[{"id":"fern","channelId":"ch-7","status":"hibernated"}]}}"#, mut d, "you", 2)?
     assert changes.history && changes.notes && d.reset is .Some(p) && p.observed
     assert d.live.agents.len() == 1 && d.live.agents[0].session.status == "hibernated"
     let _ = d.finish_notes("ch-7", ticket, .Saved(NoteBook { rev: 42 }, 0))
@@ -79,7 +79,7 @@ test "agent reset only clears that agent and fences the old history ticket in ei
         d.reset = .Some(ResetPrompt { request: request.clone(), pending: true })
         if event_first {
             let changes = Changes {}
-            changes.frame(r#"{"type":"event","event":"session_reset","session":{"id":"a","handle":"fern","status":"hibernated","channelId":"ch-7"}}"#, mut d, "you", 2)?
+            changes.frame(r#"{"kind":"event","seq":3,"event":{"event":"session_reset","session":{"id":"a","handle":"fern","status":"hibernated","channelId":"ch-7"}}}"#, mut d, "you", 2)?
             assert d.live.agents[0].items.is_empty()
             d.live.agents[0].items.push(ActivityItem { summary: "fresh" })
         }

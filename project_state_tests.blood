@@ -69,7 +69,7 @@ test "agent Build targets its own room even while viewing another; reattach disc
     assert room == "ch-7" && rev == 1 && path == "/repo/demo" && d.projects.running("ch-7") && !d.projects.running("ch-8")
     assert d.projects.detail is .Some(detail) && detail.kind == .Check && d.projects.run_for("ch-8", path, 0).is_none()
     let changes = Changes {}
-    let updated = r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7","visibility":"private","workspacesRev":2,"workspaces":[{"path":"/repo/demo"}]}}"#
+    let updated = r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-7","visibility":"private","workspacesRev":2,"workspaces":[{"path":"/repo/demo"}]}}}"#
     changes.frame(updated, mut d, "kea-you", 0)?
     assert changes.rail && d.projects.busy()
     d.projects.finished("build", .Ok(ProjectReport { status: "passed", message: "late" }))

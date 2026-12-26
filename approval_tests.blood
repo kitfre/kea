@@ -107,7 +107,7 @@ test "Permission: resolution invalidates a matching snapshot or racing load, not
     d.approval_resolved("s1", "old")
     assert d.approval.is_some()
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"session_permission_resolved","session_id":"s1","request_id":"r1"}"#, mut d, "me", 3)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"session_permission_resolved","session_id":"s1","request_id":"r1"}}"#, mut d, "me", 3)?
     assert d.approval.is_none() && d.plan_approval().is_none()
 }
 

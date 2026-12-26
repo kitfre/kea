@@ -29,11 +29,11 @@ test "Approval wire: load just the selected session, recheck, send the offered I
         assert client.run_approval(move answer)? is .Sent
         for _ in 0..2 {
             let .Ok(read) = calls.try_recv() else { assert false; return }
-            assert read.line == "{\"type\":\"list_sessions\"}\n"
+            assert read.line == "{\"type\":\"list_sessions\"}"
         }
         let .Ok(call) = calls.try_recv() else { assert false; return }
         let expected = r#"{"type":"session_permission_respond","session_id":"s1","request_id":"p1","option_id":"accept_session"}"#
-        assert call.line == "$expected\n" && calls.try_recv() is .Err(.Empty)
+        assert call.line == expected && calls.try_recv() is .Err(.Empty)
     }
 }
 
@@ -56,7 +56,7 @@ test "Approval wire: changed, missing, ambiguous or unoffered choices stop at th
             let task = ApprovalTask.Answer { target: wire_target(), request, option_id }
             let .Err(_) = try client.run_approval(move task) else { assert false; return }
             let .Ok(read) = calls.try_recv() else { assert false; return }
-            assert read.line == "{\"type\":\"list_sessions\"}\n" && calls.try_recv() is .Err(.Empty)
+            assert read.line == "{\"type\":\"list_sessions\"}" && calls.try_recv() is .Err(.Empty)
         }
         // Reject even on the initial read, before an ambiguous choice can be painted.
         for bad in [same.replace("decline", "accept_session"), same.replace("accept_session", "")] {

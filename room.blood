@@ -95,6 +95,12 @@ struct Desk {
     draft: tui.TextInputState,
     status: str = "",
     online: bool = false,
+    feed_boundary_ns: u64 = 0,
+    snapshot_read: FeedRead = FeedRead {},
+    snapshot_overtaken: bool = false,
+    sessions_changed_ns: u64 = 0,
+    channels_changed_ns: u64 = 0,
+    history_read: FeedRead = FeedRead {},
     sending: bool = false,
     confirm_quit: bool = false,
     approval: Option<Approval> = .None,
@@ -247,6 +253,7 @@ fn Desk.apply_channel_meta(mut d: Desk, move ch: Channel) {
 // Commit only after a successful read. Keep the editor (including its caret
 // and undo history) and anchor, but never cache another room's rendered rows.
 fn Desk.switch_place(mut d: Desk, target: str) {
+    d.history_read = FeedRead {}
     let next = d.saved.remove(target) ?? Place { draft: tui.TextInputState.multiline() }
     if d.room is .Some(old) {
         let place = Place {
@@ -302,29 +309,20 @@ priv fn Desk.install_room(mut d: Desk, move room: Room) {
     d.stream.live_dirty = true
 }
 
-// Live ChannelRead snapshots only fetch the latest 80 messages. Preserve any
-// older history pages the reader has already loaded for the same room.
+// Only stitch pages at a shared message. A disconnected tail must keep its
+// own paging cursor; otherwise skipped messages can never be reached with p.
 fn Desk.refresh(mut d: Desk, move snapshot: Room) {
-    if !d.online && !d.status.is_empty() { d.status = "Reconnected · check before resending" }
-    let kept_older: Option<u64> = snapshot.older_cursor
-    let merged = snapshot.messages
-    if d.room is .Some(old) && old.id == snapshot.id && !old.messages.is_empty() && !merged.is_empty() {
-        let snap_first = merged[0].seq
-        if old.messages[0].seq < snap_first {
+    if d.room is .Some(old) && old.id == snapshot.id && !old.messages.is_empty() && !snapshot.messages.is_empty() {
+        let first = snapshot.messages[0].seq
+        if old.messages[0].seq < first && d.has_seq(first) {
             let combined = Vec.new<Message>()
-            for m in old.messages { if m.seq < snap_first { combined.push(m.clone()) } }
-            for m in merged { combined.push(m.clone()) }
-            merged = move combined
-            kept_older = old.older_cursor
+            for m in old.messages { if m.seq < first { combined.push(m.clone()) } }
+            for m in move snapshot.messages { combined.push(move m) }
+            snapshot.messages = move combined
+            snapshot.older_cursor = old.older_cursor
         }
     }
-    let next = Room {
-        id: snapshot.id, name: snapshot.name, visibility: snapshot.visibility, ephemeral: snapshot.ephemeral, topic: snapshot.topic,
-        messages: move merged, unread: snapshot.unread, workspaces: snapshot.workspaces, workspaces_rev: snapshot.workspaces_rev,
-        repl_epoch: snapshot.repl_epoch, prompts: snapshot.prompts, older_cursor: kept_older,
-    }
-    d.install_room(move next)
-    d.online = true
+    d.install_room(move snapshot)
 }
 
 fn Desk.sent(mut d: Desk) {

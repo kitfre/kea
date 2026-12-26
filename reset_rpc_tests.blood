@@ -13,11 +13,11 @@ test "Reset RPC: keep Notes uses a distinct request and never downgrades or retr
         assert replies.try_send(ok.clone()) is .Ok(_)
         assert client.reset(clear)? is .Room
         let .Ok(full) = calls.try_recv() else { assert false; return }
-        assert full.line == "{\"type\":\"channel_reset\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\"}\n"
+        assert full.line == "{\"type\":\"channel_reset\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\"}"
         assert replies.try_send(move ok) is .Ok(_)
         assert client.reset(keep)? is .Room
         let .Ok(saved) = calls.try_recv() else { assert false; return }
-        assert saved.line == "{\"type\":\"channel_reset_keeping\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\",\"keep_key\":\"room/notes\"}\n"
+        assert saved.line == "{\"type\":\"channel_reset_keeping\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\",\"keep_key\":\"room/notes\"}"
         assert calls.try_recv() is .Err(.Empty)
 
         assert replies.try_send(r#"{"type":"error","message":"unknown variant channel_reset_keeping"}"#) is .Ok(_)
@@ -48,7 +48,7 @@ test "Reset RPC: target the session ID, confirm the same hibernated agent in the
         let .Agent(agent) = client.reset(request)? else { assert false; return }
         assert agent.id == "s1" && agent.status == "hibernated"
         let .Ok(call) = calls.try_recv() else { assert false; return }
-        assert call.line == "{\"type\":\"session_reset\",\"session_id\":\"s1\"}\n"
+        assert call.line == "{\"type\":\"session_reset\",\"session_id\":\"s1\"}"
         for wrong in [
             r#"{"id":"s2","handle":"ash","channelId":"ch-7","status":"hibernated"}"#,
             r#"{"id":"s1","handle":"ash","channelId":"ch-8","status":"hibernated"}"#,

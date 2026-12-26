@@ -25,7 +25,7 @@ test "Bounce: only confirmation sends the exact revision and both source documen
         let .Ok(list) = calls.try_recv() else { assert false; return }
         assert list.line.contains("list_channels")
         let .Ok(read) = calls.try_recv() else { assert false; return }
-        assert read.line == "{\"type\":\"channel_bounce_preview\",\"channel_id\":\"ch-7\"}\n"
+        assert read.line == "{\"type\":\"channel_bounce_preview\",\"channel_id\":\"ch-7\"}"
         assert calls.try_recv() is .Err(.Empty)
 
         let .Some(write) = move review.apply else { assert false; return }

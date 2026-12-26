@@ -23,7 +23,7 @@ test "Agent REPL RPC: preview and apply only the reviewed action and opaque revi
             assert plan.action == expected && plan.revision == "rev:1/A=" && plan.summary == "Switch"
             assert plan.warnings.len() == 2 && plan.warnings[0] == "Park definitions" && plan.warnings[1] == "No merge"
             let .Ok(preview) = calls.try_recv() else { assert false; return }
-            assert preview.line == "{\"type\":\"session_repl_upgrade_preview\",\"channel_id\":\"ch-7\",\"session_id\":\"s1\"}\n"
+            assert preview.line == "{\"type\":\"session_repl_upgrade_preview\",\"channel_id\":\"ch-7\",\"session_id\":\"s1\"}"
             assert calls.try_recv() is .Err(.Empty)
 
             let receipt = "{\"type\":\"session_repl_upgraded\",\"channel_id\":\"ch-7\",\"session_id\":\"s1\",\"action\":\"$name\",\"summary\":\"Switched\"}"
@@ -33,7 +33,7 @@ test "Agent REPL RPC: preview and apply only the reviewed action and opaque revi
             })? else { assert false; return }
             assert summary == "Switched"
             let .Ok(apply) = calls.try_recv() else { assert false; return }
-            assert apply.line == "{\"type\":\"session_repl_upgrade_apply\",\"channel_id\":\"ch-7\",\"session_id\":\"s1\",\"action\":\"$name\",\"revision\":\"rev:1/A=\"}\n"
+            assert apply.line == "{\"type\":\"session_repl_upgrade_apply\",\"channel_id\":\"ch-7\",\"session_id\":\"s1\",\"action\":\"$name\",\"revision\":\"rev:1/A=\"}"
             assert calls.try_recv() is .Err(.Empty)
         }
         assert replies.try_send(upgrade_wire_plan(r#"{"kind":"unavailable","reason":"Already current"}"#)) is .Ok(_)

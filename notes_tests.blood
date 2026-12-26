@@ -94,7 +94,7 @@ test "Notes pins each read and in-flight edit to one room and revision" {
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
     assert d.notes.book.items[0].text == "before"
     let changes = Changes {}
-    changes.frame(b"{\"type\":\"event\",\"event\":\"room_env_updated\",\"channel_id\":\"ch-7\",\"change\":{\"key\":\"room/notes\",\"rev\":8}}", mut d, "kea-you", 0)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"room_env_updated","channel_id":"ch-7","change":{"key":"room/notes","rev":8}}}"#, mut d, "kea-you", 0)?
     assert changes.notes && d.notes.stale
     d.finish_notes("ch-7", write, .Failed("Conflict"))
     assert d.notes.editor.text() == "before\nafter" && d.notes.mode is .Edit

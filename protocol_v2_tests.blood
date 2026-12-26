@@ -1,0 +1,218 @@
+namespace blood_kea
+
+// RFC 6455 §1.3 handshake and §5.7 masking examples, independently of the client.
+priv layer V2ExampleKeys: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        if n == 16 { return std.bytes.of_str("the sample nonce") }
+        assert n == 4
+        [0x37, 0xfa, 0x21, 0x3d]
+    }
+}
+
+priv const V2_TEST_NS: u64 = 1_000_000_000
+priv const V2_SWITCH: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+
+priv fn v2_expect(peer: std.os.Fd, expected: [u8]) needs { std.os.Libc } fails { std.sys.IoError } {
+    let received = std.bytes.Bytes.new()
+    while received.len() < expected.len {
+        assert std.sys.read_fd_within(peer.borrow().raw_fd(), "fixture", mut received, V2_TEST_NS, false)? > 0
+    }
+    assert std.bytes.cmp(received, expected) is .Equal
+}
+
+priv fn v2_post_case(fd: std.os.Fd, peer: std.os.Fd, host: str, status: u16)
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(peer, "HTTP/1.1 $status Reply\r\ncOnTeNt-LeNgTh: 2\r\n\r\n{}extra")?
+    let response = v2_http_post_json(fd, host, "/v2/rpc", "{}", .Some("retry-1"), V2_TEST_NS)?
+    assert response.status == status && std.bytes.cmp(response.body, "{}") is .Equal
+    v2_expect(peer, "POST /v2/rpc HTTP/1.1\r\nHost: $host\r\nContent-Type: application/json\r\nContent-Length: 2\r\nIdempotency-Key: retry-1\r\nConnection: close\r\n\r\n{}")?
+}
+
+priv fn v2_upgrade_case(fd: std.os.Fd, peer: std.os.Fd, host: str)
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.from_vec(std.bytes.of_str(V2_SWITCH))
+    wire.push_bytes(b"\x81\x02ok\x81\x01!\x88\x00")
+    std.sys.Net.send(peer, wire)?
+    let pending = std.bytes.Bytes.new()
+    v2_ws_handshake(fd, host, "/v2/ws", mut pending, V2_TEST_NS)?
+    v2_expect(peer, "GET /v2/ws HTTP/1.1\r\nHost: $host\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    for word in ["ok", "!"] {
+        let frame = v2_ws_recv(fd, mut pending, V2_TEST_NS, 2)?
+        assert frame is .Text(payload) && std.bytes.cmp(payload, word) is .Equal
+    }
+    v2_ws_send_text(fd, "Hello")?
+    v2_expect(peer, b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")?
+    assert v2_ws_recv(fd, mut pending, V2_TEST_NS, 2)? is .Closed
+    v2_expect(peer, b"\x88\x80\x37\xfa\x21\x3d")?
+    assert pending.is_empty()
+}
+
+test "Cant v2: HTTP statuses and pipelined WebSocket upgrade on Unix sockets" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc, V2ExampleKeys } {
+        for status in [200u16, 400, 409, 413] {
+            let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move fd)
+            defer std.sys.Net.close_quiet(move peer)
+            v2_post_case(fd, peer, "localhost", status)?
+        }
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        v2_upgrade_case(fd, peer, "localhost")?
+    }
+}
+
+test "Cant v2: same HTTP and WebSocket exchanges on ephemeral loopback TCP" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc, V2ExampleKeys } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for host in ["127.0.0.1", "localhost"] {
+            let endpoint = CantEndpoint.parse_url("http://$host:$port")?
+            let fd = endpoint.connect(V2_TEST_NS)?
+            defer std.sys.Net.close_quiet(move fd)
+            let peer = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            assert endpoint.host_header() == "$host:$port"
+            if host == "localhost" { v2_upgrade_case(fd, peer, endpoint.host_header())? }
+            else { v2_post_case(fd, peer, endpoint.host_header(), 200)? }
+        }
+    }
+}
+
+test "Cant v2: fragmented UTF-8, interleaved Ping/Pong, 16- and 64-bit lengths" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc, V2ExampleKeys } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        let pending = std.bytes.Bytes.new()
+        // Poll between fragments. The already answered Ping must not replay.
+        std.sys.Net.send(peer, b"\x01\x01\xe2\x89\x05Hello\x8a\x00\x80")?
+        try { let _ = v2_ws_recv(fd, mut pending, 0, 3)?; assert false } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => {},
+            _ => ?,
+        }
+        v2_expect(peer, b"\x8a\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")?
+        std.sys.Net.send(peer, b"\x02\x82\xac")?
+        let frame = v2_ws_recv(fd, mut pending, V2_TEST_NS, 3)?
+        assert frame is .Text(text) && std.bytes.cmp(text, "€") is .Equal
+        for n in [126u64, 65536] {
+            let wire = std.bytes.Bytes.new()
+            if n == 126 { wire.push_bytes(b"\x81\x7e\x00\x7e") }
+            else { wire.push_bytes(b"\x81\x7f\x00\x00\x00\x00\x00\x01\x00\x00") }
+            let start = wire.len()
+            wire.resize(start + n, 'z')
+            std.sys.Net.send(peer, wire)?
+            let large = v2_ws_recv(fd, mut pending, V2_TEST_NS, n)?
+            assert large is .Text(bytes) && std.bytes.cmp(bytes, wire.view_of()[start..]) is .Equal
+            v2_ws_send_text(fd, wire.view_of()[start..])?
+            let expected = std.bytes.Bytes.new()
+            if n == 126 { expected.push_bytes(b"\x81\xfe\x00\x7e") }
+            else { expected.push_bytes(b"\x81\xff\x00\x00\x00\x00\x00\x01\x00\x00") }
+            expected.push_bytes(b"\x37\xfa\x21\x3d")
+            for i in 0..n { expected.push_byte('z' ^ expected.view_of()[start + i % 4]) }
+            v2_expect(peer, expected)?
+        }
+        std.sys.Net.shutdown_write(peer)?
+        assert v2_ws_recv(fd, mut pending, V2_TEST_NS, 3)? is .Closed
+        // Raw EOF is not a WebSocket closing handshake.
+        assert std.sys.Net.readable(peer)? == 0
+    }
+}
+
+test "Cant v2: reject ambiguous, oversized and truncated HTTP responses" {
+    provide { std.sys.Host, std.os.Libc } {
+        for fields in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 0", "Server: cant",
+            "Content-Length: +2", "Content-Length: 2\r\nContent-Length: 3",
+            "Content-Length: 16777217", "Content-Length: 3",
+        ] {
+            let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move fd)
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\n$fields\r\n\r\n{}")?
+            std.sys.Net.shutdown_write(peer)?
+            try { let _ = v2_http_get(fd, "localhost", "/v2/health", V2_TEST_NS)?; assert false } catch {
+                std.sys.IoError { kind, .. } => {
+                    if fields == "Content-Length: 3" { assert kind is .UnexpectedEof }
+                    else { assert kind is .Invalid }
+                },
+            }
+            v2_expect(peer, "GET /v2/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+        }
+    }
+}
+
+priv fn v2_reject_frame(fd: std.os.Fd, wire: [u8])
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    pending.push_bytes(wire)
+    try { let _ = v2_ws_recv(fd, mut pending, 0, 3)?; assert false } catch {
+        std.sys.IoError { kind: .Invalid, .. } => {},
+        _ => ?,
+    }
+}
+
+test "Cant v2: reject bad upgrade, illegal frames, invalid UTF-8 and excess aggregate text" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc, V2ExampleKeys } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        for bad in ["s3pPL", "Upgrade: WebSocket", "keep-alive, Upgrade", "101"] {
+            let pending = std.bytes.Bytes.new()
+            std.sys.Net.send(peer, V2_SWITCH.replace(bad, "bad"))?
+            try { v2_ws_handshake(fd, "localhost", "/v2/ws", mut pending, V2_TEST_NS)?; assert false } catch {
+                std.sys.IoError { kind: .Invalid, .. } => {},
+                _ => ?,
+            }
+        }
+        v2_reject_frame(fd, b"\x81\x80\x00\x00\x00\x00")?
+        v2_reject_frame(fd, b"\xc1\x00")?
+        v2_reject_frame(fd, b"\x81\x01\xff")?
+        v2_reject_frame(fd, b"\x80\x00")?
+        v2_reject_frame(fd, b"\x09\x00")?
+        v2_reject_frame(fd, b"\x01\x02ab\x80\x02cd")?
+        v2_reject_frame(fd, b"\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff")?
+    }
+}
+
+test "Cant v2: endpoint paths and typed JSON envelopes" {
+    let endpoint = CantEndpoint.parse_url("http://[::1]:7420/cant/")?
+    assert endpoint.host_header() == "[::1]:7420" && endpoint.path("/v2/ws") == "/cant/v2/ws"
+    assert CantEndpoint.parse_url("http://localhost:7420/")?.path("/v2/health") == "/v2/health"
+    for raw in ["https://localhost", "http://host@localhost", "http://localhost?x", "http://localhost:0"] {
+        let _ = CantEndpoint.parse_url(raw) ?? continue
+        assert false
+    }
+    let sync = std.json.encode(WsSync { epoch: .Some("e"), since: .Some(7), include_channel_updates: true })
+    assert std.json.Cursor.new(sync).field("kind")?.as_str()? == "sync"
+    provide { std.sys.Random.Live } {
+        let key = v2_idempotency_key()?
+        assert key.len() == 36 && std.Uuid.parse(key)?.version() == 4
+        let request = std.json.encode(WsRequest { id: "r", idempotency_key: .Some(key), request: Request.Status })
+        assert std.json.Cursor.new(request).field("request")?.field("type")?.as_str()? == "status"
+    }
+    let result = std.json.encode(WsAdapterResult { call_id: "call", ok: true, value: .Some(.Bool { value: true }) })
+    assert std.json.Cursor.new(result).field("value")?.as_bool()?
+}
+
+test "Cant v2: health probe over a named Unix endpoint" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bkea-v2")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("cant.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = CantEndpoint.Unix(path)
+        let fd = endpoint.connect(V2_TEST_NS)?
+        defer std.sys.Net.close_quiet(move fd)
+        let peer = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let body = r#"{"protocol":2,"version":"0.1.0","pid":1,"supervised":true,"languages":["janet"],"drivers":["pi"],"epoch":"e","earliest_seq":1,"latest_seq":128}"#
+        std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        let response = v2_http_get(fd, endpoint.host_header(), endpoint.path("/v2/health"), V2_TEST_NS)?
+        v2_expect(peer, "GET /v2/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+        let health = std.json.decode_bytes<V2Health>(response.body)?
+        assert health.protocol == 2 && health.latest_seq == 128
+    }
+}

@@ -1,7 +1,7 @@
 namespace blood_kea
 
 priv fn board_frame(bindings: str) -> str {
-    "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-7\",\"rev\":90,\"bindings\":[$bindings]}}\n"
+    "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-7\",\"rev\":90,\"bindings\":[$bindings]}}"
 }
 
 test "Board RPC: project the room brief, open frictions, peer updates and newest-first receipts" {
@@ -28,7 +28,7 @@ test "Board RPC: project the room brief, open frictions, peer updates and newest
         assert book.receipts[0].by == "steward" && book.receipts[0].commit == "abc" && book.receipts[0].verdict == "pass"
         assert book.receipts[0].checks[1] == "test" && book.receipts[1].checks[0] == "smoke" && book.receipts[1].commit.is_empty()
         let .Ok(call) = calls.try_recv() else { assert false; return }
-        assert call.line == "{\"type\":\"room_env_snapshot\",\"channel\":\"ch-7\",\"session_id\":\"kea-you\"}\n"
+        assert call.line == "{\"type\":\"room_env_snapshot\",\"channel\":\"ch-7\",\"session_id\":\"kea-you\"}"
         assert calls.try_recv() is .Err(.Empty)
     }
 }

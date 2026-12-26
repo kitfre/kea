@@ -66,11 +66,12 @@ enum Outcome {
     Colon { ticket: u64, reply: Result<ColonPage, Problem> },
     Reset { request: ResetRequest, result: Result<ResetReceipt, ResetFailure> },
     Primary { guest: str, started_ns: u64 },
-    ChannelsLoaded { channels: Vec<Channel> },
+    ChannelsLoaded { channels: Vec<Channel>, started_ns: u64 = 0 },
+    SnapshotFinished { started_ns: u64, complete: bool },
     ChannelsFailed { reason: str },
-    SessionsLoaded { sessions: Vec<Session> },
+    SessionsLoaded { sessions: Vec<Session>, started_ns: u64 = 0 },
     StatusLoaded { status: DaemonStatus },
-    UsageLoaded { revision: u64, update: UsageUpdate },
+    UsageLoaded { revision: u64, update: UsageUpdate, started_ns: u64 = 0 },
     QuotaLoaded { revision: u64, kind: ProbeKind, quota: Quota },
     BackupLoaded(Backups),
     BackupFailed(str),
@@ -78,6 +79,7 @@ enum Outcome {
     RoomOpened { room: Room, started_ns: u64 = 0 },
     RoomOpenFailed { id: str, reason: str },
     RoomRefreshed { room: Room, started_ns: u64 = 0 },
+    RoomRefreshFailed { id: str, started_ns: u64 },
     RoomMetaUpdated { channel: Channel, notice: str },
     RoomMetaFailed { reason: str },
     RoomCreated { room: Room, label: str },
@@ -131,6 +133,28 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
         }
     }
     .None
+}
+
+// Timestamp the read itself, not a potentially slow create or spawn preceding it.
+priv fn Client.load_channels(client: Client) -> Outcome needs { Cant, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    try { Outcome.ChannelsLoaded { channels: client.channels()?, started_ns } } catch {
+        Problem { reason } => Outcome.ChannelsFailed { reason },
+    }
+}
+
+priv fn Client.load_room(client: Client, id: str, open: bool, started_ns: u64) -> Outcome needs { Cant } {
+    try {
+        let room = client.read(id)?
+        if room.id != id { fail Problem { reason: "Unexpected channel" } }
+        if open { Outcome.RoomOpened { room: move room, started_ns } }
+        else { Outcome.RoomRefreshed { room: move room, started_ns } }
+    } catch {
+        Problem { reason } => {
+            if open { Outcome.RoomOpenFailed { id: id.clone(), reason } }
+            else { Outcome.RoomRefreshFailed { id: id.clone(), started_ns } }
+        },
+    }
 }
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
@@ -200,47 +224,25 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             emit_outcome(sink, waker, .Reset { request: move request, result: move result })
         },
         .Sync { active_room } => {
+            let channels = client.load_channels()
+            let complete = channels is .ChannelsLoaded { .. }
+            emit_outcome(sink, waker, move channels)
+            let roster_ns = std.sys.Clock.now()
             try {
-                let channels = client.channels()?
-                emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
-            let sessions = client.sessions() ?? []
-            emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions })
+                let sessions = client.sessions()?
+                emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions, started_ns: roster_ns })
+            } catch { Problem { .. } => complete = false }
             if !active_room.is_empty() {
-                try {
-                    let room = client.read(active_room)?
-                    emit_outcome(sink, waker, .RoomRefreshed { room: move room, started_ns })
-                } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+                emit_outcome(sink, waker, client.load_room(active_room, false, started_ns))
             }
-            // Older daemons may not answer Ping. Load chat first, independent of REPL support.
-            let observed = try client.lang_primary()
-            let guest = match move observed {
-                .Ok(primary) => primary.guest,
-                .Err(_) => "",
-            }
-            emit_outcome(sink, waker, .Primary { guest: move guest, started_ns })
-        },
-        .ReloadChannels => {
             try {
-                let channels = client.channels()?
-                emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+                let primary = client.lang_primary()?
+                emit_outcome(sink, waker, .Primary { guest: move primary.guest, started_ns })
+            } catch { Problem { .. } => complete = false }
+            emit_outcome(sink, waker, .SnapshotFinished { started_ns, complete })
         },
-        .ReadRoom { id, open } => {
-            try {
-                let room = client.read(id)?
-                if open {
-                    if room.id != id { fail Problem { reason: "Unexpected channel" } }
-                    emit_outcome(sink, waker, .RoomOpened { room: move room, started_ns })
-                } else {
-                    emit_outcome(sink, waker, .RoomRefreshed { room: move room, started_ns })
-                }
-            } catch {
-                Problem { reason } => {
-                    if open { emit_outcome(sink, waker, .RoomOpenFailed { id, reason }) }
-                },
-            }
-        },
+        .ReloadChannels => emit_outcome(sink, waker, client.load_channels()),
+        .ReadRoom { id, open } => emit_outcome(sink, waker, client.load_room(id, open, started_ns)),
         .Send { room_id, body } => {
             try {
                 let sent = client.send(room_id, body.clone())?
@@ -274,10 +276,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 let label = ch.label().to_owned()
                 let room = client.read(ch.id)?
                 emit_outcome(sink, waker, .RoomCreated { room: move room, label })
-                try {
-                    let channels = client.channels()?
-                    emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
-                } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+                emit_outcome(sink, waker, client.load_channels())
             } catch { Problem { reason } => emit_outcome(sink, waker, .RoomCreateFailed { reason }) }
         },
         .SpawnAgent { room_id, spec } => {
@@ -285,10 +284,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             try {
                 let session = client.start_session(spec)?
                 emit_outcome(sink, waker, .AgentSpawned { room_id, session: move session, driver })
-                try {
-                    let channels = client.channels()?
-                    emit_outcome(sink, waker, .ChannelsLoaded { channels: move channels })
-                } catch { Problem { reason } => emit_outcome(sink, waker, .ChannelsFailed { reason }) }
+                emit_outcome(sink, waker, client.load_channels())
             } catch { Problem { reason } => emit_outcome(sink, waker, .AgentSpawnFailed { room_id, reason }) }
         },
         .ResumeAgent { room_id, session_id, handle, retry_interrupted } => {
@@ -374,10 +370,11 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         .RefreshUsage(revision) => {
             let claude = UsageSources.claude(client.home, quota_now())
             emit_outcome(sink, waker, .UsageLoaded { revision, update: .Claude(move claude) })
+            let roster_ns = std.sys.Clock.now()
             let sessions: UsageUpdate = try { .Sessions(client.sessions()?) } catch {
                 Problem { reason } => .Failed(reason),
             }
-            emit_outcome(sink, waker, .UsageLoaded { revision, update: move sessions })
+            emit_outcome(sink, waker, .UsageLoaded { revision, update: move sessions, started_ns: roster_ns })
             let status: UsageUpdate = try { .Status(client.status()?) } catch {
                 Problem { reason } => .Failed(reason),
             }
@@ -435,7 +432,16 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
 }
 
 priv fn Desk.current_read(d: Desk, room: str, started_ns: u64) -> bool {
-    started_ns >= (d.reset_at.lookup(room) ?? 0)
+    started_ns >= d.feed_boundary_ns && started_ns >= (d.reset_at.lookup(room) ?? 0)
+}
+
+// Reject only the overtaken list. Remember the rejection until the worker's
+// final acknowledgement so a successful HTTP exchange cannot cancel recovery.
+priv fn Desk.accept_list(mut d: Desk, started_ns: u64, changed_ns: u64) -> bool {
+    if started_ns < d.feed_boundary_ns || started_ns < d.snapshot_read.since_ns { return false }
+    if started_ns >= changed_ns { return true }
+    if d.snapshot_read.pending { d.snapshot_overtaken = true }
+    false
 }
 
 priv fn Desk.seed_sessions(mut d: Desk, move sessions: Vec<Session>, now_ns: u64) {
@@ -503,7 +509,11 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
                 d.sync_repl()
             }
         },
-        .ChannelsLoaded { channels } => {
+        .SnapshotFinished { started_ns, complete } => {
+            d.snapshot_read.finish(started_ns, complete && !d.snapshot_overtaken, now_ns)
+        },
+        .ChannelsLoaded { channels, started_ns } => {
+            if !d.accept_list(started_ns, d.channels_changed_ns) { return .None }
             d.projects.sync_channels(channels)
             d.ask.update(channels)
             d.nav.update(move channels, d.id())
@@ -514,7 +524,10 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             // The reload following a partial start must not erase a send warning.
             if d.mode is .Ask && d.ask.notice.is_empty() { d.ask.notice = d.nav.notice.clone() }
         },
-        .SessionsLoaded { sessions } => d.seed_sessions(move sessions, now_ns),
+        .SessionsLoaded { sessions, started_ns } => {
+            if !d.accept_list(started_ns, d.sessions_changed_ns) { return .None }
+            d.seed_sessions(move sessions, now_ns)
+        },
         .QuotaLoaded { revision, kind, quota } => {
             if !d.extensions.enabled || revision != d.usage.revision { return .None }
             // Reuse the user's live refresh. Hooks never initiate a quota probe.
@@ -527,11 +540,15 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
                 .Agy => d.usage.quotas.agy = move quota,
             }
         },
-        .UsageLoaded { revision, update } => {
+        .UsageLoaded { revision, update, started_ns } => {
             if !d.extensions.enabled || !d.usage.loading || revision != d.usage.revision { return .None }
             match update {
                 .Claude(quota) => d.usage.quotas.claude = move quota,
-                .Sessions(sessions) => d.seed_sessions(move sessions, now_ns),
+                .Sessions(sessions) => {
+                    if started_ns >= d.feed_boundary_ns && started_ns >= d.sessions_changed_ns && started_ns >= d.snapshot_read.since_ns {
+                        d.seed_sessions(move sessions, now_ns)
+                    }
+                },
                 .Status(status) => d.daemon = .Some(move status),
                 .Failed(reason) => d.usage.notice = "Status: $reason",
                 .History(history) => {
@@ -562,7 +579,12 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             d.nav.notice = "Could not open: $reason"
         },
         .RoomRefreshed { room, started_ns } => {
-            if d.id() == room.id && d.current_read(room.id, started_ns) { d.refresh(move room) }
+            if d.id() != room.id || !d.current_read(room.id, started_ns) || started_ns < d.history_read.since_ns { return .None }
+            d.history_read.finish(started_ns, true, now_ns)
+            d.refresh(move room)
+        },
+        .RoomRefreshFailed { id, started_ns } => {
+            if d.id() == id && d.current_read(id, started_ns) { d.history_read.finish(started_ns, false, now_ns) }
         },
         .RoomMetaUpdated { channel, notice } => {
             d.apply_channel_meta(move channel)

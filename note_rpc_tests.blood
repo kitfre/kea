@@ -26,7 +26,7 @@ test "notes RPC: binding revision guards a shared write; returned snapshot is au
         let next = client.save_notes("ch-7", book.rev, book.doc, "[\n \"after\"\n]")?
         assert next.rev == 12 && next.raw == r#"["after"]"# && next.items[0].text == "after"
         let .Ok(set) = calls.try_recv() else { assert false; return }
-        assert set.line.ends_with("\n") && !set.line.trim().contains("\n")
+        assert !set.line.contains("\n")
         let cas = std.json.Cursor.new(set.line)
         assert cas.field("type")?.as_str()? == "room_env_compare_and_set"
         assert cas.field("channel")?.as_str()? == "ch-7" && cas.field("session_id")?.as_str()? == "kea-you"

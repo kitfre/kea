@@ -29,7 +29,7 @@ test "room REPL worker sends only the observed Janet route and returns the submi
         let .Ok(call) = calls.try_recv() else { assert false; return }
         assert call.socket == "fixture" && call.timeout_ns == SLOW_RPC_NS
         let expected = r#"{"type":"repl_room_v1","key":{"sessionId":"kea-you","cwd":"/work/demo","language":"janet","workerDriver":"agy"},"request":{"op":"eval","code":"(print \"fern\")\n(+ 1 2)"},"route":{"channelId":"ch-7","epoch":"Epoch-A"}}"#
-        assert call.line == "$expected\n"
+        assert call.line == expected
 
         assert replies.try_send(r#"{"type":"repl","text":"Workspace restarted","status":"ok","isError":false}"#) is .Ok(_)
         execute_command(client, .Repl { ticket: 20, target, request: .Reset }, outcomes, wake.waker())
@@ -37,7 +37,7 @@ test "room REPL worker sends only the observed Janet route and returns the submi
         assert reset_ticket == 20 && !reset.is_error && !reset.lost
         let .Ok(reset_call) = calls.try_recv() else { assert false; return }
         let expected_reset = r#"{"type":"repl_room_v1","key":{"sessionId":"kea-you","cwd":"/work/demo","language":"janet","workerDriver":"agy"},"request":{"op":"reset"},"route":{"channelId":"ch-7","epoch":"Epoch-A"}}"#
-        assert reset_call.line == "$expected_reset\n"
+        assert reset_call.line == expected_reset
         assert calls.try_recv() is .Err(.Empty) && outcomes.try_recv() is .Err(.Empty)
     }
 }
@@ -52,6 +52,7 @@ test "room REPL: Tab uses only the current route's last successful tool snapshot
         let room = fixture(1)
         room.repl_epoch = .Some("epoch-A")
         let d = Desk.new(.Some(move room), "/work")
+        d.online = true
         d.open_repl()
         let tab = tui.KeyEvent { code: terminal.KEY_TAB }
         let tools = r#"{"type":"repl","status":"ok","isError":false,"text":"1","completionNames":["orchard/pick-fruit","orchard/print\n","orchard/paste)","orchard/p\u001b","orchard/plant()","files/list"]}"#
@@ -87,6 +88,7 @@ test "late navigation cannot redirect a REPL paste; a new epoch invalidates befo
     let room = fixture(1)
     room.repl_epoch = .Some("epoch-A")
     let d = Desk.new(.Some(move room), "/demo")
+    d.online = true
     d.open_repl()
     let other = fixture(1)
     other.id = "ch-8"
@@ -95,9 +97,9 @@ test "late navigation cannot redirect a REPL paste; a new epoch invalidates befo
     let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 2 } }, b"42")
     assert d.id() == "ch-7" && d.mode is .Repl && d.repl.editor.text() == "42" && d.draft.is_empty()
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7","replRouteEpoch":"epoch-A"}}"#, mut d, "kea-you", 3)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-7","replRouteEpoch":"epoch-A"}}}"#, mut d, "kea-you", 3)?
     assert d.repl.target.is_some()
-    changes.frame(r#"{"type":"event","event":"channel_updated","channel":{"id":"ch-7","replRouteEpoch":"epoch-B"}}"#, mut d, "kea-you", 4)?
+    changes.frame(r#"{"kind":"event","seq":2,"event":{"event":"channel_updated","channel":{"id":"ch-7","replRouteEpoch":"epoch-B"}}}"#, mut d, "kea-you", 4)?
     assert d.repl.target.is_none() && d.repl.editor.text() == "42" && d.plan(.Eval).is_none()
 }
 

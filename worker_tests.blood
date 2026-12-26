@@ -140,8 +140,8 @@ test "visible cards hydrate one at a time and a failed read never loops" {
 test "reset cards reject pre-reset activity even when the session ID and call ID are reused" {
     provide { std.sys.Clock.Fixed } {
         for reset in [
-            r#"{"type":"event","event":"session_reset","session":{"id":"f","status":"idle","channelId":"ch-7"}}"#,
-            r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#,
+            r#"{"kind":"event","seq":1,"event":{"event":"session_reset","session":{"id":"f","status":"idle","channelId":"ch-7"}}}"#,
+            r#"{"kind":"event","seq":2,"event":{"event":"channel_reset","channel":{"id":"ch-7"}}}"#,
         ] {
             let d = Desk.new(.Some(fixture(1)))
             d.online = true
@@ -153,10 +153,8 @@ test "reset cards reject pre-reset activity even when the session ID and call ID
             let .Some(.LoadActivities { ticket: stale, .. }) = d.card_history() else { assert false; return }
             let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
             assert d.ctx.expanded == "1"
-            let pending = std.bytes.Bytes.new()
-            pending.push_str(reset)
-            pending.push_str("\n")
-            let _ = drain_frames(mut pending, mut d, "self", 3)
+            let changes = Changes {}
+            changes.frame(reset, mut d, "self", 3)?
             assert d.ctx.expanded.is_empty() && d.live.agents[0].items.is_empty()
             let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
             let .Some(.LoadActivities { ticket, .. }) = d.card_history() else { assert false; return }
@@ -169,4 +167,119 @@ test "reset cards reject pre-reset activity even when the session ID and call ID
             assert app.contains("new") && !app.contains("detail") && !app.contains("old")
         }
     }
+}
+
+test "Cant v2: failed snapshot retries only the baseline; failed history retries on warm synced" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let capture = ProjectCapture.Error("No project run expected")
+    let script = UsageScript {}
+    provide {
+        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = Desk.new(.Some(fixture(1)))
+        d.live.seed([Session { id: "old", status: "idle" }], 0)
+        let channels = r#"{"type":"channels","channels":[]}"#
+        let pong = r#"{"type":"pong","pid":123,"languages":["janet"]}"#
+        let room = r#"{"type":"channel_messages","channel":{"id":"ch-7","name":"garden","visibility":"public"},"messages":[]}"#
+        let failed = r#"{"type":"error","message":"unavailable"}"#
+        let cold = Changes { synced: true, resync: true }
+        let .Some(sync) = d.feed_command(cold, std.sys.Clock.now()) else { assert false; return }
+        for row in [channels.clone(), failed.clone(), room.clone(), pong.clone()] { assert replies.try_send(row.clone()) is .Ok(_) }
+        execute_command(client, move sync, outcomes, wake.waker())
+        while outcomes.try_recv() is .Ok(outcome) { let _ = d.apply(move outcome, std.sys.Clock.now()) }
+        assert d.live.find_agent("old").is_some() && d.snapshot_read.pending && !d.history_read.pending
+        assert d.feed_command(Changes {}, std.sys.Clock.now()).is_none()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        let .Some(retry) = d.feed_command(Changes {}, std.sys.Clock.now()) else { assert false; return }
+        assert retry is .Sync { active_room: "" }
+        for row in [channels.clone(), r#"{"type":"sessions","sessions":[]}"#, pong.clone()] { assert replies.try_send(row.clone()) is .Ok(_) }
+        execute_command(client, move retry, outcomes, wake.waker())
+        while outcomes.try_recv() is .Ok(outcome) { let _ = d.apply(move outcome, std.sys.Clock.now()) }
+        assert !d.snapshot_read.pending && d.live.find_agent("old").is_none()
+
+        let change = Changes { feed_epoch: .Some("e"), feed_seq: .Some(1) }
+        change.frame(r#"{"kind":"event","seq":2,"event":{"event":"channel_updated","channel":{"id":"ch-7"}}}"#, mut d, "you", std.sys.Clock.now())?
+        let .Some(read) = d.feed_command(change, std.sys.Clock.now()) else { assert false; return }
+        d.feed_lost()
+        assert replies.try_send(failed.clone()) is .Ok(_)
+        execute_command(client, move read, outcomes, wake.waker())
+        while outcomes.try_recv() is .Ok(outcome) { let _ = d.apply(move outcome, std.sys.Clock.now()) }
+        assert !d.online && d.history_read.pending && change.feed_seq == .Some(2)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        let warm = Changes { feed_epoch: move change.feed_epoch, feed_seq: change.feed_seq }
+        warm.frame(r#"{"kind":"synced","epoch":"e","seq":2}"#, mut d, "you", std.sys.Clock.now())?
+        let .Some(reread) = d.feed_command(warm, std.sys.Clock.now()) else { assert false; return }
+        assert reread is .ReadRoom { id: "ch-7", open: false }
+        let _ = d.apply(.RoomRefreshed { room: fixture(90), started_ns: 1 }, std.sys.Clock.now())
+        assert d.history_read.pending && !d.has_seq(90)
+        assert replies.try_send(room.clone()) is .Ok(_)
+        execute_command(client, move reread, outcomes, wake.waker())
+        while outcomes.try_recv() is .Ok(outcome) { let _ = d.apply(move outcome, std.sys.Clock.now()) }
+        assert !d.history_read.pending && d.feed_command(warm, std.sys.Clock.now()).is_none()
+        assert replies.try_recv() is .Err(.Empty)
+
+        // A persistent failure cannot spin, but still survives another reconnect.
+        let now = std.sys.Clock.now()
+        assert d.feed_command(Changes { history: true }, now) is .Some(.ReadRoom { .. })
+        for delay in 1u64..4 {
+            let _ = d.apply(.RoomRefreshFailed { id: "ch-7", started_ns: now }, now)
+            now += delay * 1_000_000_000
+            assert d.feed_command(Changes {}, now - 1).is_none()
+            assert d.feed_command(Changes {}, now) is .Some(.ReadRoom { open: false, .. })
+        }
+        let _ = d.apply(.RoomRefreshFailed { id: "ch-7", started_ns: now }, now)
+        now += 30_000_000_000
+        assert d.feed_command(Changes {}, now).is_none()
+        assert d.feed_command(warm, now) is .Some(.ReadRoom { open: false, .. })
+    }
+}
+
+test "Cant v2: session update beats an older retry reply and keeps recovery bounded" {
+    let d = Desk.new(.Some(fixture(1)))
+    assert d.feed_command(Changes { synced: true, resync: true }, 1) is .Some(.Sync { .. })
+    let _ = d.apply(.SnapshotFinished { started_ns: 1, complete: false }, 2)
+    let retry = d.snapshot_read.retry_ns
+    assert d.feed_command(Changes {}, retry) is .Some(.Sync { active_room: "" })
+    let change = Changes { feed_epoch: .Some("e"), feed_seq: .Some(1) }
+    change.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_updated","session":{"id":"new","channelId":"ch-7","status":"running"}}}"#, mut d, "you", retry + 1)?
+    let _ = d.apply(.ChannelsLoaded { channels: [choice("ch-7", "garden")], started_ns: retry }, retry + 2)
+    let _ = d.apply(.SessionsLoaded { sessions: [], started_ns: retry }, retry + 3)
+    let _ = d.apply(.SnapshotFinished { started_ns: retry, complete: true }, retry + 4)
+    assert d.nav.selected() == "ch-7" && d.live.find_agent("new").is_some() && change.feed_seq == .Some(2)
+    let due = retry + 4 + 2_000_000_000
+    assert d.snapshot_read.pending && d.snapshot_read.retry_ns == due
+    assert d.feed_command(Changes {}, due - 1).is_none()
+    assert d.feed_command(Changes {}, due) is .Some(.Sync { active_room: "" })
+    change.frame(r#"{"kind":"event","event":{"event":"session_delta","session_id":"new","text":"hi"}}"#, mut d, "you", due + 1)?
+    let _ = d.apply(.SessionsLoaded { sessions: [Session { id: "new", status: "idle" }], started_ns: due }, due + 2)
+    let _ = d.apply(.SnapshotFinished { started_ns: due, complete: true }, due + 3)
+    assert !d.snapshot_read.pending && d.live.agents[0].session.status == "idle"
+}
+
+test "Cant v2: a stale channel list cannot restore a WS deletion or discharge the snapshot" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.update([choice("ch-7", "garden"), choice("ch-8", "other")], "ch-8")
+    assert d.feed_command(Changes { synced: true, resync: true }, 1) is .Some(.Sync { .. })
+    let change = Changes { feed_epoch: .Some("e"), feed_seq: .Some(1) }
+    change.frame(r#"{"kind":"event","seq":2,"event":{"event":"channel_deleted","channel_id":"ch-8"}}"#, mut d, "you", 2)?
+    let old: Vec<Channel> = [choice("ch-7", "garden"), choice("ch-8", "other")]
+    let _ = d.apply(.ChannelsLoaded { channels: move old, started_ns: 1 }, 3)
+    let _ = d.apply(.SessionsLoaded { sessions: [Session { id: "a", status: "idle" }], started_ns: 1 }, 4)
+    let _ = d.apply(.SnapshotFinished { started_ns: 1, complete: true }, 5)
+    assert d.nav.channels.len() == 1 && d.nav.selected() == "ch-7" && d.live.find_agent("a").is_some()
+    assert d.snapshot_read.pending && d.snapshot_read.retry_ns == 1_000_000_005 && change.feed_seq == .Some(2)
+    d.feed_lost()
+    assert d.feed_command(Changes { synced: true }, 6) is .Some(.Sync { .. })
+    let _ = d.apply(.ChannelsLoaded { channels: [choice("ch-7", "garden")], started_ns: 6 }, 7)
+    let _ = d.apply(.SnapshotFinished { started_ns: 6, complete: true }, 8)
+    assert !d.snapshot_read.pending && d.snapshot_read.retry_ns == 0 && d.nav.channels.len() == 1
 }

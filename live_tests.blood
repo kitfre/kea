@@ -162,10 +162,10 @@ test "live: activity wire preserves real time, failures and live details across 
     let d = Desk.new()
     d.live.seed([live_session("running")], 1)
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"session_activity","session_id":"a","call_id":"x","tool_name":"repl","active":true,"code":"(print \"fern\")","language":"janet"}"#, mut d, "self", 2)?
-    changes.frame(r#"{"type":"event","event":"session_activity","session_id":"a","call_id":"x","tool_name":"repl","active":false,"summary":"repl ✗","output":"one\ntwo\\n"}"#, mut d, "self", 3)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"session_activity","session_id":"a","call_id":"x","tool_name":"repl","active":true,"code":"(print \"fern\")","language":"janet"}}"#, mut d, "self", 2)?
+    changes.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_activity","session_id":"a","call_id":"x","tool_name":"repl","active":false,"summary":"repl ✗","output":"one\ntwo\\n"}}"#, mut d, "self", 3)?
     assert d.live.agents[0].items[0].ms == 0 && d.live.agents[0].items[0].is_error
-    changes.frame(r#"{"type":"event","event":"session_activity","session_id":"a","call_id":"y","tool_name":"check","timestamp_ms":300,"is_error":true}"#, mut d, "self", 4)?
+    changes.frame(r#"{"kind":"event","seq":3,"event":{"event":"session_activity","session_id":"a","call_id":"y","tool_name":"check","timestamp_ms":300,"is_error":true}}"#, mut d, "self", 4)?
     let rows = std.json.decode<Vec<ActivityRecord>>(r#"[
         {"kind":"thought","timestampMs":90},
         {"kind":"build","timestampMs":100,"isError":true},

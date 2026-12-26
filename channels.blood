@@ -106,6 +106,16 @@ fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) 
     n.filter(if selected.is_empty() { active } else { selected })
 }
 
+fn Navigator.remove(mut n: Navigator, id: str) {
+    let selected = n.selected()
+    n.channels.retain { ch => ch.id != id }
+    n.working.retain { room => room != id }
+    let _ = n.seen.remove(id)
+    let _ = n.last_seq.remove(id)
+    if n.previous is .Some(old) && old == id { n.previous = .None }
+    n.filter(selected)
+}
+
 fn Navigator.step(mut n: Navigator, down: bool) {
     if n.visible.is_empty() { return }
     n.cursor = if down { std.num.min(n.cursor + 1, n.visible.len() - 1) } else { n.cursor.saturating_sub(1) }

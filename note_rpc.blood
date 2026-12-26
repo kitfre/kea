@@ -17,7 +17,7 @@ fn Client.read_notes(client: Client, room: str) -> NoteBook needs { Cant } fails
 
 fn Client.save_notes(client: Client, room: str, expected: u64, doc: Option<str>, raw: str) -> NoteBook
     needs { Cant } fails { Problem } {
-    // Encode a JSON value (not quoted text) in one line, retaining exact numbers.
+    // Encode a JSON value (not quoted text), retaining exact numbers.
     let value = std.json.Value.parse(raw) ?? fail Problem { reason: "Invalid notes JSON" }
     if !value.is_array() && !value.is_object() { fail Problem { reason: "Invalid notes value" } }
     let book = client.note_rpc(room, .RoomEnvCompareAndSet {
@@ -40,9 +40,7 @@ priv fn Client.note_rpc(client: Client, room: str, move request: RoomEnvRpc) -> 
 
 fn Client.room_env_bytes(client: Client, move request: RoomEnvRpc) -> std.bytes.Bytes
     needs { Cant } fails { Problem } {
-    let line = std.json.encode(request)
-    line.push("\n")
-    let bytes = Cant.exchange(client.socket, line, FAST_RPC_NS) ?? {
+    let bytes = Cant.exchange(client.socket, std.json.encode(request), FAST_RPC_NS) ?? {
         fail Problem { reason: "Cant unavailable at ${client.socket}" }
     }
     if bytes.is_empty() { fail Problem { reason: "Cant disconnected" } }

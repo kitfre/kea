@@ -12,7 +12,7 @@ fn fixture(first: u64) -> Room {
 test "room reset discards earlier reads, even after fresh messages arrive" {
     let d = Desk.new(.Some(fixture(10)))
     let batch = Changes {}
-    batch.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7"}}"#, mut d, "you", 20)?
+    batch.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_reset","channel":{"id":"ch-7"}}}"#, mut d, "you", 20)?
     let _ = d.apply(.RoomRefreshed { room: fixture(30), started_ns: 21 }, 22)
     let _ = d.apply(.RoomRefreshed { room: fixture(10), started_ns: 19 }, 23)
     let _ = d.apply(.OlderLoaded { room_id: "ch-7", page: HistoryPage { messages: fixture(1).messages }, started_ns: 18 }, 24)
@@ -95,19 +95,30 @@ test "channel browsing leaves the destination alone; switching restores only tha
 test "split and coalesced updates keep every room's counts without counting a replay twice" {
     let d = Desk.new(.Some(fixture(1)))
     d.nav.update([choice("ch-8", "woods")], "ch-7")
-    let pending = std.bytes.Bytes.new()
-    pending.push_str("{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"unread\":3}}\n{\"type\":\"event\",")
-    let first = drain_frames(mut pending, mut d, "kea-other", 0)
-    assert first.rail && !first.history
-    pending.push_str("\"channel\":{\"id\":\"ch-7\"}}\n")
-    let post = "{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"unread\":4}}\n"
-    pending.push_str(post)
-    pending.push_str(post)
-    let both = drain_frames(mut pending, mut d, "kea-other", 0)
-    assert both.history && both.rail && d.nav.channels[0].unread == 4
-    assert pending.is_empty()
-    pending.push_str("{\"type\":\"ok\"}\n")
-    assert drain_frames(mut pending, mut d, "kea-other", 0).history
+    provide { std.sys.Host, std.os.Libc } {
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        let pending = std.bytes.Bytes.new()
+        let wire = std.bytes.Bytes.new()
+        server_text(mut wire, r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-8","unread":3}}}"#)
+        server_text(mut wire, r#"{"kind":"event","seq":2,"event":{"event":"channel_updated","channel":{"id":"ch-7"}}}"#)
+        std.sys.Net.send(peer, wire.view_of()[0..wire.len()-1])?
+        let first = Changes {}
+        first.drain(fd, mut pending, mut d, "kea-other")
+        assert first.rail && !first.history && first.feed_seq == .Some(1) && !first.disconnected
+        let rest = std.bytes.Bytes.new()
+        rest.push_byte(wire.view_of()[wire.len()-1])
+        let post = r#"{"kind":"event","seq":3,"event":{"event":"channel_updated","channel":{"id":"ch-8","unread":4}}}"#
+        server_text(mut rest, post)
+        server_text(mut rest, post)
+        rest.push_bytes(b"\x88\x00")
+        std.sys.Net.send(peer, rest)?
+        let both = Changes {}
+        both.drain(fd, mut pending, mut d, "kea-other")
+        assert both.history && both.rail && d.nav.channels[0].unread == 4
+        assert pending.is_empty() && both.disconnected && both.feed_seq == .Some(3)
+    }
 }
 
 test "only a visible following timeline clears new messages; a paused room stays paused across switches" {
@@ -232,11 +243,11 @@ test "activity requires a working member and never moves the selection" {
     let d = Desk.new()
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
     let changes = Changes {}
-    changes.frame(b"{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"agent\",\"channelId\":\"ch-8\",\"status\":\"running\"}}", mut d, "kea-other", 1)?
+    changes.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_updated","session":{"id":"agent","channelId":"ch-8","status":"running"}}}"#, mut d, "kea-other", 1)?
     assert d.nav.working.is_empty()
-    changes.frame(b"{\"type\":\"event\",\"channel\":{\"id\":\"ch-8\",\"memberIds\":[\"agent\"]}}", mut d, "kea-other", 2)?
+    changes.frame(r#"{"kind":"event","seq":3,"event":{"event":"channel_updated","channel":{"id":"ch-8","memberIds":["agent"]}}}"#, mut d, "kea-other", 2)?
     assert d.nav.working.contains("ch-8") && d.nav.selected() == "ch-7"
-    changes.frame(b"{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"agent\",\"channelId\":\"ch-8\",\"status\":\"idle\"}}", mut d, "kea-other", 3)?
+    changes.frame(r#"{"kind":"event","seq":4,"event":{"event":"session_updated","session":{"id":"agent","channelId":"ch-8","status":"idle"}}}"#, mut d, "kea-other", 3)?
     assert d.nav.working.is_empty()
 }
 
@@ -292,10 +303,9 @@ test "streaming replies render markdown inline, keep a paused reader anchored, a
         let screen = Screen.new(70, 12, caps, tui.RunConfig { title: "Blood Kea" })
 
         // Agent starts running and reports a tool activity, then streams markdown tokens anchored after seq 14.
-        let pending = std.bytes.Bytes.new()
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"sess-1\",\"status\":\"running\",\"channelId\":\"ch-7\",\"handle\":\"steward\"}}\n")
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"sess-1\",\"summary\":\"Reading cant.blood\",\"active\":true,\"tool_name\":\"repl\"}\n")
-        let c1 = drain_frames(mut pending, mut d, "kea-you", 1_000_000_000)
+        let c1 = Changes {}
+        c1.frame(r#"{"kind":"event","seq":5,"event":{"event":"session_updated","session":{"id":"sess-1","status":"running","channelId":"ch-7","handle":"steward"}}}"#, mut d, "kea-you", 1_000_000_000)?
+        c1.frame(r#"{"kind":"event","seq":6,"event":{"event":"session_activity","session_id":"sess-1","summary":"Reading cant.blood","active":true,"tool_name":"repl"}}"#, mut d, "kea-you", 1_000_000_000)?
         assert c1.live && c1.rail && d.nav.working.contains("ch-7")
         let _ = screen.rt.render(5_000_000_000) { mut v => draw(mut v, mut d, "kea-you") }
         let f1 = screen.rt.out.to_str()?
@@ -307,9 +317,9 @@ test "streaming replies render markdown inline, keep a paused reader anchored, a
         assert d.stream.row(d.stream.top()).at.seq == 11
 
         // Stream two deltas with ReplyPosition { afterSeq: 14, ordinal: 1 }; unread must stay 0.
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_delta\",\"session_id\":\"sess-1\",\"reply_position\":{\"afterSeq\":14,\"ordinal\":1},\"text\":\"Hello **\"}\n")
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_delta\",\"session_id\":\"sess-1\",\"reply_position\":{\"afterSeq\":14,\"ordinal\":1},\"text\":\"world**\"}\n")
-        let c2 = drain_frames(mut pending, mut d, "kea-you", 6_000_000_000)
+        let c2 = Changes {}
+        c2.frame(r#"{"kind":"event","event":{"event":"session_delta","session_id":"sess-1","reply_position":{"afterSeq":14,"ordinal":1},"text":"Hello **"}}"#, mut d, "kea-you", 6_000_000_000)?
+        c2.frame(r#"{"kind":"event","event":{"event":"session_delta","session_id":"sess-1","reply_position":{"afterSeq":14,"ordinal":1},"text":"world**"}}"#, mut d, "kea-you", 6_000_000_000)?
         assert c2.live && !c2.history
         d.stream.live_dirty = true
         assert d.nav.unread("ch-7", d.nav.channels[0].unread) == 0
@@ -403,10 +413,9 @@ test "unified Ctrl+X and x interrupt drafts, queued messages, and active turns w
 
         // Once s1 finishes the cancelled turn and claims the queued turn (idle -> running), queue clears!
         d.status = "Interrupting @steward to run queued…"
-        let pending = std.bytes.Bytes.new()
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"s1\",\"status\":\"idle\",\"channelId\":\"ch-7\",\"handle\":\"steward\"}}\n")
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"s1\",\"status\":\"running\",\"channelId\":\"ch-7\",\"handle\":\"steward\"}}\n")
-        let _ = drain_frames(mut pending, mut d, "kea-you", 3_000_000_000)
+        let batch = Changes {}
+        batch.frame(r#"{"kind":"event","seq":7,"event":{"event":"session_updated","session":{"id":"s1","status":"idle","channelId":"ch-7","handle":"steward"}}}"#, mut d, "kea-you", 3_000_000_000)?
+        batch.frame(r#"{"kind":"event","seq":8,"event":{"event":"session_updated","session":{"id":"s1","status":"running","channelId":"ch-7","handle":"steward"}}}"#, mut d, "kea-you", 3_000_000_000)?
         assert !d.live.has_queued("ch-7")
         assert d.status.is_empty()
     }
@@ -415,13 +424,12 @@ test "unified Ctrl+X and x interrupt drafts, queued messages, and active turns w
 test "unscoped channel_updated counts distinct foreign messages once and ignores self-posts" {
     let d = Desk.new(.Some(fixture(1)))
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
-    let pending = std.bytes.Bytes.new()
-    let foreign = "{\"type\":\"event\",\"event\":\"channel_updated\",\"channel\":{\"id\":\"ch-8\",\"unread\":0},\"last_message\":{\"seq\":42,\"from\":\"sess-1\",\"fromHandle\":\"steward\",\"body\":\"hi\",\"timestampMs\":100}}\n"
-    let mine = "{\"type\":\"event\",\"event\":\"channel_updated\",\"channel\":{\"id\":\"ch-8\",\"unread\":0},\"last_message\":{\"seq\":43,\"from\":\"kea-you\",\"fromHandle\":\"you\",\"body\":\"ok\",\"timestampMs\":101}}\n"
-    pending.push_str(foreign)
-    pending.push_str(foreign)
-    pending.push_str(mine)
-    let c = drain_frames(mut pending, mut d, "kea-you", 0)
+    let foreign = r#"{"kind":"event","seq":9,"event":{"event":"channel_updated","channel":{"id":"ch-8","unread":0},"last_message":{"seq":42,"from":"sess-1","fromHandle":"steward","body":"hi","timestampMs":100}}}"#
+    let mine = r#"{"kind":"event","seq":10,"event":{"event":"channel_updated","channel":{"id":"ch-8","unread":0},"last_message":{"seq":43,"from":"kea-you","fromHandle":"you","body":"ok","timestampMs":101}}}"#
+    let c = Changes {}
+    c.frame(foreign, mut d, "kea-you", 0)?
+    c.frame(foreign, mut d, "kea-you", 0)?
+    c.frame(mine, mut d, "kea-you", 0)?
     assert c.rail && !c.history
     assert d.nav.channels[1].id == "ch-8" && d.nav.channels[1].unread == 1
 }
@@ -489,12 +497,11 @@ test "context cards open full-screen Activity with live tool details and agent m
     provide { std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         d.online = true
-        let pending = std.bytes.Bytes.new()
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_updated\",\"session\":{\"id\":\"s-1\",\"status\":\"idle\",\"driver\":\"agy\",\"model\":\"gemini-4-neon\",\"role\":\"steward\",\"channelId\":\"ch-7\",\"handle\":\"steward\",\"contextUsage\":{\"usedTokens\":220000,\"contextWindow\":1000000},\"availableModels\":[{\"id\":\"gemini-4-neon\",\"label\":\"Gemini Neon\"},{\"id\":\"claude-opus-5-5\",\"label\":\"Claude Opus\"}]}}\n")
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"s-1\",\"call_id\":\"c1\",\"tool_name\":\"repl\",\"summary\":\"Check protocol\",\"code\":\"(files/grep \\\"foo\\\")\",\"language\":\"janet\",\"active\":true}\n")
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"s-1\",\"call_id\":\"c1\",\"tool_name\":\"repl\",\"summary\":\"Check protocol\",\"output\":\"3 matches\",\"active\":false}\n")
-        pending.push_str("{\"type\":\"event\",\"event\":\"session_activity\",\"session_id\":\"s-1\",\"call_id\":\"t1\",\"tool_name\":\"thought\",\"summary\":\"secret thought\",\"active\":true}\n")
-        let c = drain_frames(mut pending, mut d, "kea-you", 1_000_000_000)
+        let c = Changes {}
+        c.frame(r#"{"kind":"event","seq":11,"event":{"event":"session_updated","session":{"id":"s-1","status":"idle","driver":"agy","model":"gemini-4-neon","role":"steward","channelId":"ch-7","handle":"steward","contextUsage":{"usedTokens":220000,"contextWindow":1000000},"availableModels":[{"id":"gemini-4-neon","label":"Gemini Neon"},{"id":"claude-opus-5-5","label":"Claude Opus"}]}}}"#, mut d, "kea-you", 1_000_000_000)?
+        c.frame(r#"{"kind":"event","seq":12,"event":{"event":"session_activity","session_id":"s-1","call_id":"c1","tool_name":"repl","summary":"Check protocol","code":"(files/grep \"foo\")","language":"janet","active":true}}"#, mut d, "kea-you", 1_000_000_000)?
+        c.frame(r#"{"kind":"event","seq":13,"event":{"event":"session_activity","session_id":"s-1","call_id":"c1","tool_name":"repl","summary":"Check protocol","output":"3 matches","active":false}}"#, mut d, "kea-you", 1_000_000_000)?
+        c.frame(r#"{"kind":"event","seq":14,"event":{"event":"session_activity","session_id":"s-1","call_id":"t1","tool_name":"thought","summary":"secret thought","active":true}}"#, mut d, "kea-you", 1_000_000_000)?
         assert c.live && d.live.agents[0].items.len() == 1
         assert d.live.agents[0].items[0].output == "3 matches"
 
@@ -1012,4 +1019,53 @@ test "config scroll follows selections, pages independently, and clamps on resiz
         let _ = screen.rt.render(4) { mut v => draw(mut v, mut d, "kea-you") }
         assert d.cfg.scroll.top == 0 && d.cfg.scroll.limit == 0 && d.cfg.scroll.height == 28
     }
+}
+
+test "Cant v2: late room refresh cannot enable eval before the next synced" {
+    let d = Desk.new(.Some(eval_room_fixture()))
+    d.online = true
+    d.open_repl()
+    d.repl.paste("42")
+    d.status = "Delivery unconfirmed"
+    d.feed_lost()
+    let _ = d.apply(.RoomRefreshed { room: eval_room_fixture(), started_ns: 1 }, 2)
+    assert !d.online && d.status == "Delivery unconfirmed" && d.repl.target.is_some()
+    assert d.plan(.Eval).is_none() && d.repl.editor.text() == "42"
+    assert d.feed_command(Changes { synced: true }, 3).is_none()
+    assert d.online && d.plan(.Eval) is .Some(.Repl { .. })
+}
+
+test "Cant v2: resync drops the old chat and rejects pre-boundary pages, not drafts" {
+    let d = Desk.new(.Some(eval_room_fixture()))
+    d.online = true
+    d.draft.set_text("unsent")
+    d.open_repl()
+    d.repl.phase = .ConfirmReset
+    d.layout(80, 8)
+    let gap = Changes { feed_epoch: .Some("e"), feed_seq: .Some(1) }
+    gap.frame(r#"{"kind":"resync_required","epoch":"e","reason":"cursor_evicted","earliest_seq":9,"latest_seq":12}"#, mut d, "me", 20)?
+    assert !d.online && d.repl.phase is .Idle && d.repl.target.is_none() && d.stream.len() == 0 && !d.has_seq(1)
+    gap.frame(r#"{"kind":"synced","epoch":"e","seq":12}"#, mut d, "me", 21)?
+    assert d.feed_command(gap, 21) is .Some(.Sync { active_room: "ch-7" })
+    let _ = d.apply(.RoomRefreshed { room: fixture(2), started_ns: 22 }, 23)
+    let _ = d.apply(.RoomRefreshed { room: fixture(1), started_ns: 18 }, 24)
+    let _ = d.apply(.OlderLoaded { room_id: "ch-7", page: HistoryPage { messages: fixture(1).messages }, started_ns: 19 }, 25)
+    assert !d.has_seq(1) && d.has_seq(2) && d.has_seq(6) && d.draft.text() == "unsent"
+}
+
+test "Cant v2: a replay beyond the latest 80 keeps the new tail's page cursor" {
+    let old = fixture(1)
+    old.messages.retain { m => m.seq == 1 }
+    let d = Desk.new(.Some(move old))
+    let tail = fixture(3)
+    for i in 8u64..83 {
+        tail.messages.push(Message { seq: i, author: "fern", sender: "kea-fern", body: "line $i", ms: i })
+    }
+    tail.older_cursor = .Some(3)
+    d.refresh(move tail)
+    assert !d.has_seq(1) && d.has_seq(3) && d.has_seq(82)
+    let intent = d.key(tui.KeyEvent { code: 'p' })
+    assert d.plan(intent) is .Some(.LoadOlder { room_id: "ch-7", before_seq: 3 })
+    assert d.prepend_older(HistoryPage { messages: fixture(1).messages }) == 2
+    assert d.has_seq(1) && d.has_seq(2) && d.has_seq(82) && !d.has_older()
 }

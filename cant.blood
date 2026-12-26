@@ -193,7 +193,6 @@ enum Request {
     SessionActivities { session_id: str, limit: Option<u64> },
     Conversation { session_id: str, handle: str, request: ConversationReq },
     SearchMessages { query: str, limit: Option<u64> },
-    Subscribe { include_channels: bool, include_channel_updates: bool, include_output: bool },
 }
 
 @derive(std.Json, Copy, Eq)
@@ -400,39 +399,34 @@ fn local_client() -> Client needs { std.sys.Env } {
     Client { socket: path, handle: user, session, cwd, config_path: cant_config_path(), home: std.sys.Env.var("HOME") ?? "" }
 }
 
-priv fn json_line<T: std.Json>(payload: T) -> str {
-    let line = std.json.encode(payload)
-    line.push("\n")
-    move line
-}
-
 const FAST_RPC_NS: u64 = 5_000_000_000
 const SLOW_RPC_NS: u64 = 30_000_000_000
 
-// One newline-framed RPC. An empty response means EOF before a complete line.
-// The event subscription owns a persistent socket instead.
-shareable service Cant {
-    fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError };
+priv fn cant_endpoint(address: str) -> CantEndpoint fails { std.sys.IoError } {
+    if address.contains("://") { return CantEndpoint.parse_url(address)? }
+    .Unix(address.clone())
 }
 
-layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc } {
-    fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
-        // A full daemon backlog must not strand the adapter on shutdown.
-        // After connect, preserve the normal send semantics for large messages.
-        try {
-            let fd = std.os.unix_connect_nonblocking(socket)?
-            defer std.os.close_quiet(move fd)
-            std.os.fcntl_nonblocking(fd.borrow().raw_fd(), false)?
-            std.sys.Net.send(fd, line)?
-            let bytes = std.bytes.Bytes.new()
-            loop {
-                let n = std.sys.read_fd_within(fd.borrow().raw_fd(), socket, mut bytes, timeout_ns, false)?
-                if n == 0 { return std.bytes.Bytes.new() }
-                if bytes.view_of()[bytes.len() - 1] == '\n' { return move bytes }
-            }
-        } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, socket),
-            _ => ?,
+fn Client.endpoint(client: Client) -> CantEndpoint fails { std.sys.IoError } {
+    cant_endpoint(client.socket)?
+}
+
+// One JSON document per RPC. Subscriptions and callbacks own separate WebSockets.
+shareable service Cant {
+    fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError };
+}
+
+layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
+        let endpoint = cant_endpoint(socket)?
+        let fd = endpoint.connect(timeout_ns)?
+        defer std.sys.Net.close_quiet(move fd)
+        let key = v2_idempotency_key()?
+        let reply = v2_http_post_json(fd, endpoint.host_header(), endpoint.path("/v2/rpc"), body, .Some(key), timeout_ns)?
+        // Domain and protocol errors have the same typed DaemonResponse.
+        match reply.status {
+            200 | 400 | 409 | 413 => move reply.body,
+            _ => fail std.sys.IoError { kind: .Invalid, path: "Cant HTTP ${reply.status}" },
         }
     }
 }
@@ -440,7 +434,7 @@ layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc } {
 fn Client.exchange_typed<Q: std.Json, R: std.Json>(client: Client, move request: Q, timeout_ns: u64) -> R
     needs { Cant } fails { Problem } {
     try {
-        let bytes = Cant.exchange(client.socket, json_line(request), timeout_ns)?
+        let bytes = Cant.exchange(client.socket, std.json.encode(request), timeout_ns)?
         if bytes.is_empty() { fail Problem { reason: "Cant disconnected" } }
         std.json.decode<R>(bytes.to_str()?)?
     } catch {
@@ -675,24 +669,25 @@ fn Client.activities(client: Client, session_id: str, limit: u64 = 20) -> Vec<Ac
     move activities
 }
 
-// Open Cant's unscoped workbench subscription so room updates, agent lifecycle,
-// tool activity, and streaming room replies arrive on a single event-driven fd.
-fn Client.subscribe(client: Client) -> std.os.Fd
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
-    let fd = std.sys.Unix.connect(client.socket)?
-    errdefer std.os.close_quiet(move fd)
-    std.sys.Net.send(fd, json_line(Request.Subscribe {
-        include_channels: false,
-        include_channel_updates: true,
-        include_output: false,
-    }))?
-    move fd
+// Preserve any frames received in the same read as the upgrade response.
+fn Client.subscribe(client: Client, epoch: Option<str>, since: Option<u64>) -> (std.os.Fd, std.bytes.Bytes)
+    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let endpoint = client.endpoint()?
+    let fd = endpoint.connect(FAST_RPC_NS)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let pending = std.bytes.Bytes.new()
+    v2_ws_handshake(fd, endpoint.host_header(), endpoint.path("/v2/ws"), mut pending, FAST_RPC_NS)?
+    let sync = WsSync {
+        epoch: epoch.clone(), since, include_channels: false, include_channel_updates: true, include_output: false,
+    }
+    v2_ws_send_text(fd, std.json.encode(sync))?
+    (move fd, move pending)
 }
 
-// Apply every live and rail update in a batch, but read active history at most
-// once. An acknowledgement closes the initial read/subscribe gap on reconnect.
-@derive(Copy)
+// Only the cursor survives a batch. Coalesce history reads, not events.
 struct Changes {
+    feed_epoch: Option<str> = .None, feed_seq: Option<u64> = .None,
+    synced: bool = false, disconnected: bool = false,
     history: bool = false, rail: bool = false, live: bool = false,
     resync: bool = false, notes: bool = false, board: bool = false,
 }
@@ -705,18 +700,61 @@ priv fn affects_board(key: str) -> bool {
 
 fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: str, now_ns: u64)
     fails { std.json.Bad } {
-    let json = std.json.Cursor.new(frame)
-    let kind = json.field("type")?.as_str()?
-    if kind == "ok" { changes.history = true; changes.resync = true; return }
-    if kind == "channel_deleted" {
+    let envelope = std.json.Cursor.new(frame)
+    match envelope.field("kind")?.as_str()? {
+        "synced" => {
+            let epoch = envelope.field("epoch")?.as_str()?
+            let seq = envelope.field("seq")?.as_u64()?
+            if changes.feed_epoch.is_none() || changes.feed_seq.is_none() { changes.resync = true }
+            changes.feed_epoch = .Some(move epoch)
+            changes.feed_seq = .Some(seq)
+            changes.synced = true
+        },
+        "resync_required" => {
+            changes.feed_epoch = .Some(envelope.field("epoch")?.as_str()?)
+            changes.feed_seq = .None
+            changes.resync = true
+            changes.synced = false
+            d.discard_baseline(now_ns)
+        },
+        "event" => {
+            let seq = envelope.opt_u64("seq")?
+            changes.event(envelope.field("event")?, mut d, self_session, now_ns)?
+            // Ephemeral session_delta and job_output have no durable cursor.
+            if seq.is_some() { changes.feed_seq = seq }
+        },
+        "error" => {
+            d.status = terminal.sanitize(envelope.field("message")?.as_str()?)
+            changes.disconnected = true
+        },
+        _ => {},
+    }
+}
+
+priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, self_session: str, now_ns: u64)
+    fails { std.json.Bad } {
+    let event = json.field("event")?.as_str()?
+    // Only changes to the corresponding roster can supersede a list read.
+    // Streaming tokens and ordinary posts must not starve initial seeding.
+    if event == "session_updated" || event == "session_removed" || event == "session_reset" || event == "channel_reset" {
+        d.sessions_changed_ns = now_ns
+    }
+    if event == "channel_deleted" || event == "channel_reset" || (event == "channel_updated" && json.get_field("last_message")?.is_none()) {
+        d.channels_changed_ns = now_ns
+    }
+    if event == "channel_deleted" {
         let id = json.field("channel_id")?.as_str()?
-        if d.id() == id { d.disarm_hooks(); d.invalidate_repl(); d.check_upgrade(true); d.check_models(true) }
+        if d.id() == id {
+            d.disarm_hooks(); d.invalidate_repl(); d.check_upgrade(true); d.check_models(true)
+            changes.history = false
+            d.history_read = FeedRead {}
+        }
+        d.reset_at.insert(id.clone(), now_ns)
         d.projects.reconcile(id, [])
+        d.nav.remove(id)
         changes.rail = true
         return
     }
-    if kind != "event" { return }
-    let event = if json.get_field("event")? is .Some(ev) { ev.as_str()? } else { "channel_updated" }
     let active = d.id()
     // A review can belong to an inactive room. Process each attachment change
     // in order, even if a detach and reattach arrive in the same read.
@@ -860,25 +898,4 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
             if d.live.agents[i].session.channel is .Some(ch) && ch == active { changes.live = true }
         }
     }
-}
-
-fn drain_frames(mut pending: std.bytes.Bytes, mut d: Desk, self_session: str, now_ns: u64) -> Changes {
-    let changes = Changes {}
-    let start = 0u64
-    let bytes = pending.view_of()
-    for i in 0..bytes.len() {
-        if bytes[i] == '\n' {
-            changes.frame(bytes[start..i], mut d, self_session, now_ns) ?? ()
-            start = i + 1
-        }
-    }
-    if start > 0 { pending.consume(start) }
-    changes
-}
-
-fn changed(fd: std.os.Fd, mut pending: std.bytes.Bytes, mut d: Desk, self_session: str, now_ns: u64) -> Changes
-    needs { std.sys.Net } fails { std.sys.IoError } {
-    let n = std.sys.Net.recv_upto(fd, mut pending, 262144)?
-    if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
-    drain_frames(mut pending, mut d, self_session, now_ns)
 }

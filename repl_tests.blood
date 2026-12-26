@@ -9,6 +9,7 @@ priv fn eval_room_fixture() -> Room {
 
 test "room REPL: paste, run and return without sending or replacing a chat draft" {
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.online = true
     d.draft.set_text("chat")
     let open = tui.KeyEvent { code: ';' }
     assert d.key(open) == .Stay && d.mode is .Repl
@@ -28,12 +29,13 @@ test "room REPL: paste, run and return without sending or replacing a chat draft
 
 test "room REPL: channel reset freezes the draft and a late outcome cannot finish a new run" {
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.online = true
     d.open_repl()
     d.repl.paste("first")
     let .Some(.Repl { ticket, request: .Eval { .. }, .. }) = d.plan(.Eval) else { assert false; return }
     d.repl.paste("draft")
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"channel_reset","channel":{"id":"ch-7","replRouteEpoch":"route-B"}}"#, mut d, "kea-you", 0)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_reset","channel":{"id":"ch-7","replRouteEpoch":"route-B"}}}"#, mut d, "kea-you", 0)?
     assert d.repl.target.is_none() && !d.repl.busy() && d.repl.history.is_empty()
     let next = eval_room_fixture()
     next.repl_epoch = .Some("route-B")
@@ -55,6 +57,7 @@ test "room REPL: channel reset freezes the draft and a late outcome cannot finis
 
 test "room REPL: reset uses a fresh ticket and never replays a lost evaluation" {
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.online = true
     d.open_repl()
     d.repl.paste("(def a 1)")
     let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }
@@ -77,6 +80,7 @@ test "room REPL: reset uses a fresh ticket and never replays a lost evaluation" 
 
 test "room REPL: changing route during confirmation cannot reset the new workspace" {
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.online = true
     d.open_repl()
     d.repl.paste("draft")
     let _ = d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL })
@@ -94,6 +98,7 @@ test "room REPL: changing route during confirmation cannot reset the new workspa
 
 test "room REPL: no unbound fallback for a missing epoch or invalid primary mount" {
     let d = Desk.new(.Some(fixture(1)), "/launch")
+    d.online = true
     d.open_repl()
     assert d.repl.target.is_none() && d.plan(.Eval).is_none()
     let next = eval_room_fixture()
@@ -107,6 +112,7 @@ test "room REPL: a mixed switch freezes the old editor, not chat or the next run
     let room = eval_room_fixture()
     room.repl_epoch = .Some("mixed:v1:janet:base:1")
     let d = Desk.new(.Some(move room), "/launch")
+    d.online = true
     d.draft.set_text("unsent chat")
     d.open_repl()
     d.repl.paste("(print 1)")
@@ -136,10 +142,12 @@ test "room REPL: reject malformed mixed routes and separate single-guest workspa
         let room = eval_room_fixture()
         room.repl_epoch = .Some(epoch.clone())
         let d = Desk.new(.Some(move room), "/launch")
+        d.online = true
         d.open_repl()
         assert d.repl.target.is_none() && mixed_guest(epoch).is_none()
     }
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.online = true
     d.open_repl()
     d.repl.paste("(def a 1)")
     d.guest = "monty"
@@ -153,6 +161,7 @@ test "room REPL: PsychoScript Tab completes a whole native call at a UTF-8 caret
     let room = eval_room_fixture()
     room.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
     let d = Desk.new(.Some(move room), "/launch")
+    d.online = true
     d.open_repl()
     let tab = tui.KeyEvent { code: terminal.KEY_TAB }
     let paste = std.bytes.of_str("'界';\n[cant().files.readM]")
@@ -184,6 +193,7 @@ test "room REPL: PsychoScript Tab completes a whole native call at a UTF-8 caret
 
 test "room REPL: Monty local Tab uses Python spellings and only successful simple bindings" {
     let d = Desk.new(.Some(eval_room_fixture()), "/launch")
+    d.online = true
     d.guest = "monty"
     d.open_repl()
     let tab = tui.KeyEvent { code: terminal.KEY_TAB }
@@ -214,6 +224,7 @@ test "PsychoScript colors draft and history and keeps completion and reset at 47
         let room = eval_room_fixture()
         room.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
         let d = Desk.new(.Some(move room), "/launch")
+        d.online = true
         d.open_repl()
         d.repl.paste("let n = '//' /* comment */")
         let .Some(.Repl { ticket, .. }) = d.plan(.Eval) else { assert false; return }

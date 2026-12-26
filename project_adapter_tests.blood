@@ -14,20 +14,26 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let remote = Client { socket: "http://localhost:7420", handle: "you", session: "kea-you" }
+        project_loop(remote, sink, waker, answers)
+        assert sink.try_recv() is .Err(.Empty)
         let adapter = ProjectAdapter { client, sink, waker, answers }
         let (fd, peer) = std.sys.Unix.pair_nonblocking()?
         defer std.os.close_quiet(move fd)
         defer std.os.close_quiet(move peer)
         let pending = std.bytes.Bytes.new()
-        let frames = r#"{"type":"adapter_attached","adapter_id":"fixture"}
-{"type":"rotation_policy_v1","call_id":"policy","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}
-{"type":"invoke_capability","call_id":"a","tool_name":"project/actions","args":"api"}
-{"type":"invoke_capability","call_id":"b","tool_name":"project/actions","caller_session_id":"agent","args":{"project":"api","cwd":"/"}}
-{"type":"invoke_capability","call_id":"c","tool_name":"project/actions","caller_session_id":"agent","args":"../api"}
-{"type":"invoke_capability","call_id":"d","tool_name":"project/run","caller_session_id":"agent","args":"api"}
-{"type":"invoke_capability","call_id":"e","tool_name":"project/test","caller_session_id":"agent","args":{"project":"api","action":"blood.build"}}
-{"type":"invoke_capability","call_id":"f","tool_name":"project/build","caller_session_id":"agent","args":{"project":"api","argv":["-o","elsewhere"]}}"#
-        std.sys.Net.send(peer, "$frames\n")?
+        let wire = std.bytes.Bytes.new()
+        for text in [
+            r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture"}}"#,
+            r#"{"kind":"rotation_policy_v1","call_id":"policy","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#,
+            r#"{"kind":"invoke_capability","call_id":"a","tool_name":"project/actions","args":"api"}"#,
+            r#"{"kind":"invoke_capability","call_id":"b","tool_name":"project/actions","caller_session_id":"agent","args":{"project":"api","cwd":"/"}}"#,
+            r#"{"kind":"invoke_capability","call_id":"c","tool_name":"project/actions","caller_session_id":"agent","args":"../api"}"#,
+            r#"{"kind":"invoke_capability","call_id":"d","tool_name":"project/run","caller_session_id":"agent","args":"api"}"#,
+            r#"{"kind":"invoke_capability","call_id":"e","tool_name":"project/test","caller_session_id":"agent","args":{"project":"api","action":"blood.build"}}"#,
+            r#"{"kind":"invoke_capability","call_id":"f","tool_name":"project/build","caller_session_id":"agent","args":{"project":"api","argv":["-o","elsewhere"]}}"#,
+        ] { server_text(mut wire, text) }
+        std.sys.Net.send(peer, wire)?
         let ack = adapter.frame(fd, mut pending, true)?
         let mount = ProjectMount.Offline
         let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
@@ -36,7 +42,7 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
             let frame = adapter.frame(fd, mut pending, false)?
             let response = adapter.response(move frame, ready)?
             let reply = std.json.Cursor.new(response)
-            assert reply.field("type")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == expected
+            assert reply.field("kind")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == expected
             assert !reply.field("ok")?.as_bool()? && !reply.field("error")?.as_str()?.is_empty()
         }
         assert calls.try_recv() is .Err(.Empty)
@@ -73,7 +79,9 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
         let adapter = ProjectAdapter { client, sink, waker, answers }
         let mount = ProjectMount.Offline
-        let ack = std.json.decode<ProjectFrame>(r#"{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}"#)?
+        let ack = std.json.decode<ProjectFrame>(r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}}"#)?
+        let unrelated = std.json.decode<ProjectFrame>(r#"{"kind":"response","id":"other","response":{"type":"adapter_attached","adapter_id":"fixture"}}"#)?
+        assert adapter.attached(mut mount, "fixture", unrelated) is .None
         assert adapter.attached(mut mount, "other", ack) is .None && sink.try_recv() is .Err(.Empty)
         let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
         assert ready && sink.try_recv() is .Ok(.ProjectMount(.Ready))
@@ -83,11 +91,11 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
         assert answers.try_send(.Project { call_id: "p", reply: .Err(Problem { reason: "unrelated" }) }) is .Ok(_)
         for expected in [Option.Some(false), .Some(true), .None] {
             assert answers.try_send(.Rotation { call_id: "p", rotate: expected }) is .Ok(_)
-            let frame = std.json.decode<ProjectFrame>(r#"{"type":"rotation_policy_v1","call_id":"p","session_id":"agent",
+            let frame = std.json.decode<ProjectFrame>(r#"{"kind":"rotation_policy_v1","call_id":"p","session_id":"agent",
                 "channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)?
             let response = adapter.response(move frame, ready)?
             let reply = std.json.Cursor.new(response)
-            assert reply.field("type")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == "p"
+            assert reply.field("kind")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == "p"
             assert reply.field("ok")?.as_bool()? == expected.is_some()
             if expected is .Some(rotate) { assert reply.field("value")?.field("rotate")?.as_bool()? == rotate }
             let .Ok(.RotationCall { call_id, request, deadline }) = sink.try_recv() else { assert false; return }
@@ -176,7 +184,9 @@ priv fn adapter_session(driver: str) -> str {
 
 test "Kea registers Project and Board tools under their exact guest paths" {
     let .Some(line) = project_attach("fixture") else { assert false; return }
-    let attach = std.json.Cursor.new(line)
+    let envelope = std.json.Cursor.new(line)
+    assert envelope.field("kind")?.as_str()? == "request" && envelope.field("id")?.as_str()? == "attach-1"
+    let attach = envelope.field("request")?
     assert attach.field("type")?.as_str()? == "attach_adapter" && attach.field("rotation_policy_v1")?.as_bool()?
     let capabilities = attach.field("capabilities")?.decode<Vec<std.json.Value>>()?
     let names = Vec.new<str>()
@@ -238,5 +248,61 @@ test "Board adapter: fresh member can write without a project; no caller means n
             }
         }
         assert calls.try_recv() is .Err(.Empty) && sink.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negotiated rotation on one socket" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, V2ExampleKeys,
+              std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let (fd, peer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        let wire = std.bytes.Bytes.from_vec(std.bytes.of_str(V2_SWITCH))
+        server_text(mut wire, r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}}"#)
+        wire.push_bytes(b"\x89\x02hi")
+        server_text(mut wire, r#"{"kind":"invoke_capability","call_id":"poll","tool_name":"project/result","caller_session_id":"agent","args":"run"}"#)
+        server_text(mut wire, r#"{"kind":"rotation_policy_v1","call_id":"rot","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)
+        wire.push_bytes(b"\x88\x00")
+        std.sys.Net.send(peer, wire)?
+        assert replies.try_send(adapter_session("pi")) is .Ok(_)
+        let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room", members: ["agent"] }
+        assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)
+        assert answers.try_send(.Project { call_id: "poll", reply: .Ok(ProjectReceipt { run_id: "run", status: "running" }) }) is .Ok(_)
+        assert answers.try_send(.Rotation { call_id: "rot", rotate: .Some(false) }) is .Ok(_)
+        let mount = ProjectMount.Offline
+        try { adapter.listen(mut mount, fd, client.endpoint()?, "fixture")?; assert false } catch {
+            Problem { reason } => assert reason == "Cant project adapter disconnected",
+            _ => ?,
+        }
+        assert mount == .Ready
+        let pending = std.bytes.Bytes.new()
+        read_upgrade(peer, mut pending)?
+        let first = client_frame(peer, mut pending, 0x81)?
+        let request = std.json.Cursor.new(first)
+        assert request.field("kind")?.as_str()? == "request" && request.field("id")?.as_str()? == "attach-1"
+        assert request.field("request")?.field("type")?.as_str()? == "attach_adapter"
+        assert client_frame(peer, mut pending, 0x8a)? == "hi"
+        for id in ["poll", "rot"] {
+            let text = client_frame(peer, mut pending, 0x81)?
+            let reply = std.json.Cursor.new(text)
+            assert reply.field("kind")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == id
+            assert reply.field("ok")?.as_bool()?
+            let value = reply.field("value")?
+            if id == "poll" { assert value.field("run_id")?.as_str()? == "run" }
+            else { assert !value.field("rotate")?.as_bool()? }
+        }
     }
 }

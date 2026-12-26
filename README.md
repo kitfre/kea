@@ -1,6 +1,6 @@
 # Blood Kea
 
-A terminal chat client for a running local Cant daemon. It's a Blood experiment, not a replacement for the Rust workbench. It uses the same local human identity as Kea. **Enter in the composer posts a real room message.**
+A terminal chat client for a running Cant v2 daemon. It's a Blood experiment, not a replacement for the Rust workbench. It uses the same local human identity as Kea. **Enter in the composer posts a real room message.**
 
 ```sh
 blood pkg fetch                # first checkout
@@ -10,7 +10,9 @@ blood build --release -o bkea
 ./bkea attach blood-kea        # open by name or ID
 ```
 
-Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and the bundled guests are linked into the executable; only `bkea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The socket comes from `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
+Building on Linux needs Blood 0.0.19, `wasm-ld` and a current Rust toolchain. Wasmi and the bundled guests are linked into the executable; only `bkea` needs installing. After bootstrap, `blood run -- attach blood-kea` rebuilds the client and runs it. The Unix socket comes from `--socket PATH`, then `CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`, then the temporary directory's `cant-<uid>.sock`.
+
+For HTTP/WebSocket over TCP, use `./bkea --url http://127.0.0.1:7420 attach blood-kea` or set `CANT_URL` (HTTP only, IP address or `localhost`; use a trusted loopback listener or SSH tunnel). Explicit flags override the environment; `CANT_URL` takes precedence over `CANT_SOCKET`. Only Unix connections register the local Project/Board adapter and rotation policy.
 
 The channel list docks at 100 columns and opens full-screen in narrower panes. `c` focuses it and refreshes the list. Move with `j`/`k` or ↑/↓, `/` filters by name or ID, `r` refreshes, and `Enter` opens the selection. `Esc` clears the filter, then returns to the conversation. The highlight is only a selection: `●` marks the open room, `✎` marks an unsent draft. Each room keeps its own draft and reading position for this session.
 

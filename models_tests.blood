@@ -93,9 +93,9 @@ test "Models: dispatch rechecks target and paint even after Enter" {
         if change == "resize" { d.ctx.models.shown = false }
         if change == "busy" {
             let batch = Changes {}
-            batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"s","channelId":"ch-7","driver":"pi","status":"running"}}"#, mut d, "me", 2)?
+            batch.frame(r#"{"kind":"event","seq":1,"event":{"event":"session_updated","session":{"id":"s","channelId":"ch-7","driver":"pi","status":"running"}}}"#, mut d, "me", 2)?
             assert d.key(tui.KeyEvent { code: 'x' }) == .Stay && d.mode is .PickModel
-            batch.frame(r#"{"type":"event","event":"session_updated","session":{"id":"s","channelId":"ch-7","driver":"pi","status":"idle"}}"#, mut d, "me", 3)?
+            batch.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_updated","session":{"id":"s","channelId":"ch-7","driver":"pi","status":"idle"}}}"#, mut d, "me", 3)?
             assert d.ctx.models.agent_id.is_empty() && d.key(tui.KeyEvent { code: 'q' }) == .Stay
         }
         assert d.plan(send).is_none()

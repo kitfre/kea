@@ -53,14 +53,14 @@ fn Client.generate_note_label(client: Client, room: str, text: str) -> NoteLabel
         fail Problem { reason: "Invalid note text" }
     }
     let key = LabelKey { session_id: "${client.session}:bkea-note-label:$room" }
-    let line = json_line(LabelRequest {
+    let line = std.json.encode(LabelRequest {
         key: key.clone(), request: .Eval { code: LABEL_PROGRAM, inputs: LabelInputs { note: move note } },
     })
     let reply = client.label_exchange(line)?
     // Cant can lose this stateless helper across restarts. Recover once, only
     // when the eval had no submission. Never repeat a possible model call.
     if reply is .Repl { status, is_error: true, submission: .None, .. } && status == "lost" {
-        let reset = client.label_exchange(json_line(LabelRequest { key, request: .Reset }))?
+        let reset = client.label_exchange(std.json.encode(LabelRequest { key, request: .Reset }))?
         if !(reset is .Repl { status: state, is_error: false, submission: .None, .. } && state == "ok") {
             fail Problem { reason: "Could not restart note labeling" }
         }

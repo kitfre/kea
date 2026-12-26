@@ -40,7 +40,7 @@ test "Remove peer: Enter just after a removal event never opens another agent's 
     let _ = d.key(enter)
     d.ctx.next_history = .Some(0)
     let changes = Changes {}
-    changes.frame(r#"{"type":"event","event":"session_removed","session_id":"a"}"#, mut d, "you", 2)?
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"session_removed","session_id":"a"}}"#, mut d, "you", 2)?
     assert d.ctx.next_history.is_none() && d.ctx.in_history && d.ctx.agent_id == "a"
     let _ = d.key(enter)
     assert !d.ctx.in_history && d.ctx.agent_id == "b"
@@ -71,7 +71,7 @@ test "Remove peer: event first or no broadcast removes only that card, not chat 
         d.reset = .Some(ResetPrompt { request: removal_request(), pending: true })
         if event_first {
             let changes = Changes {}
-            changes.frame(r#"{"type":"event","event":"session_removed","session_id":"a"}"#, mut d, "you", 2)?
+            changes.frame(r#"{"kind":"event","seq":2,"event":{"event":"session_removed","session_id":"a"}}"#, mut d, "you", 2)?
             assert changes.live && d.reset is .Some(p) && p.pending && p.observed
             assert d.live.agents.len() == 1
         }
@@ -103,7 +103,7 @@ test "Remove peer RPC: reject a nonhuman caller or stale roster without sending 
             let .Err(problem) = try client.reset(removal_request()) else { assert false; return }
             assert !problem.uncertain
             let .Ok(list) = calls.try_recv() else { assert false; return }
-            assert list.line == "{\"type\":\"list_sessions\"}\n" && calls.try_recv() is .Err(.Empty)
+            assert list.line == "{\"type\":\"list_sessions\"}" && calls.try_recv() is .Err(.Empty)
         }
     }
 }
@@ -141,8 +141,8 @@ test "Remove peer RPC: one exact remove after preflight, never retry on refusal 
             }
             let .Ok(list) = calls.try_recv() else { assert false; return }
             let .Ok(remove) = calls.try_recv() else { assert false; return }
-            assert list.line == "{\"type\":\"list_sessions\"}\n"
-            assert remove.line == "{\"type\":\"session_remove\",\"session_id\":\"a\"}\n" && calls.try_recv() is .Err(.Empty)
+            assert list.line == "{\"type\":\"list_sessions\"}"
+            assert remove.line == "{\"type\":\"session_remove\",\"session_id\":\"a\"}" && calls.try_recv() is .Err(.Empty)
         }
     }
 }
