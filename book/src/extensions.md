@@ -1,68 +1,93 @@
 # Extensions & Commands
 
-Press `:` from Home or while reading. Type to filter, then `Tab` to
-complete or `↑` and `↓` to select. Press `Enter` to open the command.
-Try `:help` for the available commands or `:book` for this guide. In a
-message editor, a colon is just text.
+A command gives you a way to ask Kea for a feature by name. Press `:`
+at Home or in a room to open the command line. You've already used
+`:book`. In a room, `:checkpoint` shows how much of its working
+context each agent has used. `:bounce` previews agent
+restarts. `:refresh-prompts` compares the room's instructions with
+Kea's defaults.
 
-## Check the room before changing it
+Some commands use extensions, small programs that add behavior to
+Kea. The Compaction extension helps Cant decide when to give an
+agent a fresh context. Kea ships it as a WebAssembly (Wasm) module,
+alongside Usage and Voice.
 
-- `:checkpoint` opens the Compaction inspector. Use `j` and `k` to
-  compare agents. Opening it doesn't checkpoint anyone. `~` marks an
-  estimate, which can't trigger rotation. In an eligible public room,
-  `-` and `+` stage an earlier rotation cap for the room. `Enter`
-  applies it; `Esc` discards an unapplied change.
-- `:bounce` previews which agents can restart. `y` refreshes bundled
-  room skills and requests eligible restarts. Check individual results:
-  “restarting” doesn't mean ready. It leaves room prompts alone.
-- `:refresh-prompts` compares room instructions with Blood Kea's
-  defaults. `Enter` opens the diff. **`y` replaces stored instructions,
-  including custom ones.** It doesn't restart agents.
+Kea can reload its bundled modules while it's running. The Janet hooks
+from Projects are hot-loaded from your own file. Edit a rule and press
+`r` in the active Hooks panel to try it.
 
-## See what's enabled
+## Choose when to start fresh
 
-In a room, press `,` then `5` for Extensions. `j` and `k` select a
-guest, `Space` toggles it across rooms and `r` reloads preferences
-and modules. Usage and Compaction start enabled. Voice is opt-in.
+As a conversation grows, Cant can save a summary called a checkpoint
+and start a fresh context for the agent. Suppose the agent normally
+starts fresh at 80% full. The room asks for an earlier checkpoint at
+75%. Press `1` then `Enter` to compare the two limits.
 
-The three bundled guests run in a Wasm sandbox. They exchange typed
-requests and replies with Kea through `kea_v3`, without WASI imports.
-The host handles files, processes and microphone access. For example,
-Usage can request a chart without seeing the underlying logs.
-
-## Read usage
-
-Press `u` in chat. Choose `1` Overview, `2` Models or `3` Sessions.
-On Overview, `t` changes the time window and `m` switches between
-tokens, turns and reported cost. History samples local logs, so don't
-use it as an invoice. Opening Usage or pressing `r` can contact
-providers through their installed command-line tools to check quota.
-
-A provider can have several quota windows. With 62% left in one and
-18% in another, which one is closest to running out? Try the same
-minimum that a low-quota hook would see, without contacting a provider.
-
-<!-- book-snippet: Find the tightest quota window -->
+<!-- book-snippet: Pick the earlier checkpoint -->
 ```janet
-(min 62 18)
+(def normal 80)
+(def cap 75)
+(min normal cap)
 ```
 
 ```python
-min(62, 18)
+normal = 80
+cap = 75
+min(normal, cap)
 ```
 
 ```js
-Math.min(62, 18)
+const normal = 80;
+const cap = 75;
+Math.min(normal, cap)
 ```
 <!-- /book-snippet -->
 
-## Dictate, then review
+The result is `75`. For an agent with automatic checkpoints enabled,
+the lower limit wins. A `~` in the inspector marks an estimate. Cant
+needs an exact reading at the end of a turn to act on the cap.
 
-Press `,` then `5` then `v` to check Voice setup. `Space` enables it;
-it doesn't install anything. Once set up, return to Read mode and
-press `v` to record on the machine running Kea.
+## Give it a try
 
-Wait for your last words to appear. Press `Tab` to stop and review,
-or `Esc` to cancel. **Space or Enter stops and sends** if you started
-with an empty draft. With an existing draft, all three stop keys append
-for review instead.
+- Press `Ctrl+P` and change `80` to `70`. This agent already starts
+  fresh earlier than the room asks. Its limit stays at `70`.
+- Load the original with `Esc` then `1`. Raise the cap to `90` and
+  run it. The room can bring a checkpoint forward. The agent's own
+  setting still determines how late it can happen.
+
+## Inspect a room
+
+Press `Esc` then `q` to close the book. In a room type `:checkpoint`
+and press `Enter`. Use `j` and `k` to compare agents. Opening the
+inspector leaves their work alone.
+
+If controls are available, use `-` or `+` to adjust how soon you
+want Cant to start a fresh context. Each step changes the proposed
+room cap by five percentage points. `Enter` applies it to eligible
+agents in this room. `Esc` cancels an unapplied change. To restore
+Cant's defaults, press `r` then `Enter`.
+
+For `:bounce`, `y` refreshes the bundled room skills and requests the
+restarts shown in the preview. For `:refresh-prompts`, `Enter` opens
+the diff. **Here `y` replaces stored instructions. Any custom changes
+will be lost.**
+
+## Browse extensions
+
+Press `,` then `5` in a room. Select an extension with `j` or `k`.
+`Space` switches it on or off across rooms. `r` reloads preferences
+and the embedded modules. Reloading Compaction clears the temporary
+room cap.
+
+Usage and Compaction start on. In chat, press `u` for Usage. Opening
+it or pressing `r` can contact providers through their command-line
+tools. On Overview, `t` changes the time window. Press `3` for Sessions.
+Select one with `j` or `k` and press `Enter` to visit its room.
+
+Voice is optional. Press `v` in Extensions to see what it needs.
+Once it's set up and enabled, press `v` in Read mode to record. `Tab`
+stops recording for draft review. `Esc` cancels. **Space or Enter
+stops and sends** if you started with an empty draft.
+
+To find a command, type `:help` in a room. To look up a key, type
+`:book shortcuts`.

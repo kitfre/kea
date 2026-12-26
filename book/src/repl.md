@@ -1,98 +1,137 @@
 # REPL & Modules
 
-The `;` key opens a different workspace depending on where you are.
-Inside `:book` it's a scratch REPL. In chat it's the room REPL.
-Neither posts your code to chat. Both run through Cant as you.
+Cant keeps a workspace for the code you run in a REPL. A name you
+define in one evaluation is available in the next. That means you can
+enter the timings from a Board receipt once and try several ways to
+summarize them.
 
-## Start in the book
+The scratch REPL in this book has its own workspace. In a room, `;`
+opens a separate REPL for your work there. You can try a calculation
+in the book and take the useful part back to the room.
 
-Open `:book repl`. Kea automatically selects the daemon's primary
-language. Keep it selected for both exercises. Even on a mixed Cant
-host, the scratch REPL can run only that language.
+A module is a file of reusable code. A project can keep modules in
+`.cant/modules/` so people working in the same checkout can load the
+same helpers into their own workspaces.
 
-Press `;` to type your own expression, or load a snippet from the page
-with `s` or its number (`1`–`9`). Loading fills the editor without
-running anything. The examples use sample data, but your own code can
-have real effects. Scratch is a separate workspace, not a sandbox.
+## 1. Keep the timings from a receipt
 
-Three checks took 11, 5 and 8 seconds. How long would they take one
-after another? Press `1` to load the first snippet, then `Enter` to
-run it.
+Suppose the four search checks ran one after another. The receipt
+gives their times in seconds. Press `1` on the page, then `Enter`.
 
-<!-- book-snippet: Add three check times -->
+<!-- book-snippet: Add up the check times -->
 ```janet
-(def timings [11 5 8])
+(def timings [3 11 2 8])
 (+ ;timings)
 ```
 
 ```python
-timings = [11, 5, 8]
+timings = [3, 11, 2, 8]
 sum(timings)
 ```
 
 ```js
-const timings = [11, 5, 8];
-timings.reduce((total, seconds) => total + seconds, 0)
+const timings = [3, 11, 2, 8];
+timings.reduce((sum, n) => sum + n, 0)
 ```
 <!-- /book-snippet -->
 
-You should see `24`. Type just `timings` and press `Enter` again. The
-name still holds all three values. Press `Esc` to return to the page.
+The checks took `24` seconds in total. Type `timings` and press
+`Enter`. The name still refers to the individual times, so we can
+look at the cost of each check.
 
-Now press `2` and then `Enter`. If all three checks could start at
-once, the last would finish after `11` seconds. Press `Ctrl+P` to
-recall the code, change `8` to `14` and run it again.
+## 2. Find slow checks
 
-<!-- book-snippet: Find the longest check -->
+Let's flag a check if it takes more than five seconds. Press `Esc`
+to return to the page, then `2` and `Enter` to define a helper and
+try it on a pair of times.
+
+<!-- book-snippet: Keep times over five seconds -->
 ```janet
-(max 11 5 8)
+(defn slow [times]
+  (filter (fn [n] (> n 5)) times))
+(slow [4 7])
 ```
 
 ```python
-max([11, 5, 8])
+def slow(times):
+    return [n for n in times if n > 5]
+slow([4, 7])
 ```
 
 ```js
-Math.max(11, 5, 8)
+const slow = times => times.filter(n => n > 5);
+slow([4, 7])
 ```
 <!-- /book-snippet -->
 
-## Compare languages
+`slow` is a function. Each time you call it, you supply a list and
+it returns the times above the limit. In the trial pair, only `7`
+qualifies. Now call it with `(slow timings)` in Janet or `slow(timings)`
+in Python or JavaScript. You should see `11` and `8` from the receipt.
 
-Press `l` on a book page or `Ctrl+L` in the scratch editor to cycle
-all examples through Janet, PsychoScript and Monty. You can preview
-and edit the other versions, but you must switch back to the primary
-language to run code. These keys don't change Cant's settings.
+## Give it a try
+
+- Press `Esc` then `2` to reload the helper. Change `5` to `10` and
+  run it. The trial pair now gives an empty list. Call the helper on
+  `timings` again to find the one check over ten seconds.
+- Load `1` again. Change `11` to `6` and run it. Call the same helper
+  on the new `timings`. You can change the data and the rule separately.
+
+## Move between the page and scratch
+
+On the page, `;` focuses the scratch editor. `s` loads the next
+example. `1` through `9` load one by number. Loading an example
+replaces the text in the editor.
+
+- Below 84 columns, the editor fills the screen. `Esc` brings the
+  page back.
+- At 84 to 99 columns, Contents opens beside the page. The scratch
+  REPL replaces Contents when you open it.
+- At 100 to 139 columns, the page opens with the REPL on the right.
+- At 140 columns and up, Contents also appears on the left.
+
+In a split, `Esc` returns focus to the page and keeps the REPL in
+view. On the page, `|` hides or shows the side REPL. `t` toggles
+Contents. `Tab` moves between Contents and the page. If the REPL is
+beside the page and Contents is hidden, `Tab` goes to the REPL.
+
+In the editor, `Tab` completes a name. `Alt+Enter` adds a line.
+`Ctrl+P` and `Ctrl+N` recall earlier entries, even across multiple
+lines. `PgUp` and `PgDn` scroll the results. Press `Ctrl+R` to review
+a scratch reset. `Esc` cancels it. A reset clears scratch definitions
+and leaves your room REPL alone.
+
+Press `l` on the page or `Ctrl+L` in the editor to compare Janet,
+PsychoScript (JavaScript) and Monty (Python). Switch back to Cant's
+primary language to run code.
 
 ## Work in the room
 
-Press `;` while reading a regular room and check the language in the
-header. Code runs in the first attached folder or, without one, the
-directory where you started Kea. A file write or a change to shared
-room data still counts even though the result stays out of chat.
+Press `Esc` in the editor and `q` on the page. In a room, press `;`
+and try defining `slow` there in the language shown in the header.
+`Tab` completes names here too. Input and results stay out of chat.
+`Esc` returns to the conversation.
 
-`Tab` completes names locally. `Alt+Enter` inserts a line. Use `↑` and
-`↓` for single-line recall or `Ctrl+P` and `Ctrl+N` in multiline code.
-`Esc` returns to chat without canceling a run.
-
-To change Cant's language settings, run `:lang` from chat. On mixed
-Cant, channel and default settings don't change the daemon's primary
-language. On single-guest Cant, switching the primary can restart the
-**whole daemon**. Read the scope before confirming with `y`.
+Both REPLs run as you, with access to real files. The book runs in
+the directory where you launched Kea. The room uses its first attached
+folder when it has one. In chat, `:lang` shows the language settings.
+On a single-language host a switch can restart Cant for everyone.
 
 ## Keep a Janet helper
 
-If your workspace supports modules, start with `(modules/list)`. Check
-that the name is free, including in `.cant/modules/`. `modules/save`
-writes a private draft outside the checkout. Use revision `0` to create
-one, then the current revision to edit. Saving doesn't run it.
+In a Janet workspace with module support, `(modules/list)` shows the
+names already in use. Pick a fresh name, say `timing`, and use
+`modules/save` to save the function as a private draft. Revision `0`
+creates a draft. Later edits take the current revision.
 
-For a draft named `timing`, review `(modules/read "timing")`. Once
-you trust the source, use `(import cant/timing)`. After an edit,
-review it again and use `(reload cant/timing)`.
+Read it with `(modules/read "timing")`. Once you've reviewed the
+source, `(import cant/timing)` loads it. After an edit, read the
+new version and use `(reload cant/timing)`.
 
-Private drafts survive a REPL reset. To share one, agree on the change,
-read the draft again and pass its name and reviewed revision to
-`modules/promote`. That writes `.cant/modules/timing.janet` and removes
-the private draft on success. It won't overwrite an existing file or
-commit the new one. Review the diff as you would any other shared code.
+The draft lives outside the checkout and survives a REPL reset.
+To share it, give `modules/promote` the name and revision you reviewed.
+Promotion writes `.cant/modules/timing.janet` and removes the private
+draft on success. You'll see the new file in your diff.
+
+The next chapter shows how to attach that checkout to a room and
+run the project's own checks.

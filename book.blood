@@ -21,7 +21,11 @@ fn BookChapter.render(ch: BookChapter, guest: ReplGuest) -> str {
 }
 
 const BOOK_DOCK: u16 = 84
-const BOOK_RAIL: u16 = 32
+const BOOK_SPLIT: u16 = 100
+const BOOK_WIDE: u16 = 140
+
+@derive(Copy)
+struct BookLayout { reader: u16, rail: u16, scratch: u16 }
 
 struct Book {
     return_mode: Mode = .Channels,
@@ -29,16 +33,19 @@ struct Book {
     chapter: u64 = 0,
     guest: ReplGuest = .Janet,
     next_snippet: u64 = 0,
-    repl_open: bool = false,
+    repl_pane: bool = false,
+    repl_focus: bool = false,
     repl: RoomRepl = RoomRepl.new(),
     parked: Map<str, RoomRepl> = Map.new<str, RoomRepl>(),
     cursor: u64 = 0,
     toc: bool = false,
     docked: bool = false,
+    hide_rail: bool = false,
     rows: Vec<Row> = [],
     width: u64 = 0,
     page: u64 = 1,
     top: u64 = 0,
+    reading: Option<Anchor> = .None,
     editor: tui.TextInputState = tui.TextInputState.single_line(),
     searching: bool = false,
     query: str = "",
@@ -48,9 +55,9 @@ struct Book {
 
 fn Desk.open_book(mut d: Desk, chapter: u64) -> Intent {
     let guest = d.primary_guest ?? .Janet
-    d.book = Book { return_mode: d.mode, chapters: book_chapters(), chapter, cursor: chapter, guest }
+    d.book = Book { return_mode: d.mode, chapters: book_chapters(), chapter, cursor: chapter, guest, repl_pane: d.cols >= BOOK_SPLIT }
     d.mode = .Book
-    d.book.layout(d.cols, d.rows)
+    let _ = d.book.layout(d.cols, d.rows)
     .Stay
 }
 
@@ -73,20 +80,36 @@ priv fn Book.wrap(mut b: Book) {
     markdown_body(mut b.rows, b.chapter, b.chapters[b.chapter].render(b.guest), b.width)
 }
 
-fn Book.layout(mut b: Book, cols: u16, rows: u16) {
-    let docked = cols >= BOOK_DOCK
+// Only an explicit move replaces the reading anchor. Repeated resizes must
+// not round it back to the beginning of a different wrapped line each time.
+priv fn Book.seek(mut b: Book, row: u64) {
+    b.top = std.num.min(row, b.bottom())
+    b.reading = if b.top < b.rows.len() { .Some(b.rows[b.top].at) } else { .None }
+}
+
+priv fn Book.can_dock(b: Book, cols: u16) -> bool {
+    cols >= BOOK_WIDE || (!b.repl_pane && cols >= BOOK_DOCK)
+}
+
+fn Book.layout(mut b: Book, cols: u16, rows: u16) -> BookLayout {
+    let split = b.repl_pane && cols >= BOOK_DOCK
+    let docked = !b.hide_rail && b.can_dock(cols)
     if b.docked && !docked { b.toc = false }
     b.docked = docked
-    let pane = if docked { cols - BOOK_RAIL } else { cols }
-    let width = std.num.max(1u64, pane.to_u64().saturating_sub(2))
-    b.page = std.num.max(1u64, rows.to_u64().saturating_sub(2))
-    if b.width != width {
-        let anchor = if b.top < b.rows.len() { b.rows[b.top].at } else { Anchor { seq: b.chapter } }
-        b.width = width
-        b.wrap()
-        b.top = b.row_at(anchor)
+    let rail = if !docked { 0u16 } else if split { 26u16 } else { 32u16 }
+    let scratch = if split { ((cols - rail - 1).to_u64() * 42 / 100).to_u16() } else { 0u16 }
+    let reader = if split { cols - scratch - 1 } else { cols }
+    let width = std.num.max(1u64, (reader - rail).to_u64().saturating_sub(2))
+    let page = std.num.max(1u64, rows.to_u64().saturating_sub(2))
+    if b.width != width || b.page != page {
+        b.page = page
+        if b.width != width {
+            b.width = width
+            b.wrap()
+        }
+        b.top = if b.reading is .Some(at) { std.num.min(b.row_at(at), b.bottom()) } else { 0u64 }
     }
-    b.top = std.num.min(b.top, b.bottom())
+    BookLayout { reader, rail, scratch }
 }
 
 priv fn Book.show(mut b: Book, chapter: u64) {
@@ -95,15 +118,15 @@ priv fn Book.show(mut b: Book, chapter: u64) {
     if chapter == b.chapter { return }
     b.chapter = chapter
     b.next_snippet = 0
-    b.top = 0
     b.wrap()
+    b.seek(0)
 }
 
 priv fn Book.jump(mut b: Book, index: u64) {
     b.hit = index
     let at = b.hits[index]
     b.show(at.seq)
-    b.top = std.num.min(b.bottom(), b.row_at(at).saturating_sub(b.page / 3))
+    b.seek(b.row_at(at).saturating_sub(b.page / 3))
 }
 
 // Markdown.prefix emits a separate run per list/quote marker (or indent).
@@ -166,14 +189,20 @@ priv fn Book.navigate(mut b: Book, c: u32, shift: bool) {
         else if c == terminal.KEY_PAGE_DOWN { pos + b.page }
         else if c == terminal.KEY_PAGE_UP { pos.saturating_sub(b.page) }
         else { return }
-    if b.toc { b.cursor = std.num.min(last, next) } else { b.top = std.num.min(last, next) }
+    if b.toc { b.cursor = std.num.min(last, next) } else { b.seek(next) }
+}
+
+priv fn Book.focus_repl(mut b: Book) {
+    b.toc = false
+    b.repl_pane = true
+    b.repl_focus = true
 }
 
 priv fn Book.load_snippet(mut b: Book, index: u64) {
     let snippets = b.chapters[b.chapter].snippets
     if index >= snippets.len() { return }
     b.next_snippet = (index + 1) % snippets.len()
-    b.repl_open = true
+    b.focus_repl()
     b.repl.editor.set_text(snippets[index].code(b.guest))
     b.repl.cursor = .None
     b.repl.scratch = .None
@@ -204,9 +233,8 @@ priv fn Book.cycle_language(mut b: Book) {
     b.next_snippet = 0
     b.query = ""
     b.hits.clear()
-    let at = b.rows[b.top].at
     b.wrap()
-    b.top = std.num.min(b.row_at(at), b.bottom())
+    if b.reading is .Some(at) { b.seek(b.row_at(at)) }
 }
 
 // Plain requests may confirm the daemon's primary, never select a secondary.
@@ -216,7 +244,7 @@ fn Desk.book_preview(d: Desk) -> Option<ReplGuest> {
 }
 
 fn Desk.plan_book_repl(mut d: Desk, intent: Intent) -> Option<Command> {
-    if !(d.mode is .Book) || !d.book.repl_open || d.book_preview().is_some() { return .None }
+    if !(d.mode is .Book) || !d.book.repl_focus || d.book_preview().is_some() { return .None }
     if !d.online {
         if d.book.repl.phase is .ConfirmReset { d.book.repl.phase = .Idle }
         d.book.repl.notice = "Offline · Cant unavailable"
@@ -257,7 +285,7 @@ fn Desk.book_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         } else { let _ = d.book.editor.handle_key(key) }
         return .Stay
     }
-    if d.book.repl_open {
+    if d.book.repl_focus {
         if !(d.book.repl.phase is .ConfirmReset) {
             if press && key.mods == terminal.MOD_CTRL && c == 'l' {
                 d.book.cycle_language()
@@ -265,7 +293,10 @@ fn Desk.book_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             }
             // A semicolon in code is literal (notably in PsychoScript).
             if key.mods == 0 && (c == terminal.KEY_ESCAPE || (c == ';' && d.book.repl.editor.is_empty())) {
-                if press { d.book.repl_open = false }
+                if press {
+                    d.book.repl_focus = false
+                    if d.cols < BOOK_DOCK { d.book.repl_pane = false }
+                }
                 return .Stay
             }
         }
@@ -277,7 +308,12 @@ fn Desk.book_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if key.mods != 0 && !shift { return .Stay }
     if press && !shift && c == 'l' { d.book.cycle_language(); return .Stay }
-    if press && !shift && c == ';' { d.book.toc = false; d.book.repl_open = true; return .Stay }
+    if press && !shift && c == ';' { d.book.focus_repl(); return .Stay }
+    if press && !d.book.toc && (c == '|' || (shift && c == '\\')) {
+        if d.cols < BOOK_DOCK { d.book.focus_repl() }
+        else { d.book.repl_pane = !d.book.repl_pane }
+        return .Stay
+    }
     if press && !shift && !d.book.toc {
         if c == 's' { d.book.load_snippet(d.book.next_snippet); return .Stay }
         if c >= '1' && c <= '9' { d.book.load_snippet((c - '1').to_u64()); return .Stay }
@@ -291,8 +327,19 @@ fn Desk.book_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     } else if press && !shift && c == '/' {
         d.book.editor.clear()
         d.book.searching = true
-    } else if press && !shift && (c == terminal.KEY_TAB || c == 't') {
-        d.book.toc = !d.book.toc
+    } else if press && !shift && c == terminal.KEY_TAB {
+        if !d.book.toc && d.book.repl_pane && d.cols >= BOOK_DOCK && (d.book.hide_rail || !d.book.can_dock(d.cols)) {
+            d.book.focus_repl()
+        } else {
+            d.book.toc = !d.book.toc
+            d.book.cursor = d.book.chapter
+        }
+    } else if press && !shift && c == 't' {
+        if d.book.toc && !d.book.docked { d.book.toc = false }
+        else if d.book.can_dock(d.cols) {
+            d.book.hide_rail = !d.book.hide_rail
+            d.book.toc = false
+        } else { d.book.toc = !d.book.toc }
         d.book.cursor = d.book.chapter
     } else if press && !shift && c == terminal.KEY_ENTER && d.book.toc {
         d.book.show(d.book.cursor)

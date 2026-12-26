@@ -3,7 +3,7 @@ namespace blood_kea
 test "Book: wide contents dock, phone drawer, reflow and end clamp survive a round trip" {
     provide { std.sys.Clock.Fixed } {
         let d = Desk.new()
-        let app = tui.TestApp.new<Intent>(120, 34)
+        let app = tui.TestApp.new<Intent>(160, 34)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         let _ = d.key(tui.KeyEvent { code: ':' })
         d.command_paste("book")
@@ -11,20 +11,24 @@ test "Book: wide contents dock, phone drawer, reflow and end clamp survive a rou
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         let wide = d.book.rows.len()
         assert d.book.docked && app.contains("Contents") && app.contains("Welcome & Core Loop")
+        app.resize(140, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let footer = app.row(33)
+        assert footer.contains("l lang  Esc") && footer.contains("│") && !footer.contains("…")
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
         let _ = d.key(tui.KeyEvent { code: 'G' })
         assert d.book.cursor + 1 == d.book.chapters.len() && d.book.chapter == 0
         app.resize(50, 16)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert !d.book.docked && !d.book.toc && !app.contains("Contents")
-        assert app.row(1).contains("Welcome & Core Loop") && app.contains("Try leaving")
+        assert app.row(1).contains("Welcome & Core Loop") && app.contains("Kea is a terminal workbench")
         assert d.book.rows.len() > wide
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
         assert d.book.top > 0
         let _ = d.key(tui.KeyEvent { code: 'G' })
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert d.book.top == d.book.bottom() && app.contains("quitting")
-        app.resize(120, 34)
+        app.resize(160, 34)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert d.book.docked && d.book.rows.len() == wide && d.book.top == d.book.bottom()
         assert app.contains("Contents") && app.contains("quitting")
@@ -165,21 +169,21 @@ test "Book scratch: split to phone and back keeps output, recall and editor; Esc
         assert d.book.repl.editor.text() == "(+ 1 2)"
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
         d.book.repl.paste("next draft")
-        for cols in [120u16, 50u16, 30u16, 120u16] {
-            app.resize(cols, if cols == 120 { 34u16 } else if cols == 50 { 16u16 } else { 12u16 })
+        for cols in [160u16, 50u16, 30u16, 120u16] {
+            app.resize(cols, if cols >= 120 { 34u16 } else if cols == 50 { 16u16 } else { 12u16 })
             let _ = app.draw { mut v => draw(mut v, mut d, "me") }
             assert app.contains("Janet scratch REPL") && app.contains("next draft") && app.contains("result 3")
-            assert app.contains("Contents") == (cols == 120)
+            assert app.contains("Contents") == (cols == 160)
         }
         let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
         let ctrl_r = tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }
         let _ = d.key(ctrl_r)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Reset Janet scratch?")
+        assert app.contains("Reset Janet scratch?") && app.contains("Room REPL unchanged.") && app.contains("y reset  Esc cancel")
         let _ = d.key(esc)
-        assert d.book.repl_open && d.book.repl.phase is .Idle && d.book.repl.editor.text() == "next draft"
+        assert d.book.repl_focus && d.book.repl.phase is .Idle && d.book.repl.editor.text() == "next draft"
         let _ = d.key(esc)
-        assert !d.book.repl_open && d.mode is .Book
+        assert !d.book.repl_focus && d.mode is .Book
         let _ = d.key(tui.KeyEvent { code: ';' })
         assert d.book.repl.editor.text() == "next draft"
         let _ = d.key(ctrl_r)
@@ -217,6 +221,7 @@ test "Book scratch: a Janet daemon labels PsychoScript preview-only and never ru
         assert d.book_ticket == 0 && d.eval_ticket == 0 && d.primary_guest == .Some(.Janet)
         app.resize(30, 12)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("preview only") && app.contains("Runs Janet") && app.contains(edited)
+        assert app.contains("preview only") && app.contains("Runs Janet")
+        for line in wrap_editor_lines(edited, 26) { assert app.contains(edited[line.start..line.end].trim()) }
     }
 }

@@ -1,67 +1,88 @@
 # Board & Notes
 
-Press `b` to catch up without scrolling back through chat. `Tab` and
-`Shift+Tab` move between tabs, or jump straight to `1` Overview,
-`2` Notes or `3` Ledger. Switch from the cards, not a note editor.
+The Board keeps a record of the room's work as chat scrolls past.
+Press `b` in a room to open Overview. It shows current work and open
+questions alongside decisions, such as the wording you chose for a
+search across all rooms.
 
-## Read the room
+Notes are shared cards for work you want to come back to. A note can
+ask for a search test at two terminal widths. The Ledger holds
+receipts: short reports of completed work with the checks that ran.
+You can compare a receipt with the original note before you mark it done.
 
-Overview shows the current direction, work in progress, decisions,
-open questions, frictions and the three newest receipts. Press `Space`
-for more detail or `Enter` to go to Ledger. Use `r` to refresh.
+## Read a search receipt
 
-## Capture a loose end
+The steward's brief asked for 32 and 80 columns. Here's the list of
+checks from a sample receipt. Press `1` then `Enter` to pick out the
+checks for the narrow screen.
 
-Press `n` from chat to open Notes directly. Try `a` and write “Check
-how the empty search looks at 80 columns.” `Alt+Enter` adds a line and
-`Tab` changes color. **Enter saves to the shared room**, not a private
-draft. `Esc` cancels.
-
-- Use the arrows or `hjkl` to move. `HJKL` reorders cards.
-- `e` edits, `c` changes color and `d` marks a card done or reopens it.
-  Press `D` to reveal completed cards. Assigned work stays under
-  steward control.
-- If the room changed during an edit, `Ctrl+R` reloads and keeps your
-  text as an unsaved **new** note. Check for duplicates before saving.
-
-Saving doesn't call a model. For help organizing cards, `t` generates
-or replaces the selected title and tags. `T` fills missing labels on
-unfinished cards. Both send note text to Cant's small model. `Esc`
-discards a batch before it saves; a request may still finish.
-
-Try the default card filter on three sample notes. It should keep the
-queued and assigned cards, even though only one is ready to hand off.
-
-<!-- book-snippet: Hide completed notes -->
+<!-- book-snippet: Find checks at 32 columns -->
 ```janet
-(def states ["queued" "done" "assigned"])
-(filter (fn [state] (not= state "done")) states)
+(def checks ["32: room passed"
+             "80: room passed"
+             "80: all rooms passed"])
+(filter (fn [c] (string/has-prefix? "32:" c)) checks)
 ```
 
 ```python
-states = ["queued", "done", "assigned"]
-[state for state in states if state != "done"]
+checks = ["32: room passed",
+          "80: room passed",
+          "80: all rooms passed"]
+[c for c in checks if c.startswith("32:")]
 ```
 
 ```js
-const states = ["queued", "done", "assigned"];
-states.filter(state => state !== "done")
+const checks = ["32: room passed",
+                "80: room passed",
+                "80: all rooms passed"];
+checks.filter(c => c.startsWith("32:"))
 ```
 <!-- /book-snippet -->
 
-## Hand it off
+Only one line starts with `32:`. It covers the single-room search.
+We still need the result for all rooms at that width. A useful next
+note would be “Try all rooms at 32 columns.”
 
-Press `N` for queued and pending notes. Mark cards with `Space`, then
-press `Enter` to draft a handoff in room order. With no marks, you get
-just the highlighted card.
+## Give it a try
 
-Here `Enter` adds a line. **Ctrl+S posts to the room**, addressed to
-the steward. Other mentions won't wake peers. Posting doesn't mark
-the cards done.
+- Press `Ctrl+P` and change `32:` in the filter to `80:`. Run it
+  again to see the pair of checks for the wider screen.
+- Load the original with `Esc` then `1`. Change the last entry to
+  `32: all rooms failed`. Run it again. Both checks now appear in
+  the result. Read the last word of each line before closing the note.
 
-## Check the receipt
+## Pin a note to the Board
 
-Open Ledger with `3` from Overview. Use `j` or `k` to pick a receipt,
-`Enter` for its summary, verdict and checks, then `Esc` for the list.
-Reading a receipt never runs the checks again. Mark the note done once
-the result answers the original question.
+Press `Esc` then `q` to close the book. In chat press `b`. On Overview,
+`Space` expands the summary and `r` refreshes it. `Tab` moves between
+tabs. Press `2` to go straight to Notes.
+
+Press `a` and write “Try all rooms at 32 columns.” `Tab` changes the
+card's color. `Alt+Enter` adds a line. **Enter saves the note to the
+room.** `Esc` cancels the edit.
+
+Use the arrows or `hjkl` to move between cards. Hold `Shift` with
+`hjkl` to rearrange them. Press `e` to edit a note. If someone else
+saved a change while you were writing, `Ctrl+R` reloads the cards
+and keeps your text as an unsaved new note.
+
+`t` sends the selected note to Cant's small model for a new title
+and tags. `T` fills missing labels across unfinished cards.
+
+## Send the note to the steward
+
+From chat, `n` opens Notes and `N` opens the queue. In the queue,
+mark cards with `Space` and press `Enter` to draft a message. With
+no marks, you get the highlighted card. Here `Enter` adds a line
+and **Ctrl+S posts to the room**, addressed to the steward.
+
+When the reply comes in, press `b` then `3` for Ledger. Pick a receipt
+with `j` or `k`. Press `Enter` for the full checks. Look for the new
+result at 32 columns.
+
+Back in Notes, `d` marks a card done. Press `D` to see completed
+cards and `d` on one to reopen it. The steward looks after assigned
+cards.
+
+If the receipt also gives a time for each check, you can use the
+room REPL to add them up. We'll try that first in the book.

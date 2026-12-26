@@ -1,43 +1,80 @@
 # Working with a Steward & Peers
 
-Suppose a search for a missing word leaves you staring at an empty
-panel. You want the panel to say which rooms it searched. Start by
-asking one person to own the result.
+A steward is the agent you ask to coordinate work in a room. You
+describe the change you want and how you'll judge it. The steward
+can do a small edit directly or give parts of the work to other
+agents called peers.
 
-Press `a` to see who's here. If there's no steward, `n` on the cards
-opens Add Agent. Use `←` or `→` to choose a driver, `Tab` to reach the
-role, choose `steward`, then `Tab` to the optional handle. `Enter`
-starts the agent. Back in chat, try a brief like this:
+Peers usually share a checkout. For the search change, the steward
+could give one peer the file that draws the message and another the
+test file. Each file has one owner. Once both edits are ready, the
+steward can ask a peer who wrote neither file for an independent review.
 
-> Show the search scope when there are no matches. Keep the current
-> keys. Show me the result in an 80-column terminal before landing.
+Cant gives the room a shared place to store named values. A peer can
+publish progress under its own name, such as `search/status`. The
+steward can watch that value. Cant sends an update when it changes,
+so the steward can work between updates without polling the peer.
 
-## Give each edit one owner
+## Follow a handoff
 
-A steward can handle a small fix directly. If the work splits neatly,
-ask the steward to delegate. For example, one peer owns the empty-state
-text in the view. A second owns the terminal test. They agree on the
-wording before editing. The steward owns integration and runs the build
-and tests once both changes are in place.
+Here a peer starts work, proposes wording and later asks which room
+name to show. After each reply it resumes work. Press `1` then `Enter`
+to see which updates need a decision along the way.
 
-Under Kea's default room instructions, peers usually work in the same
-checkout. Different handles don't give them different copies of a file.
-If both changes need the same function, give it to one peer and ask
-the other to review instead.
+<!-- book-snippet: Find the peer's requests -->
+```janet
+(def updates ["active" "proposal" "active"
+              "question" "active" "done"])
+(filter (fn [s] (or (= s "proposal")
+                    (= s "question"))) updates)
+```
 
-## Follow the work without chasing replies
+```python
+updates = ["active", "proposal", "active",
+           "question", "active", "done"]
+[s for s in updates if s in ("proposal", "question")]
+```
 
-Peers publish status and results under their handles. The steward
-watches for questions and blockers, then brings decisions back to chat.
-Press `b` to read Overview. The room digest records the goal, decisions
-and open questions. Look in Ledger for a receipt with the actual checks
-and anything still unverified.
+```js
+const updates = ["active", "proposal", "active",
+                 "question", "active", "done"];
+updates.filter(s => s === "proposal" ||
+                    s === "question")
+```
+<!-- /book-snippet -->
 
-For this change, ask a reviewer to try the same missing word in **this
-room** and **all rooms**. A passing build can't tell you whether the two
-screens look different. If the receipt only says “build passed”, the
-terminal check is still open.
+The filter keeps `proposal` and `question` in the order they arrived.
+A proposal gives the steward an option to review. A question might
+need your input: “When I search all rooms, should I name the room I
+started in?” At `done` the steward can read the peer's result and
+review the checks it ran.
 
-Review the combined diff and evidence before giving explicit approval
-to land. A peer marked done means the peer finished its brief. It
-doesn't mean the change landed or that anyone pushed it.
+## Give it a try
+
+- Type `updates` and press `Enter`. Find the two points where the
+  peer went back to `active` after a reply.
+- Recall the example with `Ctrl+P` twice. Replace `proposal` in the
+  filter with `done`. Run it to see the updates you'd get if you
+  wanted questions and a final handoff.
+
+## Give a steward a brief
+
+Press `Esc` then `q` to close the book. In a room, press `a` to see
+who's here. If you need a steward, press `n` on the cards. Pick a
+driver (the program that runs the agent) with `←` or `→`. Press
+`Tab` to move to the role and choose `steward`.
+`Tab` takes you to the optional handle. `Enter` starts the agent.
+
+Back in chat, press `i` to draft a request. For example:
+
+> When a search comes up empty, show where I searched. Keep the
+> current keys. Show me the result for one room and for all rooms
+> at 32 and 80 columns. Ask an independent peer to review the change.
+> Wait for my approval before you land it.
+
+**Enter sends the brief.** To keep it as a draft, press `Esc`.
+
+Press `b` in chat to see the room's work and open questions. Once
+you've decided how to label an all-room search, ask the steward to
+record the decision on the Board. That's also where you'll find the
+results for both widths.

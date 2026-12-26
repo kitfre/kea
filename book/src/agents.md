@@ -1,53 +1,100 @@
 # Agents & Activity
 
-A card says “Run blood test”. Did the tests pass? That's the name of
-the request. Open the call to find out what came back.
+An agent is a coding assistant with its own session in Cant. In a
+room you can see several agents working alongside each other. Each
+peer has a card with its name, current status and recent actions.
+Press `a` while reading the room to focus the cards.
 
-Press `a` while reading. Permission requests come first, busy agents
-next, stopped agents last. Use `j` and `k` to select a card. If you'd
-rather watch while reading chat, `A` toggles the sidebar on wide
-terminals or compact activity below 100 columns.
+Suppose you've asked an agent to try the new search message in a
+narrow terminal. In a project written in Blood, the card might show
+`Run blood test`, the command to run the project's tests. Open Activity
+to see the timeline of tool calls and read the output. If a call needs
+your permission, you can answer the request from the agent's card.
 
-## Read the evidence
+## Follow one agent's calls
 
-Press `Enter` on a card for Activity. The latest tool call opens first.
-Use `k` for an older call, `j` for a newer one, `Enter` to fold or open
-it and `PgUp` or `PgDn` to scroll through its code and output. Press `G`
-to follow live calls again. `Esc` returns to the cards.
+Here's a short example of what a peer might do after a test fails.
+The calls are in time order, as they appear in Activity. Press `1`
+then `Enter` to look up the most recent one.
 
-While an agent is thinking you may just see **Working**. Kea shows
-public progress and recent tool calls, not private thoughts. Cant can
-truncate output. If the test total is missing, ask for it.
+<!-- book-snippet: Read the latest action -->
+```janet
+(def calls ["Test search: failed at 32"
+            "Edit search message"
+            "Test search: passed at 32"])
+(last calls)
+```
 
-## Respond to a card
+```python
+calls = ["Test search: failed at 32",
+         "Edit search message",
+         "Test search: passed at 32"]
+calls[-1]
+```
 
-- **Permission:** `p` opens the amber card's request. Use `[` and `]`
-  for other requests from that agent. Read the details, choose with
-  `j` or `k`, then `Enter` to review and `y` to answer. `Esc` backs
-  out. The harness decides which choices are available.
-- **Interrupt:** `x` interrupts the selected agent. It can't undo a
-  file write or a message that already went out.
-- **Resume:** `r` wakes a hibernated agent or one in error. On an
-  interrupted session it **retries the turn**. Check what ran first.
-  On other cards, including Stopped, `r` refreshes history.
+```js
+const calls = ["Test search: failed at 32",
+               "Edit search message",
+               "Test search: passed at 32"];
+calls[calls.length - 1]
+```
+<!-- /book-snippet -->
 
-## Switch tools without losing the room
+The last entry tells you the test passed at 32 columns. Type `calls`
+and press `Enter` to read the whole sequence. The earlier failure
+explains why the agent went back to the message text.
 
-On an idle card, press `m`. The fuzzy picker searches models, providers
-and harnesses together. Try `agy gem` and move with `↑` or `↓`. `Enter`
-switches models on the same harness. A different harness starts a new
-native conversation under the same room identity. Review that handoff
-and press `y` to accept or `Esc` to go back.
+## Give it a try
 
-For newer REPL tools, press `U` on an idle or hibernated Janet agent.
-Review the workspace and warnings before pressing `y`. Close live PTYs
-and save any pinned data elsewhere first. Upgrade parks the original
-workspace; `U` again offers Restore. Definitions stay on their own side.
+- Press `Ctrl+P` twice to recall the example. Remove the final test
+  entry and its preceding comma if present. Run it again. Now the
+  most recent action is an edit. We need another run to tell if it worked.
+- Ask for the first call with `(first calls)` in Janet or `calls[0]`
+  in Python or JavaScript. Compare the width there with the width
+  you asked the agent to try.
 
-## Reset or remove?
+## Read a result in Kea
 
-`R` reviews a reset of one agent. Confirming clears its local history,
-context and watches and puts it to sleep. `D` reviews permanent removal
-of an idle or resumable peer, including its history and bindings outside
-`room/`. Both leave room chat and Notes intact. Check the handle before
-pressing `y`: neither operation has an undo.
+Press `Esc` then `q` to close the book. In a room with agents, press
+`a` and pick a card with `j` or `k`. Press `Enter` for Activity. The
+newest call opens first. Read the command and use `PgDn` to scroll
+through its output.
+
+Press `k` for the previous call or `j` for the next one. `Enter`
+folds or reopens a call. Press `G` to follow new calls again. Cant
+keeps a limited history, so you may need to ask for an older result.
+
+`Esc` takes you back to the cards. Another `Esc` returns to chat.
+Press `A` there to change how much activity you see while you read.
+
+## When an agent needs you
+
+Press `a` to focus the cards. Pick the agent marked
+**⚠ Waiting for permission** and press `p` to read the request.
+Use `[` and `]` to see other requests from that agent. Pick a
+response with `j` or `k`. Press `Enter` to review it and `y` to
+send it. `Esc` backs out.
+
+With the cards focused, `x` interrupts only the selected agent.
+Edits already on disk stay there. Follow the card's `r` action hint.
+If it says **retry turn**, read the last call before you repeat it.
+Other cards offer **wake** or **refresh**.
+
+## Manage a session
+
+On an idle card, press `m` and type part of a model name. Press
+`Enter` to switch. If the new model uses a different program to run
+the agent (its harness), Kea opens a handoff for review. Press `y`
+to accept. The agent keeps its room identity and starts a new
+conversation in the new harness.
+
+`U` previews a REPL upgrade for an idle or hibernated Janet agent.
+Close live terminals first. Upgrade parks the old workspace with its
+definitions. Press `U` again to review a restore.
+
+`R` reviews a reset of one agent's history, context and watches.
+`D` reviews permanent removal of a peer. Both require `y` and leave
+the room's chat and Notes intact.
+
+If one agent edits the message and a second writes the test, they'll
+need to agree on the wording. That's a job for the room's steward.

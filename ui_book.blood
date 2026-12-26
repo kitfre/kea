@@ -51,8 +51,7 @@ priv fn book_page(mut v: tui.View<Intent>, b: Book) {
     }
 }
 
-priv fn book_footer(mut v: tui.View<Intent>, mut b: Book) {
-    let width = v.cols
+priv fn book_footer(mut v: tui.View<Intent>, mut b: Book, width: u16) {
     if b.searching {
         b.editor.sync_scroll(if width > 3 { width - 3 } else { 1u16 }, 1)
         v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
@@ -68,36 +67,36 @@ priv fn book_footer(mut v: tui.View<Intent>, mut b: Book) {
     let text = if missed { "No matches · / search again  Esc back" }
         else if b.toc { "j/k move  Enter open  Tab page  Esc back" }
         else if !b.hits.is_empty() { "${b.hit + 1}/${b.hits.len()}  n/N next/prev  / search  Esc back" }
-        else if b.docked { "j/k scroll  [/] chapter  Tab contents  / search  ${load}; REPL  l language  Esc" }
-        else if width >= 48 { "j/k  [/]  t TOC  /  ${load}; REPL  l lang  Esc" }
+        else if b.docked && width >= 92 { "j/k scroll  [/] chapter  Tab TOC  t hide  / search  ${load}; REPL  | pane  l lang  Esc" }
+        else if width >= 78 { "j/k scroll  [/] chapter  t TOC  / search  ${load}; REPL  | pane  l lang  Esc" }
+        else if width >= 56 { "j/k  [/]  t TOC  /  ${load}; REPL  | pane  l lang  Esc" }
+        else if width >= 39 { "t TOC  /  ; REPL  | pane  l lang  Esc" }
         else { "t TOC  /  ; REPL  l lang  Esc" }
     v.text(" $text", tui.TextOptions {
         width: .Fill, height: .Fixed(1), background: panel(), foreground: if missed { amber() } else { soft() },
     })
 }
 
-priv fn book_scratch(mut v: tui.View<Intent>, mut b: Book, rows: u16, preview: Option<ReplGuest>) {
+priv fn book_scratch(mut v: tui.View<Intent>, mut b: Book, cols: u16, rows: u16, preview: Option<ReplGuest>) {
     let guest = b.guest
     if b.repl.phase is .ConfirmReset {
         v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
             v.text(" Reset ${guest.label()} scratch?", tui.TextOptions { foreground: amber(), bold: true })
-            v.text(" Clears scratch bindings and history. Room REPL unchanged.", tui.TextOptions { foreground: ink(), width: .Fill })
+            v.text(" Clears scratch bindings", tui.TextOptions { foreground: ink() })
+            v.text(" and history.", tui.TextOptions { foreground: ink() })
+            v.text(" Room REPL unchanged.", tui.TextOptions { foreground: mint() })
             v.text(" y reset  Esc cancel", tui.TextOptions { foreground: amber() })
         }
         return
     }
-    draw_repl_pane(mut v, mut b.repl, rows.to_u64(), .Scratch(guest, preview))
+    draw_repl_pane(mut v, mut b.repl, cols.to_u64(), rows.to_u64(), .Scratch(guest, preview, b.repl_focus))
 }
 
-fn draw_book(mut v: tui.View<Intent>, mut b: Book, preview: Option<ReplGuest>) {
-    let cols = v.cols
+priv fn book_reader(mut v: tui.View<Intent>, mut b: Book, layout: BookLayout, preview: Option<ReplGuest>) {
+    let cols = layout.reader
     let rows = v.rows
-    let split = b.repl_open && cols >= BOOK_DOCK && rows >= 24
-    let repl_rows = if split { std.num.min(45u16, rows) * 2 / 5 } else { rows }
-    b.layout(cols, if split { rows - repl_rows + 1 } else { rows })
-    if b.repl_open && !split { book_scratch(mut v, mut b, rows, preview); return }
     let drawer = b.toc && !b.docked
-    v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+    v.col(tui.Box { width: .Fixed(cols), height: .Fill, background: base(), clip: true }) { mut v =>
         if rows >= 3 {
             let title = if drawer { "Contents" } else { b.chapters[b.chapter].title.clone() }
             let progress = if preview.is_some() { " ${b.guest.label()} preview " }
@@ -105,20 +104,38 @@ fn draw_book(mut v: tui.View<Intent>, mut b: Book, preview: Option<ReplGuest>) {
                 else { " ${b.guest.label()} · ${b.chapter + 1}/${b.chapters.len()} " }
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
                 if b.docked {
-                    v.text(" Kea Book  ·  Contents", tui.TextOptions { width: .Fixed(BOOK_RAIL), foreground: if b.toc { mint() } else { lavender() }, bold: true })
+                    v.text(" Kea Book  ·  Contents", tui.TextOptions { width: .Fixed(layout.rail), foreground: if b.toc { mint() } else { soft() }, bold: true })
                 } else if cols >= 40 || preview.is_none() { v.text(" Kea Book ·", tui.TextOptions { foreground: lavender(), bold: true }) }
-                v.text(" $title", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if b.toc { soft() } else { mint() }, bold: true })
+                let active = drawer || (!b.toc && !b.repl_focus)
+                v.text(" $title", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if active { mint() } else { soft() }, bold: true })
                 v.text(progress, tui.TextOptions { foreground: soft() })
             }
         }
         v.row(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-            if b.docked || drawer { book_contents(mut v, b, if drawer { cols } else { BOOK_RAIL }) }
+            if b.docked || drawer { book_contents(mut v, b, if drawer { cols } else { layout.rail }) }
             if !drawer { book_page(mut v, b) }
         }
-        if split {
-            v.col(tui.Box { width: .Fill, height: .Fixed(repl_rows), clip: true }) { mut v =>
-                book_scratch(mut v, mut b, repl_rows, preview)
-            }
-        } else if rows >= 2 { book_footer(mut v, mut b) }
+        if rows >= 2 { book_footer(mut v, mut b, cols) }
+    }
+}
+
+fn draw_book(mut v: tui.View<Intent>, mut b: Book, preview: Option<ReplGuest>) {
+    let cols = v.cols
+    let rows = v.rows
+    let layout = b.layout(cols, rows)
+    if layout.scratch == 0 {
+        if b.repl_focus { book_scratch(mut v, mut b, cols, rows, preview) }
+        else { book_reader(mut v, mut b, layout, preview) }
+        return
+    }
+    v.row(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
+        book_reader(mut v, mut b, layout, preview)
+        v.col(tui.Box { width: .Fixed(1), height: .Fill, clip: true }) { mut v =>
+            let color = if b.repl_focus { mint() } else { soft() }
+            for _ in 0..rows.to_u64() { v.text("│", tui.TextOptions { height: .Fixed(1), foreground: color }) }
+        }
+        v.col(tui.Box { width: .Fixed(layout.scratch), height: .Fill, clip: true }) { mut v =>
+            book_scratch(mut v, mut b, layout.scratch, rows, preview)
+        }
     }
 }

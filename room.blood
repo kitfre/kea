@@ -537,7 +537,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 d.command_paste(text)
             } else if d.mode is .Book {
                 if d.book.searching { let _ = d.book.editor.paste(text) }
-                else if d.book.repl_open { d.book.repl.paste(text) }
+                else if d.book.repl_focus { d.book.repl.paste(text) }
             } else if d.mode is .Repl {
                 if d.repl.target.is_some() { d.repl.paste(text) }
             } else if d.mode is .Ask | .Promote {
@@ -589,7 +589,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                     let code: u32 = if kind == terminal.MOUSE_SCROLL_DOWN { 'j' } else { 'k' }
                     if d.mode is .Book {
                         if d.book.searching { return .Stay }
-                        if d.book.repl_open {
+                        if d.book.repl_focus {
                             if kind == terminal.MOUSE_SCROLL_UP { d.book.repl.scroll = d.book.repl.scroll.saturating_sub(3) }
                             else { d.book.repl.scroll = std.num.min(d.book.repl.max_scroll, d.book.repl.scroll + 3) }
                             return .Stay

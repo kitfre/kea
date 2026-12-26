@@ -1,70 +1,80 @@
 # Welcome & Core Loop
 
-Try leaving a reply half written, looking something up, then coming back
-to finish it. You can do all three without leaving the terminal.
+Kea is a terminal workbench where you and coding agents work together
+in rooms. A room is a conversation about a project. You can describe
+a change in chat and follow along as an agent edits the code and
+runs the tests.
 
-Reading inside Kea? Press `Tab` for contents, `]` for the next chapter
-or `/` to search the book. `Esc` from a page takes you back to Kea.
-The rest of this chapter starts there.
+Cant is the local daemon behind Kea. It keeps the room history and
+runs the agents' sessions. It also gives you live REPL workspaces.
+A REPL reads a few lines of code at a time and prints the result.
+The workspace holds the names you define between runs.
 
-## Open a room
+This book is an interactive walkthrough. In Kea, type `:book` and
+press `Enter` to open it. The book has its own scratch
+REPL, separate from your rooms. At 100 columns or more it opens to
+the right of the page. On smaller screens it appears when you load
+an example.
 
-Start with a running local Cant daemon. In a terminal, run `bkea` for
-Home, the channel browser. If you know the room, skip the list:
+## Your first expression in the scratch REPL
 
-```sh
-bkea attach blood-kea
-```
+Imagine a room called `garden` with two unread messages. We'll give
+that pair of facts a name so we can look them up again. Press `1`
+on the page to load the example into the editor. Press `Enter` to run it.
 
-Use your room's name or ID in place of `blood-kea`. If Kea can't
-connect, check that Cant is running and that `CANT_SOCKET`, if set,
-points at its socket. Kea retries the connection; it won't start Cant.
-
-At Home, move with `j` and `k`, then press `Enter` to open a channel.
-Check the name and visibility in the header. You're using the same
-local identity as in Rust Kea.
-
-## Try a draft
-
-1. Press `i` and type “How did we decide to handle empty searches?”
-2. Press `Esc`. The text stays in memory. You're back in Read mode.
-3. Press `k` to move back a message or `PgUp` to read a page. New
-   replies won't pull you away. Press `t` to follow the latest again.
-4. Press `i` to resume. `Alt+Enter` adds a line. **Enter posts the
-   message to the room.** If you're just trying this out, use `Esc`.
-
-Pasting text doesn't send it. If you lose the connection during a
-send, check the conversation before trying again. Kea reconnects but
-never resends on its own.
-
-From chat, type `:book` and press `Enter` to reopen this guide. Try
-`:book shortcuts` to jump straight to the key reference.
-
-## Try the book's scratch REPL
-
-Suppose three rooms have 2, 5 and 1 unread messages. How many are
-waiting? Open `:book welcome`. Kea selects Cant's primary language
-automatically. Press `1` to load the example, then `Enter` to run it.
-You should get `8`. These sample counts won't clear any messages.
-
-<!-- book-snippet: Add up unread messages -->
+<!-- book-snippet: Remember a room -->
 ```janet
-(+ 2 5 1)
+(def room {:name "garden" :unread 2})
+room
 ```
 
 ```python
-sum([2, 5, 1])
+room = {"name": "garden", "unread": 2}; room
 ```
 
 ```js
-2 + 5 + 1
+const room = {name: "garden", unread: 2};
+room
 ```
 <!-- /book-snippet -->
 
-Press `Esc` to return to the page. Use `l` to compare languages. You
-can edit each version, but only Cant's primary language can run here.
-The web edition shows Janet, Monty (Python) and PsychoScript
-(JavaScript) in that order.
+The first part gives the name `room` to a record. The last word
+asks Cant for its value. You should see both fields in the result.
+Now type just `room` and press `Enter`. Cant kept that name in the
+workspace after the editor cleared.
 
-To detach, press `q` while reading chat. If a quit prompt appears,
-`Esc` lets you go back. **Drafts don't survive quitting.**
+## Give it a try
+
+- Read one field. Type `(room :unread)` in Janet, `room["unread"]`
+  in Python or `room.unread` in JavaScript. Press `Enter` to see `2`.
+- Press `Esc` to return to the page. Press `1` again, change `2` to
+  `5` and run it. Read the field again to see the new count.
+- Type `rooom` and press `Enter`. After the error, run `room` again.
+  The name you defined earlier still works.
+
+The web edition shows all three languages. Kea shows Cant's primary
+language first. Press `Esc` in the editor and `l` on the page to
+preview the other versions. Switch back to the primary language to run
+code. On the page, `]` opens the next chapter, Channels & Rooms.
+
+## Leave a draft in a room
+
+From a shell, run `bkea` with Cant running locally to open Home.
+You can also go straight to
+a room by name or ID, for example `bkea attach garden`.
+
+If you're in the book, press `q` on the page to close it. At Home,
+pick a channel with `j` or `k` and press `Enter`. You start in Read
+mode, where you can move through the messages with `j` and `k`.
+
+Press `i` to write. Type “Where did we discuss search?” and press
+`Esc` to leave the question in your draft. Read back with `k` or
+`PgUp`. Kea holds your place as new messages arrive. Press `t` to
+follow the conversation again.
+
+Press `i` to resume your question. `Alt+Enter` adds a line.
+**Enter posts to the room.** If the connection drops during a send,
+look for your message when Kea reconnects before you send it again.
+
+In Read mode, `q` quits Kea. Drafts live in memory, so copy any words
+you want to keep before quitting.

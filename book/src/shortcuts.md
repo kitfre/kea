@@ -1,26 +1,135 @@
 # Shortcuts Reference
 
-The same key can do different things. Check the mode on the left.
+Keys follow the part of Kea that has focus. Home lists channels.
+In a room, Read lets you move through chat and Write edits your draft.
+Overlays have their own keys. In the book, `;` moves from the page
+to the scratch REPL and `Esc` brings you back. Open this reference
+with `:book shortcuts`.
+
+## Home and Channels
 
 ```text
-Read     i write   k/j older/newer   t follow
-Write    Enter send   Alt+Enter newline
-Write    Esc keep draft and return to Read
-Read     c channels   Tab last room   / search
-Channels / filter     n public room
-Read     ? ask        ? then Tab recent chats
-Read     a agents     A toggle activity
-Agents   Enter calls  p approvals   x interrupt
-Agents   m model      U upgrade     R reset
-Read     b Board      n Notes       N queue
-Board    1 overview   2 notes       3 ledger
-Notes    a add   e edit   t label   T fill
-Read     ; REPL       f projects    , config
-Read     u usage      v dictate (opt-in)
-Read     :help commands   :book guide   q quit
-Book     Tab contents   [ ] chapters   q close
-Book     / search       n/N next/previous
-Book     ; scratch REPL    1-9 or s load
-Book     l compare languages (Ctrl+L in REPL)
-Scratch  Enter runs primary language only
+j / k        Select next / previous channel
+↑ / ↓        Select even while filtering
+/            Filter by name or ID
+Enter        Open selected channel
+Esc          Clear filter, then back to room
+n            New public room
+r            Refresh channels
+?            Quick Ask
+:            Open command line
+q            Quit Kea
 ```
+
+## Read
+
+```text
+i            Write or resume a draft
+k / j        Older / newer message
+↑ / ↓        One line at a time
+PgUp / PgDn  One page at a time
+g / t        Top / follow new messages
+p            Load older messages if available
+/            Search messages (Tab for scope)
+y            Copy selected text
+c            Channels
+Tab          Return to previous room
+[ / ]        Previous / next room
+?            Quick Ask (Tab for Recent)
+:help        Browse commands
+q            Quit Kea
+```
+
+## Write
+
+```text
+Enter        Send to this room
+Alt+Enter    Add a line
+Esc          Keep draft and read
+Ctrl+X       Interrupt and send a nonempty draft
+```
+
+## Overlays and tools from Read
+
+```text
+a            Focus agent cards
+A            Toggle activity display
+b            Board (1 Overview, 2 Notes, 3 Ledger)
+n / N        Notes / handoff queue
+;            Room REPL (Tab completes)
+f            Projects (h on a folder for Hooks)
+,            Config (5 for Extensions)
+u            Usage when enabled
+v            Dictate with Voice enabled
+```
+
+With agent cards focused:
+
+```text
+j / k        Select next / previous agent
+Enter        Open Activity
+p            Review a permission request
+x            Interrupt the selected agent
+r            Follow card hint: wake, retry or refresh
+n            Add an agent
+m            Pick a model
+U            Review REPL upgrade or restore
+R / D        Review reset / removal
+Esc          Return to chat
+```
+
+In Activity, `k` and `j` step through calls. `Enter` folds or reopens
+a call. `G` follows the latest call. `Esc` returns to cards.
+
+## Book page
+
+```text
+j / k        Scroll down / up
+PgUp / PgDn  Move one page
+g / G        Top / bottom
+[ / ]        Previous / next chapter
+/            Search the book
+n / N        Next / previous match
+t            Toggle Contents
+|            Hide or show side REPL
+Tab          Page / Contents or side REPL
+Enter        Open selection in Contents
+;            Focus scratch REPL
+1 to 9       Load by number and focus REPL
+s            Load next and focus REPL
+l            Switch preview language
+q / Esc      Close book from page
+```
+
+Below 84 columns the REPL fills the screen. At 84 to 99 columns it
+replaces Contents. At 100 to 139 columns the page opens with the REPL
+on the right. At 140 columns and up, Contents also opens on the left.
+
+`Tab` moves between Contents and the page. With Contents hidden and
+the REPL beside the page, `Tab` goes to the REPL.
+
+## Scratch REPL
+
+```text
+Enter        Run in Cant's primary language
+Alt+Enter    Add a line
+Tab          Complete a name
+Ctrl+P/N     Recall older / newer code
+↑ / ↓        Recall in a single-line editor
+PgUp / PgDn  Scroll results
+Ctrl+L       Switch preview language
+Ctrl+R       Review scratch reset
+y / Esc      Confirm / cancel a pending reset
+Esc          Focus page, keep split visible
+```
+
+## Give it a try
+
+- On this page press `/`, type `permission` and press `Enter` to
+  search the book. Use `n` to visit the next match.
+- Press `;` on a book page and type `1 + 2` in Python or JavaScript,
+  or `(+ 1 2)` in Janet. Press `Enter` to see `3`. Press `Esc` to
+  focus the page and `q` to close the book.
+
+Back in a room, `;` opens the room REPL. Press `Esc` to read chat
+again. You can reopen a chapter directly, for example `:book repl`.

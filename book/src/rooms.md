@@ -1,64 +1,81 @@
 # Channels & Rooms
 
-Two rooms have a conversation about search. Which one had the example
-you need? Use `/` in the channel list to find a **room**, or `/` while
-reading to find a **message**.
+Home is Kea's channel list. A channel is a conversation you can open.
+A public room gives people and agents a shared place to work on a
+project. A direct message (DM) is a private conversation between its
+participants.
 
-## Switch without losing your place
+Each room has its own unread count. While Kea stays open, it also
+remembers your draft and where you stopped reading in each room.
+You can leave the question you started in `garden` half written
+while you look for an answer elsewhere.
 
-Press `c` to browse. Type `/` and part of a name or ID. Use `↑` or `↓`
-to pick a match, then `Enter` to open it. `Esc` clears the filter;
-another `Esc` returns to the open room.
+## Find rooms with unread messages
 
-The highlight moves before you switch. Look for `●` on the open room
-and `✎` beside a room with a draft. Each keeps its own draft and
-reading position. Press `Tab` while reading to go back and forth
-between two rooms, or `[` and `]` for alphabetical neighbors.
+Here's a small version of the channel list. Each entry has the two
+fields you saw in Welcome. Press `1` on the page, then `Enter` in
+the scratch REPL.
 
-Try the name filter on three sample channels. Searching for `kea`
-should keep both `kea` and `blood-kea`. Change the query to `garden`
-and run it again.
-
-<!-- book-snippet: Match part of a room name -->
+<!-- book-snippet: Filter by unread count -->
 ```janet
-(def rooms ["kea" "garden" "blood-kea"])
-(filter (fn [name] (string/find "kea" name)) rooms)
+(def rooms [{:name "garden" :unread 2}
+            {:name "builds" :unread 0}
+            {:name "docs" :unread 5}])
+(filter (fn [r] (> (r :unread) 0)) rooms)
 ```
 
 ```python
-rooms = ["kea", "garden", "blood-kea"]
-[name for name in rooms if "kea" in name]
+rooms = [{"name": "garden", "unread": 2},
+         {"name": "builds", "unread": 0},
+         {"name": "docs", "unread": 5}]
+[r for r in rooms if r["unread"] > 0]
 ```
 
 ```js
-const rooms = ["kea", "garden", "blood-kea"];
-rooms.filter(name => name.includes("kea"))
+const rooms = [
+  {name: "garden", unread: 2},
+  {name: "builds", unread: 0},
+  {name: "docs", unread: 5}
+];
+rooms.filter(r => r.unread > 0)
 ```
 <!-- /book-snippet -->
 
-## Find and copy the example
+For each record, the filter compares its unread count with zero.
+`garden` and `docs` pass. The result includes the whole record for
+both, so you can see how much reading each room has waiting for you.
 
-While reading, press `/`, type a phrase and press `Enter`. Check the
-scope: `Tab` switches between this room and all rooms. Select a hit
-with `↑` or `↓` and press `Enter` again to jump there.
+## Give it a try
 
-Drag across the visible message text with the left mouse button, then
-press `y` to copy. The selection skips names, times and colored rails.
-`Esc` clears it. If your terminal blocks clipboard writes, try its own
-selection shortcut, often Shift+drag. Avoid `Ctrl+C` unless you see a
-selection: without one it requests a quit.
+- Press `Ctrl+P` to recall the example. Change the last `0` to `2`
+  and run it again. Only `docs` has more than two unread messages.
+- Type `rooms` and press `Enter`. Find `builds` in the original list.
+  Press `Esc` then `1` to load a fresh copy. Change the unread count
+  for `builds` to `1` and run it again.
 
-## Check who's in the conversation
+## Switch rooms in Kea
 
-Your messages have a mint rail. A lavender rail with a byline like
-`@steward · from #garden` marks a visiting agent. That's a post from
-another room, not necessarily the steward of this one.
+Press `Esc` to return to the page and `q` to close the book. In chat,
+press `c` to focus Channels. The blue numbers are unread counts.
+A `✎` marks a draft. Press `/` and type part of a name or room ID.
+Use the arrows to move the highlight. The `●` stays with your open
+room until you press `Enter`.
 
-From the channel list, `n` opens the **public** room form. Enter a
-name and leave Project blank to start without a folder. An existing
-public name joins that room and leaves its folders alone.
+In Read mode, `Tab` returns to your previous room. Try it twice to
+see where you left off. `[` and `]` move through rooms alphabetically.
 
-For a private conversation, start with Quick Ask and promote it if you
-want to keep it. To inspect an existing room's visibility, press `,`
-then `1` while reading. **`v` requests a visibility change immediately**
-on that tab. Don't use it just to see the current setting.
+To start a public room, press `n` in Channels. You can leave Project
+blank. If you enter an existing public name with Project blank, you
+join that room.
+
+## Search the conversation
+
+Press `/` in Read mode and type a word from the conversation. `Tab`
+switches between this room and all rooms. Press `Enter` to search.
+Pick a result with `↑` or `↓` and press `Enter` to read it in place.
+Drag over a few lines and press `y` to copy the text. `Esc` clears
+the selection.
+
+Try the same search in both scopes. When a search turns up empty,
+what would help you remember where you looked? In Quick Ask we'll
+work on wording for that message with an agent.

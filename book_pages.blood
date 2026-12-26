@@ -9,69 +9,48 @@ fn book_chapters() -> Vec<BookChapter> {
         section: r#"Getting started"#,
         body: r#"# Welcome & Core Loop
 
-Try leaving a reply half written, looking something up, then coming back
-to finish it. You can do all three without leaving the terminal.
+Kea is a terminal workbench where you and coding agents work together in rooms. A room is a conversation about a project. You can describe a change in chat and follow along as an agent edits the code and runs the tests.
 
-Reading inside Kea? Press `Tab` for contents, `]` for the next chapter
-or `/` to search the book. `Esc` from a page takes you back to Kea.
-The rest of this chapter starts there.
+Cant is the local daemon behind Kea. It keeps the room history and runs the agents' sessions. It also gives you live REPL workspaces. A REPL reads a few lines of code at a time and prints the result. The workspace holds the names you define between runs.
 
-## Open a room
+This book is an interactive walkthrough. In Kea, type `:book` and press `Enter` to open it. The book has its own scratch REPL, separate from your rooms. At 100 columns or more it opens to the right of the page. On smaller screens it appears when you load an example.
 
-Start with a running local Cant daemon. In a terminal, run `bkea` for
-Home, the channel browser. If you know the room, skip the list:
+## Your first expression in the scratch REPL
 
-```sh
-bkea attach blood-kea
-```
-
-Use your room's name or ID in place of `blood-kea`. If Kea can't
-connect, check that Cant is running and that `CANT_SOCKET`, if set,
-points at its socket. Kea retries the connection; it won't start Cant.
-
-At Home, move with `j` and `k`, then press `Enter` to open a channel.
-Check the name and visibility in the header. You're using the same
-local identity as in Rust Kea.
-
-## Try a draft
-
-1. Press `i` and type “How did we decide to handle empty searches?”
-2. Press `Esc`. The text stays in memory. You're back in Read mode.
-3. Press `k` to move back a message or `PgUp` to read a page. New
-   replies won't pull you away. Press `t` to follow the latest again.
-4. Press `i` to resume. `Alt+Enter` adds a line. **Enter posts the
-   message to the room.** If you're just trying this out, use `Esc`.
-
-Pasting text doesn't send it. If you lose the connection during a
-send, check the conversation before trying again. Kea reconnects but
-never resends on its own.
-
-From chat, type `:book` and press `Enter` to reopen this guide. Try
-`:book shortcuts` to jump straight to the key reference.
-
-## Try the book's scratch REPL
-
-Suppose three rooms have 2, 5 and 1 unread messages. How many are
-waiting? Open `:book welcome`. Kea selects Cant's primary language
-automatically. Press `1` to load the example, then `Enter` to run it.
-You should get `8`. These sample counts won't clear any messages.
+Imagine a room called `garden` with two unread messages. We'll give that pair of facts a name so we can look them up again. Press `1` on the page to load the example into the editor. Press `Enter` to run it.
 
 {{snippet:0}}
 
-Press `Esc` to return to the page. Use `l` to compare languages. You
-can edit each version, but only Cant's primary language can run here.
-The web edition shows Janet, Monty (Python) and PsychoScript
-(JavaScript) in that order.
+The first part gives the name `room` to a record. The last word asks Cant for its value. You should see both fields in the result. Now type just `room` and press `Enter`. Cant kept that name in the workspace after the editor cleared.
 
-To detach, press `q` while reading chat. If a quit prompt appears,
-`Esc` lets you go back. **Drafts don't survive quitting.**
+## Give it a try
+
+- Read one field. Type `(room :unread)` in Janet, `room["unread"]` in Python or `room.unread` in JavaScript. Press `Enter` to see `2`.
+- Press `Esc` to return to the page. Press `1` again, change `2` to `5` and run it. Read the field again to see the new count.
+- Type `rooom` and press `Enter`. After the error, run `room` again. The name you defined earlier still works.
+
+The web edition shows all three languages. Kea shows Cant's primary language first. Press `Esc` in the editor and `l` on the page to preview the other versions. Switch back to the primary language to run code. On the page, `]` opens the next chapter, Channels & Rooms.
+
+## Leave a draft in a room
+
+From a shell, run `bkea` with Cant running locally to open Home. You can also go straight to a room by name or ID, for example `bkea attach garden`.
+
+If you're in the book, press `q` on the page to close it. At Home, pick a channel with `j` or `k` and press `Enter`. You start in Read mode, where you can move through the messages with `j` and `k`.
+
+Press `i` to write. Type “Where did we discuss search?” and press `Esc` to leave the question in your draft. Read back with `k` or `PgUp`. Kea holds your place as new messages arrive. Press `t` to follow the conversation again.
+
+Press `i` to resume your question. `Alt+Enter` adds a line. **Enter posts to the room.** If the connection drops during a send, look for your message when Kea reconnects before you send it again.
+
+In Read mode, `q` quits Kea. Drafts live in memory, so copy any words you want to keep before quitting.
 "#,
         snippets: [
             BookSnippet {
-                title: r#"Add up unread messages"#,
-                janet: r#"(+ 2 5 1)"#,
-                monty: r#"sum([2, 5, 1])"#,
-                js: r#"2 + 5 + 1"#,
+                title: r#"Remember a room"#,
+                janet: r#"(def room {:name "garden" :unread 2})
+room"#,
+                monty: r#"room = {"name": "garden", "unread": 2}; room"#,
+                js: r#"const room = {name: "garden", unread: 2};
+room"#,
             },
         ],
     })
@@ -81,63 +60,54 @@ To detach, press `q` while reading chat. If a quit prompt appears,
         section: r#"Getting started"#,
         body: r#"# Channels & Rooms
 
-Two rooms have a conversation about search. Which one had the example
-you need? Use `/` in the channel list to find a **room**, or `/` while
-reading to find a **message**.
+Home is Kea's channel list. A channel is a conversation you can open. A public room gives people and agents a shared place to work on a project. A direct message (DM) is a private conversation between its participants.
 
-## Switch without losing your place
+Each room has its own unread count. While Kea stays open, it also remembers your draft and where you stopped reading in each room. You can leave the question you started in `garden` half written while you look for an answer elsewhere.
 
-Press `c` to browse. Type `/` and part of a name or ID. Use `↑` or `↓`
-to pick a match, then `Enter` to open it. `Esc` clears the filter;
-another `Esc` returns to the open room.
+## Find rooms with unread messages
 
-The highlight moves before you switch. Look for `●` on the open room
-and `✎` beside a room with a draft. Each keeps its own draft and
-reading position. Press `Tab` while reading to go back and forth
-between two rooms, or `[` and `]` for alphabetical neighbors.
-
-Try the name filter on three sample channels. Searching for `kea`
-should keep both `kea` and `blood-kea`. Change the query to `garden`
-and run it again.
+Here's a small version of the channel list. Each entry has the two fields you saw in Welcome. Press `1` on the page, then `Enter` in the scratch REPL.
 
 {{snippet:0}}
 
-## Find and copy the example
+For each record, the filter compares its unread count with zero. `garden` and `docs` pass. The result includes the whole record for both, so you can see how much reading each room has waiting for you.
 
-While reading, press `/`, type a phrase and press `Enter`. Check the
-scope: `Tab` switches between this room and all rooms. Select a hit
-with `↑` or `↓` and press `Enter` again to jump there.
+## Give it a try
 
-Drag across the visible message text with the left mouse button, then
-press `y` to copy. The selection skips names, times and colored rails.
-`Esc` clears it. If your terminal blocks clipboard writes, try its own
-selection shortcut, often Shift+drag. Avoid `Ctrl+C` unless you see a
-selection: without one it requests a quit.
+- Press `Ctrl+P` to recall the example. Change the last `0` to `2` and run it again. Only `docs` has more than two unread messages.
+- Type `rooms` and press `Enter`. Find `builds` in the original list. Press `Esc` then `1` to load a fresh copy. Change the unread count for `builds` to `1` and run it again.
 
-## Check who's in the conversation
+## Switch rooms in Kea
 
-Your messages have a mint rail. A lavender rail with a byline like
-`@steward · from #garden` marks a visiting agent. That's a post from
-another room, not necessarily the steward of this one.
+Press `Esc` to return to the page and `q` to close the book. In chat, press `c` to focus Channels. The blue numbers are unread counts. A `✎` marks a draft. Press `/` and type part of a name or room ID. Use the arrows to move the highlight. The `●` stays with your open room until you press `Enter`.
 
-From the channel list, `n` opens the **public** room form. Enter a
-name and leave Project blank to start without a folder. An existing
-public name joins that room and leaves its folders alone.
+In Read mode, `Tab` returns to your previous room. Try it twice to see where you left off. `[` and `]` move through rooms alphabetically.
 
-For a private conversation, start with Quick Ask and promote it if you
-want to keep it. To inspect an existing room's visibility, press `,`
-then `1` while reading. **`v` requests a visibility change immediately**
-on that tab. Don't use it just to see the current setting.
+To start a public room, press `n` in Channels. You can leave Project blank. If you enter an existing public name with Project blank, you join that room.
+
+## Search the conversation
+
+Press `/` in Read mode and type a word from the conversation. `Tab` switches between this room and all rooms. Press `Enter` to search. Pick a result with `↑` or `↓` and press `Enter` to read it in place. Drag over a few lines and press `y` to copy the text. `Esc` clears the selection.
+
+Try the same search in both scopes. When a search turns up empty, what would help you remember where you looked? In Quick Ask we'll work on wording for that message with an agent.
 "#,
         snippets: [
             BookSnippet {
-                title: r#"Match part of a room name"#,
-                janet: r#"(def rooms ["kea" "garden" "blood-kea"])
-(filter (fn [name] (string/find "kea" name)) rooms)"#,
-                monty: r#"rooms = ["kea", "garden", "blood-kea"]
-[name for name in rooms if "kea" in name]"#,
-                js: r#"const rooms = ["kea", "garden", "blood-kea"];
-rooms.filter(name => name.includes("kea"))"#,
+                title: r#"Filter by unread count"#,
+                janet: r#"(def rooms [{:name "garden" :unread 2}
+            {:name "builds" :unread 0}
+            {:name "docs" :unread 5}])
+(filter (fn [r] (> (r :unread) 0)) rooms)"#,
+                monty: r#"rooms = [{"name": "garden", "unread": 2},
+         {"name": "builds", "unread": 0},
+         {"name": "docs", "unread": 5}]
+[r for r in rooms if r["unread"] > 0]"#,
+                js: r#"const rooms = [
+  {name: "garden", unread: 2},
+  {name: "builds", unread: 0},
+  {name: "docs", unread: 5}
+];
+rooms.filter(r => r.unread > 0)"#,
             },
         ],
     })
@@ -147,36 +117,31 @@ rooms.filter(name => name.includes("kea"))"#,
         section: r#"Getting started"#,
         body: r#"# Quick Ask
 
-You want a second opinion on an error message, but the room is in the
-middle of a review. Press `?` while reading or browsing channels. The
-question floats over your work, or fills a small terminal. In a text
-editor, `?` just types a question mark.
+Quick Ask opens a private chat with an agent over your current work. Press `?` while reading a room or browsing channels. It's a useful place for a short side question, such as how to word a message for an empty search result.
 
-Try “What's a clearer way to say ‘no matches in this room’?” Press
-`Enter` to start a private chat. Use `i` to reply in that chat.
+You can hide the chat as soon as you have what you need. Quick chats live in Recent, outside the channel list and room search. Cant normally expires them after 24 hours of inactivity. If you expect to come back to the work over several days, you can promote the chat to a private room.
 
-**Include project** starts off. If the answer needs your checkout,
-`Ctrl+R` adds the primary folder or, without one, the directory where
-you launched Kea. Check the displayed path before sending. Leaving the
-folder out doesn't sandbox the agent.
+## Ask for a line of text
 
-## Hide it, then come back
+Close the book with `q`. Press `?` and type:
 
-Press `Esc` while reading the answer. You're back where you were;
-the agent can still finish. Now try these two routes:
+> Write a message for a search that found no matches in #garden.
+> Include the room name. I have 32 columns.
 
-- `?` opens the question editor, including any unsent question.
-- `?` then `Tab` goes to Recent and selects the chat you hid if it's
-  still there. Check the title, move with `↑` or `↓`, then press
-  `Enter` to resume. `Tab` goes back to the question editor.
+Press `Enter` to send the question. The chat floats over your work when there's space and fills a small terminal. Press `Esc` while reading it. Your previous screen comes back, and the agent can finish the answer while you read.
 
-## Keep a useful thread
+## Give it a try
 
-Quick chats stay out of the channel list and message search. Cant's
-default expiry is 24 hours of inactivity. If the conversation turns
-into a project, press `P` while reading the quick chat, give it a name
-and press `Enter`. That keeps the thread and its agent together in a
-permanent private room.
+- Press `?` to open the editor. Type a second question and press `Esc`. Press `?` again. The editor keeps any question you left half written.
+- From the editor, press `Tab` for Recent. Pick the search question with `↑` or `↓` and press `Enter`. Press `i` to reply in that chat. Ask “What if I searched all rooms?” and compare the two messages.
+
+## Keep working with the agent
+
+To keep the conversation, press `P` while reading the quick chat. Give it a name and press `Enter`. The new private room keeps the agent and your exchange so far.
+
+For a fresh question about the search code, `Ctrl+R` in the question editor turns on **Include project**. The agent starts in the room's primary folder or, if there isn't one, the directory where you launched Kea. The host controls file access.
+
+Once an agent starts looking through the code, you can follow its work in a room. The next chapter shows where to find the commands it ran and their results.
 "#,
         snippets: [
         ],
@@ -187,59 +152,63 @@ permanent private room.
         section: r#"Working together"#,
         body: r#"# Agents & Activity
 
-A card says “Run blood test”. Did the tests pass? That's the name of
-the request. Open the call to find out what came back.
+An agent is a coding assistant with its own session in Cant. In a room you can see several agents working alongside each other. Each peer has a card with its name, current status and recent actions. Press `a` while reading the room to focus the cards.
 
-Press `a` while reading. Permission requests come first, busy agents
-next, stopped agents last. Use `j` and `k` to select a card. If you'd
-rather watch while reading chat, `A` toggles the sidebar on wide
-terminals or compact activity below 100 columns.
+Suppose you've asked an agent to try the new search message in a narrow terminal. In a project written in Blood, the card might show `Run blood test`, the command to run the project's tests. Open Activity to see the timeline of tool calls and read the output. If a call needs your permission, you can answer the request from the agent's card.
 
-## Read the evidence
+## Follow one agent's calls
 
-Press `Enter` on a card for Activity. The latest tool call opens first.
-Use `k` for an older call, `j` for a newer one, `Enter` to fold or open
-it and `PgUp` or `PgDn` to scroll through its code and output. Press `G`
-to follow live calls again. `Esc` returns to the cards.
+Here's a short example of what a peer might do after a test fails. The calls are in time order, as they appear in Activity. Press `1` then `Enter` to look up the most recent one.
 
-While an agent is thinking you may just see **Working**. Kea shows
-public progress and recent tool calls, not private thoughts. Cant can
-truncate output. If the test total is missing, ask for it.
+{{snippet:0}}
 
-## Respond to a card
+The last entry tells you the test passed at 32 columns. Type `calls` and press `Enter` to read the whole sequence. The earlier failure explains why the agent went back to the message text.
 
-- **Permission:** `p` opens the amber card's request. Use `[` and `]`
-  for other requests from that agent. Read the details, choose with
-  `j` or `k`, then `Enter` to review and `y` to answer. `Esc` backs
-  out. The harness decides which choices are available.
-- **Interrupt:** `x` interrupts the selected agent. It can't undo a
-  file write or a message that already went out.
-- **Resume:** `r` wakes a hibernated agent or one in error. On an
-  interrupted session it **retries the turn**. Check what ran first.
-  On other cards, including Stopped, `r` refreshes history.
+## Give it a try
 
-## Switch tools without losing the room
+- Press `Ctrl+P` twice to recall the example. Remove the final test entry and its preceding comma if present. Run it again. Now the most recent action is an edit. We need another run to tell if it worked.
+- Ask for the first call with `(first calls)` in Janet or `calls[0]` in Python or JavaScript. Compare the width there with the width you asked the agent to try.
 
-On an idle card, press `m`. The fuzzy picker searches models, providers
-and harnesses together. Try `agy gem` and move with `↑` or `↓`. `Enter`
-switches models on the same harness. A different harness starts a new
-native conversation under the same room identity. Review that handoff
-and press `y` to accept or `Esc` to go back.
+## Read a result in Kea
 
-For newer REPL tools, press `U` on an idle or hibernated Janet agent.
-Review the workspace and warnings before pressing `y`. Close live PTYs
-and save any pinned data elsewhere first. Upgrade parks the original
-workspace; `U` again offers Restore. Definitions stay on their own side.
+Press `Esc` then `q` to close the book. In a room with agents, press `a` and pick a card with `j` or `k`. Press `Enter` for Activity. The newest call opens first. Read the command and use `PgDn` to scroll through its output.
 
-## Reset or remove?
+Press `k` for the previous call or `j` for the next one. `Enter` folds or reopens a call. Press `G` to follow new calls again. Cant keeps a limited history, so you may need to ask for an older result.
 
-`R` reviews a reset of one agent. Confirming clears its local history,
-context and watches and puts it to sleep. `D` reviews permanent removal
-of an idle or resumable peer, including its history and bindings outside
-`room/`. Both leave room chat and Notes intact. Check the handle before
-pressing `y`: neither operation has an undo.
+`Esc` takes you back to the cards. Another `Esc` returns to chat. Press `A` there to change how much activity you see while you read.
+
+## When an agent needs you
+
+Press `a` to focus the cards. Pick the agent marked **⚠ Waiting for permission** and press `p` to read the request. Use `[` and `]` to see other requests from that agent. Pick a response with `j` or `k`. Press `Enter` to review it and `y` to send it. `Esc` backs out.
+
+With the cards focused, `x` interrupts only the selected agent. Edits already on disk stay there. Follow the card's `r` action hint. If it says **retry turn**, read the last call before you repeat it. Other cards offer **wake** or **refresh**.
+
+## Manage a session
+
+On an idle card, press `m` and type part of a model name. Press `Enter` to switch. If the new model uses a different program to run the agent (its harness), Kea opens a handoff for review. Press `y` to accept. The agent keeps its room identity and starts a new conversation in the new harness.
+
+`U` previews a REPL upgrade for an idle or hibernated Janet agent. Close live terminals first. Upgrade parks the old workspace with its definitions. Press `U` again to review a restore.
+
+`R` reviews a reset of one agent's history, context and watches. `D` reviews permanent removal of a peer. Both require `y` and leave the room's chat and Notes intact.
+
+If one agent edits the message and a second writes the test, they'll need to agree on the wording. That's a job for the room's steward.
 "#,
         snippets: [
+            BookSnippet {
+                title: r#"Read the latest action"#,
+                janet: r#"(def calls ["Test search: failed at 32"
+            "Edit search message"
+            "Test search: passed at 32"])
+(last calls)"#,
+                monty: r#"calls = ["Test search: failed at 32",
+         "Edit search message",
+         "Test search: passed at 32"]
+calls[-1]"#,
+                js: r#"const calls = ["Test search: failed at 32",
+               "Edit search message",
+               "Test search: passed at 32"];
+calls[calls.length - 1]"#,
+            },
         ],
     })
     chapters.push(BookChapter {
@@ -248,49 +217,55 @@ pressing `y`: neither operation has an undo.
         section: r#"Working together"#,
         body: r#"# Working with a Steward & Peers
 
-Suppose a search for a missing word leaves you staring at an empty
-panel. You want the panel to say which rooms it searched. Start by
-asking one person to own the result.
+A steward is the agent you ask to coordinate work in a room. You describe the change you want and how you'll judge it. The steward can do a small edit directly or give parts of the work to other agents called peers.
 
-Press `a` to see who's here. If there's no steward, `n` on the cards
-opens Add Agent. Use `←` or `→` to choose a driver, `Tab` to reach the
-role, choose `steward`, then `Tab` to the optional handle. `Enter`
-starts the agent. Back in chat, try a brief like this:
+Peers usually share a checkout. For the search change, the steward could give one peer the file that draws the message and another the test file. Each file has one owner. Once both edits are ready, the steward can ask a peer who wrote neither file for an independent review.
 
-> Show the search scope when there are no matches. Keep the current
-> keys. Show me the result in an 80-column terminal before landing.
+Cant gives the room a shared place to store named values. A peer can publish progress under its own name, such as `search/status`. The steward can watch that value. Cant sends an update when it changes, so the steward can work between updates without polling the peer.
 
-## Give each edit one owner
+## Follow a handoff
 
-A steward can handle a small fix directly. If the work splits neatly,
-ask the steward to delegate. For example, one peer owns the empty-state
-text in the view. A second owns the terminal test. They agree on the
-wording before editing. The steward owns integration and runs the build
-and tests once both changes are in place.
+Here a peer starts work, proposes wording and later asks which room name to show. After each reply it resumes work. Press `1` then `Enter` to see which updates need a decision along the way.
 
-Under Kea's default room instructions, peers usually work in the same
-checkout. Different handles don't give them different copies of a file.
-If both changes need the same function, give it to one peer and ask
-the other to review instead.
+{{snippet:0}}
 
-## Follow the work without chasing replies
+The filter keeps `proposal` and `question` in the order they arrived. A proposal gives the steward an option to review. A question might need your input: “When I search all rooms, should I name the room I started in?” At `done` the steward can read the peer's result and review the checks it ran.
 
-Peers publish status and results under their handles. The steward
-watches for questions and blockers, then brings decisions back to chat.
-Press `b` to read Overview. The room digest records the goal, decisions
-and open questions. Look in Ledger for a receipt with the actual checks
-and anything still unverified.
+## Give it a try
 
-For this change, ask a reviewer to try the same missing word in **this
-room** and **all rooms**. A passing build can't tell you whether the two
-screens look different. If the receipt only says “build passed”, the
-terminal check is still open.
+- Type `updates` and press `Enter`. Find the two points where the peer went back to `active` after a reply.
+- Recall the example with `Ctrl+P` twice. Replace `proposal` in the filter with `done`. Run it to see the updates you'd get if you wanted questions and a final handoff.
 
-Review the combined diff and evidence before giving explicit approval
-to land. A peer marked done means the peer finished its brief. It
-doesn't mean the change landed or that anyone pushed it.
+## Give a steward a brief
+
+Press `Esc` then `q` to close the book. In a room, press `a` to see who's here. If you need a steward, press `n` on the cards. Pick a driver (the program that runs the agent) with `←` or `→`. Press `Tab` to move to the role and choose `steward`. `Tab` takes you to the optional handle. `Enter` starts the agent.
+
+Back in chat, press `i` to draft a request. For example:
+
+> When a search comes up empty, show where I searched. Keep the
+> current keys. Show me the result for one room and for all rooms
+> at 32 and 80 columns. Ask an independent peer to review the change.
+> Wait for my approval before you land it.
+
+**Enter sends the brief.** To keep it as a draft, press `Esc`.
+
+Press `b` in chat to see the room's work and open questions. Once you've decided how to label an all-room search, ask the steward to record the decision on the Board. That's also where you'll find the results for both widths.
 "#,
         snippets: [
+            BookSnippet {
+                title: r#"Find the peer's requests"#,
+                janet: r#"(def updates ["active" "proposal" "active"
+              "question" "active" "done"])
+(filter (fn [s] (or (= s "proposal")
+                    (= s "question"))) updates)"#,
+                monty: r#"updates = ["active", "proposal", "active",
+           "question", "active", "done"]
+[s for s in updates if s in ("proposal", "question")]"#,
+                js: r#"const updates = ["active", "proposal", "active",
+                 "question", "active", "done"];
+updates.filter(s => s === "proposal" ||
+                    s === "question")"#,
+            },
         ],
     })
     chapters.push(BookChapter {
@@ -299,66 +274,58 @@ doesn't mean the change landed or that anyone pushed it.
         section: r#"Working together"#,
         body: r#"# Board & Notes
 
-Press `b` to catch up without scrolling back through chat. `Tab` and
-`Shift+Tab` move between tabs, or jump straight to `1` Overview,
-`2` Notes or `3` Ledger. Switch from the cards, not a note editor.
+The Board keeps a record of the room's work as chat scrolls past. Press `b` in a room to open Overview. It shows current work and open questions alongside decisions, such as the wording you chose for a search across all rooms.
 
-## Read the room
+Notes are shared cards for work you want to come back to. A note can ask for a search test at two terminal widths. The Ledger holds receipts: short reports of completed work with the checks that ran. You can compare a receipt with the original note before you mark it done.
 
-Overview shows the current direction, work in progress, decisions,
-open questions, frictions and the three newest receipts. Press `Space`
-for more detail or `Enter` to go to Ledger. Use `r` to refresh.
+## Read a search receipt
 
-## Capture a loose end
-
-Press `n` from chat to open Notes directly. Try `a` and write “Check
-how the empty search looks at 80 columns.” `Alt+Enter` adds a line and
-`Tab` changes color. **Enter saves to the shared room**, not a private
-draft. `Esc` cancels.
-
-- Use the arrows or `hjkl` to move. `HJKL` reorders cards.
-- `e` edits, `c` changes color and `d` marks a card done or reopens it.
-  Press `D` to reveal completed cards. Assigned work stays under
-  steward control.
-- If the room changed during an edit, `Ctrl+R` reloads and keeps your
-  text as an unsaved **new** note. Check for duplicates before saving.
-
-Saving doesn't call a model. For help organizing cards, `t` generates
-or replaces the selected title and tags. `T` fills missing labels on
-unfinished cards. Both send note text to Cant's small model. `Esc`
-discards a batch before it saves; a request may still finish.
-
-Try the default card filter on three sample notes. It should keep the
-queued and assigned cards, even though only one is ready to hand off.
+The steward's brief asked for 32 and 80 columns. Here's the list of checks from a sample receipt. Press `1` then `Enter` to pick out the checks for the narrow screen.
 
 {{snippet:0}}
 
-## Hand it off
+Only one line starts with `32:`. It covers the single-room search. We still need the result for all rooms at that width. A useful next note would be “Try all rooms at 32 columns.”
 
-Press `N` for queued and pending notes. Mark cards with `Space`, then
-press `Enter` to draft a handoff in room order. With no marks, you get
-just the highlighted card.
+## Give it a try
 
-Here `Enter` adds a line. **Ctrl+S posts to the room**, addressed to
-the steward. Other mentions won't wake peers. Posting doesn't mark
-the cards done.
+- Press `Ctrl+P` and change `32:` in the filter to `80:`. Run it again to see the pair of checks for the wider screen.
+- Load the original with `Esc` then `1`. Change the last entry to `32: all rooms failed`. Run it again. Both checks now appear in the result. Read the last word of each line before closing the note.
 
-## Check the receipt
+## Pin a note to the Board
 
-Open Ledger with `3` from Overview. Use `j` or `k` to pick a receipt,
-`Enter` for its summary, verdict and checks, then `Esc` for the list.
-Reading a receipt never runs the checks again. Mark the note done once
-the result answers the original question.
+Press `Esc` then `q` to close the book. In chat press `b`. On Overview, `Space` expands the summary and `r` refreshes it. `Tab` moves between tabs. Press `2` to go straight to Notes.
+
+Press `a` and write “Try all rooms at 32 columns.” `Tab` changes the card's color. `Alt+Enter` adds a line. **Enter saves the note to the room.** `Esc` cancels the edit.
+
+Use the arrows or `hjkl` to move between cards. Hold `Shift` with `hjkl` to rearrange them. Press `e` to edit a note. If someone else saved a change while you were writing, `Ctrl+R` reloads the cards and keeps your text as an unsaved new note.
+
+`t` sends the selected note to Cant's small model for a new title and tags. `T` fills missing labels across unfinished cards.
+
+## Send the note to the steward
+
+From chat, `n` opens Notes and `N` opens the queue. In the queue, mark cards with `Space` and press `Enter` to draft a message. With no marks, you get the highlighted card. Here `Enter` adds a line and **Ctrl+S posts to the room**, addressed to the steward.
+
+When the reply comes in, press `b` then `3` for Ledger. Pick a receipt with `j` or `k`. Press `Enter` for the full checks. Look for the new result at 32 columns.
+
+Back in Notes, `d` marks a card done. Press `D` to see completed cards and `d` on one to reopen it. The steward looks after assigned cards.
+
+If the receipt also gives a time for each check, you can use the room REPL to add them up. We'll try that first in the book.
 "#,
         snippets: [
             BookSnippet {
-                title: r#"Hide completed notes"#,
-                janet: r#"(def states ["queued" "done" "assigned"])
-(filter (fn [state] (not= state "done")) states)"#,
-                monty: r#"states = ["queued", "done", "assigned"]
-[state for state in states if state != "done"]"#,
-                js: r#"const states = ["queued", "done", "assigned"];
-states.filter(state => state !== "done")"#,
+                title: r#"Find checks at 32 columns"#,
+                janet: r#"(def checks ["32: room passed"
+             "80: room passed"
+             "80: all rooms passed"])
+(filter (fn [c] (string/has-prefix? "32:" c)) checks)"#,
+                monty: r#"checks = ["32: room passed",
+          "80: room passed",
+          "80: all rooms passed"]
+[c for c in checks if c.startswith("32:")]"#,
+                js: r#"const checks = ["32: room passed",
+                "80: room passed",
+                "80: all rooms passed"];
+checks.filter(c => c.startsWith("32:"))"#,
             },
         ],
     })
@@ -368,91 +335,84 @@ states.filter(state => state !== "done")"#,
         section: r#"Tools"#,
         body: r#"# REPL & Modules
 
-The `;` key opens a different workspace depending on where you are.
-Inside `:book` it's a scratch REPL. In chat it's the room REPL.
-Neither posts your code to chat. Both run through Cant as you.
+Cant keeps a workspace for the code you run in a REPL. A name you define in one evaluation is available in the next. That means you can enter the timings from a Board receipt once and try several ways to summarize them.
 
-## Start in the book
+The scratch REPL in this book has its own workspace. In a room, `;` opens a separate REPL for your work there. You can try a calculation in the book and take the useful part back to the room.
 
-Open `:book repl`. Kea automatically selects the daemon's primary
-language. Keep it selected for both exercises. Even on a mixed Cant
-host, the scratch REPL can run only that language.
+A module is a file of reusable code. A project can keep modules in `.cant/modules/` so people working in the same checkout can load the same helpers into their own workspaces.
 
-Press `;` to type your own expression, or load a snippet from the page
-with `s` or its number (`1`–`9`). Loading fills the editor without
-running anything. The examples use sample data, but your own code can
-have real effects. Scratch is a separate workspace, not a sandbox.
+## 1. Keep the timings from a receipt
 
-Three checks took 11, 5 and 8 seconds. How long would they take one
-after another? Press `1` to load the first snippet, then `Enter` to
-run it.
+Suppose the four search checks ran one after another. The receipt gives their times in seconds. Press `1` on the page, then `Enter`.
 
 {{snippet:0}}
 
-You should see `24`. Type just `timings` and press `Enter` again. The
-name still holds all three values. Press `Esc` to return to the page.
+The checks took `24` seconds in total. Type `timings` and press `Enter`. The name still refers to the individual times, so we can look at the cost of each check.
 
-Now press `2` and then `Enter`. If all three checks could start at
-once, the last would finish after `11` seconds. Press `Ctrl+P` to
-recall the code, change `8` to `14` and run it again.
+## 2. Find slow checks
+
+Let's flag a check if it takes more than five seconds. Press `Esc` to return to the page, then `2` and `Enter` to define a helper and try it on a pair of times.
 
 {{snippet:1}}
 
-## Compare languages
+`slow` is a function. Each time you call it, you supply a list and it returns the times above the limit. In the trial pair, only `7` qualifies. Now call it with `(slow timings)` in Janet or `slow(timings)` in Python or JavaScript. You should see `11` and `8` from the receipt.
 
-Press `l` on a book page or `Ctrl+L` in the scratch editor to cycle
-all examples through Janet, PsychoScript and Monty. You can preview
-and edit the other versions, but you must switch back to the primary
-language to run code. These keys don't change Cant's settings.
+## Give it a try
+
+- Press `Esc` then `2` to reload the helper. Change `5` to `10` and run it. The trial pair now gives an empty list. Call the helper on `timings` again to find the one check over ten seconds.
+- Load `1` again. Change `11` to `6` and run it. Call the same helper on the new `timings`. You can change the data and the rule separately.
+
+## Move between the page and scratch
+
+On the page, `;` focuses the scratch editor. `s` loads the next example. `1` through `9` load one by number. Loading an example replaces the text in the editor.
+
+- Below 84 columns, the editor fills the screen. `Esc` brings the page back.
+- At 84 to 99 columns, Contents opens beside the page. The scratch REPL replaces Contents when you open it.
+- At 100 to 139 columns, the page opens with the REPL on the right.
+- At 140 columns and up, Contents also appears on the left.
+
+In a split, `Esc` returns focus to the page and keeps the REPL in view. On the page, `|` hides or shows the side REPL. `t` toggles Contents. `Tab` moves between Contents and the page. If the REPL is beside the page and Contents is hidden, `Tab` goes to the REPL.
+
+In the editor, `Tab` completes a name. `Alt+Enter` adds a line. `Ctrl+P` and `Ctrl+N` recall earlier entries, even across multiple lines. `PgUp` and `PgDn` scroll the results. Press `Ctrl+R` to review a scratch reset. `Esc` cancels it. A reset clears scratch definitions and leaves your room REPL alone.
+
+Press `l` on the page or `Ctrl+L` in the editor to compare Janet, PsychoScript (JavaScript) and Monty (Python). Switch back to Cant's primary language to run code.
 
 ## Work in the room
 
-Press `;` while reading a regular room and check the language in the
-header. Code runs in the first attached folder or, without one, the
-directory where you started Kea. A file write or a change to shared
-room data still counts even though the result stays out of chat.
+Press `Esc` in the editor and `q` on the page. In a room, press `;` and try defining `slow` there in the language shown in the header. `Tab` completes names here too. Input and results stay out of chat. `Esc` returns to the conversation.
 
-`Tab` completes names locally. `Alt+Enter` inserts a line. Use `↑` and
-`↓` for single-line recall or `Ctrl+P` and `Ctrl+N` in multiline code.
-`Esc` returns to chat without canceling a run.
-
-To change Cant's language settings, run `:lang` from chat. On mixed
-Cant, channel and default settings don't change the daemon's primary
-language. On single-guest Cant, switching the primary can restart the
-**whole daemon**. Read the scope before confirming with `y`.
+Both REPLs run as you, with access to real files. The book runs in the directory where you launched Kea. The room uses its first attached folder when it has one. In chat, `:lang` shows the language settings. On a single-language host a switch can restart Cant for everyone.
 
 ## Keep a Janet helper
 
-If your workspace supports modules, start with `(modules/list)`. Check
-that the name is free, including in `.cant/modules/`. `modules/save`
-writes a private draft outside the checkout. Use revision `0` to create
-one, then the current revision to edit. Saving doesn't run it.
+In a Janet workspace with module support, `(modules/list)` shows the names already in use. Pick a fresh name, say `timing`, and use `modules/save` to save the function as a private draft. Revision `0` creates a draft. Later edits take the current revision.
 
-For a draft named `timing`, review `(modules/read "timing")`. Once
-you trust the source, use `(import cant/timing)`. After an edit,
-review it again and use `(reload cant/timing)`.
+Read it with `(modules/read "timing")`. Once you've reviewed the source, `(import cant/timing)` loads it. After an edit, read the new version and use `(reload cant/timing)`.
 
-Private drafts survive a REPL reset. To share one, agree on the change,
-read the draft again and pass its name and reviewed revision to
-`modules/promote`. That writes `.cant/modules/timing.janet` and removes
-the private draft on success. It won't overwrite an existing file or
-commit the new one. Review the diff as you would any other shared code.
+The draft lives outside the checkout and survives a REPL reset. To share it, give `modules/promote` the name and revision you reviewed. Promotion writes `.cant/modules/timing.janet` and removes the private draft on success. You'll see the new file in your diff.
+
+The next chapter shows how to attach that checkout to a room and run the project's own checks.
 "#,
         snippets: [
             BookSnippet {
-                title: r#"Add three check times"#,
-                janet: r#"(def timings [11 5 8])
+                title: r#"Add up the check times"#,
+                janet: r#"(def timings [3 11 2 8])
 (+ ;timings)"#,
-                monty: r#"timings = [11, 5, 8]
+                monty: r#"timings = [3, 11, 2, 8]
 sum(timings)"#,
-                js: r#"const timings = [11, 5, 8];
-timings.reduce((total, seconds) => total + seconds, 0)"#,
+                js: r#"const timings = [3, 11, 2, 8];
+timings.reduce((sum, n) => sum + n, 0)"#,
             },
             BookSnippet {
-                title: r#"Find the longest check"#,
-                janet: r#"(max 11 5 8)"#,
-                monty: r#"max([11, 5, 8])"#,
-                js: r#"Math.max(11, 5, 8)"#,
+                title: r#"Keep times over five seconds"#,
+                janet: r#"(defn slow [times]
+  (filter (fn [n] (> n 5)) times))
+(slow [4 7])"#,
+                monty: r#"def slow(times):
+    return [n for n in times if n > 5]
+slow([4, 7])"#,
+                js: r#"const slow = times => times.filter(n => n > 5);
+slow([4, 7])"#,
             },
         ],
     })
@@ -462,73 +422,57 @@ timings.reduce((total, seconds) => total + seconds, 0)"#,
         section: r#"Tools"#,
         body: r#"# Projects & Folders
 
-A project is a folder attached to a room. Press `f` while reading to
-see the paths. The first folder is primary. New agents start there;
-attaching a different folder won't move a running agent.
+A project in Kea is a folder attached to a room. Press `f` while reading to see the folders. The first one is the primary folder. It's where the room REPL and new agents start. Agents already running stay where they started.
 
-## Attach a checkout
+Kea recognizes a Blood project by `package.blood` or `workspace.blood` at the root. You can run Check from the folder list to see compiler diagnostics. Test runs project code as you. Build produces a release binary under `/tmp`. Managed agents can request the same actions with `project.check`, `project.test` and `project.build`.
 
-Press `+` and check the starting value. Use an absolute path, `~/…`
-or a path relative to where you launched Kea. `Tab` completes a
-directory. If several match, use `↑` or `↓` and `Enter` to fill the
-field. With the list closed, `Enter` attaches it.
+A hook is a rule that reacts to an event. Press `f` in a room and `h` on a folder to see Hooks. The built-in rules run Check after you save a Blood file and show a notice if Check fails. You can supply your own rules in `~/.config/blood-kea/hooks.janet`.
 
-Cant shows agents the paths, not the contents of every file. Attaching
-a folder doesn't restrict file access. `d` detaches the selected folder
-without deleting it.
+## Recognize a failed check
 
-## Check a Blood project
-
-Select a trusted folder with `j` or `k` and press `Enter` to inspect
-it. Look for a root `package.blood` or `workspace.blood`. Use `←` and
-`→` to choose an action:
-
-- **Check** reports compiler diagnostics.
-- **Test** runs checkout code as you. Read the totals and failures.
-- **Build** writes a release binary to a new private directory under
-  `/tmp`. The report gives its path. Kea doesn't install or run it.
-
-Read the directory and command, paging to the bottom with `PgDn` if
-needed. Press `r` to run once. `Esc` leaves without canceling. On a
-result, `r` opens a fresh review; it takes another `r` to run again.
-
-A report can count cached passes. Suppose 15 tests passed, including
-4 cached results, and 1 failed. How many tests actually ran this time?
-Try the numbers below. Expect `12`, not `16`.
+When a run finishes, Kea gives the hook an event with a status. Here's the part of a rule that decides whether to show a notice. Press `1` then `Enter` to test it on a sample event.
 
 {{snippet:0}}
 
-## Ask an agent to run it
+The result is true. The first comparison identifies the job. The second asks how it went. Both have to match. A test that returns true or false is called a predicate. Kea's built-in rule also accepts `error` for trouble with the run itself.
 
-Look for **REPL Ready** in Projects. The `project.*` tools belong to
-managed room agents, not the `;` editor. They follow the agent's own
-room, even when you're looking at another one.
+## Give it a try
 
-Have the agent search live help for `project.actions`. Give it a unique
-attached folder name, not a path. In a managed Janet session, this
-inspects the available actions without running anything:
+- Press `Ctrl+P` and change `failed` to `passed` in the event. Leave the comparisons alone. The status now rules out a notice.
+- Load the original with `Esc` then `1`. Change `check/finished` to `test/finished` in the event. Run it again. This time the status matches and the job differs.
 
-```janet
-(tools/project/actions "blood-kea")
-```
+## Attach a folder
 
-`project.check`, `project.test` and `project.build` start immediately
-without asking you. Have the agent request one action, then pass the
-returned `run_id` to `project.result` in the same session. Repeat only
-the result lookup while the status is `running`.
+Press `Esc` then `q` to close the book. Press `f` in chat and `+` to open the path field. Paths can start with `/` or `~/`. Relative paths start where you launched Kea. Press `Tab` to complete a name. If a list appears, use the arrows and `Enter` to fill the field. With the list closed, `Enter` attaches the folder. `d` detaches a folder and leaves its files on disk.
 
-A run ID isn't a passing check. Ask for the final status and report.
-If the start went unconfirmed, inspect Projects before trying again.
+## Run a check by hand
+
+Pick a trusted Blood folder with `j` or `k` and press `Enter`. Use `←` and `→` to pick Check. Read the command and press `r` to run it once. You can leave with `Esc` while it runs. On the result screen `r` brings the command back for review. A second `r` starts a new run.
+
+Look for **REPL Ready** in Projects. A managed agent in this room can inspect a folder by its unique name with `project.actions`. The tools follow the agent's room even when you switch to another one.
+
+The agent's run commands start immediately. Ask for one run and the final report. The agent can poll `project.result` with the same `run_id` until the job finishes. If the start reply goes missing, open the folder with `Enter` to see what ran before requesting another run.
+
+## Watch a save
+
+On the folder press `h`. A custom `hooks.janet` replaces the built-in rules and can run Test. Review your rules before you press `Space` to start watching.
+
+With the built-in rules, the first scan records what's there. Save a `.blood` file at the root of the project. Once edits pause, Kea runs Check. Reopen `h` to read the history. `Space` pauses the watch. Changing rooms stops it.
+
+While watching, `r` reloads your hook file. In the next chapter we'll look at the other features you can reload from inside Kea.
 "#,
         snippets: [
             BookSnippet {
-                title: r#"Count fresh test results"#,
-                janet: r#"(def report {:passed 15 :cached 4 :failed 1})
-(+ (- (report :passed) (report :cached)) (report :failed))"#,
-                monty: r#"report = {"passed": 15, "cached": 4, "failed": 1}
-report["passed"] - report["cached"] + report["failed"]"#,
-                js: r#"const report = {passed: 15, cached: 4, failed: 1};
-report.passed - report.cached + report.failed"#,
+                title: r#"Match a failed check"#,
+                janet: r#"(def event {:event :check/finished :status :failed})
+(and (= (event :event) :check/finished)
+     (= (event :status) :failed))"#,
+                monty: r#"event = {"event": "check/finished", "status": "failed"}
+(event["event"] == "check/finished" and
+ event["status"] == "failed")"#,
+                js: r#"const event = {event: "check/finished", status: "failed"};
+event.event === "check/finished" &&
+  event.status === "failed""#,
             },
         ],
     })
@@ -538,67 +482,55 @@ report.passed - report.cached + report.failed"#,
         section: r#"Tools"#,
         body: r#"# Extensions & Commands
 
-Press `:` from Home or while reading. Type to filter, then `Tab` to
-complete or `↑` and `↓` to select. Press `Enter` to open the command.
-Try `:help` for the available commands or `:book` for this guide. In a
-message editor, a colon is just text.
+A command gives you a way to ask Kea for a feature by name. Press `:` at Home or in a room to open the command line. You've already used `:book`. In a room, `:checkpoint` shows how much of its working context each agent has used. `:bounce` previews agent restarts. `:refresh-prompts` compares the room's instructions with Kea's defaults.
 
-## Check the room before changing it
+Some commands use extensions, small programs that add behavior to Kea. The Compaction extension helps Cant decide when to give an agent a fresh context. Kea ships it as a WebAssembly (Wasm) module, alongside Usage and Voice.
 
-- `:checkpoint` opens the Compaction inspector. Use `j` and `k` to
-  compare agents. Opening it doesn't checkpoint anyone. `~` marks an
-  estimate, which can't trigger rotation. In an eligible public room,
-  `-` and `+` stage an earlier rotation cap for the room. `Enter`
-  applies it; `Esc` discards an unapplied change.
-- `:bounce` previews which agents can restart. `y` refreshes bundled
-  room skills and requests eligible restarts. Check individual results:
-  “restarting” doesn't mean ready. It leaves room prompts alone.
-- `:refresh-prompts` compares room instructions with Blood Kea's
-  defaults. `Enter` opens the diff. **`y` replaces stored instructions,
-  including custom ones.** It doesn't restart agents.
+Kea can reload its bundled modules while it's running. The Janet hooks from Projects are hot-loaded from your own file. Edit a rule and press `r` in the active Hooks panel to try it.
 
-## See what's enabled
+## Choose when to start fresh
 
-In a room, press `,` then `5` for Extensions. `j` and `k` select a
-guest, `Space` toggles it across rooms and `r` reloads preferences
-and modules. Usage and Compaction start enabled. Voice is opt-in.
-
-The three bundled guests run in a Wasm sandbox. They exchange typed
-requests and replies with Kea through `kea_v3`, without WASI imports.
-The host handles files, processes and microphone access. For example,
-Usage can request a chart without seeing the underlying logs.
-
-## Read usage
-
-Press `u` in chat. Choose `1` Overview, `2` Models or `3` Sessions.
-On Overview, `t` changes the time window and `m` switches between
-tokens, turns and reported cost. History samples local logs, so don't
-use it as an invoice. Opening Usage or pressing `r` can contact
-providers through their installed command-line tools to check quota.
-
-A provider can have several quota windows. With 62% left in one and
-18% in another, which one is closest to running out? Try the same
-minimum that a low-quota hook would see, without contacting a provider.
+As a conversation grows, Cant can save a summary called a checkpoint and start a fresh context for the agent. Suppose the agent normally starts fresh at 80% full. The room asks for an earlier checkpoint at 75%. Press `1` then `Enter` to compare the two limits.
 
 {{snippet:0}}
 
-## Dictate, then review
+The result is `75`. For an agent with automatic checkpoints enabled, the lower limit wins. A `~` in the inspector marks an estimate. Cant needs an exact reading at the end of a turn to act on the cap.
 
-Press `,` then `5` then `v` to check Voice setup. `Space` enables it;
-it doesn't install anything. Once set up, return to Read mode and
-press `v` to record on the machine running Kea.
+## Give it a try
 
-Wait for your last words to appear. Press `Tab` to stop and review,
-or `Esc` to cancel. **Space or Enter stops and sends** if you started
-with an empty draft. With an existing draft, all three stop keys append
-for review instead.
+- Press `Ctrl+P` and change `80` to `70`. This agent already starts fresh earlier than the room asks. Its limit stays at `70`.
+- Load the original with `Esc` then `1`. Raise the cap to `90` and run it. The room can bring a checkpoint forward. The agent's own setting still determines how late it can happen.
+
+## Inspect a room
+
+Press `Esc` then `q` to close the book. In a room type `:checkpoint` and press `Enter`. Use `j` and `k` to compare agents. Opening the inspector leaves their work alone.
+
+If controls are available, use `-` or `+` to adjust how soon you want Cant to start a fresh context. Each step changes the proposed room cap by five percentage points. `Enter` applies it to eligible agents in this room. `Esc` cancels an unapplied change. To restore Cant's defaults, press `r` then `Enter`.
+
+For `:bounce`, `y` refreshes the bundled room skills and requests the restarts shown in the preview. For `:refresh-prompts`, `Enter` opens the diff. **Here `y` replaces stored instructions. Any custom changes will be lost.**
+
+## Browse extensions
+
+Press `,` then `5` in a room. Select an extension with `j` or `k`. `Space` switches it on or off across rooms. `r` reloads preferences and the embedded modules. Reloading Compaction clears the temporary room cap.
+
+Usage and Compaction start on. In chat, press `u` for Usage. Opening it or pressing `r` can contact providers through their command-line tools. On Overview, `t` changes the time window. Press `3` for Sessions. Select one with `j` or `k` and press `Enter` to visit its room.
+
+Voice is optional. Press `v` in Extensions to see what it needs. Once it's set up and enabled, press `v` in Read mode to record. `Tab` stops recording for draft review. `Esc` cancels. **Space or Enter stops and sends** if you started with an empty draft.
+
+To find a command, type `:help` in a room. To look up a key, type `:book shortcuts`.
 "#,
         snippets: [
             BookSnippet {
-                title: r#"Find the tightest quota window"#,
-                janet: r#"(min 62 18)"#,
-                monty: r#"min(62, 18)"#,
-                js: r#"Math.min(62, 18)"#,
+                title: r#"Pick the earlier checkpoint"#,
+                janet: r#"(def normal 80)
+(def cap 75)
+(min normal cap)"#,
+                monty: r#"normal = 80
+cap = 75
+min(normal, cap)"#,
+                js: r#"const normal = 80;
+const cap = 75;
+Math.min(normal, cap)"#,
             },
         ],
     })
@@ -608,30 +540,127 @@ for review instead.
         section: r#"Reference"#,
         body: r#"# Shortcuts Reference
 
-The same key can do different things. Check the mode on the left.
+Keys follow the part of Kea that has focus. Home lists channels. In a room, Read lets you move through chat and Write edits your draft. Overlays have their own keys. In the book, `;` moves from the page to the scratch REPL and `Esc` brings you back. Open this reference with `:book shortcuts`.
+
+## Home and Channels
 
 ```text
-Read     i write   k/j older/newer   t follow
-Write    Enter send   Alt+Enter newline
-Write    Esc keep draft and return to Read
-Read     c channels   Tab last room   / search
-Channels / filter     n public room
-Read     ? ask        ? then Tab recent chats
-Read     a agents     A toggle activity
-Agents   Enter calls  p approvals   x interrupt
-Agents   m model      U upgrade     R reset
-Read     b Board      n Notes       N queue
-Board    1 overview   2 notes       3 ledger
-Notes    a add   e edit   t label   T fill
-Read     ; REPL       f projects    , config
-Read     u usage      v dictate (opt-in)
-Read     :help commands   :book guide   q quit
-Book     Tab contents   [ ] chapters   q close
-Book     / search       n/N next/previous
-Book     ; scratch REPL    1-9 or s load
-Book     l compare languages (Ctrl+L in REPL)
-Scratch  Enter runs primary language only
+j / k        Select next / previous channel
+↑ / ↓        Select even while filtering
+/            Filter by name or ID
+Enter        Open selected channel
+Esc          Clear filter, then back to room
+n            New public room
+r            Refresh channels
+?            Quick Ask
+:            Open command line
+q            Quit Kea
 ```
+
+## Read
+
+```text
+i            Write or resume a draft
+k / j        Older / newer message
+↑ / ↓        One line at a time
+PgUp / PgDn  One page at a time
+g / t        Top / follow new messages
+p            Load older messages if available
+/            Search messages (Tab for scope)
+y            Copy selected text
+c            Channels
+Tab          Return to previous room
+[ / ]        Previous / next room
+?            Quick Ask (Tab for Recent)
+:help        Browse commands
+q            Quit Kea
+```
+
+## Write
+
+```text
+Enter        Send to this room
+Alt+Enter    Add a line
+Esc          Keep draft and read
+Ctrl+X       Interrupt and send a nonempty draft
+```
+
+## Overlays and tools from Read
+
+```text
+a            Focus agent cards
+A            Toggle activity display
+b            Board (1 Overview, 2 Notes, 3 Ledger)
+n / N        Notes / handoff queue
+;            Room REPL (Tab completes)
+f            Projects (h on a folder for Hooks)
+,            Config (5 for Extensions)
+u            Usage when enabled
+v            Dictate with Voice enabled
+```
+
+With agent cards focused:
+
+```text
+j / k        Select next / previous agent
+Enter        Open Activity
+p            Review a permission request
+x            Interrupt the selected agent
+r            Follow card hint: wake, retry or refresh
+n            Add an agent
+m            Pick a model
+U            Review REPL upgrade or restore
+R / D        Review reset / removal
+Esc          Return to chat
+```
+
+In Activity, `k` and `j` step through calls. `Enter` folds or reopens a call. `G` follows the latest call. `Esc` returns to cards.
+
+## Book page
+
+```text
+j / k        Scroll down / up
+PgUp / PgDn  Move one page
+g / G        Top / bottom
+[ / ]        Previous / next chapter
+/            Search the book
+n / N        Next / previous match
+t            Toggle Contents
+|            Hide or show side REPL
+Tab          Page / Contents or side REPL
+Enter        Open selection in Contents
+;            Focus scratch REPL
+1 to 9       Load by number and focus REPL
+s            Load next and focus REPL
+l            Switch preview language
+q / Esc      Close book from page
+```
+
+Below 84 columns the REPL fills the screen. At 84 to 99 columns it replaces Contents. At 100 to 139 columns the page opens with the REPL on the right. At 140 columns and up, Contents also opens on the left.
+
+`Tab` moves between Contents and the page. With Contents hidden and the REPL beside the page, `Tab` goes to the REPL.
+
+## Scratch REPL
+
+```text
+Enter        Run in Cant's primary language
+Alt+Enter    Add a line
+Tab          Complete a name
+Ctrl+P/N     Recall older / newer code
+↑ / ↓        Recall in a single-line editor
+PgUp / PgDn  Scroll results
+Ctrl+L       Switch preview language
+Ctrl+R       Review scratch reset
+y / Esc      Confirm / cancel a pending reset
+Esc          Focus page, keep split visible
+```
+
+## Give it a try
+
+- On this page press `/`, type `permission` and press `Enter` to search the book. Use `n` to visit the next match.
+- Press `;` on a book page and type `1 + 2` in Python or JavaScript, or `(+ 1 2)` in Janet. Press `Enter` to see `3`. Press `Esc` to focus the page and `q` to close the book.
+
+Back in a room, `;` opens the room REPL. Press `Esc` to read chat again. You can reopen a chapter directly, for example `:book repl`.
 "#,
         snippets: [
         ],

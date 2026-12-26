@@ -115,7 +115,7 @@ test "Book scratch: edit before Enter, run on its own wire, complete locally and
         let _ = d.key(tui.KeyEvent { code: ':' })
         d.command_paste("book repl")
         let _ = d.key(enter)
-        assert d.key(tui.KeyEvent { code: '1' }) == .Stay && d.book.repl_open
+        assert d.key(tui.KeyEvent { code: '1' }) == .Stay && d.book.repl_focus
         assert d.book.repl.editor.text() == d.book.chapters[d.book.chapter].snippets[0].janet
         assert d.book.repl.history.is_empty() && calls.try_recv() is .Err(.Empty)
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })
@@ -143,7 +143,7 @@ test "Book scratch: edit before Enter, run on its own wire, complete locally and
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
         assert d.book.repl.editor.text() == "orchard/pick"
         let _ = d.key(esc)
-        assert d.mode is .Book && !d.book.repl_open && d.book.repl.history.len() == 1
+        assert d.mode is .Book && !d.book.repl_focus && d.book.repl.history.len() == 1
         let _ = d.key(esc)
         assert d.mode is .Read && d.id() == "ch-7" && d.draft.text() == "still here" && d.stream.top() == 3
         assert d.repl.editor.text() == "room code" && d.repl.history.is_empty() && d.eval_ticket == 0
@@ -165,7 +165,7 @@ test "Book scratch: a guest switch rerenders snippets and rejects the previous g
     let eval = d.key(enter)
     let .Some(.BookRepl { ticket, guest: .Janet, .. }) = d.plan(eval) else { assert false; return }
     let _ = d.key(tui.KeyEvent { code: 'l', mods: terminal.MOD_CTRL })
-    assert d.book.guest is .PsychoScript && d.book.repl_open && d.book.repl.history.is_empty()
+    assert d.book.guest is .PsychoScript && d.book.repl_focus && d.book.repl.history.is_empty()
     let js = false
     for row in d.book.rows {
         if row.content is .Body(line) {
@@ -208,4 +208,116 @@ test "Book scratch: a detected Monty primary wins over a stale Ping and opens di
     assert d.book.repl.editor.text() == code
     let eval = d.key(enter)
     assert d.plan(eval) is .Some(.BookRepl { guest: .Monty, request: .Eval { code: sent }, .. }) && sent == code
+}
+
+test "Book: the page owns keys beside idle scratch; Tab respects the rail and pipe hides the result" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        d.online = true
+        let app = tui.TestApp.new<Intent>(160, 45)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.open_book(0)
+        let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.repl_pane && !d.book.repl_focus && !d.book.toc && d.book.docked
+        assert app.row(0).contains("Contents") && app.row(0).contains("│ Janet scratch REPL")
+        let _ = d.key(tui.KeyEvent { code: '1' })
+        let eval = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let .Some(.BookRepl { ticket, guest, .. }) = d.plan(eval) else { assert false; return }
+        let result = "${std.text.repeat("a", 51)}continued\nsecond line"
+        let _ = d.apply(.BookRepl { ticket, guest, reply: ReplReply { text: move result, is_error: false } }, 1)
+        let _ = d.key(esc)
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.top == 1 && !d.book.repl_focus && app.contains("│   continued") && app.contains("│   second line")
+        assert d.plan(.Eval).is_none()
+        let _ = d.key(tab)
+        assert !d.book.repl_focus && d.book.toc
+        let _ = d.key(tab)
+        assert !d.book.repl_focus && !d.book.toc
+        let _ = d.key(tui.KeyEvent { code: 't' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !d.book.docked && d.book.width == 91 && app.contains("second line")
+        let _ = d.key(tab)
+        assert d.book.repl_focus && !d.book.toc
+        let _ = d.key(esc)
+        let _ = d.key(tui.KeyEvent { code: '|' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("second line") && d.book.width == 158
+        let _ = d.key(tui.KeyEvent { code: ';' })
+        let _ = d.key(esc)
+        let _ = d.key(tui.KeyEvent { code: ']' })
+        assert d.book.chapter == 1 && d.book.repl_pane && !d.book.repl_focus
+        let _ = d.key(tui.KeyEvent { code: 'q' })
+        assert d.mode is .Channels
+    }
+}
+
+test "Book: side pane, drawer and phone preserve a precise reading position across reflows" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        d.mode = .Book
+        d.book = Book { repl_pane: true, chapters: [BookChapter {
+            slug: "wrap", title: "Wrapping", section: "Test", body: std.text.repeat("a long paragraph ", 500),
+        }] }
+        let app = tui.TestApp.new<Intent>(160, 45)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let start = d.book.top
+        let anchor = d.book.rows[start].at
+        assert d.book.width == 76 && start > 0
+        app.resize(96, 30)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !d.book.docked && d.book.width == 54 && d.book.top == d.book.row_at(anchor)
+        let _ = d.key(tui.KeyEvent { code: 't' })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.toc && app.contains("Contents") && app.contains("Janet scratch REPL")
+        let _ = d.key(tui.KeyEvent { code: 't' })
+        app.resize(60, 20)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !d.book.toc && !app.contains("Janet scratch REPL") && d.book.width == 58 && d.book.top == d.book.row_at(anchor)
+        app.resize(160, 45)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.book.docked && d.book.top == start && app.contains("Janet scratch REPL")
+    }
+}
+
+test "Book: laptop defaults, opening scratch on a small desktop and dismissing it on a phone" {
+    let d = Desk.new()
+    d.rows = 24
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    for cols in [84u16, 99u16, 100u16, 120u16, 139u16, 140u16] {
+        d.cols = cols
+        let _ = d.open_book(0)
+        assert d.book.docked == (cols < 100 || cols >= 140)
+        assert d.book.repl_pane == (cols >= 100) && !d.book.repl_focus
+        if cols == 120 { assert d.book.width == 68 }
+        let _ = d.key(esc)
+        assert d.mode is .Channels
+    }
+    d.cols = 96
+    let _ = d.open_book(0)
+    let _ = d.key(tui.KeyEvent { code: ';' })
+    let split = d.book.layout(96, 24)
+    assert split.scratch == 39 && !d.book.docked && d.book.repl_focus
+    d.cols = 64
+    let phone = d.book.layout(64, 22)
+    assert phone.scratch == 0 && d.book.repl_focus
+    let _ = d.key(esc)
+    assert !d.book.repl_focus && !d.book.repl_pane && d.mode is .Book
+}
+
+test "Book: searching across soft line breaks finds the Welcome paragraph even in a split" {
+    let d = Desk.new()
+    d.cols = 100
+    d.rows = 24
+    let _ = d.open_book(0)
+    for query in ["/scratch REPL", "/straight to a room"] {
+        for c in query.chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert !d.book.hits.is_empty() && d.book.chapter == 0
+        let mark = d.book.row_at(d.book.hits[d.book.hit])
+        assert mark >= d.book.top && mark < d.book.top + d.book.page
+    }
 }

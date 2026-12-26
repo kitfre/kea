@@ -4,7 +4,7 @@ fn ReplGuest.label(guest: ReplGuest) -> str {
     match guest { .Janet => "Janet", .Monty => "Monty", .PsychoScript => "PsychoScript" }
 }
 
-priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, language: Option<ReplGuest>) {
+priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, language: Option<ReplGuest>, focused: bool) {
     let text = input.text()
     let caret = input.caret()
     let focus = caret_visual_row(lines, caret, width)
@@ -12,8 +12,8 @@ priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: V
     for i in start..start + height {
         let line = lines[i]
         v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel(), clip: true }) { mut v =>
-            v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: mint(), bold: true })
-            if language.is_some() && i == focus {
+            v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: if focused { mint() } else { soft() }, bold: true })
+            if focused && language.is_some() && i == focus {
                 let at = std.num.clamp(caret, line.start, line.end)
                 let next = if at < line.end { std.text.cluster_bounded(text, at, line.end).end } else { at }
                 repl_source(mut v, language, text, line.start, at)
@@ -94,17 +94,18 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
         return
     }
     let rows = v.rows.to_u64()
-    draw_repl_pane(mut v, mut d.repl, rows, .Room(move name))
+    let cols = v.cols.to_u64()
+    draw_repl_pane(mut v, mut d.repl, cols, rows, .Room(move name))
 }
 
-enum ReplPane { Room(str), Scratch(ReplGuest, Option<ReplGuest>) }
+enum ReplPane { Room(str), Scratch(ReplGuest, Option<ReplGuest>, bool) }
 
-fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, rows: u64, pane: ReplPane) {
-    let scratch = pane is .Scratch(_, _)
-    let language: Option<ReplGuest> = if pane is .Scratch(g, _) { .Some(g) } else { r.language() }
-    let preview: Option<ReplGuest> = if pane is .Scratch(_, primary) { primary } else { .None }
+fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, cols: u64, rows: u64, pane: ReplPane) {
+    let scratch = pane is .Scratch(_, _, _)
+    let focused = if pane is .Scratch(_, _, active) { active } else { true }
+    let language: Option<ReplGuest> = if pane is .Scratch(g, _, _) { .Some(g) } else { r.language() }
+    let preview: Option<ReplGuest> = if pane is .Scratch(_, primary, _) { primary } else { .None }
     let guest = if language is .Some(g) { g.label() } else { "Room" }
-    let cols = v.cols.to_u64()
     let width = std.num.max(1u64, cols.saturating_sub(4))
     let lines = wrap_editor_lines(r.editor.text(), width)
     let editor = std.num.min(lines.len(), std.num.clamp(rows / 3, 1u64, 8u64))
@@ -112,7 +113,7 @@ fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, rows: u64, pane: Rep
     let footer = rows >= 3
     let enabled = language.is_some()
     let resetting = r.phase is .Resetting
-    let two = enabled && preview.is_none() && !resetting && rows >= 8 && cols >= 34 && cols < 75
+    let two = focused && enabled && preview.is_none() && !resetting && rows >= 8 && cols >= 34 && cols < 75
     let notice = enabled && !r.notice.is_empty() && rows >= 5
     let extra = (if header { 1u64 } else { 0u64 }) + (if footer { 1u64 } else { 0u64 })
         + (if two { 1u64 } else { 0u64 }) + (if notice { 1u64 } else { 0u64 })
@@ -129,10 +130,10 @@ fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, rows: u64, pane: Rep
                 else if count > 0 { " ${index + 1}/$count" } else { "" }
             let title = if preview.is_some() { " $guest · preview only " }
                 else if scratch { " $guest scratch REPL " } else { " $guest REPL " }
-            if scratch && title.len() + badge.str_width() > cols && !r.busy() { badge = "" }
-            let scope = if pane is .Room(name) { make_preview("#$name$cwd", cols.saturating_sub(title.len() + badge.str_width())) } else { "" }
+            if scratch && title.str_width() + badge.str_width() > cols && !r.busy() { badge = "" }
+            let scope = if pane is .Room(name) { make_preview("#$name$cwd", cols.saturating_sub(title.str_width() + badge.str_width())) } else { "" }
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
-                v.text(title, tui.TextOptions { foreground: if preview.is_some() { amber() } else { mint() }, bold: true })
+                v.text(title, tui.TextOptions { foreground: if !focused { soft() } else if preview.is_some() { amber() } else { mint() }, bold: true })
                 v.text_untrusted(scope, tui.TextOptions { foreground: ink(), width: .Fill })
                 v.text(badge, tui.TextOptions { foreground: if r.busy() { amber() } else { sky() } })
             }
@@ -147,17 +148,20 @@ fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, rows: u64, pane: Rep
                 foreground: amber(), width: .Fill, height: .Fixed(1),
             })
         }
-        repl_prompt(mut v, r.editor, lines, width, editor, language)
+        repl_prompt(mut v, r.editor, lines, width, editor, language, focused)
         if footer {
             let multiline = r.editor.line_count() > 1
             let help = if preview is .Some(primary) {
-                    if cols >= 50 { "Daemon runs ${primary.label()}  Ctrl+L language  Esc page" }
+                    if !focused { "Daemon runs ${primary.label()}  ; edit" }
+                    else if cols >= 54 { "Daemon runs ${primary.label()}  Ctrl+L language  Esc page" }
+                    else if cols >= 34 { "Daemon runs ${primary.label()}  ^L lang" }
                     else { "Runs ${primary.label()}  ^L switch" }
-                } else if scratch && cols >= 75 { "Enter run  Alt+Enter newline  Tab complete  Ctrl+L language  Esc page" }
+                } else if !focused { "; focus REPL  | hide" }
+                else if scratch && cols >= 75 { "Enter run  Alt+Enter newline  Tab complete  Ctrl+L language  Esc page" }
                 else if scratch && cols >= 44 { "Enter run  Ctrl+L language  Esc page" }
                 else if scratch { "Enter run  ^L lang  Esc page" }
                 else if enabled && !resetting { repl_help(cols, multiline, two) } else { "Esc back" }
-            let reset = if enabled && preview.is_none() && r.phase is .Idle { "  Ctrl+R reset" } else { "" }
+            let reset = if focused && enabled && preview.is_none() && r.phase is .Idle { "  Ctrl+R reset" } else { "" }
             if !two && 1 + help.str_width() + reset.len() <= cols { help.push(reset) }
             v.text(" $help", tui.TextOptions { foreground: soft(), width: .Fill, height: .Fixed(1) })
             if two {
