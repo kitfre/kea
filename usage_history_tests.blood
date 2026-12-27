@@ -32,10 +32,12 @@ test "usage history: local roots only, skip symlinks and duplicate full transcri
         let now = std.sys.Clock.wall().ns / 1000000000
         let pi = "$home/.pi/agent/sessions/project"
         let cant = "$home/.local/share/cant/driver-sessions/pi/room"
+        let llm = "$home/.local/share/cant/llm-usage"
         let brain = "$home/.gemini/antigravity-cli/brain"
         let agy = "$brain/conversation/.system_generated/logs"
         std.sys.Fs.make_dir_all(pi)?
         std.sys.Fs.make_dir_all(cant)?
+        std.sys.Fs.make_dir_all(llm)?
         std.sys.Fs.make_dir_all(agy)?
         let msg = "{\"timestamp\":$now,\"usage\":{\"output\":2}}"
         let plan = "{\"created_at\":$now,\"output_tokens\":7}"
@@ -44,15 +46,22 @@ test "usage history: local roots only, skip symlinks and duplicate full transcri
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, "$msg\n")?
         let _ = std.sys.Fs.write_at(fd, 5 * 1024 * 1024, "\ngarbage\n$msg\n{broken")?
+        let sub_pi = "{\"timestamp\":$now,\"driver\":\"pi\",\"model\":\"openai-codex/gpt-6-luna\",\"op\":\"llm/ask\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10,\"cache_read_tokens\":12,\"total_tokens\":50},\"cost\":{\"total\":0.002}}"
+        let sub_agy = "{\"timestamp\":$now,\"driver\":\"agy\",\"model\":\"gemini-2.5-flash-lite\",\"op\":\"llm/map\",\"usage\":{\"inputTokens\":20,\"outputTokens\":5,\"thinkingTokens\":4,\"cacheReadTokens\":3}}"
+        let sub_bad = "{\"timestamp\":$now,\"driver\":\"pi\",\"model\":\"/tmp/hidden\",\"usage\":{\"total_tokens\":9}}"
         std.sys.write_text("$cant/cant.jsonl", msg)?
+        std.sys.write_text("$llm/2026-12.jsonl", "$sub_pi\n$sub_agy\n$sub_bad\n")?
         std.sys.write_text("$agy/transcript.jsonl", plan)?
         std.sys.write_text("$agy/transcript_full.jsonl", plan)?
         std.sys.Fs.symlink("$pi/main.jsonl", "$cant/link.jsonl")?
         std.sys.Fs.symlink(pi, "$cant/project")?
         let history = read_usage_history(home)
-        assert history.events.len() == 3 && !history.note.is_empty()
+        assert history.events.len() == 6 && !history.note.is_empty()
         assert history.events[0].tokens == 2 && history.events[1].tokens == 2
-        assert history.events[2].harness == "Antigravity" && history.events[2].tokens == 7
+        assert history.events[2].harness == "Pi" && history.events[2].model == "pi" && history.events[2].tokens == 9
+        assert history.events[3].harness == "Antigravity" && history.events[3].model == "gemini-2.5-flash-lite" && history.events[3].tokens == 32 && history.events[3].cache_read == 3
+        assert history.events[4].harness == "Pi" && history.events[4].model == "gpt-6-luna" && history.events[4].tokens == 50 && history.events[4].cache_read == 12 && history.events[4].cost_micros == .Some(2000)
+        assert history.events[5].harness == "Antigravity" && history.events[5].tokens == 7
         std.sys.Fs.symlink(home, "$home/alias")?
         assert read_usage_history("$home/alias").events.is_empty()
     }

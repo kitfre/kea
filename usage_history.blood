@@ -145,6 +145,7 @@ fn read_usage_history(home: str) -> UsageHistory needs { std.sys.Fs, std.sys.Clo
     if !std.text.starts_with(home, "/") || home.len() > 1024 { return move history }
     scan_usage_root("$home/.pi/agent/sessions", .Pi, mut history)
     scan_usage_root("$home/.local/share/cant/driver-sessions/pi", .Pi, mut history)
+    scan_usage_root("$home/.local/share/cant/llm-usage", .CantLlm, mut history)
     scan_usage_root("$home/.gemini/antigravity-cli/brain", .Antigravity, mut history)
     scan_usage_root("$home/.claude/projects", .Claude, mut history)
     scan_usage_root("$home/.codex/sessions", .Codex, mut history)
