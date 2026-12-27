@@ -955,20 +955,20 @@ test "usage screen orders sessions by context occupancy, renders metrics, and ju
 test "quota rollover stages the backup pair until Enter and keeps the saved pair on Esc" {
     let d = Desk.new(.Some(fixture(1)))
     let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
-    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let right = tui.KeyEvent { code: terminal.KEY_RIGHT }
     let _ = d.key(tui.KeyEvent { code: ',' })
     assert d.key(tui.KeyEvent { code: '4' }) == .LoadBackup
     let fb = checked_backup(.Main, .Agy, "original")?
     let _ = d.apply(.BackupLoaded(Backups { main: .Some(fb.clone()), small: .None }), 0)
     assert d.key(enter) == .Stay && d.cfg.editor.text() == "original"
-    assert d.key(tab) == .Stay && d.cfg.editor.text().is_empty()
+    assert d.key(right) == .Stay && d.cfg.editor.text().is_empty()
     assert d.key(enter) == .SaveBackup
     assert d.plan(.SaveBackup).is_none() && d.cfg.edit is .Backup(.Some(.Pi))
     let _ = d.cfg.editor.paste("provider/new")
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
     assert d.cfg.backup is .Ready(saved) && saved.main == .Some(fb.clone())
     let _ = d.key(enter)
-    let _ = d.key(tab)
+    let _ = d.key(right)
     let _ = d.cfg.editor.paste("provider/new")
     let cmd = d.plan(.SaveBackup)
     assert cmd is .Some(.Backup(.Save { target: .Main, expected: .Some(old), next: .Some(next) })) && old == fb && next.driver is .Pi && next.model == "provider/new"

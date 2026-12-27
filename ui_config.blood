@@ -239,6 +239,16 @@ priv fn backup_row(mut v: tui.View<Intent>, label: str, backup: Option<Backup>, 
     }
 }
 
+priv fn BackupModels.hint(m: BackupModels, width: u64) -> str {
+    let n = m.hits.len()
+    if m.ticket != 0 { return "Tab · loading models…" }
+    if m.ids.is_empty() { return "No models listed · type an ID" }
+    let .Some(next) = m.next_match(false) else { return "Tab · no matches" }
+    let action = if width < 42 { "Tab" } else if m.cursor.is_some() { "Tab next" } else { "Tab complete" }
+    let count = if width < 42 { "$n" } else if n == 1 { "1 match" } else { "$n matches" }
+    "$action · $count  ${m.ids[m.hits[next]]}"
+}
+
 priv fn draw_config_agents(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     let cfg = d.cfg
     let compact = height < 8
@@ -251,7 +261,7 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, d: Desk, width: u64, height:
         let title = if cfg.agent_row is .Backup(.Main) { "Main agents" } else { "Small agents" }
         v.text("  $title", tui.TextOptions { height: .Fixed(1), foreground: sky(), bold: true })
         let label = if driver is .Some(kind) { kind.label() } else { "Off" }
-        v.text("  Driver   ‹ $label ›  Tab to cycle", tui.TextOptions { height: .Fixed(1), foreground: mint(), bold: true })
+        v.text("  Driver   ← $label →", tui.TextOptions { height: .Fixed(1), foreground: mint(), bold: true })
         if driver.is_none() {
             v.text("  Enter disables this backup globally", tui.TextOptions { foreground: amber() })
         } else {
@@ -259,6 +269,10 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, d: Desk, width: u64, height:
                 v.text("  Model    ", tui.TextOptions { foreground: mint() })
                 let hint = if cfg.agent_row is .Backup(.Small) { "Blank: driver default" } else { "Backup model ID" }
                 draw_wrapped_editor(mut v, cfg.editor, hint, std.num.max(1u64, width.saturating_sub(12)), 1, true)
+            }
+            if height >= 2 {
+                let hint = make_preview(cfg.models.hint(width), width.saturating_sub(2))
+                v.text_untrusted("  $hint", tui.TextOptions { height: .Fixed(1), width: .Fill, foreground: sky() })
             }
         }
         focus = v.last_node_index()
@@ -388,7 +402,11 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
     if d.voice_setup_open() { return voice_setup_help(d, cols) }
     if d.cfg.edit is .AddWorkspace && d.folders.menu_help() is .Some(help) { return help.clone() }
     if !d.cfg.notice.is_empty() { return d.cfg.notice.clone() }
-    if d.cfg.edit is .Backup(_) { return "Tab driver   Enter save   Esc cancel" }
+    if d.cfg.edit is .Backup(_) {
+        return if cols < 38 { "←→ driver  Enter save  Esc" }
+            else if cols < 60 || d.cfg.edit is .Backup(.None) { "←→ driver   Enter save   Esc cancel" }
+            else { "←→ driver   Shift+Tab previous   Enter save   Esc cancel" }
+    }
     if d.cfg.edit is .AddWorkspace {
         return if cols < 42 { "Tab complete  Enter attach  Esc" } else { "Tab complete   Enter attach   Esc cancel" }
     }

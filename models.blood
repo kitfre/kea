@@ -45,29 +45,34 @@ priv fn ModelPicker.add(mut p: ModelPicker, mut index: Map<str, u64>, move choic
     p.fields.push(move fields)
 }
 
-priv struct ModelRank { index: u64, contiguous: u64, score: i64 }
+priv struct ModelRank { index: u64, prefix: bool, contiguous: u64, score: i64 }
 
 priv fn ModelPicker.filter(mut p: ModelPicker) {
     p.shown = false
     p.cursor = 0
-    p.hits.clear()
-    let query = std.text.lower(p.query.text().trim())
+    p.hits = model_hits(p.fields, p.query.text(), false, p.current)
+}
+
+fn model_hits(fields: Vec<Vec<str>>, text: str, prefer_prefix: bool, current: Option<u64> = .None) -> Vec<u64> {
+    let hits = Vec.new<u64>()
+    let query = std.text.lower(text.trim())
     if query.is_empty() {
-        if p.current is .Some(i) { p.hits.push(i) }
-        for i in 0..p.choices.len() { if p.current != .Some(i) { p.hits.push(i) } }
-        return
+        if current is .Some(i) { hits.push(i) }
+        for i in 0..fields.len() { if current != .Some(i) { hits.push(i) } }
+        return move hits
     }
     let words = query.replace("\t", " ").split(" ")
     let ranks = Vec.new<ModelRank>()
-    for i in 0..p.fields.len() {
-        let rank = ModelRank { index: i, contiguous: 0, score: 0 }
+    for i in 0..fields.len() {
+        let rank = ModelRank { index: i, prefix: false, contiguous: 0, score: 0 }
         let matches = for word in words {
             if word.is_empty() { continue }
             // Terms can use different fields, but "gem" can't take g from agy and em from sea-foam.
             let best: Option<i64> = .None
             let contiguous = false
-            for field in p.fields[i] {
+            for field in fields[i] {
                 let .Some(score) = tui.fuzzy_score(word, field) else { continue }
+                if prefer_prefix && field.starts_with(query) { rank.prefix = true }
                 if field.contains(word) { contiguous = true }
                 if best is .Some(prev) && prev >= score { continue }
                 best = .Some(score)
@@ -79,11 +84,13 @@ priv fn ModelPicker.filter(mut p: ModelPicker) {
         if matches { ranks.push(rank) }
     }
     ranks.sort_by { a, b =>
+        if a.prefix != b.prefix { return if a.prefix { .Less } else { .Greater } }
         if a.contiguous != b.contiguous { return if a.contiguous > b.contiguous { .Less } else { .Greater } }
         if a.score != b.score { return if a.score > b.score { .Less } else { .Greater } }
         if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
     }
-    for rank in ranks { p.hits.push(rank.index) }
+    for rank in ranks { hits.push(rank.index) }
+    move hits
 }
 
 priv fn Desk.eligible_model_agent(d: Desk) -> Option<u64> {
@@ -132,15 +139,29 @@ fn Desk.check_models(mut d: Desk, reset: bool = false) {
 }
 
 fn Desk.plan_models(mut d: Desk) -> Option<Command> {
-    d.check_models()
-    if !(d.mode is .PickModel) || !d.ctx.models.loading || d.ctx.models.ticket != 0 { return .None }
-    d.ctx.model_ticket += 1
-    d.ctx.models.ticket = d.ctx.model_ticket
-    .Some(.LoadModels { ticket: d.ctx.model_ticket })
+    // Both editors use the same worker reply, so tickets must be unique across them.
+    let ticket = d.ctx.model_ticket + 1
+    if d.mode is .Config && d.cfg.edit is .Backup(_) {
+        if d.cfg.models.ticket != 0 { return .None }
+        d.cfg.models.ticket = ticket
+    } else {
+        d.check_models()
+        if !(d.mode is .PickModel) || !d.ctx.models.loading || d.ctx.models.ticket != 0 { return .None }
+        d.ctx.models.ticket = ticket
+    }
+    d.ctx.model_ticket = ticket
+    .Some(.LoadModels { ticket })
 }
 
 fn Desk.finish_models(mut d: Desk, ticket: u64, move reply: Result<Vec<ModelChoice>, Problem>) {
-    if ticket == 0 || ticket != d.ctx.models.ticket || !d.ctx.models.loading { return }
+    if ticket == 0 { return }
+    if d.mode is .Config && d.cfg.edit is .Backup(_) && ticket == d.cfg.models.ticket {
+        d.cfg.models.ticket = 0
+        if reply is .Ok(catalog) { d.cfg.models.catalog = move catalog }
+        d.backup_choices()
+        return
+    }
+    if ticket != d.ctx.models.ticket || !d.ctx.models.loading { return }
     d.check_models()
     let .Some(i) = d.model_target() else { return }
     let sess = d.live.agents[i].session

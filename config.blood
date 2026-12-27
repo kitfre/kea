@@ -50,6 +50,7 @@ struct ConfigState {
     agent_row: AgentRow = .Backup(.Main),
     default_change: Option<DefaultChange> = .None,
     backup: BackupState = .Unloaded,
+    models: BackupModels = BackupModels {},
     room_cursor: u64 = 0,
     prompt_cursor: u64 = 0,
     skill_cursor: u64 = 0,
@@ -69,6 +70,90 @@ struct ConfigState {
     scroll: ConfigScroll = ConfigScroll {},
     editor: tui.TextInputState,
     notice: str = "",
+}
+
+// The candidate set belongs to one edit. A completion replaces the editor text,
+// not the filtered hits, so another Tab still cycles the original query.
+struct BackupModels {
+    ticket: u64 = 0,
+    catalog: Vec<ModelChoice> = [],
+    ids: Vec<str> = [],
+    fields: Vec<Vec<str>> = [],
+    hits: Vec<u64> = [],
+    cursor: Option<u64> = .None,
+}
+
+priv fn BackupModels.add(mut m: BackupModels, mut index: Map<str, u64>, target: BackupTarget, driver: BackupDriver,
+                         id: str, label: str, canonical: str = "") {
+    if !valid_model_id(id) { return }
+    // Pi's provider/model is the raw ID. A canonical slug can name several providers.
+    let checked = try checked_backup(target, driver, id)
+    if checked is .Err(_) { return }
+    let key = std.text.lower(id)
+    let i = index.lookup(key) ?? m.ids.len()
+    if i == m.ids.len() {
+        index.insert(key.clone(), i)
+        m.ids.push(id.clone())
+        m.fields.push([move key])
+    }
+    m.fields[i].push(std.text.lower(label))
+    if !canonical.is_empty() { m.fields[i].push(std.text.lower(canonical)) }
+}
+
+fn ConfigState.filter_backup(mut cfg: ConfigState) {
+    cfg.models.cursor = .None
+    cfg.models.hits = model_hits(cfg.models.fields, cfg.editor.text(), true)
+}
+
+fn Desk.backup_choices(mut d: Desk) {
+    let .Backup(target) = d.cfg.agent_row else { return }
+    let choices = BackupModels {}
+    if d.cfg.edit is .Backup(.Some(driver)) {
+        let name = driver.label()
+        let index = Map.new<str, u64>()
+        for agent in d.live.agents {
+            if agent.session.driver != name { continue }
+            for m in agent.session.available_models {
+                choices.add(mut index, target, driver, m.id, m.label)
+            }
+        }
+        for choice in d.cfg.models.catalog {
+            if choice.driver == name {
+                choices.add(mut index, target, driver, choice.id, choice.label, choice.canonical)
+            }
+        }
+    }
+    choices.catalog = move d.cfg.models.catalog
+    d.cfg.models = move choices
+    d.cfg.filter_backup()
+}
+
+fn BackupModels.next_match(m: BackupModels, back: bool) -> Option<u64> {
+    let n = m.hits.len()
+    if n == 0 { return .None }
+    if m.cursor is .Some(i) { return .Some(if back { (i + n - 1) % n } else { (i + 1) % n }) }
+    .Some(if back { n - 1 } else { 0 })
+}
+
+priv fn ConfigState.complete_backup(mut cfg: ConfigState, back: bool) {
+    let .Some(cursor) = cfg.models.next_match(back) else { return }
+    cfg.models.cursor = .Some(cursor)
+    cfg.editor.set_text(cfg.models.ids[cfg.models.hits[cursor]].clone())
+    cfg.notice = ""
+}
+
+priv fn Desk.step_backup_driver(mut d: Desk, current: Option<BackupDriver>, right: bool) {
+    let last: Option<BackupDriver> = if d.cfg.agent_row is .Backup(.Main) { .Some(.Codex) } else { .Some(.Pi) }
+    let next: Option<BackupDriver> = match current {
+        .None => if right { .Some(.Agy) } else { last },
+        .Some(.Agy) => if right { .Some(.Pi) } else { .None },
+        .Some(.Pi) => if !right { .Some(.Agy) } else if current == last { .None } else { last },
+        .Some(.Codex) => if right { .None } else { .Some(.Pi) },
+    }
+    d.cfg.edit = .Backup(next)
+    d.cfg.editor.clear()
+    d.cfg.notice = ""
+    if d.cfg.models.ticket == 0 { d.backup_choices() }
 }
 
 fn prompt_slot_label(idx: u64) -> str {
@@ -225,6 +310,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.scroll.follow = true
         if d.cfg.edit is .AddWorkspace && d.folder_key(key) is .Some(intent) { return intent }
         if c == terminal.KEY_ESCAPE {
+            if d.cfg.edit is .Backup(_) { d.cfg.models = BackupModels {} }
             d.cfg.edit = .None
             d.cfg.notice = ""
             return .Stay
@@ -238,18 +324,16 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         }
         if d.cfg.edit is .Backup(driver) {
             if c == terminal.KEY_TAB {
-                let next: Option<BackupDriver> = match driver {
-                    .Some(.Agy) => .Some(.Pi), .Some(.Pi) => if d.cfg.agent_row is .Backup(.Main) { .Some(.Codex) } else { .None },
-                    .Some(.Codex) => .None, .None => .Some(.Agy),
+                if key.kind == terminal.KEY_PRESS && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) {
+                    d.cfg.complete_backup(key.mods == terminal.MOD_SHIFT)
                 }
-                d.cfg.edit = .Backup(next)
-                d.cfg.editor.clear()
-                d.cfg.notice = ""
+            } else if key.mods == 0 && (c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT) {
+                if key.kind == terminal.KEY_PRESS { d.step_backup_driver(driver, c == terminal.KEY_RIGHT) }
             } else if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
                 return .SaveBackup
-            } else if driver.is_some() {
+            } else if driver.is_some() && d.cfg.editor.handle_key(key) is .Changed {
                 d.cfg.notice = ""
-                let _ = d.cfg.editor.handle_key(key)
+                d.cfg.filter_backup()
             }
             return .Stay
         }
@@ -413,6 +497,9 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
                     d.cfg.edit = .Backup(.Some(.Agy))
                 }
                 d.cfg.notice = ""
+                d.cfg.models = BackupModels {}
+                if d.online { return .LoadModels }
+                d.backup_choices()
             }
         },
         .Skills => {

@@ -106,7 +106,12 @@ u            Usage when enabled
 v            Dictate with Voice enabled
 ```
 
-In Agents, move past the two backup rows to Defaults. Press `Enter`
+In Agents, press `Enter` on a backup row. Use `←` or `→` to change
+the driver or choose Off. Type a model ID, or use `Tab` to complete
+and cycle matches (`Shift+Tab` goes back). `Enter` saves, `Esc`
+cancels. For small agents, leave the model blank for the driver default.
+
+Move past the two backup rows to Defaults. Press `Enter`
 to edit the default steward handle or Quick Ask name, then `Enter`
 to save. On Quick Ask color, `←`, `→` or `Enter` cycles and saves.
 

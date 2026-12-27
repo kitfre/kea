@@ -1,0 +1,99 @@
+namespace kea
+
+priv fn backup_desk() -> Desk {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    let _ = d.key(tui.KeyEvent { code: ',' })
+    assert d.key(tui.KeyEvent { code: '4' }) == .LoadBackup
+    let _ = d.apply(.BackupLoaded(Backups { main: .None, small: .None }), 0)
+    move d
+}
+
+priv fn edit_backup(mut d: Desk) -> u64 {
+    let edit = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert edit == .LoadModels
+    let .Some(.LoadModels { ticket }) = d.plan(edit) else { assert false; return 0 }
+    assert d.plan(edit).is_none()
+    ticket
+}
+
+test "Backup models: merge live and catalog aliases, cycle the original matches, then reset on edits" {
+    let d = backup_desk()
+    d.live.seed([Session {
+        id: "s", driver: "agy", status: "idle", channel: .Some("ch-7"),
+        available_models: [ModelOption { id: "blue-fern", label: "Fern" }, ModelOption { id: "jade", label: "Jade" }],
+    }], 1)
+    let ticket = edit_backup(mut d)
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let back = tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 3 } }, b"FER")
+    let _ = d.apply(.ModelsLoaded { ticket, reply: .Ok([
+        ModelChoice { driver: "agy", id: "blue-fern", label: "Blue" },
+        ModelChoice { driver: "agy", id: "raw-2", canonical: "sea-fern", label: "Sea" },
+        ModelChoice { driver: "pi", id: "labs/fern", label: "Fern" },
+    ]) }, 2)
+    assert d.cfg.editor.text() == "FER" && d.cfg.models.hits.len() == 2
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "blue-fern"
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "raw-2"
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "blue-fern"
+    assert d.key(back) == .Stay && d.cfg.editor.text() == "raw-2"
+    let _ = d.key(tui.KeyEvent { code: 'z' })
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "raw-2z"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_RIGHT })
+    assert d.cfg.edit is .Backup(.Some(.Pi)) && d.cfg.editor.text().is_empty()
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "labs/fern"
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 2 } }, b"-x")
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "labs/fern-x"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 2 } }, b"jd")
+    assert d.key(tab) == .Stay && d.cfg.editor.text() == "jade"
+}
+
+test "Backup models: small agents skip codex and only complete valid Pi provider IDs" {
+    let d = backup_desk()
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    let ticket = edit_backup(mut d)
+    let left = tui.KeyEvent { code: terminal.KEY_LEFT }
+    assert d.key(left) == .Stay && d.cfg.edit is .Backup(.None)
+    assert d.key(left) == .Stay && d.cfg.edit is .Backup(.Some(.Pi))
+    d.finish_models(ticket, .Ok([
+        ModelChoice { driver: "pi", id: "bare", label: "Bare" },
+        ModelChoice { driver: "pi", id: "labs/fern", canonical: "fern", label: "Fern" },
+    ]))
+    assert d.cfg.models.hits.len() == 1
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let save = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert d.plan(save) is .Some(.Backup(.Save { target: .Small, next: .Some(fb), .. })) && fb.driver is .Pi && fb.model == "labs/fern"
+}
+
+test "Backup models: canceled loads stay stale and unavailable catalogs never block manual entry" {
+    let d = backup_desk()
+    let old = edit_backup(mut d)
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let fresh = edit_backup(mut d)
+    d.finish_models(old, .Ok([ModelChoice { driver: "agy", id: "willow", label: "Willow" }]))
+    let _ = d.key(tui.KeyEvent { code: 'w' })
+    assert fresh != old && d.cfg.models.ticket == fresh
+    d.finish_models(fresh, .Err(Problem { reason: "unavailable" }))
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay && d.cfg.editor.text() == "w"
+    let save = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert d.plan(save) is .Some(.Backup(.Save { target: .Main, next: .Some(fb), .. })) && fb.model == "w"
+}
+
+test "Backup models: narrow and wide Agents frames preview the next completion" {
+    let d = backup_desk()
+    let ticket = edit_backup(mut d)
+    d.finish_models(ticket, .Ok([
+        ModelChoice { driver: "agy", id: "fern-1", label: "Green" },
+        ModelChoice { driver: "agy", id: "fern-2", label: "Blue" },
+    ]))
+    let app = tui.TestApp.new<Intent>(100, 16)
+    d.test_frame(mut app)
+    assert app.contains("Tab complete") && app.contains("2 matches") && app.contains("fern-1")
+    assert app.contains("Shift+Tab previous") && app.contains("← agy →")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    d.cfg.theme_cursor = 2
+    app.resize(32, 8)
+    d.test_frame(mut app)
+    assert app.rt.mode is .Light && app.contains("Tab · 2") && app.contains("fern-1") && app.contains("fern-2")
+}

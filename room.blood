@@ -309,6 +309,7 @@ fn Desk.reset_room_panels(mut d: Desk) {
     d.ctx.notice = ""
     d.cfg.invalidate_skills()
     d.cfg.hook_panel = .None
+    d.cfg.models = BackupModels {}
     d.cfg.edit = .None
     d.cfg.notice = ""
 }
@@ -644,7 +645,10 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             } else if d.mode is .Notes {
                 if d.notes.editing() && d.notes.work is .Idle { let _ = d.notes.editor.paste(text) }
             } else if d.mode is .Config && !(d.cfg.edit is .None) {
-                let _ = d.cfg.editor.paste(text)
+                if d.cfg.editor.paste(text) && d.cfg.edit is .Backup(_) {
+                    d.cfg.notice = ""
+                    d.cfg.filter_backup()
+                }
             } else if d.mode is .NewRoom {
                 if d.nav.new_field == 0 { let _ = d.nav.new_name.paste(text) }
                 else { let _ = d.nav.new_ws.paste(text) }
