@@ -1,0 +1,151 @@
+namespace kea
+
+@derive(Copy, Eq)
+enum FrictionUrgency { Low, Medium, High }
+
+fn FrictionUrgency.next(u: FrictionUrgency) -> FrictionUrgency {
+    match u { .Low => .Medium, .Medium => .High, .High => .Low }
+}
+
+fn FrictionUrgency.label(u: FrictionUrgency) -> str {
+    match u { .Low => "low", .Medium => "medium", .High => "high" }
+}
+
+priv fn FrictionUrgency.rank(u: FrictionUrgency) -> u64 {
+    match u { .Low => 0, .Medium => 1, .High => 2 }
+}
+
+struct BoardFriction {
+    id: str, summary: str, area: str = "", impact: str = "", goal: str = "", by: str = "", ref: str = "",
+    fixed: bool = false, hits: u64 = 1, urgency: FrictionUrgency = .Medium, seen_by: Vec<str> = [],
+    slot: u64 = 0, // original array index in this binding revision, never the sorted index
+}
+
+struct FrictionSource {
+    rev: u64 = 0, doc: Option<str> = .None, rows: std.json.Value = .Null, high: u64 = 0,
+}
+
+priv fn friction_text(row: std.json.Value, key: str) -> str {
+    let .Some(field) = row.get_view(key) else { return "" }
+    clean_one_line(field.as_str_view() ?? "")
+}
+
+priv fn friction_urgency(row: std.json.Value) -> FrictionUrgency {
+    match friction_text(row, "urgency") { "high" => .High, "low" => .Low, _ => .Medium }
+}
+
+priv fn friction_number(id: str) -> u64 { std.num.parse_u64(id.strip_prefix("F") ?? id) ?? 0 }
+
+const HOT_HITS: u64 = 3
+
+fn friction_handles(mut handles: Vec<str>, row: std.json.Value) {
+    let .Some(.List { items }) = row.get_view("seen_by") else { return }
+    let seen = Set.new<str>()
+    for handle in handles { let _ = seen.insert(handle.clone()) }
+    for i in 0..items.len() {
+        let handle = clean_one_line(items.get(i).as_str_view() ?? "")
+        if !handle.is_empty() && seen.insert(handle.clone()) { handles.push(move handle) }
+    }
+}
+
+fn friction_peers(handles: Vec<str>) -> std.json.Value {
+    let peers = std.buf.new<std.json.Value>()
+    for handle in handles { peers.push(.Str { value: handle.clone() }) }
+    .List { items: move peers }
+}
+
+fn BoardBook.read_frictions(mut book: BoardBook, move source: FrictionSource) {
+    book.frictions.clear()
+    book.source = move source
+    let .List { items } = book.source.rows else { return }
+    for i in 0..items.len() {
+        let row = items.get(i)
+        let id = friction_text(row, "id")
+        book.source.high = std.num.max(book.source.high, friction_number(id))
+        let status = friction_text(row, "status")
+        let summary = friction_text(row, "summary")
+        if id.is_empty() || summary.is_empty() || (status != "open" && status != "fixed") { continue }
+        let card = BoardFriction {
+            id, summary, urgency: friction_urgency(row), slot: i, fixed: status == "fixed",
+            hits: (row.get("hits") ?? .Null).as_u64() ?? 1,
+            area: friction_text(row, "area"), goal: friction_text(row, "goal"), impact: friction_text(row, "impact"),
+            by: friction_text(row, "by"), ref: friction_text(row, "ref"),
+        }
+        friction_handles(mut card.seen_by, row)
+        book.frictions.push(move card)
+    }
+    book.frictions.sort_by { a, b =>
+        if a.fixed != b.fixed { return if a.fixed { .Greater } else { .Less } }
+        if a.urgency != b.urgency { return if a.urgency.rank() > b.urgency.rank() { .Less } else { .Greater } }
+        if a.hits != b.hits { return if a.hits > b.hits { .Less } else { .Greater } }
+        let x = friction_number(a.id)
+        let y = friction_number(b.id)
+        if x != y { return if x > y { .Less } else { .Greater } }
+        std.text.cmp(b.id, a.id)
+    }
+}
+
+fn BoardBook.friction_count(book: BoardBook, fixed: bool = false) -> u64 {
+    if !fixed {
+        for i in 0..book.frictions.len() { if book.frictions[i].fixed { return i } }
+    }
+    book.frictions.len()
+}
+
+@derive(Copy, Eq)
+enum FrictionAction { Bump, Cycle, Toggle, Add, Edit, Send }
+
+// Patch just the requested fields in the original array. Even a malformed
+// neighbor, an unknown extension or an exact large integer survives the CAS.
+fn FrictionSource.patch(move source: FrictionSource, move card: BoardFriction, action: FrictionAction, who: str)
+    -> std.json.Value fails { Problem } {
+    if source.rev == 0 { source.rows = .List { items: std.buf.new<std.json.Value>() } }
+    let .List { items } = move source.rows else { fail Problem { reason: "Expected room/frictions array" } }
+    let i = card.slot
+    if !(action is .Add) && (i >= items.len() || friction_text(items.get(i), "id") != card.id) {
+        fail Problem { reason: "Friction changed" }
+    }
+    let patch = std.json.object()
+    match action {
+        .Add | .Edit => {
+            if card.summary.trim().is_empty() { fail Problem { reason: "Write a summary first" } }
+            if action is .Add {
+                patch.push("id", .Str { value: card.id.clone() })
+                patch.push("by", .Str { value: who.clone() })
+                patch.push("hits", std.json.Value.from_u64(1))
+                patch.push("status", .Str { value: "open" })
+            }
+            // Compare to the same one-line projections the form displayed. An
+            // untouched value can be absent, multiline or even structured JSON.
+            for (key, text) in [("summary", card.summary.clone()), ("area", card.area.clone()),
+                                ("impact", card.impact.clone()), ("goal", card.goal.clone()), ("ref", card.ref.clone())] {
+                if action is .Add || text != friction_text(items.get(i), key) {
+                    patch.push(key, .Str { value: text.clone() })
+                }
+            }
+            if action is .Add || card.urgency != friction_urgency(items.get(i)) {
+                patch.push("urgency", .Str { value: card.urgency.label() })
+            }
+        },
+        .Toggle => patch.push("status", .Str { value: if card.fixed { "open" } else { "fixed" } }),
+        .Cycle => patch.push("urgency", .Str { value: card.urgency.next().label() }),
+        .Bump => {
+            let hits = card.hits.checked_add(1) ?? fail Problem { reason: "Hit count overflow" }
+            patch.push("hits", std.json.Value.from_u64(hits))
+            if hits >= HOT_HITS { patch.push("urgency", .Str { value: "high" }) }
+        },
+        .Send => fail Problem { reason: "Not a friction edit" },
+    }
+    if action is .Add | .Bump {
+        let handle = clean_one_line(who)
+        if !handle.is_empty() && !card.seen_by.contains(handle) { card.seen_by.push(move handle) }
+        patch.push("seen_by", friction_peers(card.seen_by))
+    }
+    let fields = std.json.ObjectBuilder.finish(move patch)
+    if action is .Add { items.push(move fields) }
+    else {
+        let row = board_merge(fields, items.get(i), "frictions")?
+        items.set(i, move row)
+    }
+    .List { items: move items }
+}

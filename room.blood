@@ -45,6 +45,7 @@ enum Intent {
     Notes(NoteAction),
     SaveVoiceNote,
     LoadBoard,
+    Friction(FrictionAction),
     Pool,
     SubmitAsk,
     Eval,
@@ -102,6 +103,7 @@ struct Desk {
     peek: FilePeek = FilePeek {},
     peek_notice: str = "",
     home: str = "",
+    local_session: str = "",
     mode: Mode,
     draft: tui.TextInputState,
     status: str = "",
@@ -457,6 +459,10 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if (c == 'n' || c == 'N') && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && key.kind == terminal.KEY_PRESS {
         return d.open_notes(c == 'N' || key.mods == terminal.MOD_SHIFT)
     }
+    if key.kind == terminal.KEY_PRESS && d.mode is .Read && d.room is .Some(room) && !room.ephemeral
+        && ((c == 'F' && key.mods == 0) || ((c == 'f' || c == 'F') && key.mods == terminal.MOD_SHIFT)) {
+        return d.open_board(.Frictions)
+    }
     if key.mods != 0 { return .Stay }
     if c == 'w' && key.kind == terminal.KEY_PRESS { return d.open_slots() }
     if c == 'b' && key.kind == terminal.KEY_PRESS && d.mode is .Read && d.room is .Some(room) && !room.ephemeral {
@@ -623,12 +629,14 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
     match event {
         .Key { code, mods, kind, .. } => d.key(tui.KeyEvent { code, mods, kind }),
         .Paste { span } => {
-            if d.voice.recording() || d.mode is .Board { return .Stay }
+            if d.voice.recording() { return .Stay }
             d.stream.deselect()
             if d.editing_folder() { d.folders.dismiss() }
             let start = span.off.to_u64()
             let text = std.text.from_utf8_slice(rx[start..start + span.len.to_u64()]) ?? ""
-            if d.line.is_some() {
+            if d.mode is .Board {
+                d.board.friction.paste(text)
+            } else if d.line.is_some() {
                 d.command_paste(text)
             } else if d.peek_visible() && d.peek.focused {
                 if d.peek.searching { let _ = d.peek.search_editor.paste(text) }
@@ -707,7 +715,10 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                         if d.pool.panel is .List | .Diff { .. } { return d.slots_key(tui.KeyEvent { code }) }
                         return .Stay
                     }
-                    if d.mode is .Board { return d.board_key(tui.KeyEvent { code }) }
+                    if d.mode is .Board {
+                        if d.board.friction.editing() { return .Stay }
+                        return d.board_key(tui.KeyEvent { code })
+                    }
                     if !d.notes.editing() { return d.notes_key(tui.KeyEvent { code }) }
                 }
                 return .Stay

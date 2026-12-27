@@ -41,7 +41,7 @@ test "Board overview: live failure outranks stale active and wide cards share a 
         for y in 0..28 {
             if app.row(y).contains("Keep Notes editable") && app.row(y).contains("What ships first?") { paired = true }
         }
-        assert paired && app.contains("2 of 16") && app.contains("F4  Missing wake event")
+        assert paired && app.contains("2 of 16") && app.contains("F4 medium ×1  Missing wake event")
         assert app.contains("3 of 52") && app.contains("→ Ledger") && app.contains("R52  Draft restored")
         assert app.contains("R50  Tabs verified") && !app.contains("Older receipt") && !app.contains("private log")
         assert !app.contains("Older decision")
@@ -51,7 +51,7 @@ test "Board overview: live failure outranks stale active and wide cards share a 
         let _ = app.draw { mut v => draw_board(mut v, mut d) }
         let _ = d.board_key(tui.KeyEvent { code: 'G' })
         let _ = app.draw { mut v => draw_board(mut v, mut d) }
-        assert app.contains("Older decision") && app.contains("F6  Missing key") && !app.contains("Older receipt")
+        assert app.contains("Older decision") && app.contains("F6 medium ×1  Missing key") && !app.contains("Older receipt")
         assert app.contains("Area  Input") && app.contains("Impact  Cannot send")
     }
 }

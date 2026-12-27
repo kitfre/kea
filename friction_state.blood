@@ -1,0 +1,132 @@
+namespace kea
+
+enum FrictionMode { Cards, Add, Edit, Pick, Draft(FrictionRoom) }
+struct FrictionView {
+    mode: FrictionMode = .Cards, cursor: u64 = 0, show_fixed: bool = false,
+    busy: bool = false, stale: bool = false,
+    fields: Vec<tui.TextInputState> = [], field: u64 = 0, urgency: FrictionUrgency = .Medium,
+    targets: Vec<FrictionRoom> = [], pick: u64 = 0, draft: tui.TextInputState = tui.TextInputState.multiline(),
+}
+
+fn FrictionView.editing(f: FrictionView) -> bool { f.mode is .Add | .Edit | .Draft(_) }
+
+fn FrictionView.close(mut f: FrictionView) {
+    f.mode = .Cards
+    f.fields.clear()
+    f.targets.clear()
+    f.draft.clear()
+}
+
+fn FrictionView.paste(mut f: FrictionView, text: str) {
+    if f.busy { return }
+    if f.mode is .Draft(_) { let _ = f.draft.paste(text) }
+    if f.mode is .Edit | .Add { let _ = f.fields[f.field].paste(clean_one_line(text)) }
+}
+
+priv fn FrictionView.form(mut f: FrictionView, card: BoardFriction) {
+    f.mode = if card.id.is_empty() { .Add } else { .Edit }
+    f.urgency = card.urgency
+    f.field = 0
+    f.fields.clear()
+    for text in [card.summary.clone(), card.area.clone(), card.impact.clone(), card.goal.clone(), card.ref.clone()] {
+        let editor = tui.TextInputState.single_line()
+        editor.set_text(text.clone())
+        f.fields.push(move editor)
+    }
+}
+
+fn Desk.friction_modal_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let fresh = key.kind == terminal.KEY_PRESS
+    if fresh && c == terminal.KEY_ESCAPE && key.mods == 0 {
+        d.board.friction.close()
+        d.board.notice = ""
+        if d.board.dirty && !d.board.friction.stale { return .LoadBoard }
+        return .Stay
+    }
+    if d.board.friction.mode is .Pick {
+        if key.mods != 0 { return .Stay }
+        let i = d.board.friction.pick
+        if c == 'j' || c == terminal.KEY_DOWN { d.board.friction.pick = std.num.min(i + 1, d.board.friction.targets.len() - 1) }
+        if c == 'k' || c == terminal.KEY_UP { d.board.friction.pick = i.saturating_sub(1) }
+        if fresh && c == terminal.KEY_ENTER && d.room is .Some(room) {
+            let card = d.board.book.frictions[d.board.friction.cursor]
+            d.board.friction.draft.set_text(card.quote(room.name))
+            d.board.friction.mode = .Draft(FrictionRoom {
+                id: room.id.clone(), name: room.name.clone(), visibility: room.visibility.clone(),
+            })
+        }
+        return .Stay
+    }
+    d.board.friction.edit_key(key)
+}
+
+priv fn FrictionView.edit_key(mut f: FrictionView, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let fresh = key.kind == terminal.KEY_PRESS
+    if f.mode is .Draft(_) {
+        if fresh && key.mods == terminal.MOD_CTRL && (c == 's' || c == 'S') { return .Friction(.Send) }
+        if key.mods == 0 && c == terminal.KEY_ENTER {
+            if fresh { let _ = f.draft.insert("\n") }
+        } else { let _ = f.draft.handle_key(key) }
+        return .Stay
+    }
+    if key.mods == 0 {
+        if c == terminal.KEY_TAB { if fresh { f.urgency = f.urgency.next() }; return .Stay }
+        if c == terminal.KEY_DOWN { f.field = std.num.min(f.field + 1, f.fields.len() - 1); return .Stay }
+        if c == terminal.KEY_UP { f.field = f.field.saturating_sub(1); return .Stay }
+        if fresh && c == terminal.KEY_ENTER { return if f.mode is .Add { .Friction(.Add) } else { .Friction(.Edit) } }
+    }
+    let _ = f.fields[f.field].handle_key(key)
+    .Stay
+}
+
+fn Desk.friction_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if !d.board.loaded || d.board.loading { return .Stay }
+    let c = key.code
+    let fresh = key.kind == terminal.KEY_PRESS
+    let i = d.board.friction.cursor
+    let count = d.board.book.friction_count(d.board.friction.show_fixed)
+    if fresh && key.mods == 0 && c == 'd' {
+        d.board.friction.show_fixed = !d.board.friction.show_fixed
+        d.board.friction.cursor = std.num.min(i, d.board.book.friction_count(d.board.friction.show_fixed).saturating_sub(1))
+        return .Stay
+    }
+    if fresh && key.mods == 0 && c == 'a' && !d.board.friction.stale {
+        d.board.friction.form(BoardFriction { id: "", summary: "" })
+        d.board.notice = ""
+        return .Stay
+    }
+    if i >= count { return .Stay }
+    if fresh && c == terminal.KEY_ENTER && key.mods == 0 {
+        d.board.show(.Frictions, true)
+        return .Stay
+    }
+    if fresh && !d.board.friction.stale {
+        if c == '+' || c == '=' { return .Friction(.Bump) }
+        if c == 's' || c == 'S' {
+            if d.board.book.frictions[i].fixed { d.board.notice = "Reopen before sending"; return .Stay }
+            let targets = friction_targets(d.nav.channels, d.id(), d.local_session)
+            if targets.is_empty() { d.board.notice = "No other joined permanent rooms"; return .Stay }
+            d.board.friction.targets = move targets
+            d.board.friction.pick = 0
+            d.board.friction.mode = .Pick
+            d.board.notice = ""
+            return .Stay
+        }
+        if key.mods == 0 {
+            if c == 'u' { return .Friction(.Cycle) }
+            if c == 'x' || c == ' ' { return .Friction(.Toggle) }
+            if c == 'e' { d.board.friction.form(d.board.book.frictions[i]); d.board.notice = ""; return .Stay }
+        }
+    }
+    let stride = note_columns(d.cols)
+    let last = count - 1
+    d.board.friction.cursor = if c == 'j' || c == terminal.KEY_DOWN { std.num.min(i + stride, last) }
+        else if c == 'k' || c == terminal.KEY_UP { i.saturating_sub(stride) }
+        else if c == 'l' || c == terminal.KEY_RIGHT { std.num.min(i + 1, last) }
+        else if c == 'h' || c == terminal.KEY_LEFT { i.saturating_sub(1) }
+        else if c == 'G' || (c == 'g' && key.mods == terminal.MOD_SHIFT) { last }
+        else if c == 'g' { 0u64 } else { i }
+    .Stay
+}

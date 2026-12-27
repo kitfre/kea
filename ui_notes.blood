@@ -201,7 +201,7 @@ fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let hints = note_hints(n, visible, width)
     let footer = std.num.min(hints.len(), std.num.max(1u64, rows.saturating_sub(extra + 5)))
     let height = rows.saturating_sub(1 + extra + footer)
-    let tabs = n.can_switch_tabs() && height >= 5
+    let tabs = n.can_switch_tabs() && height >= 5 && d.room is .Some(room) && !room.ephemeral
     if tabs { height -= 1 }
     let inset = if height >= 10 { 1u64 } else { 0u64 }
     v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>

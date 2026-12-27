@@ -153,14 +153,16 @@ fn board_overview(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64)
     brief_work(mut rows, d, w, std.sys.Clock.now())
     brief_cards(mut rows, book, w, expanded)
     let depth = if width < 80 { 2u64 } else { 1u64 }
-    if !book.frictions.is_empty() {
+    let open = book.friction_count()
+    if open > 0 {
         if !rows.is_empty() { rows.push(RichLine {}) }
-        let count = book.frictions.len()
+        let count = open
         let limit = if expanded { count } else { std.num.min(2u64, count) }
-        rows.push(brief_line("Open frictions", brief_count(count, limit), rose(), w))
+        rows.push(brief_line("Open frictions", "${brief_count(count, limit)}  → 3 Frictions", rose(), w))
         for i in 0..limit {
             let f = book.frictions[i]
-            brief_item(mut rows, f.id, f.summary, rose(), w, if expanded { BRIEF_DEPTH } else { depth })
+            let tag = "${f.id} ${f.urgency.label()} ×${f.hits}"
+            brief_item(mut rows, tag, f.summary, if f.hits >= HOT_HITS { rose() } else { f.tone() }, w, if expanded { BRIEF_DEPTH } else { depth })
             if expanded && !f.area.is_empty() { brief_item(mut rows, "Area", f.area, soft(), w, BRIEF_DEPTH) }
             if expanded && !f.impact.is_empty() { brief_item(mut rows, "Impact", f.impact, amber(), w, BRIEF_DEPTH) }
         }

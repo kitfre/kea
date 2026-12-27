@@ -32,6 +32,7 @@ fn main() -> u8 {
 
             let desk = Desk.new(move room, client.cwd)
             desk.home = client.home.clone()
+            desk.local_session = client.session.clone()
             desk.cfg.load_theme()
             // A live REPL needs the daemon's primary, not the default for local desks.
             desk.guest = ""
@@ -386,6 +387,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .Notes(action) => d.plan_notes(action),
         .SaveVoiceNote => d.plan_voice_note(),
         .LoadBoard => d.plan_board(),
+        .Friction(action) => d.plan_friction(action),
         .Pool => d.pool.plan(),
         .Open(index) => {
             if index >= d.nav.channels.len() { return .None }

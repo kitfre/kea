@@ -803,7 +803,10 @@ priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, 
         let key = change.field("key")?.as_str()?
         let rev = change.field("rev")?.as_u64()?
         if d.mode is .Board {
-            if rev > d.board.book.rev && affects_board(key) { changes.board = true }
+            if rev > d.board.book.rev && affects_board(key) {
+                changes.board = true
+                if key == "room/frictions" && !(d.board.friction.mode is .Cards) { d.board.friction.stale = true }
+            }
         } else if key == "room/notes" && rev > d.notes.book.rev {
             d.notes.observed = std.num.max(d.notes.observed, rev)
             d.notes.stale = true

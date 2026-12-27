@@ -2,13 +2,16 @@ namespace kea
 
 // Notes owns its editor and revision. Only the navigation strip is shared.
 fn board_tabs(mut v: tui.View<Intent>, d: Desk) needs { ActiveTheme } {
-    let selected = if d.mode is .Notes { 1u64 } else if d.board.tab is .Ledger { 2u64 } else { 0u64 }
-    let labels = if v.cols >= 32 { ["1 Overview", "2 Notes", "3 Ledger"] } else { ["Overview", "Notes", "Ledger"] }
+    let selected = if d.mode is .Notes { 1u64 } else if d.board.tab is .Frictions { 2u64 }
+        else if d.board.tab is .Ledger { 3u64 } else { 0u64 }
+    let labels = if v.cols >= 44 { ["1 Overview", "2 Notes", "3 Frictions", "4 Ledger"] }
+        else if v.cols >= 36 { ["Overview", "Notes", "Frictions", "Ledger"] } else { ["1", "2", "3", "4"] }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
         for i in 0..labels.len() {
             let active = selected == i
             v.text(" ${labels[i]} ", tui.TextOptions {
-                foreground: if active { mint() } else { soft() }, background: if active { base() } else { panel() }, bold: active,
+                foreground: if i == 2 { rose() } else if active { mint() } else { soft() },
+                background: if active { base() } else { panel() }, bold: active,
             })
         }
     }
@@ -28,6 +31,7 @@ priv fn board_header(mut v: tui.View<Intent>, d: Desk, width: u64) needs { Activ
 }
 
 priv fn board_help(b: Board, width: u64) -> str {
+    if b.tab is .Frictions { return friction_help(b, width) }
     if b.detail { return if width < 42 { "j/k scroll  Esc list" } else { "j/k scroll  PgUp/Dn  r refresh  Esc list" } }
     if b.tab is .Overview {
         let more = if b.expanded { "Space less" } else { "Space more" }
@@ -58,6 +62,7 @@ fn draw_board(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme, std.sys
                     let msg = if d.board.loading { "Loading board…" } else { "Board unavailable · r retry" }
                     v.text(" $msg", tui.TextOptions { foreground: soft() })
                 } else if d.board.tab is .Overview { board_overview(mut v, mut d, width, body) }
+                else if d.board.tab is .Frictions { draw_frictions(mut v, mut d.board, width, body) }
                 else { ledger(mut v, mut d.board, width, body) }
             }
         }

@@ -1,0 +1,107 @@
+namespace kea
+
+@derive(Eq)
+struct FrictionRoom { id: str, name: str, visibility: str }
+
+fn Channel.friction_room(ch: Channel) -> Option<FrictionRoom> {
+    if ch.kind != "room" || ch.ephemeral || ch.closed || ch.archived_at.is_some() { return .None }
+    .Some(FrictionRoom { id: ch.id.clone(), name: ch.label().to_owned(), visibility: ch.visibility.clone() })
+}
+
+fn friction_targets(channels: Vec<Channel>, origin: str, sender: str) -> Vec<FrictionRoom> {
+    let targets = Vec.new<FrictionRoom>()
+    for ch in channels {
+        if ch.id == origin || !ch.members.contains(sender) { continue }
+        if ch.friction_room() is .Some(target) { targets.push(move target) }
+    }
+    move targets
+}
+
+fn BoardFriction.quote(f: BoardFriction, origin: str) -> str {
+    let body = "Friction from #$origin · ${f.id} · ${f.urgency.label()} ×${f.hits}\n> ${f.summary}"
+    if !f.impact.is_empty() { body.push("\n> Impact: ${f.impact}") }
+    if !f.goal.is_empty() { body.push("\n> Goal: ${f.goal}") }
+    body.replace("@", "＠")
+}
+
+enum FrictionTask {
+    Write(FrictionSource, BoardFriction, FrictionAction),
+    Send { rev: u64, origin: FrictionRoom, target: FrictionRoom, text: str },
+}
+
+fn Client.run_friction(client: Client, room: str, move task: FrictionTask) -> BoardReply needs { Cant } fails { Problem } {
+    match move task {
+        .Write(source, card, action) => {
+            let expected = source.rev
+            let doc = source.doc.clone()
+            let id = card.id.clone()
+            let value = FrictionSource.patch(move source, move card, action, client.handle)?
+            let bytes = client.room_env_bytes(.RoomEnvCompareAndSet {
+                channel: room.clone(), session_id: client.session.clone(), name: "frictions", shared: true,
+                expected_rev: if expected == 0 { .None } else { .Some(expected) }, doc: doc.clone(), value: value.clone(),
+            })?
+            let book = try { read_board_reply(bytes.view_of(), room)? } catch {
+                Problem { reason } => fail Problem { reason: reason.replace("Notes changed", "Frictions changed") },
+            }
+            if book.source.rev <= expected || book.source.doc != doc || !same_board_value(value, book.source.rows) {
+                fail Problem { reason: "Friction save unconfirmed" }
+            }
+            .Saved(move book, move id)
+        },
+        .Send { rev, origin, target, text } => {
+            if rev == 0 || client.read_board(room)?.source.rev != rev { fail Problem { reason: "Frictions changed" } }
+            // ChannelSend can auto-join visible public rooms. Check the local
+            // session's actual membership last, along with both reviewed names
+            // and visibility settings. Never retry an uncertain send.
+            let channels = client.channels()?
+            let same_origin = false
+            for ch in channels {
+                if ch.id == room && ch.friction_room() is .Some(current) && current == origin { same_origin = true; break }
+            }
+            if !same_origin { fail Problem { reason: "Origin changed · review again" } }
+            if !friction_targets(channels, room, client.session).contains(target) {
+                fail Problem { reason: "Destination changed · review again" }
+            }
+            let _ = client.send(target.id, text.replace("@", "＠"))?
+            .Sent(target.name.clone())
+        },
+    }
+}
+
+priv fn Board.friction_task(b: Board, action: FrictionAction) -> FrictionTask fails { Problem } {
+    let f = b.friction
+    if f.stale { fail Problem { reason: "Frictions changed · r reload" } }
+    if action is .Send {
+        let .Draft(origin) = f.mode else { fail Problem { reason: "Review the draft first" } }
+        let text = f.draft.text().trim()
+        if text.is_empty() { fail Problem { reason: "Empty message" } }
+        let target = f.targets.get_cloned(f.pick) ?? fail Problem { reason: "Select a room" }
+        return .Send { rev: b.book.source.rev, origin: origin.clone(), target, text }
+    }
+    let card = if action is .Add {
+        let id = b.book.source.high.checked_add(1) ?? fail Problem { reason: "Friction ID overflow" }
+        BoardFriction { id: "F$id", summary: "" }
+    } else { b.book.frictions.get_cloned(f.cursor) ?? fail Problem { reason: "Select a friction" } }
+    if action is .Edit | .Add {
+        card.summary = f.fields[0].text().trim()
+        if card.summary.is_empty() { fail Problem { reason: "Write a summary first" } }
+        card.area = f.fields[1].text().trim()
+        card.impact = f.fields[2].text().trim()
+        card.goal = f.fields[3].text().trim()
+        card.ref = f.fields[4].text().trim()
+        card.urgency = f.urgency
+    }
+    .Write(b.book.source.clone(), move card, action)
+}
+
+fn Desk.plan_friction(mut d: Desk, action: FrictionAction) -> Option<Command> {
+    if !(d.mode is .Board && d.board.tab is .Frictions) || d.room.is_none() || !d.board.loaded
+        || d.board.loading || d.board.friction.busy { return .None }
+    let task = try { d.board.friction_task(action)? } catch {
+        Problem { reason } => { d.board.notice = reason; return .None },
+    }
+    d.board.ticket += 1
+    d.board.friction.busy = true
+    d.board.notice = if action is .Send { "Sending…" } else { "Saving…" }
+    .Some(.Friction { room: d.id(), ticket: d.board.ticket, task: move task })
+}

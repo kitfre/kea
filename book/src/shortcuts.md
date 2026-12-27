@@ -90,12 +90,31 @@ n              Save as a new room note without changing the draft
 Esc            Cancel recording or transcription
 ```
 
+## Board and Frictions
+
+Press `b` in Read. Use `1` through `4`, `Tab` or `Shift+Tab` to
+switch tabs. In Frictions:
+
+```text
+hjkl / arrows  Move between cards
++ / =          Count another hit (high at 3 or more)
+u              Cycle low, medium, high
+a / e          Add / edit (↑↓ field, Tab urgency, Enter save)
+x / Space      Fix or reopen
+d              Show or hide fixed cards
+Enter          Details (j/k or PgUp/PgDn scroll)
+s / S          Pick another room, Enter to draft, Ctrl+S to post
+r              Reload
+Esc            Cancel or go back
+```
+
 ## Overlays and tools from Read
 
 ```text
 a            Focus agent cards
 A            Toggle activity display
-b            Board (1 Overview, 2 Notes, 3 Ledger)
+b            Board (1 Overview, 2 Notes, 3 Frictions, 4 Ledger)
+F            Frictions (also :frictions)
 n / N        Notes / handoff queue
 ;            Room REPL (Tab completes)
 f            Projects (h on a folder for Hooks)

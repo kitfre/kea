@@ -133,3 +133,45 @@ test "Board adapter: reject spoofing, arbitrary targets, malformed inputs and un
         assert calls.try_recv() is .Err(.Empty)
     }
 }
+test "Board adapter: guarded friction updates round trip into the Board without trimming the log" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "you" }
+        let kept = ""
+        for i in 1u64..66 { kept.push(",{\"id\":\"F$i\",\"summary\":\"Earlier\",\"status\":\"open\"}") }
+        let old = r#"{"id":"F66","summary":"Wait","status":"open","hits":2,"seen_by":["oak"],"by":"oak","extra":true}"#
+        let next = r#"{"id":"F66","summary":"Wait","status":"open","hits":3,"seen_by":["oak","ash"],"by":"pine","extra":true,"goal":"Check","urgency":"high"}"#
+        let before = board_before("frictions", "[$old$kept]")
+        let saved = board_before("frictions", "[$next$kept]").replace("\"old\"", "\"sid\"").replace("\"rev\":8", "\"rev\":10").replace("\"rev\":3", "\"rev\":10")
+        let input = r#"{"id":"F66","summary":"Wait","goal":"Check","seen_by":["ash","oak","ash"],"urgency":"low","hits":3,"expected_rev":3}"#
+        let args = std.json.Value.parse(input)?
+        assert replies.try_send(before.clone()) is .Ok(_)
+        let stale = std.json.Value.parse(input.replace("\"expected_rev\":3", "\"expected_rev\":2"))?
+        try { let _ = client.board_tool(board_author(), "board/friction", stale)?; assert false }
+        catch { Problem { reason } => assert reason.contains("Board changed") }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        board_replies(replies, before, saved)
+        let ack = client.board_tool(board_author(), "board/friction", args)?
+        assert ack.get("rev")?.as_u64() is .Some(10)
+        let line = board_cas(calls)
+        let cas = std.json.Cursor.new(line)
+        assert cas.field("expected_rev")?.as_u64()? == 3
+        let card = cas.field("value")?.index(0)?
+        assert card.field("extra")?.as_bool()? && card.get_field("expected_rev")?.is_none()
+        let book = read_board_reply(saved, "ch-9")?
+        assert book.friction_count() == 66 && book.frictions[65].id == "F1"
+        let top = book.frictions[0]
+        assert top.by == "pine" && top.goal == "Check" && top.hits == 3 && top.urgency is .High
+        assert top.seen_by == ["oak", "ash"]
+        for bad in [input.replace("low", "urgent"), input.replace(":3", ":-1"), input.replace("\"ash\"", "42"),
+                    input.replace("\"goal\"", "\"by\"")] {
+            let invalid = std.json.Value.parse(bad)?
+            try { let _ = client.board_tool(board_author(), "board/friction", invalid)?; assert false }
+            catch { Problem { .. } => {} }
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}

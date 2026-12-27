@@ -15,6 +15,26 @@ publish progress under its own name, such as `search/status`. The
 steward can watch that value. Cant sends an update when it changes,
 so the steward can work between updates without polling the peer.
 
+## Learn from repeated friction
+
+Before planning, check `F` or `:frictions` for frequent or urgent
+obstacles to this room's goal. Peers include a `frictions` list in
+`<handle>/result` rather than racing to edit `room/frictions`. The
+steward records those reports alongside its own, using the binding
+revision to guard each update. Re-read on conflict or if a write
+isn't confirmed. When using the `board/friction` tool, pass that
+revision as `expected_rev` (zero only for an absent binding), the
+card's ID and summary, the new hit total and any additional handles.
+The tool records the caller as `by`.
+
+For example, two peers may have to resize the same test terminal.
+Record the first report with its author, goal and impact. Count the
+second occurrence on that card and add the new handle to `seen_by`.
+The third hit raises urgency to `high`. Propose a change, such as
+preserving the test width, and get agreement before changing the
+workflow. Verify it on the next run. Mark the card `fixed` with a
+`ref` to that check so the next team can see what worked.
+
 ## Follow a handoff
 
 Here a peer starts work, proposes wording and later asks which room

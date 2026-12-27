@@ -16,9 +16,11 @@ const BOARD_CAPABILITIES: str = r#"[{
     "resultSchema":{"type":"object","required":["key","rev"],"properties":{"key":{"type":"string"},"rev":{"type":"integer"}}}
 }, {
     "toolName":"board/friction", "apiPath":["board","friction"],
-    "description":"Upsert a friction by id in your room as yourself (newest 64, defaults to open). Re-read on conflict or unconfirmed write.",
+    "description":"Upsert by id as yourself (defaults to open). Pass the room/frictions binding revision as expected_rev (0 if absent) when counting repeats. Supply the new hit total and additional seen_by handles. Increases to 3+ hits promote urgency to high. Re-read on conflict or unconfirmed write.",
     "paramsSchema":{"type":"object","additionalProperties":false,"required":["id","summary"],"properties":{
         "id":{"type":"string"},"summary":{"type":"string"},"area":{"type":"string"},"impact":{"type":"string"},
+        "goal":{"type":"string"},"hits":{"type":"integer","minimum":0},"expected_rev":{"type":"integer","minimum":0},
+        "urgency":{"type":"string","enum":["low","medium","high"]},"seen_by":{"type":"array","items":{"type":"string"}},
         "ref":{"type":"string"},"status":{"type":"string","enum":["open","fixed"]}}},
     "resultSchema":{"type":"object","required":["key","rev"],"properties":{"key":{"type":"string"},"rev":{"type":"integer"}}}
 }]"#
@@ -60,7 +62,7 @@ priv fn board_fields(name: str, args: std.json.Value, by: str) -> std.json.Value
     let allowed: Vec<str> = match name {
         "digest" => ["expected_rev", "direction", "decisions", "openQuestions", "verify"],
         "receipts" => ["id", "summary", "verdict", "checks", "commit", "context"],
-        _ => ["id", "summary", "area", "impact", "status", "ref"],
+        _ => ["id", "summary", "area", "impact", "status", "ref", "goal", "hits", "urgency", "seen_by", "expected_rev"],
     }
     let seen = Set.new<str>()
     let out = std.json.object()
@@ -69,7 +71,9 @@ priv fn board_fields(name: str, args: std.json.Value, by: str) -> std.json.Value
         let value = values.get(i)
         if !allowed.contains(field) || !seen.insert(field.clone()) { fail Problem { reason: "Unexpected Board field: $field" } }
         if field == "expected_rev" { continue }
-        if field == "decisions" || field == "openQuestions" || field == "checks" {
+        if field == "hits" {
+            if value.as_u64().is_none() { fail Problem { reason: "Expected unsigned hit total" } }
+        } else if field == "decisions" || field == "openQuestions" || field == "checks" || field == "seen_by" {
             let .List { items } = value else { fail Problem { reason: "Expected string list: $field" } }
             for j in 0..items.len() {
                 if !items.get(j).is_str() { fail Problem { reason: "Expected string list: $field" } }
@@ -80,6 +84,9 @@ priv fn board_fields(name: str, args: std.json.Value, by: str) -> std.json.Value
                 fail Problem { reason: "Empty Board field: $field" }
             }
             if field == "id" && (text.len() > 128 || clean_one_line(text) != text) { fail Problem { reason: "Invalid Board id" } }
+            if field == "urgency" && text != "low" && text != "medium" && text != "high" {
+                fail Problem { reason: "Expected low, medium or high" }
+            }
             if field == "status" && text != "open" && text != "fixed" { fail Problem { reason: "Expected open or fixed" } }
         }
         out.push(field, value)
@@ -96,7 +103,7 @@ priv fn board_fields(name: str, args: std.json.Value, by: str) -> std.json.Value
 
 // Keep extensions and patch frictions. Replace the digest and receipt evidence:
 // an old verdict or check must never be credited to a new author.
-priv fn board_merge(fields: std.json.Value, old: std.json.Value, name: str) -> std.json.Value fails { Problem } {
+fn board_merge(fields: std.json.Value, old: std.json.Value, name: str) -> std.json.Value fails { Problem } {
     let .Object { keys, values } = old else { fail Problem { reason: "Expected Board object" } }
     let out = std.json.object()
     for i in 0..keys.len() {
@@ -116,6 +123,8 @@ priv fn board_merge(fields: std.json.Value, old: std.json.Value, name: str) -> s
 priv fn board_upsert(book: BoardBinding, fields: std.json.Value, name: str) -> std.json.Value fails { Problem } {
     let rows = std.buf.new<std.json.Value>()
     rows.push(fields.clone())
+    let prior_hits = 0u64
+    let handles = Vec.new<str>()
     if book.rev != 0 {
         let .List { items } = book.value else { fail Problem { reason: "Expected Board ledger" } }
         let id = fields.get("id") ?? fail Problem { reason: "Missing Board id" }
@@ -125,15 +134,36 @@ priv fn board_upsert(book: BoardBinding, fields: std.json.Value, name: str) -> s
             if row.get_view("id") is .Some(other) && other == id {
                 if found { fail Problem { reason: "Duplicate Board id" } }
                 found = true
+                if name == "frictions" {
+                    prior_hits = (row.get("hits") ?? .Null).as_u64() ?? 1
+                    friction_handles(mut handles, row)
+                }
                 rows.set(0, board_merge(fields, row, name)?)
-            } else if rows.len() < 64 { rows.push(row.clone()) }
+            } else if name == "frictions" || rows.len() < 64 { rows.push(row.clone()) }
+        }
+    }
+    if name == "frictions" {
+        // A manual override survives an unrelated edit. Only a new occurrence
+        // escalates; a peer can encounter the same obstacle more than once.
+        let hits = (fields.get("hits") ?? .Null).as_u64() ?? 0
+        let escalate = hits > prior_hits && hits >= HOT_HITS
+        let peers = fields.get_view("seen_by").is_some()
+        if escalate || peers {
+            let patch = std.json.object()
+            if escalate { patch.push("urgency", .Str { value: "high" }) }
+            if peers {
+                friction_handles(mut handles, fields)
+                patch.push("seen_by", friction_peers(handles))
+            }
+            let card = board_merge(std.json.ObjectBuilder.finish(move patch), rows.get(0), name)?
+            rows.set(0, move card)
         }
     }
     .List { items: move rows }
 }
 
 // Cant can reorder object keys on the wire; Value equality alone includes key order.
-priv fn same_board_value(a: std.json.Value, b: std.json.Value) -> bool {
+fn same_board_value(a: std.json.Value, b: std.json.Value) -> bool {
     if a is .Object { keys, values } {
         let .Object { keys: other, .. } = b else { return false }
         if keys.len() != other.len() { return false }
@@ -164,13 +194,14 @@ fn Client.board_tool(client: Client, caller: ProjectCaller, tool: str, args: std
         fail Problem { reason: "Invalid Board caller" }
     }
     let fields = board_fields(name, args, caller.handle)?
-    let expected = if name == "digest" {
+    let guarded = name == "digest" || args.get_view("expected_rev").is_some()
+    let expected = if guarded {
         (args.get("expected_rev") ?? .Null).as_u64() ?? fail Problem { reason: "Expected binding revision (0 for absent)" }
     } else { 0 }
     let key = "room/$name"
     let book = client.board_rpc(caller, key, .RoomEnvSnapshot { channel: caller.room.clone(), session_id: caller.id.clone() })?
+    if guarded && expected != book.rev { fail Problem { reason: "Board changed · re-read $key" } }
     let value = if name == "digest" {
-        if expected != book.rev { fail Problem { reason: "Board changed · re-read $key" } }
         if book.rev == 0 { fields.clone() } else { board_merge(fields, book.value, name)? }
     } else { board_upsert(book, fields, name)? }
 

@@ -55,7 +55,8 @@ note would be “Try all rooms at 32 columns.”
 
 Press `Esc` then `q` to close the book. In chat press `b`. On Overview,
 `Space` expands the summary and `r` refreshes it. `Tab` moves between
-tabs. Press `2` to go straight to Notes.
+tabs, and `Shift+Tab` goes back. The number keys jump straight to
+`1 Overview`, `2 Notes`, `3 Frictions` and `4 Ledger`.
 
 Press `a` and write “Try all rooms at 32 columns.” `Tab` changes the
 card's color. `Alt+Enter` adds a line. **Enter saves the note to the
@@ -69,6 +70,41 @@ and keeps your text as an unsaved new note.
 `t` sends the selected note to Cant's small model for a new title
 and tags. `T` fills missing labels across unfinished cards.
 
+## Record what got in the way
+
+A note says what you want to try. A friction says what slowed you
+down. Suppose the room's goal is to check search at 32 columns, but
+every test run resets the terminal width. Press `F` or `:frictions`
+in Read mode. Press `a` and enter “Test runner resets the width.”
+Use `↑` and `↓` to fill in the area, impact, goal or reference.
+`Tab` cycles urgency. `Enter` saves and `Esc` cancels.
+
+Next time it happens, select the same card with `hjkl` or the arrows.
+Press `+` or `=`. The third hit turns urgency high, as does each later
+hit. Use `u` to change it by hand. Open cards sort by urgency, then
+hits, then newest ID. Overview shows the same leaders. `Enter` opens
+all the details. Scroll with `j`, `k`, `PgUp` or `PgDn`. `Esc` returns.
+
+If another room owns the runner, press `s` or `S` on the open card.
+Choose a permanent room you've joined and press `Enter` to **draft**,
+not send. Check both room names and visibility. A private source can
+be shared with a public room, so remove private details before posting.
+`Enter` adds a line. `Ctrl+S` posts once. Mentions are quoted. The
+original stays open. If delivery is uncertain, check the destination
+before sending again.
+
+Once a rerun keeps the width, press `e` to add a reference to the
+check. `x` or `Space` marks the card fixed. `d` shows or hides fixed
+cards. Select a fixed card and use the same toggle to reopen it.
+If the Board reports a stale edit, copy anything you need before
+`Esc` discards it. Press `r` to reload and review before trying again.
+
+The shared `room/frictions` array holds `id`, `summary`, `status`
+(`open` or `fixed`), `area`, `impact`, `by` and `ref`. Older cards
+without `hits` or `urgency` start at one hit and `medium`. Urgency can
+also be `low` or `high`. `goal` names the affected workflow and
+`seen_by` lists distinct handles. Hits count occurrences, not people.
+
 ## Send the note to the steward
 
 From chat, `n` opens Notes and `N` opens the queue. In the queue,
@@ -76,7 +112,7 @@ mark cards with `Space` and press `Enter` to draft a message. With
 no marks, you get the highlighted card. Here `Enter` adds a line
 and **Ctrl+S posts to the room**, addressed to the steward.
 
-When the reply comes in, press `b` then `3` for Ledger. Pick a receipt
+When the reply comes in, press `b` then `4` for Ledger. Pick a receipt
 with `j` or `k`. Press `Enter` for the full checks. Look for the new
 result at 32 columns.
 

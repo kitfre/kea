@@ -60,7 +60,7 @@ test "Board refreshes on its room's projected bindings and reconnect, never whil
     reconnect.frame(r#"{"kind":"synced","epoch":"e","seq":6}"#, mut d, "you", 0)?
     assert reconnect.refresh_board(mut d).is_none() && d.board.dirty
 
-    let _ = d.key(tui.KeyEvent { code: '3' })
+    let _ = d.key(tui.KeyEvent { code: '4' })
     let reset = Changes {}
     reset.frame(r#"{"kind":"event","seq":6,"event":{"event":"channel_reset","channel":{"id":"ch-7"}}}"#, mut d, "you", 0)?
     assert reset.board && d.board.tab is .Ledger && d.board.ticket == old

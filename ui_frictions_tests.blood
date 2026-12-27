@@ -1,0 +1,63 @@
+namespace kea
+
+test "Frictions: Read shortcut, command line and numbered Board tabs" {
+    let d = Desk.new(.Some(fixture(1)))
+    assert d.key(tui.KeyEvent { code: 'F', kind: terminal.KEY_REPEAT }) == .Stay && d.mode is .Read
+    assert d.key(tui.KeyEvent { code: 'f', mods: terminal.MOD_SHIFT }) == .LoadBoard && d.board.tab is .Frictions
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste(":frictions")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .LoadBoard && d.board.tab is .Frictions
+    assert d.key(tui.KeyEvent { code: '4' }) == .Stay && d.board.tab is .Ledger
+    assert d.key(tui.KeyEvent { code: '1' }) == .Stay && d.board.tab is .Overview
+    assert d.key(tui.KeyEvent { code: '2' }) == .Notes(.Load)
+    assert d.key(tui.KeyEvent { code: '3' }) == .LoadBoard && d.board.tab is .Frictions
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'f' })
+    assert d.mode is .Config && d.cfg.room_cursor == 2
+}
+
+test "Frictions: narrow and wide ranked cards, detail, form and Overview badges in Frappé and Latte" {
+    let themes = ThemeCatalog.builtins()
+    for index in [0u64, 2u64] {
+        provide { ActiveTheme.With(themes.entries[index].colors), std.sys.Clock.Fixed } {
+            for width in [56u16, 140u16] {
+                let d = Desk.new(.Some(fixture(1)))
+                let _ = d.open_board(.Frictions)
+                d.board.loaded = true
+                d.board.book.read_frictions(FrictionSource { rev: 9, rows: std.json.Value.parse(r#"[
+                    {"id":"F3","summary":"Old issue","status":"fixed"},
+                    {"id":"F2","summary":"Thin cursor","status":"open"},
+                    {"id":"F1","summary":"Test width resets","area":"Runner","impact":"Extra setup","goal":"Search","status":"open",
+                     "hits":4,"urgency":"high","by":"oak","seen_by":["ash","fern"],"ref":"R3"}
+                ]"#)? })
+                let app = tui.TestApp.new<Intent>(width, 24)
+                let _ = app.draw { mut v => draw_board(mut v, mut d) }
+                assert app.contains("3 Frictions") && app.contains("4 Ledger") && app.contains("› F1")
+                assert app.contains("high") && app.contains("×4") && app.contains("Test width resets")
+                assert app.contains("Runner · Search") && app.contains("by oak") && app.contains("ash, fern")
+                assert app.contains("Thin cursor") && !app.contains("Old issue")
+                assert app.row(3).contains("F2") == (width == 140)
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                let _ = app.draw { mut v => draw_board(mut v, mut d) }
+                assert app.contains("Extra setup") && app.contains("R3") && app.contains("×4") && !app.contains("Thin cursor")
+                app.resize(width, 8)
+                let _ = app.draw { mut v => draw_board(mut v, mut d) }
+                assert !app.contains("R3")
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+                let _ = app.draw { mut v => draw_board(mut v, mut d) }
+                assert app.contains("R3") && d.board.scroll > 0
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+                app.resize(width, 24)
+                let _ = d.key(tui.KeyEvent { code: 'e' })
+                let _ = app.draw { mut v => draw_board(mut v, mut d) }
+                assert app.contains("Edit friction") && app.contains("Tab urgency") && app.contains("Test width resets")
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+                let _ = d.key(tui.KeyEvent { code: '1' })
+                let _ = app.draw { mut v => draw_board(mut v, mut d) }
+                assert app.contains("→ 3 Frictions") && app.contains("F1 high ×4") && app.contains("F2 medium ×1")
+                assert !app.contains("Old issue")
+            }
+        }
+    }
+}

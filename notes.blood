@@ -147,7 +147,8 @@ fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if fresh && d.notes.can_switch_tabs() {
         if key.mods == 0 {
             if c == '1' { return d.open_board(.Overview) }
-            if c == '3' || c == terminal.KEY_TAB { return d.open_board(.Ledger) }
+            if c == '3' || c == terminal.KEY_TAB { return d.open_board(.Frictions) }
+            if c == '4' { return d.open_board(.Ledger) }
         } else if key.mods == terminal.MOD_SHIFT && c == terminal.KEY_TAB { return d.open_board(.Overview) }
     }
     if d.notes.work is .Loading { return .Stay }

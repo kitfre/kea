@@ -25,14 +25,18 @@ test "Notes Cards switch Board tabs only on fresh presses, even during a read" {
     assert d.mode is .Notes
     assert d.key(tui.KeyEvent { code: '1' }) == .LoadBoard && d.board.tab is .Overview
     assert d.key(tab) == .Notes(.Load)
-    assert d.key(tab) == .LoadBoard && d.board.tab is .Ledger
+    assert d.key(tab) == .LoadBoard && d.board.tab is .Frictions
+    assert d.key(tab) == .Stay && d.board.tab is .Ledger
     let back = tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }
+    assert d.key(back) == .Stay && d.board.tab is .Frictions
     assert d.key(back) == .Notes(.Load)
     assert d.key(back) == .LoadBoard && d.board.tab is .Overview
     let open = d.key(tui.KeyEvent { code: '2' })
     let .Some(.Notes { ticket, .. }) = d.plan(open) else { assert false; return }
     assert d.key(tui.KeyEvent { code: '3' }) == .LoadBoard
-    assert d.mode is .Board && d.board.tab is .Ledger
+    assert d.mode is .Board && d.board.tab is .Frictions
+    assert d.key(tui.KeyEvent { code: '2' }) == .Notes(.Load)
+    assert d.key(tui.KeyEvent { code: '4' }) == .LoadBoard && d.board.tab is .Ledger
     let _ = d.finish_notes("ch-7", ticket, .Failed("late"))
     assert d.notes.notice.is_empty()
 }

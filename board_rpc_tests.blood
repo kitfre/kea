@@ -21,7 +21,7 @@ test "Board RPC: project the room brief, open frictions, peer updates and newest
         let book = client.read_board("ch-7")?
         assert book.rev == 90 && book.goal == "Ship" && book.verify == "PTY"
         assert book.decisions.len() == 2 && book.decisions[1] == "Opt in" && book.questions[0] == "When?"
-        assert book.frictions.len() == 1 && book.frictions[0].id == "F2" && book.frictions[0].impact == "slow"
+        assert book.friction_count() == 1 && book.frictions.len() == 2 && book.frictions[1].fixed && book.frictions[0].id == "F2" && book.frictions[0].impact == "slow"
         assert book.peers.len() == 2 && book.peers[0].handle == "fern" && book.peers[0].status == "active"
         assert book.peers[0].progress == "Line two" && book.peers[1].progress.is_empty()
         assert book.receipts.len() == 2 && book.receipts[0].id == "z" && book.receipts[1].id == "a"

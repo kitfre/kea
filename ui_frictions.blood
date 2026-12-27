@@ -1,0 +1,132 @@
+namespace kea
+
+fn BoardFriction.tone(f: BoardFriction) -> tui.Color needs { ActiveTheme } {
+    if f.fixed { return soft() }
+    match f.urgency { .Low => soft(), .Medium => amber(), .High => rose() }
+}
+
+fn friction_help(b: Board, width: u64) -> str {
+    let f = b.friction
+    if f.busy { return "Waiting for confirmation…" }
+    if f.stale {
+        return if f.mode is .Cards { "Stale · r reload before editing or sending" } else { "Stale · Esc discard, then r reload" }
+    }
+    if b.detail { return "j/k scroll  PgUp/Dn  Esc cards" }
+    match f.mode {
+        .Pick => "j/k choose room  Enter draft  Esc cancel",
+        .Draft(_) => "Ctrl+S send  Enter newline  Esc discard",
+        .Add | .Edit => "↑↓ field  Tab urgency  Enter save  Esc cancel",
+        .Cards => {
+            let filter = if f.show_fixed { "hide fixed" } else { "show fixed" }
+            if width < 85 { "+ hit  u rank  a/e  x fix  d fixed  s send  r reload" }
+            else { "hjkl move  Enter detail  + hit  u urgency  a add  e edit  x toggle  d $filter  s send  r reload  Esc back" }
+        },
+    }
+}
+
+priv fn friction_badges(mut v: tui.View<Intent>, f: BoardFriction, selected: bool) needs { ActiveTheme } {
+    let tone = f.tone()
+    let hits = if !f.fixed && f.hits >= HOT_HITS { rose() } else { tone }
+    let id = if selected { "› ${f.id}" } else { f.id.clone() }
+    let status = if f.fixed { "fixed · " } else { "" }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text_untrusted(id, tui.TextOptions { width: .Fill, foreground: tone, bold: true })
+        v.text("● $status${f.urgency.label()}  ", tui.TextOptions { foreground: tone, bold: true })
+        v.text(" ×${f.hits} ", tui.TextOptions { foreground: hits, background: base().tint(hits, 38), bold: true })
+    }
+}
+
+priv fn friction_card(mut v: tui.View<Intent>, f: BoardFriction, selected: bool, width: u64, height: u64) needs { ActiveTheme } {
+    let tone = f.tone()
+    let border = height >= 6
+    let w = width.saturating_sub(if border { 4u64 } else { 2u64 })
+    let room = height.saturating_sub(if border { 5u64 } else { 3u64 })
+    v.col(tui.Box {
+        width: .Fixed(width.to_u16()), height: .Fixed(height.to_u16()), padding: tui.Insets.x(1), clip: true,
+        border: if border { .Rounded } else { .None }, border_color: if selected { tone } else { tone.tint(base(), 115) },
+        background: panel().tint(tone, if selected { 45u8 } else { 20u8 }),
+    }) { mut v =>
+        friction_badges(mut v, f, selected)
+        let lines = wrap_editor_lines(f.summary, w)
+        for i in 0..std.num.min(std.num.max(room, 1u64), lines.len()) {
+            let line = f.summary[lines[i].start..lines[i].end]
+            v.text_untrusted(line, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if f.fixed { soft() } else { ink() }, bold: selected })
+        }
+        let context = f.area.clone()
+        if !f.goal.is_empty() { if !context.is_empty() { context.push(" · ") }; context.push(f.goal) }
+        let peers = if f.by.is_empty() { "" } else { "by ${f.by}  " }
+        if !f.seen_by.is_empty() { peers.push("seen: ${std.text.join(f.seen_by, ", ")}") }
+        v.text_untrusted(make_preview(context, w), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tone })
+        v.text_untrusted(make_preview(peers, w), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
+    }
+}
+
+priv fn friction_detail(mut v: tui.View<Intent>, mut b: Board, width: u64, height: u64) needs { ActiveTheme } {
+    let card = b.book.frictions[b.friction.cursor]
+    friction_badges(mut v, card, false)
+    let text = "${card.summary}\n\nImpact  ${card.impact}\nArea    ${card.area}\nGoal    ${card.goal}\n"
+    text.push("By      ${card.by}\nSeen by ${std.text.join(card.seen_by, ", ")}\nRef     ${card.ref}")
+    let lines = wrap_editor_lines(text, width.saturating_sub(2))
+    b.page = std.num.max(1u64, height.saturating_sub(1))
+    b.max_scroll = lines.len().saturating_sub(b.page)
+    b.scroll = std.num.min(b.scroll, b.max_scroll)
+    for i in b.scroll..std.num.min(lines.len(), b.scroll + b.page) {
+        let line = lines[i]
+        v.text_untrusted(" ${text[line.start..line.end]}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: ink() })
+    }
+}
+
+priv fn friction_modal(mut v: tui.View<Intent>, f: FrictionView, width: u64, height: u64) needs { ActiveTheme } {
+    let page = height.saturating_sub(1)
+    if f.mode is .Pick {
+        v.text(" Send to another room", tui.TextOptions { foreground: rose(), bold: true })
+        let start = std.num.min(f.pick.saturating_sub(page / 2), f.targets.len().saturating_sub(page))
+        for i in start..std.num.min(f.targets.len(), start + page) {
+            let ch = f.targets[i]
+            let mark = if f.pick == i { "›" } else { " " }
+            v.text_untrusted("$mark ${ch.visibility}  #${ch.name}  ${ch.id}", tui.TextOptions {
+                width: .Fill, height: .Fixed(1), foreground: if f.pick == i { rose() } else { ink() }, bold: f.pick == i,
+            })
+        }
+    } else if f.mode is .Draft(origin) {
+        let ch = f.targets[f.pick]
+        let title = " Post to ${ch.visibility} #${ch.name}  ${ch.id} · from ${origin.visibility} #${origin.name}"
+        v.text_untrusted(title, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: rose(), bold: true })
+        draw_wrapped_editor(mut v, f.draft, "Review message…", width, page, !f.busy)
+    } else {
+        let title = if f.mode is .Add { "Add friction" } else { "Edit friction" }
+        v.text(" $title   ● ${f.urgency.label()}", tui.TextOptions { foreground: rose(), bold: true })
+        let labels = ["Summary", "Area", "Impact", "Goal", "Ref"]
+        let start = (f.field + 1).saturating_sub(page)
+        for i in start..std.num.min(labels.len(), start + page) {
+            v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+                v.text(" ${labels[i]}", tui.TextOptions { width: .Fixed(10), foreground: if i == f.field { rose() } else { soft() } })
+                draw_wrapped_editor(mut v, f.fields[i], if i == 0 { "Required" } else { "Optional" }, width.saturating_sub(10), 1, i == f.field && !f.busy)
+            }
+        }
+    }
+}
+
+fn draw_frictions(mut v: tui.View<Intent>, mut b: Board, width: u64, height: u64) needs { ActiveTheme } {
+    if !(b.friction.mode is .Cards) { friction_modal(mut v, b.friction, width, height); return }
+    let n = b.book.friction_count(b.friction.show_fixed)
+    if n == 0 {
+        v.text(" No open frictions · a add · d show fixed", tui.TextOptions { foreground: soft() })
+        return
+    }
+    if b.detail { friction_detail(mut v, mut b, width, height); return }
+    let cols = note_columns(v.cols)
+    let total = (n + cols - 1) / cols
+    let count = std.num.max(1u64, std.num.min(total, (height + 1) / 8))
+    let top = std.num.min((b.friction.cursor / cols).saturating_sub(count / 2), total.saturating_sub(count))
+    let w = width.saturating_sub(cols - 1) / cols
+    let h = std.num.min(10u64, (height + 1) / count - 1)
+    for row in top..std.num.min(total, top + count) {
+        if row > top { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+        v.row(tui.Box { width: .Fill, height: .Fixed(h.to_u16()), gap: 1 }) { mut v =>
+            for i in row * cols..std.num.min(n, (row + 1) * cols) {
+                friction_card(mut v, b.book.frictions[i], b.friction.cursor == i, w, h)
+            }
+        }
+    }
+}

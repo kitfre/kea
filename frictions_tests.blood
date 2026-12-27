@@ -1,0 +1,226 @@
+namespace kea
+
+priv fn friction_frame(rows: str, rev: u64) -> str {
+    let binding = "{\"key\":\"room/frictions\",\"rev\":$rev,\"kind\":\"value\",\"doc\":\"Log\",\"value\":[$rows]}"
+    "{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-7\",\"rev\":90,\"bindings\":[$binding]}}"
+}
+
+priv fn friction_desk(rows: str) -> Desk fails { Problem } {
+    let d = Desk.new(.Some(fixture(1)))
+    let open = d.key(tui.KeyEvent { code: 'F' })
+    let .Some(.LoadBoard { room, ticket }) = d.plan(open) else { assert false; return move d }
+    let _ = d.finish_board(room, ticket, .Loaded(read_board_reply(friction_frame(rows, 7), room)?))
+    move d
+}
+
+test "Frictions: legacy defaults, ranked open cards, distinct peers, fixed last and numeric IDs" {
+    let rows = ""
+    for i in 1u64..14 { rows.push("{\"id\":\"F$i\",\"status\":\"open\",\"summary\":\"Slow\"},") }
+    rows.push(r#"{"id":"F14","summary":"Wait","status":"open","urgency":"low","hits":5},
+        {"id":"F15","summary":"Lag","status":"open","urgency":"high","hits":2,"goal":"Review","seen_by":["oak","ash","oak"]},
+        {"id":"F16","summary":"Blur","status":"open","urgency":"high"},
+        {"id":"F17","summary":"Done","status":"fixed","urgency":"high","hits":9,"ref":"R4"}"#)
+    let d = friction_desk(rows)?
+    let book = d.board.book
+    assert book.source.rev == 7 && book.rev == 90 && book.friction_count() == 16 && book.friction_count(true) == 17
+    let top = book.frictions[0]
+    assert top.id == "F15" && top.goal == "Review" && top.hits == 2 && top.urgency is .High
+    assert top.seen_by == ["oak", "ash"] && book.frictions[1].id == "F16"
+    for i in 2u64..15 {
+        let card = book.frictions[i]
+        assert card.hits == 1 && card.urgency is .Medium && card.id == "F${15 - i}"
+    }
+    assert book.frictions[15].id == "F14" && book.frictions[16].ref == "R4"
+}
+
+test "Frictions: CAS bumps the sorted selection in place, escalates and blocks stale replay" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "oak" }
+        let other = r#"{"id":"F1","summary":"Delay","status":"open"}"#
+        let row = r#"{"id":"F2","summary":"Wait","by":"ash","status":"open","hits":2,"extra":9007199254740993,"seen_by":["ash"]}"#
+        let next = r#"{"id":"F2","summary":"Wait","by":"ash","status":"open","hits":3,"urgency":"high","seen_by":["ash","oak"],"extra":9007199254740993}"#
+        let d = friction_desk("$other,$row")?
+        let bump = d.key(tui.KeyEvent { code: '+' })
+        let .Some(.Friction { room, ticket, task }) = d.plan(bump) else { assert false; return }
+        assert d.key(tui.KeyEvent { code: '=' }) == .Stay
+        assert replies.try_send(friction_frame("$other,$next", 8)) is .Ok(_)
+        let reply = client.run_friction(room, move task)?
+        let _ = d.finish_board(room, ticket, move reply)
+        assert d.board.book.frictions[0].urgency is .High && d.board.book.frictions[0].hits == 3
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let rpc = std.json.Cursor.new(call.line)
+        assert rpc.field("name")?.as_str()? == "frictions" && rpc.field("type")?.as_str()? == "room_env_compare_and_set"
+        assert rpc.field("expected_rev")?.as_u64()? == 7 && rpc.field("doc")?.as_str()? == "Log"
+        assert rpc.field("value")?.index(1)?.field("extra")?.as_u64()? == 9007199254740993
+        let cycle = d.key(tui.KeyEvent { code: 'u' })
+        let .Some(.Friction { ticket: t, task: edit, .. }) = d.plan(cycle) else { assert false; return }
+        assert replies.try_send(r#"{"type":"error","message":"Conflict writing room/frictions"}"#) is .Ok(_)
+        let failed = try { client.run_friction(room, move edit)? } catch { Problem { reason } => .Failed(reason) }
+        assert d.finish_board(room, t, move failed).is_none()
+        let .Ok(write) = calls.try_recv() else { assert false; return }
+        assert write.line.contains("low") && d.board.friction.stale && d.board.notice.contains("Frictions changed")
+        assert d.key(tui.KeyEvent { code: '+' }) == .Stay && calls.try_recv() is .Err(.Empty)
+        let reload = d.key(tui.KeyEvent { code: 'r' })
+        let .Some(.LoadBoard { ticket: fresh, .. }) = d.plan(reload) else { assert false; return }
+        let _ = d.finish_board(room, fresh, .Loaded(read_board_reply(friction_frame(other, 11), room)?))
+        assert !d.board.friction.stale && d.board.book.frictions[0].id == "F1"
+    }
+}
+
+priv fn Desk.local_friction(mut d: Desk, key: u32) fails { Problem } {
+    let intent = d.key(tui.KeyEvent { code: key })
+    let .Some(.Friction { room, ticket, task: .Write(source, card, action) }) = d.plan(intent) else { assert false; return }
+    let id = card.id.clone()
+    let rev = source.rev + 1
+    let rows = FrictionSource.patch(move source, move card, action, "oak")?
+    let book = BoardBook {}
+    book.read_frictions(FrictionSource { rev, rows })
+    let _ = d.finish_board(room, ticket, .Saved(move book, move id))
+}
+
+test "Frictions: create, edit, manual override, repeat, fix, reveal and reopen" {
+    let d = friction_desk(r#"{"id":"F9","status":"fixed","summary":"Old"}"#)?
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.input(.Paste { span: std.bytes.Span { off: 0, len: 5 } }, b"Retry")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    d.local_friction(terminal.KEY_ENTER)?
+    assert d.board.book.frictions[0].id == "F10" && d.board.book.frictions[0].urgency is .High
+    assert d.board.book.frictions[0].area == "a" && d.board.book.frictions[0].by == "oak"
+    let _ = d.key(tui.KeyEvent { code: 'e' })
+    let _ = d.key(tui.KeyEvent { code: '!' })
+    d.local_friction(terminal.KEY_ENTER)?
+    assert d.board.book.frictions[0].summary == "Retry!"
+    d.local_friction('u')?
+    d.local_friction('=')?
+    assert d.board.book.frictions[0].urgency is .Low
+    d.local_friction('+')?
+    assert d.board.book.frictions[0].urgency is .High && d.board.book.frictions[0].seen_by == ["oak"]
+    d.local_friction('u')?
+    assert d.board.book.frictions[0].urgency is .Low
+    d.local_friction('+')?
+    assert d.board.book.frictions[0].urgency is .High && d.board.book.frictions[0].hits == 4
+    d.local_friction('x')?
+    assert d.board.book.friction_count() == 0 && d.key(tui.KeyEvent { code: ' ' }) == .Stay
+    let _ = d.key(tui.KeyEvent { code: 'd' })
+    assert d.board.friction.show_fixed && d.board.book.frictions[0].fixed
+    d.local_friction(' ')?
+    assert d.board.book.friction_count() == 1
+}
+
+test "Frictions: handoff revalidates destination and source before one explicit post" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "local", handle: "oak" }
+        let row = r#"{"id":"F3","summary":"Wait @ash","impact":"Slow tests","status":"open","hits":3}"#
+        let d = friction_desk(row)?
+        d.local_session = client.session.clone()
+        d.nav.channels = [
+            Channel { id: "ch-7", name: .Some("garden"), kind: "room", visibility: "private", members: ["local"] },
+            Channel { id: "ch-8", name: .Some("quick"), kind: "room", visibility: "private", ephemeral: true, members: ["local"] },
+            Channel { id: "ch-9", name: .Some("tools"), kind: "room", visibility: "public", members: ["local"] },
+            Channel { id: "ch-10", name: .Some("other"), kind: "room", visibility: "public", members: ["peer"] },
+        ]
+        let channels = std.json.encode(Reply.Channels { channels: d.nav.channels.clone() })
+        let _ = d.key(tui.KeyEvent { code: 'S' })
+        assert d.board.friction.mode is .Pick && d.board.friction.targets.len() == 1
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert d.board.friction.mode is .Draft(_) && d.board.friction.draft.text().contains("#garden")
+        let draft = d.board.friction.draft.text()
+        friction_wheel(mut d)
+        assert d.board.friction.draft.text() == draft
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+        let _ = d.key(tui.KeyEvent { code: '!' })
+        let send = d.key(tui.KeyEvent { code: 's', mods: terminal.MOD_CTRL })
+        let .Some(.Friction { room, ticket, task }) = d.plan(send) else { assert false; return }
+        assert calls.try_recv() is .Err(.Empty)
+        // Even an otherwise identical public room must disappear as a target
+        // if the sender left since review. Never let ChannelSend rejoin it.
+        d.nav.channels[2].members.clear()
+        let left = std.json.encode(Reply.Channels { channels: d.nav.channels.clone() })
+        for (list, reason_part) in [(left.clone(), "Destination"), (channels.replace("tools", "renamed"), "Destination"),
+                (channels.replace("garden", "renamed"), "Origin"), (channels.replace("private", "public"), "Origin")] {
+            assert replies.try_send(friction_frame(row, 7)) is .Ok(_)
+            assert replies.try_send(list.clone()) is .Ok(_)
+            try { let _ = client.run_friction(room, task.clone())?; assert false }
+            catch { Problem { reason } => assert reason.contains(reason_part) }
+            assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        }
+        assert replies.try_send(friction_frame(row, 8)) is .Ok(_)
+        try { let _ = client.run_friction(room, task.clone())?; assert false } catch { Problem { reason } => assert reason.contains("Frictions changed") }
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+        assert replies.try_send(friction_frame(row, 7)) is .Ok(_)
+        assert replies.try_send(channels.clone()) is .Ok(_)
+        assert replies.try_send(r#"{"type":"channel_sent","channel_id":"ch-9","deliveries":[]}"#) is .Ok(_)
+        let reply = client.run_friction(room, move task)?
+        let _ = d.finish_board(room, ticket, move reply)
+        assert d.board.notice.contains("Sent to #tools") && d.board.friction.mode is .Cards
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_)
+        let .Ok(call) = calls.try_recv() else { assert false; return }
+        let rpc = std.json.Cursor.new(call.line)
+        assert rpc.field("target")?.as_str()? == "ch-9" && calls.try_recv() is .Err(.Empty)
+        let body = rpc.field("body")?.as_str()?
+        assert body.contains("×3") && body.contains("Slow tests") && body.contains("＠ash") && body.ends_with("!")
+    }
+}
+
+test "Frictions: a live update cannot replace a form or silently rebase its edit" {
+    let d = friction_desk(r#"{"id":"F1","summary":"Wait","status":"open"}"#)?
+    let _ = d.key(tui.KeyEvent { code: 'e' })
+    let _ = d.key(tui.KeyEvent { code: '!' })
+    let changes = Changes {}
+    changes.frame(r#"{"kind":"event","seq":1,"event":{"event":"room_env_updated","channel_id":"ch-7","change":{"key":"room/frictions","rev":91}}}"#, mut d, "oak", 0)?
+    assert changes.refresh_board(mut d).is_none() && d.board.friction.stale
+    let save = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert d.plan(save).is_none() && d.board.friction.fields[0].text() == "Wait!"
+    assert d.board.book.source.rev == 7 && d.board.notice.contains("reload")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let reload = d.key(tui.KeyEvent { code: 'r' })
+    assert d.plan(reload) is .Some(.LoadBoard { .. })
+}
+
+priv fn friction_wheel(mut d: Desk) {
+    for kind in [terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_SCROLL_UP] {
+        let _ = d.input(.Mouse { kind, button: 0, col: 2, row: 3, mods: 0 }, b"")
+    }
+}
+
+test "Frictions: wheel leaves forms alone and a summary edit preserves the original wire fields" {
+    for reference in [r#""line one\nline two""#, r#"{"receipt":"R3"}"#] {
+        let row = "{\"id\":\"F7\",\"summary\":\"Slow\",\"status\":\"open\",\"ref\":$reference,\"impact\":\"two  spaces\"}"
+        let d = friction_desk(row)?
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        friction_wheel(mut d)
+        assert d.board.friction.fields[0].is_empty()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = d.key(tui.KeyEvent { code: 'e' })
+        let _ = d.key(tui.KeyEvent { code: '!' })
+        friction_wheel(mut d)
+        d.local_friction(terminal.KEY_ENTER)?
+        let expected = row.replace("Slow", "Slow!")
+        assert same_board_value(d.board.book.source.rows, std.json.Value.parse("[$expected]")?)
+    }
+}
+
+test "Frictions: ephemeral Notes cannot enter Board through number keys or Tab" {
+    let room = fixture(1)
+    room.ephemeral = true
+    let d = Desk.new()
+    d.open(move room)
+    assert d.quick_topic()
+    assert d.key(tui.KeyEvent { code: 'F' }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'n' }) == .Notes(.Load)
+    let keys: Vec<u32> = ['3', terminal.KEY_TAB, '1', '4']
+    for code in keys {
+        assert d.key(tui.KeyEvent { code }) == .Stay && d.mode is .Notes
+    }
+    assert d.key(tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }) == .Stay && d.mode is .Notes
+}

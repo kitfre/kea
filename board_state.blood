@@ -1,16 +1,16 @@
 namespace kea
 
-enum BoardReply { Loaded(BoardBook), Failed(str) }
+enum BoardReply { Loaded(BoardBook), Saved(BoardBook, str), Sent(str), Failed(str) }
 
 fn Desk.open_board(mut d: Desk, tab: BoardTab) -> Intent {
-    if d.room.is_none() { return .Stay }
+    if !(d.room is .Some(room) && !room.ephemeral) { return .Stay }
     // Never carry another room's projection across an open, even during a read.
     d.board = Board { tab, ticket: d.board.ticket }
     d.mode = .Board
     .LoadBoard
 }
 
-priv fn Board.show(mut b: Board, tab: BoardTab, detail: bool = false) {
+fn Board.show(mut b: Board, tab: BoardTab, detail: bool = false) {
     b.tab = tab
     b.detail = detail
     b.scroll = 0
@@ -36,6 +36,8 @@ priv fn Board.navigate(mut b: Board, c: u32, shift: bool) {
 
 fn Desk.board_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind == terminal.KEY_RELEASE { return .Stay }
+    if d.board.friction.busy { return .Stay }
+    if !(d.board.friction.mode is .Cards) { return d.friction_modal_key(key) }
     let c = key.code
     let shift = key.mods == terminal.MOD_SHIFT
     if !shift && key.mods != 0 { return .Stay }
@@ -44,15 +46,17 @@ fn Desk.board_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if d.board.tab is .Overview {
             if !shift { return d.open_notes(false) }
             d.board.show(.Ledger)
-        } else {
+        } else if d.board.tab is .Frictions {
             if shift { return d.open_notes(false) }
-            d.board.show(.Overview)
+            d.board.show(.Ledger)
+        } else {
+            d.board.show(if shift { .Frictions } else { .Overview })
         }
         return .Stay
     }
     if fresh && !shift {
         if c == terminal.KEY_ESCAPE {
-            if d.board.detail { d.board.show(.Ledger) } else { d.mode = .Read }
+            if d.board.detail { let tab = d.board.tab; d.board.show(tab) } else { d.mode = .Read }
             return .Stay
         }
         if c == ' ' && d.board.tab is .Overview {
@@ -65,18 +69,21 @@ fn Desk.board_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == 'r' { d.board.dirty = true; return .LoadBoard }
         if c == '2' || c == 'n' { return d.open_notes(false) }
         if c == '1' { d.board.show(.Overview) }
-        if c == '3' { d.board.show(.Ledger) }
-        if c == terminal.KEY_ENTER {
+        if c == '3' { d.board.show(.Frictions) }
+        if c == '4' { d.board.show(.Ledger) }
+        if c == terminal.KEY_ENTER && !(d.board.tab is .Frictions) {
             if d.board.tab is .Overview { d.board.show(.Ledger) }
             else if !d.board.detail && d.board.cursor < d.board.book.receipts.len() { d.board.show(.Ledger, true) }
         }
     }
+    if d.board.tab is .Frictions && !d.board.detail { return d.friction_key(key) }
     d.board.navigate(c, shift)
     .Stay
 }
 
 fn Desk.plan_board(mut d: Desk) -> Option<Command> {
     if !(d.mode is .Board) || d.room.is_none() || d.board.loading { return .None }
+    if d.board.friction.busy || !(d.board.friction.mode is .Cards) { return .None }
     d.board.dirty = false
     d.board.loading = true
     d.board.notice = ""
@@ -97,25 +104,49 @@ priv fn BoardBook.unique_receipt(book: BoardBook, prior: BoardReceipt) -> Option
     found
 }
 
-priv fn Board.install(mut b: Board, move book: BoardBook) {
+priv fn Board.install(mut b: Board, move book: BoardBook, focus: str = "") {
+    let old = b.friction.cursor
+    let id = if !focus.is_empty() { focus.clone() } else if old < b.book.frictions.len() { b.book.frictions[old].id.clone() } else { "" }
+    let count = book.friction_count(b.friction.show_fixed)
+    let found: Option<u64> = .None
+    for i in 0..count { if book.frictions[i].id == id { found = .Some(i); break } }
+    if b.tab is .Frictions && b.detail && found.is_none() { b.show(.Frictions) }
+    b.friction.cursor = found ?? std.num.min(old, count.saturating_sub(1))
+    b.friction.stale = false
     let selected: Option<u64> = .None
     if b.cursor < b.book.receipts.len() {
         let prior = b.book.receipts[b.cursor]
         if b.book.unique_receipt(prior).is_some() { selected = book.unique_receipt(prior) }
     }
     // A replacement at the same index is not the detail the reader opened.
-    if b.detail && selected.is_none() { b.show(.Ledger) }
+    if b.tab is .Ledger && b.detail && selected.is_none() { b.show(.Ledger) }
     b.cursor = selected ?? std.num.min(b.cursor, book.receipts.len().saturating_sub(1))
     b.book = move book
     b.loaded = true
 }
 
 fn Desk.finish_board(mut d: Desk, room: str, ticket: u64, move reply: BoardReply) -> Option<Command> {
-    if !(d.mode is .Board) || !d.board.loading || ticket != d.board.ticket || room != d.id() { return .None }
+    if !(d.mode is .Board) || ticket != d.board.ticket || room != d.id() { return .None }
+    let busy = d.board.friction.busy
+    if !busy && !d.board.loading { return .None }
     d.board.loading = false
+    d.board.friction.busy = false
     match move reply {
         .Loaded(book) => d.board.install(move book),
-        .Failed(reason) => d.board.notice = reason,
+        .Saved(book, id) => {
+            d.board.friction.close()
+            d.board.notice = ""
+            d.board.install(move book, id)
+        },
+        .Sent(name) => {
+            d.board.friction.close()
+            d.board.notice = "Sent to #$name · friction stays open"
+        },
+        .Failed(reason) => {
+            d.board.notice = clean_one_line(reason)
+            if busy || d.board.loaded { d.board.friction.stale = true }
+            if busy { return .None }
+        },
     }
     if d.board.dirty { return d.plan_board() }
     .None

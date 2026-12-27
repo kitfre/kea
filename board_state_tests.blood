@@ -31,6 +31,7 @@ test "Board pages Overview, switches tabs and hands off to the Notes reader" {
     let back = tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }
     let _ = d.board_key(back)
     assert d.board.tab is .Ledger
+    assert d.board_key(back) == .Stay && d.board.tab is .Frictions
     assert d.board_key(back) == .Notes(.Load) && d.mode is .Notes && d.notes.mode is .Cards
 }
 

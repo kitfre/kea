@@ -2,15 +2,19 @@ namespace kea
 
 fn Client.read_board(client: Client, room: str) -> BoardBook needs { Cant } fails { Problem } {
     let bytes = client.room_env_bytes(.RoomEnvSnapshot { channel: room.clone(), session_id: client.session.clone() })?
+    read_board_reply(bytes.view_of(), room)?
+}
+
+fn read_board_reply(bytes: [u8], room: str) -> BoardBook fails { Problem } {
     if bytes.len() > 8 * 1024 * 1024 { fail Problem { reason: "Room snapshot too large for Board" } }
-    try { board_snapshot(bytes.view_of(), room)? } catch {
+    try { board_snapshot(bytes, room)? } catch {
         std.json.Bad { .. } => fail Problem { reason: "Malformed Cant response" },
         _ => ?,
     }
 }
 
-// Bound both the amount of text retained and the number of rows examined,
-// including malformed rows. Don't stringify arbitrary JSON for display.
+// Bound the read-only projections. The editable friction list must retain
+// the full source, within the snapshot limit above.
 priv fn board_text(raw: str, limit: u64 = 2048) -> str {
     if raw.len() <= limit { return clean_one_line(raw) }
     let end = raw.floor_char_boundary(limit - 3)
@@ -32,14 +36,6 @@ priv fn board_lines(row: std.json.Cursor, name: str, limit: u64) -> Vec<str> {
         if !text.is_empty() { lines.push(move text) }
     }
     move lines
-}
-
-priv fn board_friction(mut book: BoardBook, row: std.json.Cursor) {
-    if (row.str_or("status", "") ?? "") != "open" { return }
-    let id = board_field(row, "id", 128)
-    let summary = board_field(row, "summary")
-    if id.is_empty() || summary.is_empty() { return }
-    book.frictions.push(BoardFriction { id, summary, area: board_field(row, "area"), impact: board_field(row, "impact") })
 }
 
 priv fn board_receipt(mut book: BoardBook, row: std.json.Cursor) {
@@ -80,13 +76,15 @@ priv fn board_snapshot(bytes: [u8], room: str) -> BoardBook fails { Problem, std
             book.verify = board_field(value, "verify")
             book.decisions = board_lines(value, "decisions", 64)
             book.questions = board_lines(value, "openQuestions", 64)
-        } else if key == "room/frictions" || key == "room/receipts" {
-            let friction = key == "room/frictions"
-            let count = if friction { book.frictions.len() } else { book.receipts.len() }
-            for _ in count..128 {
+        } else if key == "room/frictions" {
+            if book.source.rev != 0 { fail Problem { reason: "Duplicate room/frictions binding" } }
+            book.read_frictions(FrictionSource {
+                rev: stamp, doc: binding.opt_str("doc")?, rows: std.json.Value.parse_bytes(value.raw()?)?,
+            })
+        } else if key == "room/receipts" {
+            for _ in book.receipts.len()..128 {
                 let .Some(row) = value.next_elem() ?? .None else { break }
-                if friction { board_friction(mut book, row) }
-                else { board_receipt(mut book, row) }
+                board_receipt(mut book, row)
             }
         } else {
             let part = key.split_once("/") ?? continue

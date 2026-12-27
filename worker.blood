@@ -70,6 +70,7 @@ enum Command {
     Ask { ticket: u64, job: AskJob },
     Notes { room: str, ticket: u64, task: NoteTask },
     LoadBoard { room: str, ticket: u64 },
+    Friction { room: str, ticket: u64, task: FrictionTask },
     Pool { ticket: u64, request: PoolRequest },
     Approval { ticket: u64, task: ApprovalTask },
     Colon { ticket: u64, target: ColonTarget, task: ColonTask },
@@ -270,6 +271,10 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         .Pool { ticket, request } => {
             let reply = try client.pool_rpc(move request)
             emit_outcome(sink, waker, .Pool { ticket, reply: move reply })
+        },
+        .Friction { room, ticket, task } => {
+            let reply = try { client.run_friction(room, move task)? } catch { Problem { reason } => .Failed(reason) }
+            emit_outcome(sink, waker, .Board { room, ticket, reply: move reply })
         },
         .LoadBoard { room, ticket } => {
             let reply: BoardReply = try { .Loaded(client.read_board(room)?) } catch { Problem { reason } => .Failed(reason) }
