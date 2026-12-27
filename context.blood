@@ -25,6 +25,8 @@ struct Context {
     spawn_driver: u64 = 0,
     spawn_role: u64 = 0,
     spawn_handle: tui.TextInputState,
+    spawn_task: tui.TextInputState = tui.TextInputState.single_line(),
+    spawn_repo: Option<str> = .None,
     spawn_field: u64 = 0,
     notice: str = "",
 }
@@ -273,16 +275,25 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if up || down { d.ctx.step(d.live, agents, row, down); return .Stay }
     }
     if d.mode is .SpawnAgent {
-        if c == terminal.KEY_ESCAPE { d.mode = .Context; d.ctx.notice = ""; return .Stay }
+        if c == terminal.KEY_ESCAPE {
+            d.mode = if d.ctx.spawn_repo.is_some() { .Slots } else { .Context }
+            d.ctx.notice = ""
+            return .Stay
+        }
         if c == terminal.KEY_TAB || c == terminal.KEY_DOWN {
-            d.ctx.spawn_field = (d.ctx.spawn_field + 1) % 3
+            d.ctx.spawn_field = (d.ctx.spawn_field + 1) % 4
             return .Stay
         }
         if c == terminal.KEY_UP {
-            d.ctx.spawn_field = (d.ctx.spawn_field + 2) % 3
+            d.ctx.spawn_field = (d.ctx.spawn_field + 3) % 4
             return .Stay
         }
         if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+            if d.ctx.spawn_repo.is_some() && d.ctx.spawn_task.text().trim().is_empty() {
+                d.ctx.notice = "Enter a slot task"
+                d.ctx.spawn_field = 3
+                return .Stay
+            }
             d.mode = .Context
             return .SpawnAgent
         }
@@ -297,7 +308,8 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             }
             return .Stay
         }
-        let _ = d.ctx.spawn_handle.handle_key(key)
+        if d.ctx.spawn_field == 3 { let _ = d.ctx.spawn_task.handle_key(key); d.ctx.notice = "" }
+        else { let _ = d.ctx.spawn_handle.handle_key(key) }
         return .Stay
     }
     if key.mods & terminal.MOD_CTRL != 0 && (c == 'x' || c == 'X') {
@@ -350,12 +362,7 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == 'c' { return d.browse_channels() }
     if c == 'i' { d.mode = .Write; return .Stay }
     if c == 'n' {
-        d.ctx.spawn_driver = 0
-        d.ctx.spawn_role = if d.ctx.has_active_steward(d.live, rid) { 1 } else { 0 }
-        d.ctx.spawn_handle.clear()
-        d.ctx.spawn_field = 0
-        d.ctx.notice = ""
-        d.mode = .SpawnAgent
+        d.open_spawn(.None)
         return .Stay
     }
     if c == 'x' {
@@ -368,4 +375,16 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .RefreshActivities
     }
     .Stay
+}
+
+fn Desk.open_spawn(mut d: Desk, move repo: Option<str>) {
+    d.ctx.dock = .Open
+    d.ctx.spawn_driver = 0
+    d.ctx.spawn_role = if d.ctx.has_active_steward(d.live, d.id()) { 1 } else { 0 }
+    d.ctx.spawn_handle.clear()
+    d.ctx.spawn_task.clear()
+    d.ctx.spawn_field = if repo.is_some() { 3 } else { 0 }
+    d.ctx.spawn_repo = move repo
+    d.ctx.notice = ""
+    d.mode = .SpawnAgent
 }

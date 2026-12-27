@@ -233,8 +233,9 @@ priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, widt
         if d.live.agents[idx].history is .Cold && (selected || d.ctx.next_history.is_none()) {
             d.ctx.next_history = .Some(idx)
         }
-        if compact { activity_compact(mut v, d.live.agents[idx], width, 0, now_ms) }
-        else { activity_pane(mut v, d.live.agents[idx], width, selected, 0, now_ms) }
+        let badge = d.pool.badge(d.live.agents[idx].session.id)
+        if compact { activity_compact(mut v, d.live.agents[idx], width, 0, now_ms, badge) }
+        else { activity_pane(mut v, d.live.agents[idx], width, selected, 0, now_ms, badge) }
     }
     if summary {
         let arrow = if d.ctx.show_stopped { "▾" } else { "▸" }
@@ -277,7 +278,21 @@ priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) needs { ActiveT
             v.text_untrusted(shown, tui.TextOptions { width: .Fill, foreground: soft() })
         }
     }
-    let dir = d.project_dir()
+    let task = d.ctx.spawn_field == 3
+    let hint = if d.ctx.spawn_repo.is_some() { "required" } else { "blank: mounted" }
+    d.ctx.spawn_task.sync_scroll(w.saturating_sub(14).to_u16(), 1)
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if task { highlight() } else { panel() } }) { mut v =>
+        v.text(if task { "› Slot task  " } else { "  Slot task  " }, tui.TextOptions { foreground: if task { mint() } else { soft() } })
+        if task {
+            tui.text_input(mut v, "slot-task", mut d.ctx.spawn_task, hint, tui.TextInputOptions {
+                height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+            })
+        } else {
+            let shown = if d.ctx.spawn_task.is_empty() { hint } else { d.ctx.spawn_task.text() }
+            v.text_untrusted(shown, tui.TextOptions { width: .Fill, foreground: soft() })
+        }
+    }
+    let dir = d.ctx.spawn_repo ?? d.project_dir()
     if !dir.is_empty() {
         let path = ui.tokens.fit(clean_one_line(dir), w.saturating_sub(11), .Middle)
         v.text_untrusted("  start   $path", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })

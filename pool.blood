@@ -1,0 +1,141 @@
+namespace kea
+
+// The nested state and owner are snake_case, unlike Cant's summary fields.
+@derive(std.Json, Eq)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum LeaseOwner {
+    Session { session_id: str, handle: Option<str> = .None, channel_id: Option<str> = .None },
+    External { client: str, run_id: str, expires_at_ms: u64 },
+}
+
+@derive(std.Json, Eq)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum SlotState {
+    Idle,
+    Leased { owner: LeaseOwner, task: str, base_ref: str, base_rev: str, leased_at_ms: u64 },
+    ReadyToLand { last_owner: LeaseOwner, task: str, base_ref: str, head_rev: str, commit_count: u32 },
+    Dirty { last_owner: LeaseOwner, task: str, reason: str },
+}
+
+@derive(std.Json)
+struct SlotSummary {
+    id: str, path: str, version: u64, state: SlotState,
+    @std.Json(rename: "baseRev") base_rev: Option<str> = .None,
+    @std.Json(rename: "headRev") head_rev: Option<str> = .None,
+    @std.Json(rename: "headSubject") head_subject: Option<str> = .None,
+    @std.Json(rename: "headLabel") head_label: Option<str> = .None,
+    ahead: Option<u32> = .None,
+    @std.Json(rename: "observedAtMs") observed_at_ms: Option<u64> = .None,
+    busy: bool, sccache: str,
+}
+
+@derive(std.Json)
+struct RepoSummary {
+    id: str, repo: str, vcs: str, limit: u32,
+    @std.Json(rename: "baseRef") base_ref: Option<str> = .None,
+    sccache: Option<str> = .None, overlay: Vec<str>,
+    @std.Json(rename: "runCmd") run_cmd: Option<Vec<str>> = .None,
+    slots: Vec<SlotSummary>,
+}
+
+@derive(std.Json)
+struct UnavailableRepo { repo: str, reason: str }
+
+@derive(std.Json)
+struct PoolSnapshot {
+    epoch: str, rev: u64, repos: Vec<RepoSummary>,
+    @std.Json(rename: "unavailableRepos") unavailable: Vec<UnavailableRepo> = [],
+}
+
+@derive(std.Json)
+struct WorkspaceOptions {
+    @std.Json(omit_empty) task: Option<str>,
+    @std.Json(rename: "baseRef", omit_empty) base_ref: Option<str>,
+}
+
+@derive(std.Json)
+struct PoolOverlay { path: str, mode: str }
+
+@derive(std.Json)
+@std.Json(tag: "op", rename_all: "snake_case")
+enum PoolRequest {
+    List { @std.Json(omit_empty) repo: Option<str> = .None },
+    Acquire {
+        repo: str, @std.Json(omit_empty) task: Option<str>,
+        @std.Json(rename: "baseRef", omit_empty) base_ref: Option<str>,
+        client: str = "kea", @std.Json(rename: "ttlMs") ttl_ms: u64 = 86_400_000,
+    },
+    // Admin operates on external leases by slot ID, never by retained credentials.
+    Release { @std.Json(rename: "slotId") slot_id: str },
+    Land {
+        @std.Json(rename: "slotId") slot_id: str,
+        @std.Json(rename: "sessionId", omit_empty) session_id: Option<str>,
+        @std.Json(rename: "expectedVersion") expected_version: u64,
+        @std.Json(rename: "targetRef", omit_empty) target_ref: Option<str> = .None,
+    },
+    Discard {
+        @std.Json(rename: "slotId") slot_id: str,
+        @std.Json(rename: "sessionId", omit_empty) session_id: Option<str>,
+        @std.Json(rename: "expectedVersion") expected_version: u64, confirm: bool = true,
+    },
+    Reset {
+        @std.Json(rename: "slotId") slot_id: str,
+        @std.Json(rename: "expectedVersion") expected_version: u64, confirm: bool = true,
+    },
+    Refresh { @std.Json(rename: "slotId") slot_id: str },
+    UpsertRepo {
+        repo: str, @std.Json(omit_empty) slots: Option<u32>,
+        @std.Json(rename: "baseRef", omit_empty) base_ref: Option<str>,
+        @std.Json(omit_empty) sccache: Option<str>,
+        @std.Json(omit_empty) overlay: Option<Vec<PoolOverlay>> = .None,
+        @std.Json(rename: "runCmd", omit_empty) run_cmd: Option<Vec<str>> = .None,
+    },
+    RemoveRepo { repo: str, @std.Json(rename: "pruneDisk") prune_disk: bool },
+    EditSlot {
+        @std.Json(rename: "slotId") slot_id: str,
+        @std.Json(rename: "expectedVersion") expected_version: u64,
+        @std.Json(omit_empty) task: Option<str>,
+        @std.Json(rename: "baseRef", omit_empty) base_ref: Option<str>,
+    },
+    RemoveSlot {
+        @std.Json(rename: "slotId") slot_id: str,
+        @std.Json(rename: "expectedVersion") expected_version: u64, confirm: bool = true,
+    },
+    Diff { @std.Json(rename: "slotId") slot_id: str, @std.Json(rename: "maxBytes") max_bytes: u64 = 131_072 },
+}
+
+// Intentionally ignore grant.leaseId and env. Neither belongs in UI state.
+@derive(std.Json)
+struct SlotGrant { @std.Json(rename: "slotId") slot_id: str, path: str }
+
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+enum PoolReply {
+    Snapshot { snapshot: PoolSnapshot },
+    Granted { grant: SlotGrant },
+    Updated { slot: SlotSummary },
+    Diff {
+        @std.Json(rename: "slotId") slot_id: str,
+        @std.Json(rename: "baseRef") base_ref: str,
+        @std.Json(rename: "baseRev") base_rev: Option<str> = .None,
+        @std.Json(rename: "headRev") head_rev: Option<str> = .None,
+        stat: str, diff: str, truncated: bool,
+    },
+    Failed { code: str, message: str },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum PoolRpc { WorkspacePool { request: PoolRequest } }
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+enum PoolResponse { WorkspacePool { reply: PoolReply }, Error { message: str } }
+
+fn Client.pool_rpc(client: Client, move request: PoolRequest) -> PoolReply needs { Cant } fails { Problem } {
+    let response: PoolResponse = client.exchange_typed(PoolRpc.WorkspacePool { request }, SLOW_RPC_NS)?
+    match move response {
+        .WorkspacePool { reply } => move reply,
+        .Error { message } => fail Problem { reason: move message },
+    }
+}

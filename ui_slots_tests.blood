@@ -1,0 +1,166 @@
+namespace kea
+
+test "Slots: scopes, diff peek, agent badge, spawn and Overview in both themes" {
+    for theme in [0u64, 2u64] {
+        for width in [56u16, 140u16] { slot_frame(theme, width)? }
+    }
+}
+
+priv fn slot_frame(theme: u64, width: u16) fails { std.json.Bad } {
+    let d = slot_desk()?
+    d.cfg.theme_cursor = theme
+    let app = tui.TestApp.new<Intent>(width, 21)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste(":slots")
+    assert d.key(enter) == .Stay && d.mode is .Slots
+    d.test_frame(mut app)
+    assert app.contains("Slots") && app.contains("Room") && app.contains("/workspace/demo") && !app.contains("/workspace/other")
+    assert app.contains("+ to enroll") && app.contains("missing folder") && app.contains("leased +2") && app.contains("@fern")
+    assert app.contains("ready") && app.contains("dirty") && app.contains("idle")
+    assert (app.rt.mode is .Light) == (theme == 2)
+    let _ = d.key(tab)
+    d.test_frame(mut app)
+    assert app.contains("All") && app.contains("/workspace/other") && !app.contains("+ to enroll")
+    let _ = d.key(tab)
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    d.test_frame(mut app)
+    assert app.contains("v17") && app.contains("First draft")
+    assert d.key(enter) == .Pool
+    assert d.plan(.Pool) is .Some(.Pool { request: .Diff { slot_id: "a", .. }, .. })
+    let ticket = d.pool.ticket
+    let reply = PoolReply.Diff { slot_id: "a", base_ref: "main", stat: "parser | 2 +-", diff: "@@ header\n-before\n+after\n${std.text.repeat("line\n", 20)}end", truncated: true }
+    let _ = d.apply(.Pool { ticket, reply: .Ok(move reply) }, 1)
+    d.test_frame(mut app)
+    assert app.contains("Truncated") && app.contains("parser | 2 +-") && app.contains("-before") && app.contains("+after")
+    let _ = d.key(tui.KeyEvent { code: 'G' })
+    d.test_frame(mut app)
+    assert app.contains("end") && !app.contains("-before")
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: 'N' })
+    d.test_frame(mut app)
+    assert d.mode is .SpawnAgent && d.ctx.spawn_field == 3 && app.contains("Slot task") && app.contains("/workspace/demo")
+    assert d.key(enter) == .Stay
+    let _ = d.key(tui.KeyEvent { code: 't' })
+    assert d.key(enter) == .SpawnAgent
+    assert d.plan(.SpawnAgent) is .Some(.SpawnAgent { spec, .. }) && spec.workspace_task == .Some("t") && spec.cwd == "/workspace/demo"
+    let _ = d.live.upsert_session(Session { id: "s1", channel: .Some("ch-7"), handle: .Some("fern"), status: "idle" }, 2)
+    d.test_frame(mut app)
+    assert app.contains("slot · +2")
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    d.test_frame(mut app)
+    assert app.contains("Slot task") && app.contains("blank: mounted")
+    assert d.key(enter) == .SpawnAgent
+    assert d.plan(.SpawnAgent) is .Some(.SpawnAgent { spec, .. }) && spec.workspace_task.is_none() && spec.cwd == "/workspace/new"
+    let _ = d.key(esc)
+    assert d.key(tui.KeyEvent { code: 'b' }) == .LoadBoard
+    d.board.loaded = true
+    d.test_frame(mut app)
+    assert app.contains("Slots") && app.contains("1 leased") && app.contains("1 unavailable") && app.contains("w manage")
+}
+
+test "Slots: a live version change disarms confirm, edit and targeted land" {
+    let keys: Vec<u32> = ['l', 'E', 'L']
+    for code in keys {
+        let d = slot_desk()?
+        let app = tui.TestApp.new<Intent>(56, 20)
+        assert d.key(tui.KeyEvent { code: 'w' }) == .Stay
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        d.test_frame(mut app)
+        let _ = d.key(tui.KeyEvent { code })
+        assert !(d.pool.panel is .List)
+        let batch = Changes {}
+        let update = SLOT_FIXTURE.replace("\"version\":17", "\"version\":71").replace("\"rev\":7", "\"rev\":8")
+        batch.frame("{\"kind\":\"event\",\"event\":{\"event\":\"workspace_pool_updated\",\"snapshot\":$update}}", mut d, "local", 3)?
+        assert d.pool.panel is .List && d.pool.notice.contains("changed")
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Stay && d.plan(.Pool).is_none()
+        assert d.key(tui.KeyEvent { code: 'l' }) == .Stay && d.pool.panel is .List
+        d.pool.observe(std.json.decode<PoolSnapshot>(SLOT_FIXTURE)?)
+        d.test_frame(mut app)
+        assert app.contains("v71")
+        let _ = d.key(tui.KeyEvent { code: 'D' })
+        assert d.pool.panel is .List
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Pool
+        assert d.plan(.Pool) is .Some(.Pool { request: .Land { slot_id: "a", expected_version: 71, session_id: .Some("s1"), .. }, .. })
+    }
+}
+
+test "Slots: reviewed actions keep their painted ID, owner and fence" {
+    let d = slot_desk()?
+    let app = tui.TestApp.new<Intent>(56, 20)
+    let _ = d.open_slots()
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let down = tui.KeyEvent { code: 'j' }
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'X' })
+    let _ = d.key(tui.KeyEvent { code: 'p' })
+    assert d.pool.panel is .Confirm { request: .RemoveRepo { repo: "/workspace/demo", prune_disk: true }, .. }
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: 'e' })
+    d.test_frame(mut app)
+    assert app.contains("Edit repository") && app.contains("blood")
+    let _ = d.key(esc)
+    let _ = d.key(down)
+    let _ = d.key(down)
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'L' })
+    assert d.pool.panel is .Form(_) && d.pool.cursor == 2
+    d.pool.paste("stable")
+    assert d.pool.panel is .Form(f) && f.fields[0].input.text() == "stable"
+    let _ = d.key(enter)
+    assert d.pool.panel is .Confirm { request: .Land { slot_id: "b", expected_version: 18, session_id: .None, target_ref: .Some("stable") }, .. }
+    let _ = d.key(esc)
+    let _ = d.key(down)
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'x' })
+    assert d.pool.panel is .Confirm { request: .Discard { slot_id: "c", expected_version: 19, session_id: .Some("s2"), .. }, .. }
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: 'R' })
+    assert d.pool.panel is .Confirm { request: .Reset { slot_id: "c", expected_version: 19, .. }, .. }
+    let _ = d.key(esc)
+    let _ = d.key(down)
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'D' })
+    assert d.pool.panel is .Confirm { request: .RemoveSlot { slot_id: "d", expected_version: 20, .. }, .. }
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: 'G' })
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: '+' })
+    assert d.key(enter) == .Pool
+    assert d.plan(.Pool) is .Some(.Pool { request: .UpsertRepo { repo: "/workspace/new", .. }, .. })
+}
+
+test "Slots: dismissed peek stays closed and an acquire refresh cannot roll back live state" {
+    let d = slot_desk()?
+    let app = tui.TestApp.new<Intent>(56, 20)
+    let _ = d.open_slots()
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    d.test_frame(mut app)
+    assert d.key(tui.KeyEvent { code: 'd' }) == .Pool
+    assert d.plan(.Pool).is_some()
+    let ticket = d.pool.ticket
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let diff = PoolReply.Diff { slot_id: "a", base_ref: "main", stat: "parser", diff: "+after", truncated: false }
+    let _ = d.apply(.Pool { ticket, reply: .Ok(move diff) }, 1)
+    assert d.mode is .Slots && d.pool.panel is .List
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    assert d.key(enter) == .Stay && d.pool.notice.contains("task")
+    let _ = d.key(tui.KeyEvent { code: 't' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    d.pool.paste("stable")
+    assert d.key(enter) == .Pool
+    assert d.plan(.Pool) is .Some(.Pool { request: .Acquire { repo: "/workspace/demo", task: .Some("t"), base_ref: .Some("stable"), client: "kea", ttl_ms: 86_400_000 }, .. })
+    let grant = SlotGrant { slot_id: "e", path: "/workspace/e" }
+    let granted = Outcome.Pool { ticket: d.pool.ticket, reply: .Ok(.Granted { grant }) }
+    assert d.apply(move granted, 2) is .Some(.Pool { request: .List { .. }, .. })
+    let prior = std.json.decode<PoolSnapshot>(SLOT_FIXTURE)?
+    d.pool.observe(std.json.decode<PoolSnapshot>(SLOT_FIXTURE.replace("\"rev\":7", "\"rev\":8"))?)
+    let stale = Outcome.Pool { ticket: d.pool.ticket, reply: .Ok(.Snapshot { snapshot: prior }) }
+    let _ = d.apply(move stale, 3)
+    assert d.pool.pending_epoch.is_none() && d.pool.snapshot.rev == 8
+}

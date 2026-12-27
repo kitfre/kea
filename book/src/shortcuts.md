@@ -88,6 +88,7 @@ b            Board (1 Overview, 2 Notes, 3 Ledger)
 n / N        Notes / handoff queue
 ;            Room REPL (Tab completes)
 f            Projects (h on a folder for Hooks)
+w / :slots   Workspace slots
 ,            Config (4 Agents, 5 Extensions, 6 Theme)
 :ext <name>  Run a local component (n next, r reset, Esc close)
 u            Usage when enabled
@@ -120,6 +121,38 @@ Esc          Return to chat
 
 In Activity, `k` and `j` step through calls. `Enter` folds or reopens
 a call. `G` follows the latest call. `Esc` returns to cards.
+
+## Workspace slots
+
+Press `w` or `:slots` in Read, or `w` in Overview. Room shows attached
+folders, including ones you can enroll. `Tab` switches to all pooled
+repositories. Use `j` / `k` to select a repository or slot.
+
+```text
++ / e        Enroll a folder / edit repo settings
+X            Remove repo (p toggles pruning disk, y confirms)
+n            Acquire a standalone slot for 24 hours
+N            Start an agent in a slot for this repo
+E            Edit task (base ref only when ready to land)
+Enter / d    Review diff and stat (j/k or PgUp/Dn scroll)
+l / L        Land to base / choose branch or bookmark, then y
+u            Release an external lease (y confirms writers stopped)
+x            Discard ready or dirty work, then y
+R            Reset dirty slot, then y
+D            Prune idle slot, then y
+r            Refresh slot (reload pool on leased slots and repos)
+Esc          Cancel, return from diff, or close Slots
+```
+
+For an external lease, stop **all** writers before pressing `u` then `y`.
+This can make the checkout available to another writer. If the slot becomes
+ready to land, review the diff before using `l` or `L`.
+
+In forms, `Tab` moves between fields and `Enter` submits. Run commands
+are JSON arrays, for example `["blood", "test"]`. In `a` → `n`, leave
+**Slot task** blank for the mounted checkout or enter a task for an
+isolated slot. Review while the agent is idle, ask for fixes in the
+same slot, then land. If the slot changes, review again before confirming.
 
 ## Book page
 

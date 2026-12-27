@@ -1,0 +1,411 @@
+namespace kea
+
+fn SlotState.owner(s: SlotState) -> Option<view LeaseOwner> {
+    match s {
+        .Idle => .None,
+        .Leased { owner, .. } => .Some(owner),
+        .ReadyToLand { last_owner, .. } | .Dirty { last_owner, .. } => .Some(last_owner),
+    }
+}
+
+fn SlotState.session(s: SlotState) -> Option<str> {
+    if s.owner() is .Some(.Session { session_id, .. }) { return .Some(session_id.clone()) }
+    .None
+}
+
+fn SlotState.task(s: SlotState) -> str {
+    match s {
+        .Idle => "",
+        .Leased { task, .. } | .ReadyToLand { task, .. } | .Dirty { task, .. } => task.clone(),
+    }
+}
+
+fn SlotState.base_ref(s: SlotState) -> str {
+    match s {
+        .Leased { base_ref, .. } | .ReadyToLand { base_ref, .. } => base_ref.clone(),
+        _ => "",
+    }
+}
+
+// Indices live for one projection only. Never construct a mutation from a
+// replacement row, or from a version that hasn't reached the screen yet.
+@derive(Copy)
+enum PoolRow { Repo(u64), Slot { repo: u64, slot: u64 }, Folder(u64), Warning(u64) }
+
+@derive(Eq)
+enum PoolSelection { Repo(str), Slot { id: str, version: u64, state: SlotState }, Folder(str), Warning(str) }
+
+enum SlotEditor { Enroll, Repo(str), Acquire(str), Edit { id: str, version: u64 }, Target { id: str, version: u64, session: Option<str> } }
+struct SlotField { label: str, original: str, input: tui.TextInputState }
+struct SlotForm { editor: SlotEditor, fields: Vec<SlotField> = [], focus: u64 = 0 }
+enum SlotPanel {
+    List,
+    Form(SlotForm),
+    Confirm { label: str, request: PoolRequest },
+    Diff { title: str, lines: Vec<str>, truncated: bool },
+}
+
+struct Slots {
+    snapshot: PoolSnapshot = PoolSnapshot { epoch: "", rev: 0, repos: [] },
+    all: bool = false, cursor: u64 = 0, painted: Option<PoolSelection> = .None,
+    panel: SlotPanel = .List, scroll: u64 = 0, page: u64 = 1,
+    notice: str = "", queued: Option<PoolRequest> = .None,
+    ticket: u64 = 0, pending_epoch: Option<str> = .None,
+}
+
+fn Desk.pool_rows(d: Desk) -> Vec<PoolRow> {
+    let rows = Vec.new<PoolRow>()
+    let .Some(room) = d.room else { return move rows }
+    let snap = d.pool.snapshot
+    for i in 0..snap.repos.len() {
+        let repo = snap.repos[i]
+        if !d.pool.all && !room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { continue }
+        rows.push(.Repo(i))
+        for j in 0..repo.slots.len() { rows.push(.Slot { repo: i, slot: j }) }
+    }
+    for i in 0..snap.unavailable.len() {
+        if d.pool.all || room.workspaces.contains(ChannelWorkspace { path: snap.unavailable[i].repo.clone() }) {
+            rows.push(.Warning(i))
+        }
+    }
+    if !d.pool.all {
+        for i in 0..room.workspaces.len() {
+            let path = room.workspaces[i].path
+            let enrolled = for r in snap.repos { if r.repo == path { break true } } else { false }
+            let unavailable = for r in snap.unavailable { if r.repo == path { break true } } else { false }
+            if !enrolled && !unavailable { rows.push(.Folder(i)) }
+        }
+    }
+    move rows
+}
+
+fn Desk.selection(d: Desk, row: PoolRow) -> PoolSelection {
+    let snap = d.pool.snapshot
+    match row {
+        .Repo(i) => .Repo(snap.repos[i].repo.clone()),
+        .Slot { repo, slot } => {
+            let s = snap.repos[repo].slots[slot]
+            .Slot { id: s.id.clone(), version: s.version, state: s.state.clone() }
+        },
+        .Folder(i) => .Folder(if d.room is .Some(r) { r.workspaces[i].path.clone() } else { "" }),
+        .Warning(i) => .Warning(snap.unavailable[i].repo.clone()),
+    }
+}
+
+fn Slots.disarm(mut p: Slots) {
+    if !(p.panel is .List) {
+        p.panel = .List
+        p.notice = "Selection changed · review again"
+    }
+    p.painted = .None
+}
+
+fn Slots.observe(mut p: Slots, move snapshot: PoolSnapshot) {
+    if snapshot.epoch == p.snapshot.epoch && snapshot.rev < p.snapshot.rev { return }
+    if snapshot.epoch != p.snapshot.epoch { p.disarm() }
+    else if p.painted is .Some(.Slot { id, version, state }) {
+        let valid = false
+        for repo in snapshot.repos {
+            for slot in repo.slots {
+                if slot.id == id && slot.version == version && slot.state == state && !slot.busy { valid = true }
+            }
+        }
+        if !valid { p.disarm() }
+    } else if p.painted is .Some(.Repo(path)) {
+        let valid = for repo in snapshot.repos { if repo.repo == path { break true } } else { false }
+        if !valid { p.disarm() }
+    }
+    p.snapshot = move snapshot
+}
+
+fn Slots.disconnect(mut p: Slots) {
+    p.disarm()
+    if p.pending_epoch.is_some() { p.notice = "Result unconfirmed · check before retrying" }
+    p.pending_epoch = .None
+    p.queued = .None
+    p.ticket += 1
+}
+
+fn Slots.refresh(mut p: Slots) -> Option<Command> {
+    if p.pending_epoch.is_some() { return .None }
+    p.queued = .Some(.List {})
+    p.plan()
+}
+
+fn Slots.plan(mut p: Slots) -> Option<Command> {
+    let .Some(request) = std.mem.replace(mut p.queued, .None) else { return .None }
+    if p.pending_epoch.is_some() { return .None }
+    p.pending_epoch = .Some(p.snapshot.epoch.clone())
+    p.ticket += 1
+    .Some(.Pool { ticket: p.ticket, request })
+}
+
+fn Slots.finish(mut p: Slots, ticket: u64, move result: Result<PoolReply, Problem>) -> Option<Command> {
+    if ticket != p.ticket { return .None }
+    let .Some(epoch) = std.mem.replace(mut p.pending_epoch, .None) else { return .None }
+    // Esc or a newer observation can dismiss the peek before the RPC returns.
+    let reviewing = p.panel is .Diff { .. }
+    if reviewing { p.panel = .List }
+    match move result {
+        .Err(error) => p.notice = "Pool unavailable · ${error.reason}",
+        .Ok(.Failed { code, message }) => p.notice = "$code · $message",
+        .Ok(.Snapshot { snapshot }) => {
+            // Epochs are opaque. If the feed crossed one after dispatch,
+            // accept only replies from the now-current pool.
+            if p.snapshot.epoch == epoch || snapshot.epoch == p.snapshot.epoch { p.observe(move snapshot) }
+        },
+        .Ok(.Updated { .. }) | .Ok(.Granted { .. }) => {
+            // A delta has no pool revision. Don't roll a newer feed event back.
+            p.notice = "Updated"
+            return p.refresh()
+        },
+        .Ok(.Diff { slot_id, base_ref, stat, diff, truncated, .. }) => {
+            if !reviewing || !(p.painted is .Some(.Slot { id, .. }) && id == slot_id) { return .None }
+            p.panel = .Diff { title: "$slot_id · $base_ref", lines: "$stat\n$diff".split("\n"), truncated }
+            p.scroll = 0
+        },
+    }
+    .None
+}
+
+priv fn Slots.send(mut p: Slots, move request: PoolRequest) -> Intent {
+    p.panel = if request is .Diff { .. } { .Diff { title: "Loading…", lines: [], truncated: false } } else { .List }
+    p.queued = .Some(move request)
+    p.notice = ""
+    .Pool
+}
+
+fn Desk.open_slots(mut d: Desk) -> Intent {
+    d.mode = .Slots
+    d.pool.panel = .List
+    d.pool.all = false
+    d.pool.cursor = 0
+    d.pool.painted = .None
+    if d.pool.pending_epoch.is_none() && d.pool.snapshot.epoch.is_empty() { return d.pool.send(.List {}) }
+    .Stay
+}
+
+priv fn SlotForm.add(mut f: SlotForm, label: str, value: str) {
+    let input = tui.TextInputState.single_line()
+    input.set_text(value.clone())
+    f.fields.push(SlotField { label: label.clone(), original: input.text().trim(), input })
+}
+
+priv fn SlotForm.value(f: SlotForm, i: u64) -> Option<str> {
+    let value = f.fields[i].input.text().trim()
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn SlotForm.request(f: SlotForm) -> PoolRequest fails { Problem } {
+    let base_ref: Option<str> = if f.fields.len() > 1 { f.value(1) } else { .None }
+    match f.editor {
+        .Enroll | .Repo(_) => {
+            let repo = if f.editor is .Repo(path) { path.clone() } else { f.value(0) ?? fail Problem { reason: "Enter repository path" } }
+            let n = std.num.parse_u32(f.value(2) ?? "") ?? 0
+            if n == 0 { fail Problem { reason: "Enter a positive slot limit" } }
+            let cache = f.value(3) ?? "auto"
+            if cache != "auto" && cache != "off" { fail Problem { reason: "sccache: auto or off" } }
+            let run_cmd: Option<Vec<str>> = if f.value(4) is .Some(raw) {
+                .Some(std.json.decode<Vec<str>>(raw) ?? fail Problem { reason: "Run command: JSON array of strings" })
+            } else { .None }
+            // Omitted leaves configuration alone; explicit empty clears it.
+            if f.editor is .Repo(_) {
+                if base_ref.is_none() { base_ref = .Some("") }
+                if run_cmd.is_none() { run_cmd = .Some([]) }
+            }
+            .UpsertRepo { repo, slots: .Some(n), sccache: .Some(cache), base_ref, run_cmd }
+        },
+        .Acquire(repo) => {
+            let task = f.value(0) ?? fail Problem { reason: "Enter a slot task" }
+            .Acquire { repo: repo.clone(), task: .Some(task), base_ref }
+        },
+        .Edit { id, version } => {
+            // A summary may shorten the actual task. Sending even an unchanged
+            // base ref also asks Cant to re-observe the slot and settle its lease.
+            let task = f.value(0)
+            if task is .Some(text) && text == f.fields[0].original { task = .None }
+            if base_ref is .Some(text) && text == f.fields[1].original { base_ref = .None }
+            if task.is_none() && base_ref.is_none() { fail Problem { reason: "No changes to save" } }
+            .EditSlot { slot_id: id.clone(), expected_version: version, task, base_ref }
+        },
+        .Target { id, version, session } => {
+            let target = f.value(0) ?? fail Problem { reason: "Enter target branch or bookmark" }
+            .Land { slot_id: id.clone(), expected_version: version, session_id: session.clone(), target_ref: .Some(target) }
+        },
+    }
+}
+
+fn Slots.paste(mut p: Slots, text: str) {
+    if !(p.panel is .Form(_)) { return }
+    let .Form(f) = std.mem.replace(mut p.panel, .List) else { return }
+    let _ = f.fields[f.focus].input.paste(text)
+    p.panel = .Form(move f)
+}
+
+priv fn Slots.form_key(mut p: Slots, key: tui.KeyEvent) -> Intent {
+    let .Form(f) = std.mem.replace(mut p.panel, .List) else { return .Stay }
+    let c = key.code
+    let first = if f.editor is .Repo(_) { 1u64 } else { 0u64 }
+    let n = f.fields.len() - first
+    p.notice = ""
+    if c == terminal.KEY_TAB || c == terminal.KEY_DOWN || c == terminal.KEY_UP {
+        let prev = c == terminal.KEY_UP || key.mods == terminal.MOD_SHIFT
+        f.focus = first + (f.focus - first + (if prev { n - 1 } else { 1u64 })) % n
+    } else if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+        let request = try { f.request()? } catch {
+            Problem { reason } => { p.notice = reason; p.panel = .Form(move f); return .Stay },
+        }
+        if request is .Land { target_ref: .Some(target), .. } {
+            p.panel = .Confirm { label: "Land onto $target", request }
+            return .Stay
+        }
+        return p.send(move request)
+    } else { let _ = f.fields[f.focus].input.handle_key(key) }
+    p.panel = .Form(move f)
+    .Stay
+}
+
+priv fn Slots.confirm_key(mut p: Slots, c: u32) -> Intent {
+    let .Confirm { label, request } = std.mem.replace(mut p.panel, .List) else { return .Stay }
+    if c == 'y' { return p.send(move request) }
+    if c == 'p' && request is .RemoveRepo { repo, prune_disk } {
+        p.panel = .Confirm { label, request: .RemoveRepo { repo: repo.clone(), prune_disk: !prune_disk } }
+    }
+    .Stay
+}
+
+priv fn Slots.slot_action(mut p: Slots, c: u32, slot: SlotSummary) -> Intent {
+    let slot_id = slot.id.clone()
+    let expected_version = slot.version
+    let session_id = slot.state.session()
+    if c == 'r' && slot.state is .Leased { .. } { return p.send(.List {}) }
+    if c == 'r' { return p.send(.Refresh { slot_id }) }
+    if c == 'd' || c == terminal.KEY_ENTER { return p.send(.Diff { slot_id }) }
+    if slot.busy { p.notice = "Slot busy · refresh when idle"; return .Stay }
+    if c == 'u' && slot.state is .Leased { owner: .External { .. }, .. } {
+        // Admin release has no wire fence. Confirm against the painted lease.
+        p.panel = .Confirm { label: "All writers stopped? Release $slot_id", request: .Release { slot_id } }
+    } else if c == 'E' && !(slot.state is .Idle) {
+        let form = SlotForm { editor: .Edit { id: slot_id, version: expected_version } }
+        form.add("Task", slot.state.task())
+        if slot.state is .ReadyToLand { .. } { form.add("Base ref", slot.state.base_ref()) }
+        p.panel = .Form(move form)
+    } else if (c == 'l' || c == 'L') && slot.state is .Leased { owner: .External { .. }, .. } {
+        p.notice = "Release first (u), then land once ready"
+    } else if (c == 'l' || c == 'L') && slot.state is .ReadyToLand { .. } | .Leased { owner: .Session { .. }, .. } {
+        if c == 'L' {
+            let form = SlotForm { editor: .Target { id: slot_id, version: expected_version, session: session_id } }
+            form.add("Target ref", "")
+            p.panel = .Form(move form)
+        } else {
+            p.panel = .Confirm { label: "Land onto ${slot.state.base_ref()}", request: .Land { slot_id, expected_version, session_id } }
+        }
+    } else if c == 'x' && slot.state is .ReadyToLand { .. } | .Dirty { .. } {
+        p.panel = .Confirm { label: "Discard edits and commits", request: .Discard { slot_id, expected_version, session_id } }
+    } else if c == 'R' && slot.state is .Dirty { .. } {
+        p.panel = .Confirm { label: "Reset dirty slot", request: .Reset { slot_id, expected_version } }
+    } else if c == 'D' && slot.state is .Idle {
+        p.panel = .Confirm { label: "Prune idle slot from disk", request: .RemoveSlot { slot_id, expected_version } }
+    } else { p.notice = "Action unavailable in this state" }
+    .Stay
+}
+
+priv fn Slots.repo_form(mut p: Slots, path: str, repo: Option<view RepoSummary>) {
+    let form = SlotForm { editor: .Enroll }
+    form.add("Path", path)
+    if repo is .Some(r) {
+        form.editor = .Repo(path.clone())
+        form.focus = 1
+        form.add("Base ref", r.base_ref ?? "")
+        form.add("Slot limit", "${r.limit}")
+        form.add("sccache", r.sccache ?? "auto")
+        form.add("Run JSON", if r.run_cmd is .Some(cmd) { std.json.encode(cmd) } else { "" })
+    } else {
+        form.add("Base ref", "")
+        form.add("Slot limit", "3")
+        form.add("sccache", "auto")
+        form.add("Run JSON", "")
+        if !path.is_empty() { form.focus = 1 }
+    }
+    p.panel = .Form(move form)
+}
+
+fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS
+    if press && c == terminal.KEY_ESCAPE {
+        if d.pool.panel is .List { d.mode = .Read }
+        else { d.pool.panel = .List; d.pool.notice = "" }
+        return .Stay
+    }
+    if d.pool.panel is .Form(_) { return d.pool.form_key(key) }
+    if key.mods == terminal.MOD_SHIFT && c >= 'a' && c <= 'z' { c -= 32 }
+    else if key.mods != 0 && key.mods != terminal.MOD_SHIFT { return .Stay }
+    let rows = d.pool_rows()
+    let current = rows.get_cloned(d.pool.cursor)
+    if d.pool.panel is .Confirm { .. } {
+        if !press { return .Stay }
+        if current is .Some(row) && d.pool.painted == .Some(d.selection(row)) { return d.pool.confirm_key(c) }
+        d.pool.disarm()
+        return .Stay
+    }
+    let diff = d.pool.panel is .Diff { .. }
+    let last = if d.pool.panel is .Diff { lines, .. } { lines.len().saturating_sub(d.pool.page) } else { rows.len().saturating_sub(1) }
+    let pos = if diff { d.pool.scroll } else { d.pool.cursor }
+    let next = if c == 'j' || c == terminal.KEY_DOWN { pos + 1 }
+        else if c == 'k' || c == terminal.KEY_UP { pos.saturating_sub(1) }
+        else if c == terminal.KEY_PAGE_DOWN { pos + d.pool.page }
+        else if c == terminal.KEY_PAGE_UP { pos.saturating_sub(d.pool.page) }
+        else if c == 'g' { 0u64 } else if c == 'G' { last } else { pos }
+    if diff { d.pool.scroll = std.num.min(next, last); return .Stay }
+    if next != pos { d.pool.cursor = std.num.min(next, last); d.pool.painted = .None; d.pool.notice = ""; return .Stay }
+    if !press { return .Stay }
+    if c == terminal.KEY_TAB {
+        d.pool.all = !d.pool.all
+        d.pool.cursor = 0
+        d.pool.painted = .None
+        return .Stay
+    }
+    if d.pool.pending_epoch.is_some() { return .Stay }
+    if !d.online { d.pool.notice = "Offline"; return .Stay }
+    if c == '+' {
+        let path = if d.pool.painted is .Some(.Folder(path)) { path.clone() } else { "" }
+        d.pool.notice = ""
+        d.pool.repo_form(path, .None)
+        return .Stay
+    }
+    if c == 'r' && !(current is .Some(.Slot { .. })) { return d.pool.send(.List {}) }
+    let .Some(row) = current else { return .Stay }
+    if d.pool.painted != .Some(d.selection(row)) { d.pool.notice = "Review selection first"; return .Stay }
+    d.pool.notice = ""
+    let idx = match row {
+        .Slot { repo, .. } => repo,
+        .Repo(i) => i,
+        _ => return .Stay,
+    }
+    let repo = d.pool.snapshot.repos[idx]
+    if c == 'N' { d.open_spawn(.Some(repo.repo.clone())); return .Stay }
+    if c == 'n' {
+        let form = SlotForm { editor: .Acquire(repo.repo.clone()) }
+        form.add("Task", "")
+        form.add("Base ref", "")
+        d.pool.panel = .Form(move form)
+    } else if row is .Slot { slot, .. } { return d.pool.slot_action(c, repo.slots[slot]) }
+    else if c == 'e' { d.pool.repo_form(repo.repo, .Some(repo)) }
+    else if c == 'X' { d.pool.panel = .Confirm { label: "Remove repository", request: .RemoveRepo { repo: repo.repo.clone(), prune_disk: false } } }
+    .Stay
+}
+
+fn Slots.badge(p: Slots, session: str) -> str {
+    for repo in p.snapshot.repos {
+        for s in repo.slots {
+            if s.state.owner() is .Some(.Session { session_id, .. }) && session_id == session {
+                if s.state is .Dirty { .. } { return "dirty" }
+                if s.state is .ReadyToLand { .. } { return "ready" }
+                if s.ahead is .Some(n) && n > 0 { return "slot · +$n" }
+                return "slot"
+            }
+        }
+    }
+    ""
+}

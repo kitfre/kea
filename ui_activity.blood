@@ -113,7 +113,7 @@ priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge
 
 // A four-row unit in both the room strip and the agent list. Only summaries
 // cross this boundary; the inspector owns code and output.
-fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0, now_ms: u64 = 0) needs { ActiveTheme } {
+fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0, now_ms: u64 = 0, slot: str = "") needs { ActiveTheme } {
     let tint = agent_tint(a)
     let edge = if selected { tint } else { tint.tint(base(), 110) }
     let face = activity_face(a, v.now(), now_ms)
@@ -123,6 +123,7 @@ fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: b
     // The status identifies an inactive card; shorten the count before losing it.
     let reserved = if busy { 9u64 } else { 9 + tag.str_width() }
     let badge = activity_more(more, width.saturating_sub(reserved))
+    if !slot.is_empty() && width >= reserved + slot.str_width() + 4 { badge = " $slot" }
     if !badge.is_empty() { badge.push(" ") }
     let space = width.saturating_sub(lead.str_width() + face.icon.str_width() + badge.str_width() + 4)
     if space < tag.str_width() + 3 { tag = "" }
@@ -168,11 +169,11 @@ fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: b
     }
 }
 
-fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64, now_ms: u64 = 0) needs { ActiveTheme } {
+fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64, now_ms: u64 = 0, slot: str = "") needs { ActiveTheme } {
     let face = activity_face(a, v.now(), now_ms)
     let prefix = if width >= 30 { "  ${face.icon} " } else { "${face.icon} " }
     let available = width.saturating_sub(prefix.str_width())
-    let badge = activity_more(more, available)
+    let badge = if !slot.is_empty() && available >= slot.str_width() + 16 { " $slot" } else { activity_more(more, available) }
     let space = available.saturating_sub(badge.str_width())
     let waiting = a.session.status == "waiting_permission"
     let cue = if a.compaction.is_some() && space >= 30 { " ${context_percent(a.session)}" } else { "" }

@@ -187,6 +187,10 @@ enum Request {
         role: str,
         system_prompt: Option<str> = .None,
     },
+    SessionStartPooled {
+        driver: str, cwd: str, channel: Option<str>, handle: Option<str>, role: str,
+        system_prompt: Option<str>, workspace: WorkspaceOptions,
+    },
     SessionPermissionRespond { session_id: str, request_id: str, option_id: str },
     SessionCancel { session_id: str },
     SessionResume { session_id: str, retry_interrupted: bool },
@@ -608,6 +612,7 @@ fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
 struct SpawnSpec {
     driver: str, cwd: str, channel: str, handle: str, role: str,
     system_prompt: Option<str> = .None,
+    workspace_task: Option<str> = .None, workspace_base_ref: Option<str> = .None,
 }
 
 fn kea_agent_hint(room: Room, driver: str, compaction: bool = false) -> Option<str> {
@@ -626,14 +631,21 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
     needs { Cant } fails { Problem } {
     let trimmed_h = spec.handle.trim()
     let handle_opt: Option<str> = if trimmed_h.is_empty() { .None } else { .Some(trimmed_h) }
-    let reply = client.exchange(.SessionStart {
-        driver: spec.driver.clone(),
-        cwd: if spec.cwd.trim().is_empty() { client.cwd.clone() } else { spec.cwd.clone() },
-        channel: .Some(spec.channel.clone()),
-        handle: move handle_opt,
-        role: spec.role.clone(),
-        system_prompt: spec.system_prompt.clone(),
-    }, SLOW_RPC_NS)?
+    let cwd = if spec.cwd.trim().is_empty() { client.cwd.clone() } else { spec.cwd.clone() }
+    // Plain session_start can silently ignore workspace. Never downgrade.
+    let request: Request = if spec.workspace_task.is_some() || spec.workspace_base_ref.is_some() {
+        .SessionStartPooled {
+            driver: spec.driver.clone(), cwd, channel: .Some(spec.channel.clone()), handle: move handle_opt,
+            role: spec.role.clone(), system_prompt: spec.system_prompt.clone(),
+            workspace: WorkspaceOptions { task: spec.workspace_task.clone(), base_ref: spec.workspace_base_ref.clone() },
+        }
+    } else {
+        .SessionStart {
+            driver: spec.driver.clone(), cwd, channel: .Some(spec.channel.clone()), handle: move handle_opt,
+            role: spec.role.clone(), system_prompt: spec.system_prompt.clone(),
+        }
+    }
+    let reply = client.exchange(move request, SLOW_RPC_NS)?
     let .SessionStarted { session } = move reply else { fail Problem { reason: "Expected started session" } }
     move session
 }
@@ -678,9 +690,7 @@ fn Client.subscribe(client: Client, epoch: Option<str>, since: Option<u64>) -> (
     errdefer std.sys.Net.close_quiet(move fd)
     let pending = std.bytes.Bytes.new()
     v2_ws_handshake(fd, endpoint.host_header(), endpoint.path("/v2/ws"), mut pending, FAST_RPC_NS)?
-    let sync = WsSync {
-        epoch: epoch.clone(), since, include_channels: false, include_channel_updates: true, include_output: false,
-    }
+    let sync = WsSync.workbench(epoch, since)
     v2_ws_send_text(fd, std.json.encode(sync))?
     (move fd, move pending)
 }
@@ -735,6 +745,14 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
 priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, self_session: str, now_ns: u64)
     fails { std.json.Bad } {
     let event = json.field("event")?.as_str()?
+    if event == "workspace_pool_updated" {
+        // An incompatible optional pool must not tear down the chat feed.
+        let snapshot = try { json.field("snapshot")?.decode<PoolSnapshot>()? }
+        if move snapshot is .Ok(value) { d.pool.observe(move value) }
+        else { d.pool.disarm(); d.pool.notice = "Unsupported workspace snapshot" }
+        changes.rail = true
+        return
+    }
     // Only changes to the corresponding roster can supersede a list read.
     // Streaming tokens and ordinary posts must not starve initial seeding.
     if event == "session_updated" || event == "session_removed" || event == "session_reset" || event == "channel_reset" {

@@ -24,6 +24,13 @@ struct WsSync {
     include_output: bool = true,
 }
 
+fn WsSync.workbench(epoch: Option<str>, since: Option<u64>) -> WsSync {
+    WsSync {
+        epoch: epoch.clone(), since, include_channels: false, include_channel_updates: true,
+        include_workspace_pool: true, include_output: false,
+    }
+}
+
 @derive(std.Json)
 struct WsRequest<T: std.Json> {
     kind: str = "request", id: str, idempotency_key: Option<str> = .None, request: T,

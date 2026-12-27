@@ -61,6 +61,7 @@ fn Desk.board_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.board.max_scroll = 0
             return .Stay
         }
+        if c == 'w' && d.board.tab is .Overview { return d.open_slots() }
         if c == 'r' { d.board.dirty = true; return .LoadBoard }
         if c == '2' || c == 'n' { return d.open_notes(false) }
         if c == '1' { d.board.show(.Overview) }

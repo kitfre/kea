@@ -148,6 +148,8 @@ fn board_overview(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64)
     let intro = if expanded { BRIEF_DEPTH } else { 2u64 }
     if !book.goal.is_empty() { brief_item(mut rows, "Direction", book.goal, mint(), w, intro) }
     if !book.verify.is_empty() { brief_item(mut rows, "Verify", book.verify, lavender(), w, intro) }
+    let slots = d.room_slot_summary()
+    if !slots.is_empty() { brief_item(mut rows, "Slots", slots, sky(), w, 2) }
     brief_work(mut rows, d, w, std.sys.Clock.now())
     brief_cards(mut rows, book, w, expanded)
     let depth = if width < 80 { 2u64 } else { 1u64 }
@@ -182,4 +184,31 @@ fn board_overview(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64)
             for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
         }
     }
+}
+
+priv fn Desk.room_slot_summary(d: Desk) -> str {
+    let .Some(room) = d.room else { return "" }
+    let leased = 0u64
+    let ready = 0u64
+    let dirty = 0u64
+    let unavailable = 0u64
+    for repo in d.pool.snapshot.repos {
+        if !room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { continue }
+        for slot in repo.slots {
+            match slot.state {
+                .Idle => {}, .Leased { .. } => leased += 1, .ReadyToLand { .. } => ready += 1, .Dirty { .. } => dirty += 1,
+            }
+        }
+    }
+    for repo in d.pool.snapshot.unavailable {
+        if room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { unavailable += 1 }
+    }
+    let counts = Vec.new<str>()
+    if leased > 0 { counts.push("$leased leased") }
+    if ready > 0 { counts.push("$ready ready") }
+    if dirty > 0 { counts.push("$dirty dirty") }
+    if unavailable > 0 { counts.push("$unavailable unavailable") }
+    if counts.is_empty() { return "" }
+    counts.push("w manage")
+    std.text.join(counts, " · ")
 }

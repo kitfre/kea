@@ -203,6 +203,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                         if desk.plan_notes(.Load) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                     }
                 }
+                if changes.synced && desk.pool.refresh() is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 if changes.refresh_board(mut desk) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 if changes.live { desk.stream.live_dirty = true }
                 desk.check_approval()
@@ -233,6 +234,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
 // resync_required revokes it. Confirmations and partial token streams expire.
 fn Desk.feed_lost(mut d: Desk) {
     d.peek.close()
+    d.pool.disconnect()
     d.online = false
     d.check_models(true)
     d.compaction = Compaction {}
@@ -383,6 +385,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .SyncRoom => .Some(.Sync { active_room: d.id() }),
         .Notes(action) => d.plan_notes(action),
         .LoadBoard => d.plan_board(),
+        .Pool => d.pool.plan(),
         .Open(index) => {
             if index >= d.nav.channels.len() { return .None }
             let id = d.nav.channels[index].id.clone()
@@ -399,11 +402,13 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             let driver = spawn_driver_name(d.ctx.spawn_driver)
             let role = spawn_role_name(d.ctx.spawn_role)
             let handle = d.spawn_handle()
-            let cwd = d.project_dir()
+            let cwd = d.ctx.spawn_repo.clone() ?? d.project_dir()
+            let task = d.ctx.spawn_task.text().trim()
             let system_prompt = kea_agent_hint(room, driver, d.compaction_ready())
             d.ctx.notice = "Starting $role ($driver)…"
             .Some(.SpawnAgent { room_id: room.id.clone(), spec: SpawnSpec {
                 driver, cwd, channel: room.id.clone(), handle, role, system_prompt,
+                workspace_task: if task.is_empty() { .None } else { .Some(task) },
             } })
         },
         .LoadOlder => {
@@ -657,7 +662,7 @@ fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
     if !d.online { return 0 }
     let stage = d.stage(screen.rt.cols)
     let notebook_rail = stage is .AskPage && d.ask.surface is .Channel { .. } && screen.rt.cols >= 100
-    if stage is .ConfigPage | .NotesPage | .BoardPage | .ReplPage | .BookPage || (stage is .AskPage && !notebook_rail) { return 0 }
+    if stage is .ConfigPage | .NotesPage | .BoardPage | .SlotsPage | .ReplPage | .BookPage || (stage is .AskPage && !notebook_rail) { return 0 }
     let now = std.sys.Clock.now()
     // Reclaim the last finished pane even when no spinner or input remains.
     if screen.finish_due != 0 && now >= screen.finish_due { screen.rt.mark_dirty() }

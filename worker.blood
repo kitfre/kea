@@ -70,6 +70,7 @@ enum Command {
     Ask { ticket: u64, job: AskJob },
     Notes { room: str, ticket: u64, task: NoteTask },
     LoadBoard { room: str, ticket: u64 },
+    Pool { ticket: u64, request: PoolRequest },
     Approval { ticket: u64, task: ApprovalTask },
     Colon { ticket: u64, target: ColonTarget, task: ColonTask },
     Reset(ResetRequest),
@@ -120,6 +121,7 @@ enum Outcome {
     Ask { ticket: u64, reply: AskReply },
     Notes { room: str, ticket: u64, reply: NoteReply },
     Board { room: str, ticket: u64, reply: BoardReply },
+    Pool { ticket: u64, reply: Result<PoolReply, Problem> },
     Approval { ticket: u64, reply: Result<ApprovalReply, Problem> },
     Colon { ticket: u64, reply: Result<ColonPage, Problem> },
     Reset { request: ResetRequest, result: Result<ResetReceipt, ResetFailure> },
@@ -264,6 +266,10 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         .Notes { room, ticket, task } => {
             let reply = try { client.run_notes(room, move task)? } catch { Problem { reason } => .Failed(reason) }
             emit_outcome(sink, waker, .Notes { room, ticket, reply: move reply })
+        },
+        .Pool { ticket, request } => {
+            let reply = try client.pool_rpc(move request)
+            emit_outcome(sink, waker, .Pool { ticket, reply: move reply })
         },
         .LoadBoard { room, ticket } => {
             let reply: BoardReply = try { .Loaded(client.read_board(room)?) } catch { Problem { reason } => .Failed(reason) }
@@ -516,7 +522,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
     // Keep the foreground view bound to its room, including pending REPL and book search pastes.
     if d.approval.is_some() || d.reset.is_some() || d.line.is_some() || d.colon.is_some()
-        || d.compaction.inspector.is_some() || d.ask.active() || d.mode is .Promote | .Repl | .Board | .Book {
+        || d.compaction.inspector.is_some() || d.ask.active() || d.mode is .Promote | .Repl | .Board | .Slots | .Book {
         if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
         if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
     }
@@ -556,6 +562,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .FoldersCompleted { ticket, matches } => d.finish_folders(ticket, move matches),
         .Ask { ticket, reply } => return d.finish_ask(ticket, move reply, now_ns),
         .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
+        .Pool { ticket, reply } => return d.pool.finish(ticket, move reply),
         .Board { room, ticket, reply } => return d.finish_board(room, ticket, move reply),
         .Approval { ticket, reply } => d.finish_approval(ticket, move reply),
         .Colon { ticket, reply } => return d.finish_colon(ticket, move reply),

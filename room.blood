@@ -1,7 +1,7 @@
 namespace kea
 
 @derive(Copy)
-enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search, Config, Usage, Notes, Board, Ask, Promote, Repl, Book }
+enum Mode { Read, Write, Channels, Filter, NewRoom, Context, PickModel, SpawnAgent, Search, Config, Usage, Notes, Board, Slots, Ask, Promote, Repl, Book }
 @derive(Copy, Eq)
 enum Intent {
     Stay,
@@ -44,6 +44,7 @@ enum Intent {
     RefreshUsage,
     Notes(NoteAction),
     LoadBoard,
+    Pool,
     SubmitAsk,
     Eval,
     ResetRepl,
@@ -84,6 +85,7 @@ struct Desk {
     voice: VoiceState = VoiceState {},
     notes: Notes,
     board: Board = Board {},
+    pool: Slots = Slots {},
     book: Book = Book {},
     ask: Ask,
     repl: RoomRepl,
@@ -400,6 +402,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.open_command_line()
         return .Stay
     }
+    if d.mode is .Slots { return d.slots_key(key) }
     if d.mode is .Book { return d.book_key(key) }
     if d.mode is .Repl {
         if d.repl.target.is_none() && c != terminal.KEY_ESCAPE { return .Stay }
@@ -452,6 +455,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return d.open_notes(c == 'N' || key.mods == terminal.MOD_SHIFT)
     }
     if key.mods != 0 { return .Stay }
+    if c == 'w' && key.kind == terminal.KEY_PRESS { return d.open_slots() }
     if c == 'b' && key.kind == terminal.KEY_PRESS && d.mode is .Read && d.room is .Some(room) && !room.ephemeral {
         return d.open_board(.Overview)
     }
@@ -642,9 +646,11 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             } else if d.mode is .NewRoom {
                 if d.nav.new_field == 0 { let _ = d.nav.new_name.paste(text) }
                 else { let _ = d.nav.new_ws.paste(text) }
+            } else if d.mode is .Slots {
+                d.pool.paste(text)
             } else if d.mode is .SpawnAgent {
-                d.ctx.spawn_field = 2
-                let _ = d.ctx.spawn_handle.paste(text)
+                if d.ctx.spawn_field == 3 { let _ = d.ctx.spawn_task.paste(text) }
+                else { d.ctx.spawn_field = 2; let _ = d.ctx.spawn_handle.paste(text) }
             } else if d.mode is .PickModel {
                 d.model_paste(text)
             } else if d.mode is .Search {
@@ -679,7 +685,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 return .Stay
             }
             if d.mode is .Ask | .Promote { return .Stay }
-            if d.mode is .Notes | .Board | .Book {
+            if d.mode is .Notes | .Board | .Book | .Slots {
                 if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
                     let code: u32 = if kind == terminal.MOUSE_SCROLL_DOWN { 'j' } else { 'k' }
                     if d.mode is .Book {
@@ -690,6 +696,10 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                             return .Stay
                         }
                         return d.book_key(tui.KeyEvent { code })
+                    }
+                    if d.mode is .Slots {
+                        if d.pool.panel is .List | .Diff { .. } { return d.slots_key(tui.KeyEvent { code }) }
+                        return .Stay
                     }
                     if d.mode is .Board { return d.board_key(tui.KeyEvent { code }) }
                     if !d.notes.editing() { return d.notes_key(tui.KeyEvent { code }) }
