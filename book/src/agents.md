@@ -88,10 +88,6 @@ the agent (its harness), Kea opens a handoff for review. Press `y`
 to accept. The agent keeps its room identity and starts a new
 conversation in the new harness.
 
-`U` previews a REPL upgrade for an idle or hibernated Janet agent.
-Close live terminals first. Upgrade parks the old workspace with its
-definitions. Press `U` again to review a restore.
-
 `R` reviews a reset of one agent's history, context and watches.
 `D` reviews permanent removal of a peer. Both require `y` and leave
 the room's chat and Notes intact.

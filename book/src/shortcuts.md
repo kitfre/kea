@@ -94,7 +94,6 @@ x            Interrupt the selected agent
 r            Follow card hint: wake, retry or refresh
 n            Add an agent
 m            Pick a model
-U            Review REPL upgrade or restore
 R / D        Review reset / removal
 Esc          Return to chat
 ```

@@ -533,7 +533,6 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
 }
 
 priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
-    if d.upgrade.is_some() { draw_upgrade(mut v, mut d); return }
     if d.approval.is_some() { draw_approval(mut v, mut d); return }
     if d.compaction.inspector.is_some() { draw_checkpoint(mut v, mut d); return }
     if d.colon.is_some() { draw_colon(mut v, mut d); return }

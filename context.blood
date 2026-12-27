@@ -199,10 +199,6 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.mode is .Context && !reading && c == 'p' && key.mods == 0 && key.kind == terminal.KEY_PRESS {
         return d.open_approval()
     }
-    if d.mode is .Context && !reading && key.kind == terminal.KEY_PRESS && ((c == 'U' && key.mods == 0) ||
-        (key.mods == terminal.MOD_SHIFT && (c == 'u' || c == 'U'))) {
-        return d.open_upgrade()
-    }
     let remove = key.kind == terminal.KEY_PRESS && ((c == 'D' && key.mods == 0) ||
         (key.mods == terminal.MOD_SHIFT && (c == 'd' || c == 'D')))
     if d.mode is .Context && !reading && (remove || reset_shortcut(key)) {

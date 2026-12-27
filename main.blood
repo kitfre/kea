@@ -223,7 +223,6 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
 fn Desk.feed_lost(mut d: Desk) {
     d.peek.close()
     d.online = false
-    d.check_upgrade()
     d.check_models(true)
     d.compaction = Compaction {}
     d.check_approval()
@@ -440,7 +439,6 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             .Some(.ResumeAgent { room_id: d.id(), session_id: sess.id.clone(), handle, retry_interrupted })
         },
         .Approval => d.plan_approval(),
-        .Upgrade => d.plan_upgrade(),
         .Colon => d.plan_colon(),
         .ConfirmReset => d.plan_reset(),
         .CancelAgent => {
@@ -715,7 +713,6 @@ priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: b
 }
 
 priv fn Desk.invalidate_review(mut d: Desk) {
-    d.unshow_upgrade()
     d.ctx.models.shown = false
 }
 
@@ -878,7 +875,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let intent = d.resolve_usage(mut runtime, resolved, size)
             if intent is .Quit { return false }
             // Recheck at dispatch: a phone keyboard may shrink the PTY between size polls.
-            if (intent is .Upgrade | .SetModel) && screen.sync_size(host.size(), false) { d.invalidate_review() }
+            if intent is .SetModel && screen.sync_size(host.size(), false) { d.invalidate_review() }
             if d.plan(intent) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)
             }
