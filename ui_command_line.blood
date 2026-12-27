@@ -1,6 +1,6 @@
 namespace kea
 
-fn draw_command_line(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_command_line(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let .Some(line) = std.mem.replace(mut d.line, .None) else { return }
     let query = line.query()
     let room = d.mode is .Read

@@ -7,7 +7,7 @@ fn RichLine.append(mut line: RichLine, cell: RichLine) {
 // Measure formatted cells, not their Markdown source. A table that would
 // break a column switches to labeled records instead of clipping values.
 fn Markdown.table(mut m: Markdown, mut rows: Vec<Row>, text: [u8], columns: [md.TableColumn],
-                  body: u64, mut parser: md.Inlines) {
+                  body: u64, mut parser: md.Inlines) needs { ActiveTheme } {
     let header = Vec.new<RichLine>()
     let widths = Vec.new<u64>()
     let heading = tui.Style { foreground: sky(), bold: true }
@@ -63,7 +63,7 @@ fn Markdown.table(mut m: Markdown, mut rows: Vec<Row>, text: [u8], columns: [md.
     }
 }
 
-fn table_row(cells: Vec<RichLine>, widths: Vec<u64>, columns: [md.TableColumn]) -> RichLine {
+fn table_row(cells: Vec<RichLine>, widths: Vec<u64>, columns: [md.TableColumn]) -> RichLine needs { ActiveTheme } {
     let line = RichLine {}
     for i in 0..cells.len() {
         let pad = widths[i] - cells[i].text.str_width()

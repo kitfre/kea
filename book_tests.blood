@@ -95,8 +95,10 @@ test "Book scratch: edit before Enter, run on its own wire, complete locally and
     defer std.sync.Channel.release(move outcomes)
     let capture = ProjectCapture.Error("No project expected")
     let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
     provide {
-        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, UsageSources.Scripted(script),
         std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()

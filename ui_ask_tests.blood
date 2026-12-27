@@ -1,14 +1,14 @@
 namespace kea
 
 // At 120×30 the 86×26 frame leaves 17 columns and two rows on each side.
-priv fn floating_over_garden(app: tui.TestApp<Intent>) -> bool {
+priv fn floating_over_garden(app: tui.TestApp<Intent>) -> bool needs { ActiveTheme } {
     app.row(0).contains("#garden") && app.row(1).contains("@fern") && app.row(2).contains("line 10")
         && terminal.cell_style(app.rt.grid, 2, 1).fg != sky().to_term()
         && terminal.cell_style(app.rt.grid, 17, 2).fg == mint().to_term()
 }
 
 test "Ask floats over an unread room, fills a narrow terminal and restores the room on Esc" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(10)))
         d.draft.set_text("garden draft")
         let app = tui.TestApp.new<Intent>(120, 30)

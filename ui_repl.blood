@@ -4,7 +4,7 @@ fn ReplGuest.label(guest: ReplGuest) -> str {
     match guest { .Janet => "Janet", .Monty => "Monty", .PsychoScript => "PsychoScript" }
 }
 
-priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, language: Option<ReplGuest>, focused: bool) {
+priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, language: Option<ReplGuest>, focused: bool) needs { ActiveTheme } {
     let text = input.text()
     let caret = input.caret()
     let focus = caret_visual_row(lines, caret, width)
@@ -26,7 +26,7 @@ priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: V
 }
 
 // Scroll code and reply as one document; never interpret output as markup.
-priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: u64, language: Option<ReplGuest>) {
+priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: u64, language: Option<ReplGuest>) needs { ActiveTheme } {
     if r.history.is_empty() {
         r.scroll = 0
         r.max_scroll = 0
@@ -69,7 +69,7 @@ priv fn repl_help(width: u64, multiline: bool, two: bool) -> str {
 }
 
 // Keep untrusted eval output off the screen while asking for confirmation.
-priv fn confirm_repl_reset(mut v: tui.View<Intent>, name: str, guest: str) {
+priv fn confirm_repl_reset(mut v: tui.View<Intent>, name: str, guest: str) needs { ActiveTheme } {
     let room = make_preview(name, v.cols.to_u64().saturating_sub(18))
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
@@ -86,7 +86,7 @@ priv fn confirm_repl_reset(mut v: tui.View<Intent>, name: str, guest: str) {
     }
 }
 
-fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let name = if d.room is .Some(room) { room.name.clone() } else { "" }
     if d.repl.phase is .ConfirmReset {
         let guest = if d.repl.target is .Some(target) { target.guest.label() } else { "Room" }
@@ -100,7 +100,7 @@ fn draw_repl(mut v: tui.View<Intent>, mut d: Desk) {
 
 enum ReplPane { Room(str), Scratch(ReplGuest, Option<ReplGuest>, bool) }
 
-fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, cols: u64, rows: u64, pane: ReplPane) {
+fn draw_repl_pane(mut v: tui.View<Intent>, mut r: RoomRepl, cols: u64, rows: u64, pane: ReplPane) needs { ActiveTheme } {
     let scratch = pane is .Scratch(_, _, _)
     let focused = if pane is .Scratch(_, _, active) { active } else { true }
     let language: Option<ReplGuest> = if pane is .Scratch(g, _, _) { .Some(g) } else { r.language() }

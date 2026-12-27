@@ -8,7 +8,7 @@ fn model_help(p: ModelPicker, width: u64) -> str {
     else { "↑↓ pick  Enter apply  Esc back" }
 }
 
-priv fn model_review(mut v: tui.View<Intent>, sess: Session, target: ModelChoice, width: u64, rows: u64) -> bool {
+priv fn model_review(mut v: tui.View<Intent>, sess: Session, target: ModelChoice, width: u64, rows: u64) -> bool needs { ActiveTheme } {
     let text = "Switch harness · @${terminal.sanitize_visible(agent_handle(sess))}\n${sess.driver} → ${target.driver}\n${target.id}"
     let warning = text.len()
     text.push("\nNew native conversation. Prior context may be shared.")
@@ -23,7 +23,7 @@ priv fn model_review(mut v: tui.View<Intent>, sess: Session, target: ModelChoice
     true
 }
 
-fn model_picker(mut v: tui.View<Intent>, mut p: ModelPicker, sess: Session, w: u64, rows: u64) {
+fn model_picker(mut v: tui.View<Intent>, mut p: ModelPicker, sess: Session, w: u64, rows: u64) needs { ActiveTheme } {
     let width = w.saturating_sub(2)
     if width < 14 || rows < 3 { context_line(mut v, "Resize", amber()); return }
     if p.confirm {

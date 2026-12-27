@@ -1,0 +1,321 @@
+namespace kea
+
+@derive(Copy, Eq)
+struct ThemeColors {
+    mint: tui.Color, sky: tui.Color, rose: tui.Color, lavender: tui.Color, amber: tui.Color,
+    soft: tui.Color, ink: tui.Color, panel: tui.Color, base: tui.Color, highlight: tui.Color,
+    light: bool = false,
+}
+
+fn ThemeColors.mine_bg(c: ThemeColors) -> tui.Color { c.base.tint(c.mint, 26) }
+
+priv fn palette(mint: u32, sky: u32, rose: u32, lavender: u32, amber: u32,
+    soft: u32, ink: u32, panel: u32, base: u32, highlight: u32, light: bool = false) -> ThemeColors {
+    ThemeColors {
+        mint: tui.Color.hex(mint), sky: tui.Color.hex(sky), rose: tui.Color.hex(rose),
+        lavender: tui.Color.hex(lavender), amber: tui.Color.hex(amber), soft: tui.Color.hex(soft),
+        ink: tui.Color.hex(ink), panel: tui.Color.hex(panel), base: tui.Color.hex(base),
+        highlight: tui.Color.hex(highlight), light,
+    }
+}
+
+fn ThemeColors.frappe() -> ThemeColors {
+    palette(0x81c8be, 0x8caaee, 0xe78284, 0xbabbf1, 0xe5c890,
+            0xa5adce, 0xc6d0f5, 0x292c3c, 0x303446, 0x414559)
+}
+
+service ActiveTheme default ActiveTheme.Default {
+    fn colors() -> ThemeColors
+}
+layer ActiveTheme.Default: ActiveTheme {
+    fn colors() -> ThemeColors { ThemeColors.frappe() }
+}
+layer ActiveTheme.With(colors: ThemeColors): ActiveTheme {
+    fn colors() -> ThemeColors { colors }
+}
+
+@derive(Copy, Eq)
+enum ThemeSource { Builtin, Custom, Inline }
+
+struct ThemeEntry { id: str, name: str, source: ThemeSource, colors: ThemeColors, path: str = "" }
+
+// Always nonempty. The saved entry is the effective selection on disk, including
+// the fallback for a broken config. The picker cursor is a separate preview.
+struct ThemeCatalog {
+    entries: Vec<ThemeEntry>,
+    saved: u64 = 0,
+    warning: str = "",
+}
+
+priv fn preset(id: str, name: str, colors: ThemeColors) -> ThemeEntry {
+    ThemeEntry { id: id.clone(), name: name.clone(), colors, source: .Builtin }
+}
+
+fn ThemeCatalog.builtins() -> ThemeCatalog {
+    ThemeCatalog { entries: [
+        preset("catppuccin-frappe", "Catppuccin Frappé", ThemeColors.frappe()),
+        preset("catppuccin-mocha", "Catppuccin Mocha", palette(
+            0x94e2d5, 0x89b4fa, 0xf38ba8, 0xb4befe, 0xf9e2af,
+            0xa6adc8, 0xcdd6f4, 0x181825, 0x1e1e2e, 0x313244)),
+        // Deeper accents than the pastel originals: also legible on a selected row.
+        preset("catppuccin-latte", "Catppuccin Latte", palette(
+            0x00685f, 0x164db5, 0xb01642, 0x6731a5, 0x884600,
+            0x53566f, 0x33364c, 0xe2e5ee, 0xeff1f5, 0xcdd4e6, true)),
+        preset("tokyo-night", "Tokyo Night", palette(
+            0x73daca, 0x7aa2f7, 0xf7768e, 0xbb9af7, 0xe0af68,
+            0x9aa5ce, 0xc0caf5, 0x16161e, 0x1a1b26, 0x292e42)),
+        preset("gruvbox-dark", "Gruvbox Dark", palette(
+            0x8ec07c, 0x83a598, 0xfb4934, 0xd3869b, 0xfabd2f,
+            0xbdae93, 0xebdbb2, 0x1d2021, 0x282828, 0x3c3836)),
+        preset("nord", "Nord", palette(
+            0x8fbcbb, 0x88c0d0, 0xd0878e, 0xb48ead, 0xebcb8b,
+            0xb9c4d6, 0xeceff4, 0x272c36, 0x2e3440, 0x434c5e)),
+        preset("rose-pine", "Rosé Pine", palette(
+            0x9ccfd8, 0x8bb9d0, 0xeb6f92, 0xc4a7e7, 0xf6c177,
+            0xaaa6c3, 0xe0def4, 0x1f1d2e, 0x191724, 0x403d52)),
+        preset("kanagawa", "Kanagawa Wave", palette(
+            0x98bb6c, 0x7e9cd8, 0xe46876, 0x957fb8, 0xe6c384,
+            0xb5b19a, 0xdcd7ba, 0x16161d, 0x1f1f28, 0x2d4f67)),
+        preset("everforest-dark", "Everforest Dark", palette(
+            0xa7c080, 0x7fbbb3, 0xe67e80, 0xd699b6, 0xdbbc7f,
+            0xa7b4a0, 0xd3c6aa, 0x232a2e, 0x2d353b, 0x425047)),
+        preset("solarized-dark", "Solarized Dark", palette(
+            0x2aa198, 0x439eda, 0xe76a62, 0x9c9fee, 0xcb9c31,
+            0x93a1a1, 0xc4d2d2, 0x00212b, 0x002b36, 0x073642)),
+    ] }
+}
+
+fn ThemeCatalog.index(cat: ThemeCatalog, id: str) -> Option<u64> {
+    for i in 0..cat.entries.len() { if cat.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn theme_dir() -> str needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") { return "$dir/kea" }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { return "$home/.config/kea" }
+    fail Problem { reason: "Cannot locate Kea config directory" }
+}
+
+priv fn safe_theme_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    for c in id.chars() {
+        if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn override_color(obj: std.json.Value, key: str, fallback: tui.Color) -> tui.Color fails { Problem } {
+    let .Some(value) = obj.get_view(key) else { return fallback }
+    let hex = value.as_str() ?? ""
+    let start = if hex.starts_with("#") { 1u64 } else { 0u64 }
+    let rgb: [u8; 3] = [0; 3]
+    if hex.len() != start + 6 || (try std.enc.hex_decode(hex[start..hex.len()], mut rgb)) is .Err(_) {
+        fail Problem { reason: "Invalid $key · expected #rrggbb" }
+    }
+    tui.Color.rgb(rgb[0], rgb[1], rgb[2])
+}
+
+priv fn ThemeCatalog.decode(cat: ThemeCatalog, obj: std.json.Value, id: str, path: str, source: ThemeSource) -> ThemeEntry fails { Problem } {
+    if !obj.is_object() { fail Problem { reason: "Expected a theme object" } }
+    let parent = 0u64
+    if obj.get_view("extends") is .Some(ext) {
+        let .Some(i) = cat.index(ext.as_str() ?? "") else { fail Problem { reason: "Unknown preset" } }
+        if !(cat.entries[i].source is .Builtin) { fail Problem { reason: "Extend a built-in preset" } }
+        parent = i
+    }
+    let name = if source is .Inline { "Inline theme" } else { id.clone() }
+    if obj.get_view("name") is .Some(label) {
+        name = (label.as_str() ?? "").trim()
+        if name.is_empty() || name.len() > 128 || terminal.has_term_hazard(name) { fail Problem { reason: "Invalid name" } }
+    }
+    let c = cat.entries[parent].colors
+    if obj.get_view("light") is .Some(flag) {
+        c.light = flag.as_bool() ?? fail Problem { reason: "Expected light: true or false" }
+    }
+    c.mint = override_color(obj, "mint", c.mint)?
+    c.sky = override_color(obj, "sky", c.sky)?
+    c.rose = override_color(obj, "rose", c.rose)?
+    c.lavender = override_color(obj, "lavender", c.lavender)?
+    c.amber = override_color(obj, "amber", c.amber)?
+    c.soft = override_color(obj, "soft", c.soft)?
+    c.ink = override_color(obj, "ink", c.ink)?
+    c.panel = override_color(obj, "panel", c.panel)?
+    c.base = override_color(obj, "base", c.base)?
+    c.highlight = override_color(obj, "highlight", c.highlight)?
+    ThemeEntry { id: id.clone(), name: move name, source, colors: c, path: path.clone() }
+}
+
+priv fn ThemeCatalog.warn(mut cat: ThemeCatalog, text: str) {
+    if cat.warning.is_empty() { cat.warning = text.clone() }
+}
+
+priv fn ThemeCatalog.read_custom(cat: ThemeCatalog, dir: str, id: str) -> ThemeEntry needs { std.sys.Fs } fails { Problem } {
+    let path = "$dir/$id.json"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 16 * 1024) ?? fail Problem { reason: "$id: cannot read theme" }
+    let obj = std.json.Value.parse_bytes(bytes.view_of()) ?? fail Problem { reason: "$id: invalid JSON" }
+    try { cat.decode(obj, id, path, .Custom)? } catch {
+        Problem { reason } => fail Problem { reason: "$id: $reason" },
+    }
+}
+
+priv fn ThemeCatalog.discover(mut cat: ThemeCatalog, dir: str) needs { std.sys.Fs } {
+    let files = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => { cat.warn("Cannot list themes"); return },
+    }
+    files.retain { e => e.name.ends_with(".json") }
+    files.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    for file in files {
+        let id = file.name[0..file.name.len() - 5].clone()
+        if !(file.kind is .File) || !safe_theme_id(id) { cat.warn("Skipped unsafe theme file"); continue }
+        if cat.index(id).is_some() { cat.warn("$id: reserved preset name"); continue }
+        try {
+            let entry = cat.read_custom(dir, id)?
+            cat.entries.push(move entry)
+        } catch {
+            Problem { reason } => cat.warn(reason),
+        }
+    }
+}
+
+priv fn theme_config(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "{}",
+        _ => ?,
+    }
+    bytes.to_str() ?? fail Problem { reason: "Invalid UTF-8 in config.json" }
+}
+
+priv fn ThemeCatalog.select_config(mut cat: ThemeCatalog, path: str) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, Problem } {
+    let root = std.json.Value.parse(theme_config(path)?)?
+    if !root.is_object() { fail Problem { reason: "Expected an object in config.json" } }
+    let .Some(value) = root.get_view("theme") else { return }
+    if value.as_str() is .Some(id) {
+        cat.saved = cat.index(id) ?? fail Problem { reason: "Unknown theme · using Frappé" }
+        return
+    }
+    if !value.is_object() { fail Problem { reason: "Expected theme ID or object" } }
+    if value.len() == 0 { return }
+    // Outside the alphabet of file stems, so inline can never shadow a file.
+    let entry = cat.decode(value, "@inline", path, .Inline)?
+    cat.saved = cat.entries.len()
+    cat.entries.push(move entry)
+}
+
+fn ThemeCatalog.load() -> ThemeCatalog needs { std.sys.Env, std.sys.Fs } {
+    let cat = ThemeCatalog.builtins()
+    try {
+        let dir = theme_dir()?
+        cat.discover("$dir/themes")
+        cat.select_config("$dir/config.json")?
+    } catch {
+        std.sys.IoError { .. } => cat.warning = "Cannot read config.json",
+        std.json.Bad { .. } => cat.warning = "Invalid config.json",
+        Problem { reason } => cat.warning = reason,
+    }
+    move cat
+}
+
+// Splice only the value, preserving even whitespace, escapes and numeric
+// literals in unrelated settings. Cursor offsets point just past each value.
+priv fn patch_theme(text: str, id: str) -> str fails { std.json.Bad, Problem } {
+    let cursor = std.json.Cursor.new(text)
+    let found = false
+    let any = false
+    let start = 0u64
+    let end = 0u64
+    while cursor.next_field()? is .Some(field) {
+        any = true
+        if field.key_eq("theme") {
+            if found { fail Problem { reason: "Duplicate theme in config.json" } }
+            found = true
+            let size = field.value.raw()?.len()
+            end = cursor.offset()
+            start = end - size
+        }
+    }
+    let close = cursor.offset() - 1
+    let tail = std.json.Cursor.new(text[close + 1..text.len()])
+    if tail.next_doc()?.is_some() { fail Problem { reason: "Invalid config.json" } }
+    let value = std.json.encode(id)
+    if found { return "${text[0..start]}$value${text[end..text.len()]}" }
+    let comma = if any { "," } else { "" }
+    "${text[0..close]}$comma\n  \"theme\": $value\n${text[close..text.len()]}"
+}
+
+fn save_theme_selection(id: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if !safe_theme_id(id) { fail Problem { reason: "Invalid theme ID" } }
+    let dir = theme_dir()?
+    let path = "$dir/config.json"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.with_lock("$dir/config.lock", .ExclusiveNonBlocking) {
+            let text = patch_theme(theme_config(path)?, id)?
+            if text.len() > MAX_CONFIG_BYTES { fail Problem { reason: "config.json exceeds 512 KiB" } }
+            // A custom file may have changed since the picker loaded. Never
+            // replace an inline palette with a stale, unusable selection.
+            let presets = ThemeCatalog.builtins()
+            if presets.index(id).is_none() { let _ = presets.read_custom("$dir/themes", id)? }
+            let file = std.sys.AtomicFile.create(path, 0o600)?
+            try { file.write_all(text)? } catch {
+                e => { std.sys.AtomicFile.abort(move file); fail e },
+            }
+            std.sys.AtomicFile.commit(move file)?
+        }?
+    } catch {
+        std.sys.IoError { .. } => fail Problem { reason: "Cannot update config.json" },
+        std.json.Bad { .. } => fail Problem { reason: "Invalid config.json · not saved" },
+        _ => ?,
+    }
+}
+
+priv fn theme_hex(color: tui.Color) -> str {
+    let n = color.raw
+    let hex = std.text.to_hex([((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()])
+    "#$hex"
+}
+
+priv fn starter_json(id: str, c: ThemeColors) -> str {
+    let obj = std.json.object()
+    obj.push("name", .Str { value: id.clone() })
+    obj.push("light", .Bool { value: c.light })
+    obj.push("mint", .Str { value: theme_hex(c.mint) })
+    obj.push("sky", .Str { value: theme_hex(c.sky) })
+    obj.push("rose", .Str { value: theme_hex(c.rose) })
+    obj.push("lavender", .Str { value: theme_hex(c.lavender) })
+    obj.push("amber", .Str { value: theme_hex(c.amber) })
+    obj.push("soft", .Str { value: theme_hex(c.soft) })
+    obj.push("ink", .Str { value: theme_hex(c.ink) })
+    obj.push("panel", .Str { value: theme_hex(c.panel) })
+    obj.push("base", .Str { value: theme_hex(c.base) })
+    obj.push("highlight", .Str { value: theme_hex(c.highlight) })
+    let text = std.json.ObjectBuilder.finish(move obj).encode()
+    let pretty = std.json.format_pretty(text) ?? text.clone()
+    "$pretty\n"
+}
+
+fn create_starter_theme(base_entry: ThemeEntry) -> ThemeEntry needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let dir = "${theme_dir()?}/themes"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        for n in 1..1001u64 {
+            let id = if n == 1 { "custom" } else { "custom-$n" }
+            let path = "$dir/$id.json"
+            // O_EXCL, not exists + replace: another Kea may be creating one too.
+            let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+                std.sys.IoError { kind: .Exists, .. } => continue,
+                _ => ?,
+            }
+            try { std.sys.Fs.write_all(fd, starter_json(id, base_entry.colors))? } catch {
+                e => { std.sys.Fs.close_quiet(move fd); fail e },
+            }
+            std.sys.Fs.close(move fd)?
+            return ThemeEntry { id: id.clone(), name: move id, source: .Custom, colors: base_entry.colors, path: move path }
+        }
+        fail Problem { reason: "Too many custom themes" }
+    } catch {
+        std.sys.IoError { .. } => fail Problem { reason: "Cannot create theme file" },
+        _ => ?,
+    }
+}

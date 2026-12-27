@@ -77,7 +77,7 @@ fn caret_visual_row(lines: Vec<WrapLine>, caret: u64, width: u64) -> u64 {
 
 // Render a soft-wrapped multiline editor with visible caret and vertical scroll.
 fn draw_wrapped_editor(mut v: tui.View<Intent>, state: tui.TextInputState, placeholder: str,
-                       width: u64, height: u64, focused: bool) {
+                       width: u64, height: u64, focused: bool) needs { ActiveTheme } {
     let w = std.num.max(1u64, width)
     let h = std.num.max(1u64, height)
     let text = state.text()

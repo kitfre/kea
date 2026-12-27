@@ -1,17 +1,16 @@
 namespace kea
 
-// The original Kea Frappé palette.
-fn mint() -> tui.Color { tui.Color.hex(0x81c8be) }
-fn sky() -> tui.Color { tui.Color.hex(0x8caaee) }
-fn rose() -> tui.Color { tui.Color.hex(0xe78284) }
-fn lavender() -> tui.Color { tui.Color.hex(0xbabbf1) }
-fn amber() -> tui.Color { tui.Color.hex(0xe5c890) }
-fn soft() -> tui.Color { tui.Color.hex(0xa5adce) }
-fn ink() -> tui.Color { tui.Color.hex(0xc6d0f5) }
-fn panel() -> tui.Color { tui.Color.hex(0x292c3c) }
-fn base() -> tui.Color { tui.Color.hex(0x303446) }
-fn mine_bg() -> tui.Color { base().tint(mint(), 26) }
-fn highlight() -> tui.Color { tui.Color.hex(0x414559) }
+fn mint() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().mint }
+fn sky() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().sky }
+fn rose() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().rose }
+fn lavender() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().lavender }
+fn amber() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().amber }
+fn soft() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().soft }
+fn ink() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().ink }
+fn panel() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().panel }
+fn base() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().base }
+fn mine_bg() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().mine_bg() }
+fn highlight() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().highlight }
 
 fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
 
@@ -74,7 +73,7 @@ priv fn project_hint(room: Room, hooks: Hooks, spare: u64) -> str {
     "f ◆ ${room.workspaces[0].project_name()}$more"
 }
 
-fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool) {
+fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool) needs { ActiveTheme } {
     let paused = d.stream.reading.is_some()
     let count = d.nav.unread(room.id, room.unread)
     let tint = if !d.online { amber() } else if count > 0 { sky() } else if paused { amber() } else { mint() }
@@ -109,7 +108,7 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
     }
 }
 
-priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, meta: tui.Color, fresh: bool) {
+priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, meta: tui.Color, fresh: bool) needs { ActiveTheme } {
     let badge = if fresh { " ● NEW" } else { "" }
     let width = cols.saturating_sub(5 + badge.str_width())
     let suffix = if width >= detail.str_width() + 4 { " · $detail" } else { "" }
@@ -121,7 +120,7 @@ priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, met
     }
 }
 
-priv fn visiting_byline(mut v: tui.View<Intent>, cols: u64, author: str, origin: MessageOrigin, time: str, fresh: bool) {
+priv fn visiting_byline(mut v: tui.View<Intent>, cols: u64, author: str, origin: MessageOrigin, time: str, fresh: bool) needs { ActiveTheme } {
     let handle = clean_one_line(author)
     let name = clean_one_line(origin.channel_name ?? "")
     let source = if name.is_empty() { clean_one_line(origin.channel_id) } else { move name }
@@ -147,7 +146,7 @@ priv fn visiting_byline(mut v: tui.View<Intent>, cols: u64, author: str, origin:
     }
 }
 
-fn timeline(mut v: tui.View<Intent>, stream: Stream, room: Room, cols: u64) needs { std.sys.Clock } {
+fn timeline(mut v: tui.View<Intent>, stream: Stream, room: Room, cols: u64) needs { ActiveTheme, std.sys.Clock } {
     let start = stream.painted_top
     let limit = std.num.min(stream.len(), start + stream.height)
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
@@ -230,7 +229,7 @@ priv fn Desk.activity_height(d: Desk, available: u64, cols: u64, count: u64) -> 
     if count > 1 && available >= 22 { 2 * PANE_ROWS } else { PANE_ROWS }
 }
 
-fn queued_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) {
+fn queued_line(mut v: tui.View<Intent>, d: Desk, room_id: str, cols: u64) needs { ActiveTheme } {
     let count = 0u64
     let latest_idx = 0u64
     for i in 0..d.live.queued.len() {
@@ -262,7 +261,7 @@ fn search_panel_height(d: Desk) -> u64 {
     rows + 1
 }
 
-fn search_panel(mut v: tui.View<Intent>, mut d: Desk, cols: u64) {
+fn search_panel(mut v: tui.View<Intent>, mut d: Desk, cols: u64) needs { ActiveTheme } {
     let scope = if d.search.room_only { "this room" } else { "all rooms" }
     let count = d.search.visible.len()
     let badge = if d.search.last_query.is_empty() { "[$scope]" } else { "$count · [$scope]" }
@@ -354,7 +353,7 @@ fn hints(d: Desk, narrow: bool) -> str {
     else { "c channels   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   q quit" }
 }
 
-priv fn voice_composer(mut v: tui.View<Intent>, d: Desk, height: u64, cols: u64) {
+priv fn voice_composer(mut v: tui.View<Intent>, d: Desk, height: u64, cols: u64) needs { ActiveTheme } {
     let s = d.voice
     let stopping = s.stage is .Stopping
     let title = if stopping { "Finishing" } else { "Listening" }
@@ -398,7 +397,7 @@ priv fn voice_composer(mut v: tui.View<Intent>, d: Desk, height: u64, cols: u64)
     v.text(help, tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: mint() })
 }
 
-fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
+fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) needs { ActiveTheme } {
     if d.mode is .Promote { promote_composer(mut v, mut d, cols); return }
     if d.voice.recording() { voice_composer(mut v, d, input_h, cols); return }
     let writing = d.mode is .Write
@@ -444,7 +443,7 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) {
     })
 }
 
-fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area, docked: bool) needs { std.sys.Clock } {
+fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area, docked: bool) needs { ActiveTheme, std.sys.Clock } {
     let rows = pane.h.to_u64()
     let cols = pane.w.to_u64()
     let editor_w = std.num.max(8u64, cols.saturating_sub(4))
@@ -523,16 +522,33 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
     else { .Conversation }
 }
 
+// Runtime supplies widget defaults to both View and the final raster pass.
+fn render_frame(mut rt: tui.Runtime<Intent>, mut d: Desk, session: str, now: u64) needs { std.sys.Clock } {
+    let light = d.cfg.active_theme_colors().light
+    if light != (rt.mode is .Light) { rt.set_mode(if light { .Light } else { .Dark }) }
+    let _ = rt.render(now) { mut v => draw(mut v, mut d, session) }
+}
+
 fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
     d.cols = v.cols
     d.rows = v.rows
-    draw_scene(mut v, mut d, session)
-    if d.confirm_quit { draw_quit(mut v, d) }
-    else if d.reset.is_some() { draw_reset(mut v, mut d) }
-    else if d.line.is_some() { draw_command_line(mut v, mut d) }
+    let colors = d.cfg.active_theme_colors()
+    // Config can cover the conversation while the palette changes. Refresh
+    // retained rows even then; offsets, selection and scroll stay untouched.
+    if d.stream.width > 0 && d.stream.colors != colors {
+        d.layout(d.stream.width, d.stream.height, session)
+    }
+    d.book.retheme(colors)
+    d.peek.retheme(colors)
+    provide { ActiveTheme.With(colors) } {
+        draw_scene(mut v, mut d, session)
+        if d.confirm_quit { draw_quit(mut v, d) }
+        else if d.reset.is_some() { draw_reset(mut v, mut d) }
+        else if d.line.is_some() { draw_command_line(mut v, mut d) }
+    }
 }
 
-priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
+priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { ActiveTheme, std.sys.Clock } {
     if d.approval.is_some() { draw_approval(mut v, mut d); return }
     if d.compaction.inspector.is_some() { draw_checkpoint(mut v, mut d); return }
     if d.colon.is_some() { draw_colon(mut v, mut d); return }

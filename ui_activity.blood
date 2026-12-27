@@ -1,6 +1,6 @@
 namespace kea
 
-priv fn agent_tint(a: AgentState) -> tui.Color {
+priv fn agent_tint(a: AgentState) -> tui.Color needs { ActiveTheme } {
     match a.session.id.hash() % 5 { 0 => lavender(), 1 => sky(), 2 => mint(), 3 => amber(), _ => rose() }
 }
 
@@ -8,7 +8,7 @@ priv struct ActivityFace {
     icon: str, label: str, color: tui.Color, elapsed: str = "",
 }
 
-priv fn activity_face(a: AgentState, now: u64) -> ActivityFace {
+priv fn activity_face(a: AgentState, now: u64) -> ActivityFace needs { ActiveTheme } {
     let status = a.session.status
     if status == "waiting_permission" {
         return ActivityFace { icon: "⚠", label: "Waiting for permission", color: amber() }
@@ -56,14 +56,14 @@ priv fn prior_action(a: AgentState, before: u64) -> Option<u64> {
     .None
 }
 
-priv fn action_row(mut v: tui.View<Intent>, width: u64, edge: tui.Color, step: ActivityItem, completed: bool) {
+priv fn action_row(mut v: tui.View<Intent>, width: u64, edge: tui.Color, step: ActivityItem, completed: bool) needs { ActiveTheme } {
     // History may be interrupted; a completed REPL eval doesn't prove command success.
     let mark = if step.is_error { "✗" } else if completed && !step.inferred { "✓" } else { "·" }
     activity_row(mut v, width, edge, mark, step.summary, if step.is_error { rose() } else { soft() })
 }
 
 // Use the border, not a fifth row or a slot in the activity history.
-priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge: tui.Color) {
+priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge: tui.Color) needs { ActiveTheme } {
     let space = width.saturating_sub(6)
     let mark = if a.session.active_checkpoint_id.is_none() { "" } else if a.compaction.is_some() { " ↻" } else { "↻" }
     if space < 3 || (a.compaction.is_none() && mark.is_empty()) {
@@ -99,7 +99,7 @@ priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge
 
 // A four-row unit in both the room strip and the agent list. Only summaries
 // cross this boundary; the inspector owns code and output.
-fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0) {
+fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0) needs { ActiveTheme } {
     let tint = agent_tint(a)
     let edge = if selected { tint } else { tint.tint(base(), 110) }
     let face = activity_face(a, v.now())
@@ -153,7 +153,7 @@ fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: b
     }
 }
 
-fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64) {
+fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64) needs { ActiveTheme } {
     let face = activity_face(a, v.now())
     let prefix = if width >= 30 { "  ${face.icon} " } else { "${face.icon} " }
     let available = width.saturating_sub(prefix.str_width())

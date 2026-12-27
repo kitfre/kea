@@ -67,11 +67,13 @@ test "extension preferences survive restart without overwriting stale or invalid
 }
 
 test "extension browser shows permissions, routes keys and scrolls at narrow widths" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         let _ = d.key(tui.KeyEvent { code: ',' })
         assert d.key(tui.KeyEvent { code: '5' }) == .Stay && d.cfg.tab is .Extensions
+        assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay && d.cfg.tab is .Theme
         assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay && d.cfg.tab is .Room
+        assert d.key(tui.KeyEvent { code: 'h' }) == .Stay && d.cfg.tab is .Theme
         assert d.key(tui.KeyEvent { code: 'h' }) == .Stay && d.cfg.tab is .Extensions
         assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleUsage
         assert d.key(tui.KeyEvent { code: ' ', kind: terminal.KEY_REPEAT }) == .Stay
@@ -119,7 +121,7 @@ test "Compaction shows room controls and permissions at 47x18 without Voice acti
     d.voice = VoiceState { checked: true }
     assert d.key(tui.KeyEvent { code: 'j' }) == .Stay && d.cfg.extension is .Compaction
     let app = tui.TestApp.new<Intent>(47, 18)
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("Compaction") && app.contains(":checkpoint · room controls")
     assert app.contains("PERMISSIONS") && app.contains("No messages") && d.cfg.scroll.limit == 0
     assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleCompaction
@@ -127,7 +129,7 @@ test "Compaction shows room controls and permissions at 47x18 without Voice acti
     assert d.key(tui.KeyEvent { code: 'r' }) == .ReloadUsage
     assert d.key(tui.KeyEvent { code: 'i' }) == .Stay && d.key(tui.KeyEvent { code: 't' }) == .Stay
     d.extensions.compaction_error = "Compaction failed"
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("Compaction failed")
     assert d.key(tui.KeyEvent { code: 'k' }) == .Stay && d.cfg.extension is .Voice
     assert d.key(tui.KeyEvent { code: ' ' }) == .ToggleVoice
@@ -140,19 +142,19 @@ test "Voice needs a visible review and a fresh y; setup and cancellation stay mo
     assert d.key(tui.KeyEvent { code: 'v' }) == .Lifecycle(.Check)
     d.voice = VoiceState { checked: true, recorder: true, detail: "Local server missing" }
     let app = tui.TestApp.new<Intent>(100, 22)
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("Space/Enter to send") && app.contains("Tab to review")
     assert app.contains("Local server missing") && app.contains("pw-record (found)") && app.contains("Microphone")
     assert d.key(tui.KeyEvent { code: 'i', kind: terminal.KEY_REPEAT }) == .Stay
     assert d.key(tui.KeyEvent { code: 'i' }) == .Lifecycle(.Install)
     d.voice.stage = .ReviewInstall
     assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("~867 MiB") && app.contains("~690 MiB") && app.contains("SHA-256")
     assert app.contains("NVIDIA Nemotron") && app.contains("y install")
     assert app.contains("microphone on demand") && app.contains("No system service")
     app.resize(26, 9)
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("PgDn") && !app.contains("y install")
     assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
     assert d.key(tui.KeyEvent { code: '1' }) == .Stay && d.cfg.tab is .Extensions
@@ -162,14 +164,14 @@ test "Voice needs a visible review and a fresh y; setup and cancellation stay mo
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
     }
     assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("y install")
     assert d.key(tui.KeyEvent { code: 'y', kind: terminal.KEY_REPEAT }) == .Stay
     assert d.key(tui.KeyEvent { code: 'y', mods: terminal.MOD_CTRL }) == .Stay
     assert d.key(tui.KeyEvent { code: 'y' }) == .Lifecycle(.Confirm)
     assert d.key(tui.KeyEvent { code: 'y' }) == .Stay
     d.voice = VoiceState { stage: .Working, title: "Downloading", progress: 42 }
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("Downloading") && app.contains("42%") && app.contains("Esc cancel")
     assert d.key(tui.KeyEvent { code: 'r' }) == .Stay && d.key(tui.KeyEvent { code: 'y' }) == .Stay
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Lifecycle(.Cancel)
@@ -177,11 +179,11 @@ test "Voice needs a visible review and a fresh y; setup and cancellation stay mo
     assert d.key(tui.KeyEvent { code: 'd' }) == .Lifecycle(.Remove)
     d.voice.stage = .ReviewRemove
     app.resize(78, 18)
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("Delete only") && app.contains("y remove") && app.contains("cannot be cancelled")
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Lifecycle(.Cancel)
     d.voice = VoiceState { stage: .Working, job: .Some(.Remove) }
-    let _ = app.draw { mut v => draw_config(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.contains("Removing…") && !app.contains("Esc")
     assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
     assert d.mode is .Config && !d.extensions.voice

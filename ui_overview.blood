@@ -4,7 +4,7 @@ priv const BRIEF_DEPTH: u64 = 8
 
 // Measure physical lines before windowing: scrolling by one row works even
 // midway through a pair of cards, and a resize can clamp the old position.
-priv fn brief_line(label: str, text: str, tone: tui.Color, width: u64) -> RichLine {
+priv fn brief_line(label: str, text: str, tone: tui.Color, width: u64) -> RichLine needs { ActiveTheme } {
     let line = RichLine {}
     let tag = make_preview(label, if text.is_empty() { width } else { width / 2 })
     line.add(tag, tui.Style { foreground: tone, bold: true })
@@ -32,7 +32,7 @@ priv fn brief_wrap(text: str, width: u64, limit: u64) -> Vec<str> {
     move parts
 }
 
-priv fn brief_item(mut rows: Vec<RichLine>, label: str, text: str, tone: tui.Color, width: u64, limit: u64) {
+priv fn brief_item(mut rows: Vec<RichLine>, label: str, text: str, tone: tui.Color, width: u64, limit: u64) needs { ActiveTheme } {
     let tag = make_preview(label, width / 3)
     let parts = brief_wrap(text, width.saturating_sub(tag.str_width() + 2), limit)
     let indent = std.text.repeat(" ", tag.str_width())
@@ -49,7 +49,7 @@ priv struct BriefWork { who: str, detail: str, tone: tui.Color }
 
 // A room binding can outlive the session that wrote it. Even an idle live
 // session supersedes a reported "active"; requests for attention stand alone.
-priv fn brief_work(mut rows: Vec<RichLine>, d: Desk, width: u64, now: u64) {
+priv fn brief_work(mut rows: Vec<RichLine>, d: Desk, width: u64, now: u64) needs { ActiveTheme } {
     let live = Set.new<str>()
     let attention = Vec.new<BriefWork>()
     let running = Vec.new<BriefWork>()
@@ -104,7 +104,7 @@ priv fn brief_card(title: str, items: Vec<str>, width: u64, expanded: bool) -> V
     move lines
 }
 
-priv fn brief_tile(mut line: RichLine, parts: Vec<str>, i: u64, width: u64, tint: tui.Color) {
+priv fn brief_tile(mut line: RichLine, parts: Vec<str>, i: u64, width: u64, tint: tui.Color) needs { ActiveTheme } {
     let part = parts.get_cloned(i) ?? ""
     let fill = std.text.repeat(" ", width.saturating_sub(part.str_width() + 1))
     line.add(" $part$fill", tui.Style {
@@ -112,7 +112,7 @@ priv fn brief_tile(mut line: RichLine, parts: Vec<str>, i: u64, width: u64, tint
     })
 }
 
-priv fn brief_cards(mut rows: Vec<RichLine>, book: BoardBook, width: u64, expanded: bool) {
+priv fn brief_cards(mut rows: Vec<RichLine>, book: BoardBook, width: u64, expanded: bool) needs { ActiveTheme } {
     if book.decisions.is_empty() && book.questions.is_empty() { return }
     if !rows.is_empty() { rows.push(RichLine {}) }
     let pair = !expanded && width >= 78 && !book.decisions.is_empty() && !book.questions.is_empty()
@@ -140,7 +140,7 @@ priv fn brief_cards(mut rows: Vec<RichLine>, book: BoardBook, width: u64, expand
     }
 }
 
-fn board_overview(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64) needs { std.sys.Clock } {
+fn board_overview(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64) needs { ActiveTheme, std.sys.Clock } {
     let w = width.saturating_sub(2)
     let rows = Vec.new<RichLine>()
     let book = d.board.book

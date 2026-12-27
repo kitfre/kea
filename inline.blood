@@ -41,7 +41,7 @@ struct InlineText {
     alt: str = "",
 }
 
-fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) {
+fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) needs { ActiveTheme } {
     if t.image_depth > 0 {
         match ev {
             .Image { .. } => t.image_depth += 1,
@@ -119,7 +119,7 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) {
     }
 }
 
-fn inline_text(mut parser: md.Inlines, bytes: [u8], style: tui.Style, mut notes: Vec<str>, cell: bool = false) -> RichLine {
+fn inline_text(mut parser: md.Inlines, bytes: [u8], style: tui.Style, mut notes: Vec<str>, cell: bool = false) -> RichLine needs { ActiveTheme } {
     let t = InlineText { style }
     if cell {
         parser.parse_cell(bytes) { ev => t.event(ev, mut notes) }

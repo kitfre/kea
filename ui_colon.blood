@@ -1,12 +1,12 @@
 namespace kea
 
-priv fn colon_row(mut v: tui.View<Intent>, text: str, color: tui.Color, bar: bool = false) {
+priv fn colon_row(mut v: tui.View<Intent>, text: str, color: tui.Color, bar: bool = false) needs { ActiveTheme } {
     v.text_untrusted(" $text", tui.TextOptions {
         width: .Fill, height: .Fixed(1), foreground: color, background: if bar { panel() } else { base() }, bold: bar,
     })
 }
 
-priv fn colon_page(mut v: tui.View<Intent>, mut r: Colon, width: u64, rows: u64) {
+priv fn colon_page(mut v: tui.View<Intent>, mut r: Colon, width: u64, rows: u64) needs { ActiveTheme } {
     let .Page(p) = r.state else { return }
     let confirming = !r.detail && p.apply.is_some()
     let title = if r.detail { "Review changes" } else { terminal.sanitize_visible(p.title) }
@@ -49,7 +49,7 @@ priv fn colon_page(mut v: tui.View<Intent>, mut r: Colon, width: u64, rows: u64)
     r.shown = !r.detail
 }
 
-fn draw_colon(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_colon(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let .Some(r) = std.mem.replace(mut d.colon, .None) else { return }
     r.shown = false
     let rows = v.rows.to_u64()

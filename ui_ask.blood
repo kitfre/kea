@@ -4,7 +4,7 @@ fn Desk.quick_chat(d: Desk) -> bool {
     d.mode is .Promote || (d.ask.active() && (d.mode is .Read | .Write))
 }
 
-priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64) needs { std.sys.Clock } {
+priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64) needs { ActiveTheme, std.sys.Clock } {
     let count = a.recent.len()
     let focus = a.cursor ?? 0
     let start = std.num.min(focus.saturating_sub(height / 2), count.saturating_sub(height))
@@ -34,7 +34,7 @@ priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64) nee
 // Only the foreground owns input and unread state. When a thread parks the
 // original room, paint its committed history without indexing live replies
 // that may already have changed underneath us.
-priv fn ask_background(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Clock } {
+priv fn ask_background(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { ActiveTheme, std.sys.Clock } {
     let cols = v.cols.to_u64()
     let rows = v.rows.to_u64() - 1
     if d.ask.origin is .Some(.Channels) {
@@ -44,7 +44,7 @@ priv fn ask_background(mut v: tui.View<Intent>, mut d: Desk, session: str) needs
     v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
         if d.ask.parked is .Some(room) {
             if d.saved.get_view(room.id) is .Some(place) { d.ask.backdrop.reading = place.reading }
-            d.ask.backdrop.layout(room, cols - 6, rows, [], session)
+            d.ask.backdrop.layout(room, cols - 6, rows, [], session, d.cfg.active_theme_colors())
             d.ask.backdrop.painted_top = d.ask.backdrop.top()
             v.text_untrusted(" #${room.name}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: ink(), background: panel() })
             timeline(mut v, d.ask.backdrop, room, cols)
@@ -56,7 +56,7 @@ priv fn ask_background(mut v: tui.View<Intent>, mut d: Desk, session: str) needs
     }
 }
 
-fn ask_window(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { std.sys.Clock } {
+fn ask_window(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
     let notebook = d.mode is .Ask
     let over_room = d.ask.origin is .Some(.Read) || d.ask.origin is .Some(.Channels)
     if !over_room || (!notebook && d.ask.parked.is_none()) || screen.w < 68 || screen.h < 18 {
@@ -75,7 +75,7 @@ fn ask_window(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tok
     }
 }
 
-priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area) needs { std.sys.Clock } {
+priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
     if d.quick_chat() { conversation(mut v, mut d, session, pane, false); return }
     let a = d.ask
     let cols = pane.w.to_u64()
@@ -135,7 +135,7 @@ priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui
 }
 
 // Replace just the normal composer so the conversation stays in view.
-fn promote_composer(mut v: tui.View<Intent>, mut d: Desk, cols: u64) {
+fn promote_composer(mut v: tui.View<Intent>, mut d: Desk, cols: u64) needs { ActiveTheme } {
     let notice = clean_one_line(d.ask.notice)
     let title = if notice.is_empty() { "Keep as a private room" } else { move notice }
     v.text_untrusted(" $title", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if d.ask.notice.is_empty() { mint() } else { amber() } })

@@ -23,7 +23,7 @@ priv fn context_help(d: Desk, width: u64) -> str {
     else { "j/k move  Enter inspect  R reset  Esc" }
 }
 
-priv fn agent_meta(mut v: tui.View<Intent>, a: AgentState, width: u64) -> u64 {
+priv fn agent_meta(mut v: tui.View<Intent>, a: AgentState, width: u64) -> u64 needs { ActiveTheme } {
     let sess = a.session
     let rows = 0u64
     if sess.model.is_some() || !sess.driver.is_empty() {
@@ -80,7 +80,7 @@ priv fn agent_meta(mut v: tui.View<Intent>, a: AgentState, width: u64) -> u64 {
 @derive(Copy)
 priv enum ActivityRow { Call(u64), Code(WrapLine), Output { line: WrapLine, value: bool }, Message(u64), Reply(u64), Gap }
 
-priv fn call_heading(mut v: tui.View<Intent>, item: ActivityItem, selected: bool, open: bool, width: u64, reader: ActivityReader) needs { std.sys.Clock } {
+priv fn call_heading(mut v: tui.View<Intent>, item: ActivityItem, selected: bool, open: bool, width: u64, reader: ActivityReader) needs { ActiveTheme, std.sys.Clock } {
     let lead = if selected { "›" } else { " " }
     let time = if width >= 48 && item.ms > 0 && item.ms <= 9_223_372_036_854 { "${clock_label(item.ms)}  " } else { "" }
     let icon = if item.active { pulse_glyph(v.now()) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
@@ -102,7 +102,7 @@ priv fn call_heading(mut v: tui.View<Intent>, item: ActivityItem, selected: bool
     }
 }
 
-priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, line: WrapLine, code: bool, value: bool = false) {
+priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, line: WrapLine, code: bool, value: bool = false) needs { ActiveTheme } {
     let text = if code { item.code } else { item.output }
     let janet = std.text.eq_ignore_ascii_case(item.language, "janet") || (item.language.is_empty() && item.tool_name.starts_with("repl"))
     // Cant's managed REPL already labels its value, unlike plain tool output.
@@ -116,7 +116,7 @@ priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, line: WrapLine,
     }
 }
 
-priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, room: Room, replies: Vec<LiveReply>, online: bool, width: u64, rows: u64) needs { std.sys.Clock } {
+priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, room: Room, replies: Vec<LiveReply>, online: bool, width: u64, rows: u64) needs { ActiveTheme, std.sys.Clock } {
     if rows == 0 { return }
     let n = a.items.len()
     let badge = if !online { "offline" } else if ctx.reader.following { "● live" }
@@ -200,7 +200,7 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
     }
 }
 
-priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, width: u64, height: u64) {
+priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, width: u64, height: u64) needs { ActiveTheme } {
     let focused = d.mode is .Context
     let cursor = if focused { d.ctx.cursor } else { 0u64 }
     let room = if d.room is .Some(r) { " · #${r.name}" } else { "" }
@@ -230,7 +230,7 @@ priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, widt
     }
 }
 
-priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) {
+priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) needs { ActiveTheme } {
     v.text(" ADD AGENT", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
     let f0 = d.ctx.spawn_field == 0
     let f1 = d.ctx.spawn_field == 1
@@ -265,7 +265,7 @@ priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) {
     }
 }
 
-fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { std.sys.Clock } {
+fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { ActiveTheme, std.sys.Clock } {
     let rid = d.id()
     d.ctx.clamp(d.live, rid)
     let agents = d.ctx.room_agents(d.live, rid)

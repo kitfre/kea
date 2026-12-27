@@ -29,7 +29,7 @@ test "a burst aligns your messages and marks only the last incoming followup unt
 }
 
 test "new markers respect the conversation width without clipping a full followup" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(chat_room()))
         let room = chat_room()
         let body = std.text.repeat("雲", 15)
@@ -63,7 +63,7 @@ test "new markers respect the conversation width without clipping a full followu
 }
 
 test "a visiting steward keeps its room and rail through wraps without shifting copy" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(chat_room()))
         let room = chat_room()
         room.messages.push(Message { seq: 1, sender: "here", author: "steward", body: "Ready?", ms: 10_000 })
@@ -113,7 +113,7 @@ test "visiting bylines fall back to IDs and keep both labels in a narrow pane" {
 }
 
 test "a streaming reply after local text gets a gap only at twelve or more chat rows" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let room = chat_room()
         room.messages.push(Message { seq: 1, sender: "local", author: "me", body: "Ready?", ms: 10_000 })
         let d = Desk.new(.Some(move room))

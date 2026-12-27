@@ -26,8 +26,10 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
             QuotaWindow { label: "Week", remaining: 12, reset: 200000 },
         ] } },
     }
+    let parent: Option<PeekParent> = .None
     provide {
-        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test,
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test,
         std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
     } {
         let wake = terminal.WakeChannel.open()
@@ -107,7 +109,7 @@ test "agent project call dispatches once without input; expired calls and polls 
 }
 
 test "visible cards hydrate one at a time and a failed read never loops" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         d.online = true
         for name in ["fern", "iris", "moss"] {
@@ -138,7 +140,7 @@ test "visible cards hydrate one at a time and a failed read never loops" {
 }
 
 test "reset cards reject pre-reset activity even when the session ID and call ID are reused" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         for reset in [
             r#"{"kind":"event","seq":1,"event":{"event":"session_reset","session":{"id":"f","status":"idle","channelId":"ch-7"}}}"#,
             r#"{"kind":"event","seq":2,"event":{"event":"channel_reset","channel":{"id":"ch-7"}}}"#,
@@ -178,8 +180,10 @@ test "Cant v2: failed snapshot retries only the baseline; failed history retries
     defer std.sync.Channel.release(move outcomes)
     let capture = ProjectCapture.Error("No project run expected")
     let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
     provide {
-        Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, UsageSources.Scripted(script),
         std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()
@@ -282,4 +286,34 @@ test "Cant v2: a stale channel list cannot restore a WS deletion or discharge th
     let _ = d.apply(.ChannelsLoaded { channels: [choice("ch-7", "garden")], started_ns: 6 }, 7)
     let _ = d.apply(.SnapshotFinished { started_ns: 6, complete: true }, 8)
     assert !d.snapshot_read.pending && d.snapshot_read.retry_ns == 0 && d.nav.channels.len() == 1
+}
+
+test "file peek: LoadPeek worker lexes both sides before trimming hunk context" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let capture = ProjectCapture.Error("No project run expected")
+    let script = UsageScript {}
+    let prefix = "/*\n"
+    prefix.push(std.text.repeat("still in comment\n", 20))
+    let parent: Option<PeekParent> = .Some(PeekParent { repo: .Jj, text: "${prefix}old\x1b[31m\n*/\n" })
+    provide {
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.MemFs,
+        std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        std.sys.write_text("/example.rs", "${prefix}new\n*/\n")?
+        execute_command(client, .LoadPeek { ticket: 23, target: FileTarget { path: "/example.rs" } }, outcomes, wake.waker())
+        let .Ok(.PeekLoaded { ticket, data }) = outcomes.try_recv() else { assert false; return }
+        assert ticket == 23 && data.changes.hunks.len() == 1
+        assert data.changes.rows[1].new == 19 && data.changes.rows[4].old == 22 && data.changes.rows[5].new == 22
+        assert data.changes.old_lines[21] == "old" && data.changes.old_spans[21][0].tone is .Comment
+        assert data.spans[21][0].tone is .Comment && data.spans[18][0].tone is .Comment
+    }
 }

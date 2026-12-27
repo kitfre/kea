@@ -1,0 +1,91 @@
+namespace kea
+
+priv fn theme_row(mut v: tui.View<Intent>, entry: ThemeEntry, width: u64, cursor: bool, saved: bool) needs { ActiveTheme } {
+    let c = entry.colors
+    let lead = if cursor { " ›" } else { "  " }
+    let dot = if saved { "● " } else { "  " }
+    let source = match entry.source { .Builtin => "", .Inline => " [inline]", .Custom => " [custom]" }
+    let tag = if c.light { "$source [light]" } else { source.clone() }
+    let chips = width >= 33
+    let available = width.saturating_sub(if chips { 12 } else { 4 })
+    let label = make_preview(entry.name, available.saturating_sub(tag.str_width()))
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if cursor { highlight() } else { base() } }) { mut v =>
+        v.text("$lead$dot", tui.TextOptions { foreground: mint(), bold: true })
+        v.text_untrusted(label, tui.TextOptions { foreground: if cursor { mint() } else { ink() }, bold: cursor })
+        v.text(tag, tui.TextOptions { foreground: soft(), width: .Fill })
+        if chips {
+            v.row(tui.Box { width: .Fixed(7), height: .Fixed(1), background: c.base }) { mut v =>
+                for col in [c.mint, c.sky, c.rose, c.lavender, c.amber] {
+                    v.text("■", tui.TextOptions { foreground: col })
+                }
+            }
+        }
+    }
+}
+
+// Window the list, not the preview: the sample never scrolls out from under the cursor.
+priv fn theme_list(mut v: tui.View<Intent>, cfg: ConfigState, width: u64, height: u64) needs { ActiveTheme } {
+    let count = cfg.theme.entries.len()
+    let cursor = cfg.theme_cursor
+    let rows = std.num.max(1u64, height.saturating_sub(1))
+    if height > 1 {
+        v.text("  THEMES    ${cursor + 1}/$count", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    }
+    let first = std.num.min(count.saturating_sub(rows), cursor.saturating_sub(rows / 2))
+    for i in first..std.num.min(count, first + rows) {
+        theme_row(mut v, cfg.theme.entries[i], width, i == cursor, i == cfg.theme.saved)
+    }
+}
+
+priv fn preview_line(mut v: tui.View<Intent>, text: str, fg: tui.Color, bg: tui.Color) {
+    v.text_untrusted(text, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: fg, background: bg })
+}
+
+priv fn theme_preview(mut v: tui.View<Intent>, entry: ThemeEntry, width: u64, tall: bool) {
+    let c = entry.colors
+    let title = make_preview(entry.name, width.saturating_sub(12))
+    v.col(tui.Box { width: .Fill, height: .Fixed(if tall { 11 } else { 6 }), background: c.base }) { mut v =>
+        preview_line(mut v, "  PREVIEW · $title", c.ink, c.panel)
+        if tall { preview_line(mut v, "", c.soft, c.base) }
+        preview_line(mut v, "  You   Ready for review?", c.mint, c.mine_bg())
+        if tall { preview_line(mut v, "", c.soft, c.base) }
+        preview_line(mut v, "  ◆ Sage   · just now", c.soft, c.base)
+        preview_line(mut v, "  Yes, all tests pass.", c.ink, c.base)
+        if tall {
+            preview_line(mut v, "", c.soft, c.base)
+            preview_line(mut v, "  demo.blood", c.sky, c.panel)
+        }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: c.highlight }) { mut v =>
+            v.text("  let ", tui.TextOptions { foreground: c.lavender, bold: true })
+            v.text("tests ", tui.TextOptions { foreground: c.sky })
+            v.text("= ", tui.TextOptions { foreground: c.rose })
+            v.text("42", tui.TextOptions { foreground: c.amber })
+        }
+        preview_line(mut v, "  // ready to ship", c.soft, c.panel)
+        if tall { preview_line(mut v, "", c.soft, c.panel) }
+    }
+}
+
+fn draw_config_theme(mut v: tui.View<Intent>, cfg: ConfigState, width: u64, height: u64) needs { ActiveTheme } {
+    let selected = cfg.theme.entries[cfg.theme_cursor]
+    let warning = cfg.theme.warning
+    let h = height
+    if !warning.is_empty() || (cfg.theme.entries[cfg.theme.saved].source is .Inline && cfg.theme_cursor != cfg.theme.saved) {
+        let note = if warning.is_empty() { "Save replaces your inline theme" } else { warning.clone() }
+        preview_line(mut v, "  ! ${make_preview(note, width.saturating_sub(4))}", amber(), base())
+        h = h.saturating_sub(1)
+    }
+    if width >= 72 && h >= 11 {
+        let left = 39u16
+        v.row(tui.Box { width: .Fill, height: .Fixed(h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: .Fixed(left), height: .Fill }) { mut v =>
+                theme_list(mut v, cfg, left.to_u64(), h)
+            }
+            theme_preview(mut v, selected, width - left.to_u64(), true)
+        }
+    } else {
+        let show = h >= 8 && width >= 26
+        theme_list(mut v, cfg, width, if show { h - 6 } else { h })
+        if show { theme_preview(mut v, selected, width, false) }
+    }
+}

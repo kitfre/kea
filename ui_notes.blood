@@ -1,6 +1,6 @@
 namespace kea
 
-priv fn NoteTone.ink(t: NoteTone) -> tui.Color {
+priv fn NoteTone.ink(t: NoteTone) -> tui.Color needs { ActiveTheme } {
     match t { .Amber => amber(), .Lavender => lavender(), .Mint => mint(), .Sky => sky(), .Soft => soft() }
 }
 
@@ -24,7 +24,7 @@ priv fn cards_badge(n: Notes, visible: Vec<u64>, cols: u64) -> str {
     if badge.str_width() + queue.str_width() + 17 <= cols { "$badge$queue" } else { move badge }
 }
 
-priv fn note_header(mut v: tui.View<Intent>, d: Desk, visible: Vec<u64>) {
+priv fn note_header(mut v: tui.View<Intent>, d: Desk, visible: Vec<u64>) needs { ActiveTheme } {
     let n = d.notes
     let room = if d.room is .Some(r) { "#${r.name}" } else { "" }
     let label = match n.mode {
@@ -43,7 +43,7 @@ priv fn note_header(mut v: tui.View<Intent>, d: Desk, visible: Vec<u64>) {
     }
 }
 
-priv fn note_card(mut v: tui.View<Intent>, card: NoteCard, selected: bool, width: u64, height: u64) {
+priv fn note_card(mut v: tui.View<Intent>, card: NoteCard, selected: bool, width: u64, height: u64) needs { ActiveTheme } {
     let tone = card.tone.ink()
     let status = match card.status { .Queued => "queued", .Pending => "pending", .Assigned => "assigned", .Done => "done" }
     let meta = if card.owner.is_empty() { "" } else { " @${card.owner}" }
@@ -95,7 +95,7 @@ priv fn note_card(mut v: tui.View<Intent>, card: NoteCard, selected: bool, width
     }
 }
 
-priv fn queue_row(mut v: tui.View<Intent>, n: Notes, idx: u64, width: u64) {
+priv fn queue_row(mut v: tui.View<Intent>, n: Notes, idx: u64, width: u64) needs { ActiveTheme } {
     let card = n.book.items[idx]
     let selected = n.cursor == idx
     let mark = if n.marked.contains(idx) { "✓" } else { "·" }
@@ -110,7 +110,7 @@ priv fn queue_row(mut v: tui.View<Intent>, n: Notes, idx: u64, width: u64) {
 
 // Window the visible indices, never the book. Marking and actions keep using the
 // original book index, including in a filtered queue or a half-filled last row.
-priv fn note_list(mut v: tui.View<Intent>, n: Notes, rows: Vec<u64>, width: u64, height: u64) {
+priv fn note_list(mut v: tui.View<Intent>, n: Notes, rows: Vec<u64>, width: u64, height: u64) needs { ActiveTheme } {
     let queue = n.mode is .Queue
     if rows.is_empty() {
         let text = if !n.loaded { "" } else if queue { "No queued notes." }
@@ -137,7 +137,7 @@ priv fn note_list(mut v: tui.View<Intent>, n: Notes, rows: Vec<u64>, width: u64,
     }
 }
 
-priv fn note_editor(mut v: tui.View<Intent>, n: Notes, width: u64, height: u64) {
+priv fn note_editor(mut v: tui.View<Intent>, n: Notes, width: u64, height: u64) needs { ActiveTheme } {
     let draft = n.mode is .Draft
     let tone = if draft { sky() } else { n.tone.ink() }
     let edge = if height >= 4 { 2u64 } else { 0u64 }
@@ -187,7 +187,7 @@ priv fn note_hints(n: Notes, visible: Vec<u64>, width: u64) -> Vec<str> {
     move lines
 }
 
-fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let n = d.notes
     let width = v.cols.to_u64().saturating_sub(2)
     let rows = v.rows.to_u64()

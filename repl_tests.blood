@@ -220,7 +220,7 @@ test "room REPL: Monty local Tab uses Python spellings and only successful simpl
 }
 
 test "PsychoScript colors draft and history and keeps completion and reset at 47 columns" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let room = eval_room_fixture()
         room.repl_epoch = .Some("mixed:v1:psychoscript:base:2")
         let d = Desk.new(.Some(move room), "/launch")

@@ -59,7 +59,7 @@ fn hook_help(d: Desk) -> str {
     "Space watch  Esc back"
 }
 
-fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64) {
+fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64) needs { ActiveTheme } {
     let .Some(target) = d.hook_target() else {
         extension_text(mut v, width, "Attachment changed · Esc to return", amber())
         return

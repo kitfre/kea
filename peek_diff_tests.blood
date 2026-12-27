@@ -1,0 +1,93 @@
+namespace kea
+
+layer PeekVcs.Scripted(parent: Option<PeekParent>): PeekVcs {
+    fn parent_file(path: str) -> Option<PeekParent> { parent.clone() }
+}
+
+test "file peek: nearest checkout, jj before git, literal root-relative operands" {
+    provide { std.sys.MemFs } {
+        assert peek_repo("/demo/src/file.rs").is_none()
+        std.sys.Fs.create_dir("/demo")?
+        std.sys.Fs.create_dir("/demo/.jj")?
+        std.sys.Fs.create_dir("/demo/src")?
+        std.sys.write_text("/demo/src/.git", "worktree")?
+        let path = "/demo/src/-[name] file.rs"
+        assert peek_repo(path) is .Some((.Git, dir)) && dir == "/demo/src"
+        std.sys.Fs.create_dir("/demo/src/.jj")?
+        assert peek_repo(path) is .Some((.Jj, dir)) && dir == "/demo/src"
+        let jj = peek_command(.Jj, "/demo/src", path)
+        assert jj.program == "jj" && jj.cwd == "/demo/src" && jj.timeout_ns > 0
+        assert jj.args[jj.args.len() - 1] == "root-file:-[name] file.rs"
+        let git = peek_command(.Git, "/demo", path)
+        assert git.program == "git" && git.args[3] == "HEAD:src/-[name] file.rs"
+    }
+}
+
+test "file peek: diff marks replacements, additions and deletion ticks, including an empty file" {
+    let parent = PeekParent { repo: .Git, text: "before\nold\nkept\nremoved\nlast\n" }
+    let changes = peek_diff("a.rs", parent, "before\nnew\nextra\nkept\nlast\n", 5)
+    assert changes.marks == [PeekMark.None, .Modified, .Added, .DeletedBelow, .None]
+    assert changes.rows[0].header == "@@ -1,5 +1,5 @@"
+    let empty = peek_diff("a.rs", parent, "", 0)
+    assert empty.marks.is_empty() && empty.rows.len() == 6
+    assert empty.rows[0].header == "@@ -1,5 +0,0 @@" && empty.rows[5].source == 1
+}
+
+test "file peek: clean, unavailable and truncated bases cannot manufacture changes" {
+    let target = FileTarget { path: "/demo.rs" }
+    for repo in [PeekRepo.Jj, PeekRepo.Git] {
+        let parent: Option<PeekParent> = .Some(PeekParent { repo, text: "same\n" })
+        provide { std.sys.MemFs, PeekVcs.Scripted(parent) } {
+            std.sys.write_text(target.path, "same\n")?
+            let p = FilePeek {}
+            let ticket = p.open_target(target)
+            p.apply_loaded(ticket, read_file_peek(target))
+            assert p.lines == ["same"] && p.changes.marks.is_empty()
+            assert p.toggle_diff() == "No changes vs ${repo.revision()}" && !p.diff_mode
+            std.sys.write_text(target.path, "same")?
+            assert !read_file_peek(target).changes.hunks.is_empty()
+            std.sys.write_text(target.path, std.text.repeat("x", FILE_PEEK_MAX_BYTES + 1))?
+            let cut = read_file_peek(target)
+            assert cut.truncated && cut.changes.repo.is_none()
+            std.sys.Fs.write(target.path, [0u8])?
+            let binary = read_file_peek(target)
+            assert binary.binary && binary.changes.repo.is_none()
+        }
+    }
+    let missing: Option<PeekParent> = .None
+    provide { std.sys.MemFs, PeekVcs.Scripted(missing) } {
+        std.sys.write_text(target.path, "new")?
+        let data = read_file_peek(target)
+        assert data.lines == ["new"] && data.changes.hunks.is_empty() && data.error.is_empty()
+    }
+}
+
+test "file peek: live parent capture rejects failed, stalled, binary and oversized output" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("kea-peek")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cmd = peek_command(.Git, temp.path(), temp.join("file.rs")?)
+        cmd.program = "/bin/sh"
+        cmd.args = ["-c", "printf 'parent\\n'"]
+        assert capture_parent(.Git, cmd) is .Some(base) && base.text == "parent\n"
+        for script in ["exit 1", "printf '\\000'", "printf '\\377'", "printf '%262145s' x"] {
+            cmd.args = ["-c", script.clone()]
+            assert capture_parent(.Git, cmd).is_none()
+        }
+        cmd.timeout_ns = 50_000_000
+        cmd.args = ["-c", "exec sleep 5"]
+        assert capture_parent(.Git, cmd).is_none()
+    }
+}
+
+
+test "file peek: symlinks preview the referent without comparing it to the tracked link path" {
+    let parent: Option<PeekParent> = .Some(PeekParent { repo: .Git, text: "source.rs" })
+    provide { std.sys.MemFs, PeekVcs.Scripted(parent) } {
+        std.sys.write_text("/source.rs", "fn demo() {}\n")?
+        std.sys.Fs.symlink("/source.rs", "/link.rs")?
+        let data = read_file_peek(FileTarget { path: "/link.rs" })
+        assert data.error.is_empty() && data.lines == ["fn demo() {}"] && data.spans[0][0].tone is .Keyword
+        assert data.changes.repo.is_none() && data.changes.hunks.is_empty() && data.changes.marks.is_empty()
+    }
+}

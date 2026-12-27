@@ -17,7 +17,7 @@ priv fn quota_reset(w: QuotaWindow, now: u64) -> str {
     if w.reset > now && now > 0 { quota_duration(w.reset - now) } else { "—" }
 }
 
-priv fn quota_meter(mut v: tui.View<Intent>, window: QuotaWindow, now: u64, width: u64, label_w: u64, badge: str) {
+priv fn quota_meter(mut v: tui.View<Intent>, window: QuotaWindow, now: u64, width: u64, label_w: u64, badge: str) needs { ActiveTheme } {
     if label_w > 0 {
         // Keep the period visible even if several windows share a long model name.
         let label = ui.tokens.fit(clean_one_line(window.label), label_w - 1, .Middle)
@@ -50,7 +50,7 @@ priv fn quota_badge(q: Quota, now: u64) -> str {
     ""
 }
 
-priv fn quota_provider(mut v: tui.View<Intent>, name: str, q: Quota, now: u64, width: u64, name_col: u64, mut missing: str) {
+priv fn quota_provider(mut v: tui.View<Intent>, name: str, q: Quota, now: u64, width: u64, name_col: u64, mut missing: str) needs { ActiveTheme } {
     if q.windows.is_empty() {
         let reason = match q.status {
             .Checking => "checking…",
@@ -116,7 +116,7 @@ priv fn quota_provider(mut v: tui.View<Intent>, name: str, q: Quota, now: u64, w
     }
 }
 
-fn draw_quotas(mut v: tui.View<Intent>, quotas: Quotas, now: u64, width: u64) {
+fn draw_quotas(mut v: tui.View<Intent>, quotas: Quotas, now: u64, width: u64) needs { ActiveTheme } {
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.span("Remaining", tui.Style { foreground: ink(), bold: true })
         if width >= 20 { v.span("  ↻ resets", tui.Style { foreground: soft() }) }
@@ -132,6 +132,7 @@ fn draw_quotas(mut v: tui.View<Intent>, quotas: Quotas, now: u64, width: u64) {
 
 test "remaining quotas show cache age and never draw expired gauges" {
     let d = Desk.new(.None)
+    d.mode = .Usage
     d.usage.dashboard = kea_ext.Dashboard { panels: [.Quotas, .Activity] }
     d.usage.now = 100000
     d.usage.quotas = Quotas {
@@ -151,14 +152,14 @@ test "remaining quotas show cache age and never draw expired gauges" {
         ] },
     }
     let app = tui.TestApp.new<Intent>(120, 18)
-    let _ = app.draw { mut v => draw_usage(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.row(3).contains("100% left") && app.row(3).contains("8% left") && app.row(3).contains("1h30m")
     assert app.row(4).contains("cached 6m") && app.row(4).contains("reset passed") && !app.contains("94%")
     assert app.contains("Gemini 4 Neon · 5h") && app.contains("Gemini 4 Neon Preview · Week")
     assert app.contains("2m ago") && app.contains("Tokens by harness")
 
     app.resize(132, 36)
-    let _ = app.draw { mut v => draw_usage(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.row(4).contains("Codex") && app.row(5).trim().is_empty() && app.row(6).contains("Claude")
     assert app.row(8).contains("Antigravity") && app.contains("Tokens by harness")
 
@@ -167,7 +168,7 @@ test "remaining quotas show cache age and never draw expired gauges" {
         d.usage.scroll = ConfigScroll {}
         let pages = ""
         loop {
-            let _ = app.draw { mut v => draw_usage(mut v, mut d) }
+            d.test_frame(mut app)
             assert !app.contains("94%")
             if app.contains("64%") { assert app.contains("cached 6m") }
             pages.push(app.text())
@@ -181,7 +182,7 @@ test "remaining quotas show cache age and never draw expired gauges" {
 
     d.usage.quotas = Quotas { codex: Quota { status: .Unavailable("CLI missing") }, agy: Quota { status: .Checking } }
     app.resize(120, 18)
-    let _ = app.draw { mut v => draw_usage(mut v, mut d) }
+    d.test_frame(mut app)
     assert app.row(3).contains("Codex: CLI missing") && app.row(3).contains("Antigravity: checking…")
     assert !app.contains("64%") && app.contains("Tokens by harness")
 }

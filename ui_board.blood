@@ -1,7 +1,7 @@
 namespace kea
 
 // Notes owns its editor and revision. Only the navigation strip is shared.
-fn board_tabs(mut v: tui.View<Intent>, d: Desk) {
+fn board_tabs(mut v: tui.View<Intent>, d: Desk) needs { ActiveTheme } {
     let selected = if d.mode is .Notes { 1u64 } else if d.board.tab is .Ledger { 2u64 } else { 0u64 }
     let labels = if v.cols >= 32 { ["1 Overview", "2 Notes", "3 Ledger"] } else { ["Overview", "Notes", "Ledger"] }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
@@ -14,7 +14,7 @@ fn board_tabs(mut v: tui.View<Intent>, d: Desk) {
     }
 }
 
-priv fn board_header(mut v: tui.View<Intent>, d: Desk, width: u64) {
+priv fn board_header(mut v: tui.View<Intent>, d: Desk, width: u64) needs { ActiveTheme } {
     let b = d.board
     let count = b.book.receipts.len()
     let rev = if b.loaded { "r${b.book.rev}" } else { "" }
@@ -40,7 +40,7 @@ priv fn board_help(b: Board, width: u64) -> str {
     else { "Tab switch  j/k move  PgUp/Dn  Enter detail  r reload  Esc back" }
 }
 
-fn draw_board(mut v: tui.View<Intent>, mut d: Desk) needs { std.sys.Clock } {
+fn draw_board(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme, std.sys.Clock } {
     let width = v.cols.to_u64()
     let rows = v.rows.to_u64()
     let header = rows >= 4
@@ -74,7 +74,7 @@ fn draw_board(mut v: tui.View<Intent>, mut d: Desk) needs { std.sys.Clock } {
 
 // Show evidence beside the list when it fits. Enter gives the same receipt
 // the whole page, including checks that didn't fit in the preview.
-priv fn ledger(mut v: tui.View<Intent>, mut b: Board, width: u64, height: u64) {
+priv fn ledger(mut v: tui.View<Intent>, mut b: Board, width: u64, height: u64) needs { ActiveTheme } {
     let count = b.book.receipts.len()
     if count == 0 { v.text(" No receipts yet", tui.TextOptions { foreground: soft() }); return }
     b.cursor = std.num.min(b.cursor, count - 1)
@@ -113,7 +113,7 @@ priv fn ledger(mut v: tui.View<Intent>, mut b: Board, width: u64, height: u64) {
     }
 }
 
-priv fn receipt_detail(mut v: tui.View<Intent>, receipt: BoardReceipt, width: u64, height: u64, offset: u64) -> u64 {
+priv fn receipt_detail(mut v: tui.View<Intent>, receipt: BoardReceipt, width: u64, height: u64, offset: u64) -> u64 needs { ActiveTheme } {
     let title = clean_one_line(receipt.id)
     let meta = clean_one_line(receipt.verdict)
     if !receipt.by.is_empty() { meta.push("  @${clean_one_line(receipt.by)}") }

@@ -27,7 +27,7 @@ priv fn approval_review(driver: str, option: PermissionOption) -> str {
     move text
 }
 
-priv fn approval_options(mut v: tui.View<Intent>, a: Approval, width: u64, count: u64) {
+priv fn approval_options(mut v: tui.View<Intent>, a: Approval, width: u64, count: u64) needs { ActiveTheme } {
     let options = a.requests[a.index].options
     let choice = a.choice
     let focus = choice ?? 0
@@ -45,7 +45,7 @@ priv fn approval_options(mut v: tui.View<Intent>, a: Approval, width: u64, count
     }
 }
 
-priv fn approval_body(mut v: tui.View<Intent>, mut a: Approval, width: u64, rows: u64) {
+priv fn approval_body(mut v: tui.View<Intent>, mut a: Approval, width: u64, rows: u64) needs { ActiveTheme } {
     if a.index >= a.requests.len() { approval_line(mut v, "No request · Esc back", soft(), base()); return }
     let r = a.requests[a.index]
     let confirm = a.phase is .Confirm
@@ -96,7 +96,7 @@ priv fn approval_body(mut v: tui.View<Intent>, mut a: Approval, width: u64, rows
     a.shown = valid && count > 0
 }
 
-fn draw_approval(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_approval(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let .Some(a) = std.mem.replace(mut d.approval, .None) else { return }
     a.shown = false
     a.max_scroll = 0

@@ -1,5 +1,9 @@
 namespace kea
 
+fn Desk.test_frame(mut d: Desk, mut app: tui.TestApp<Intent>) {
+    provide { std.sys.Clock.Fixed } { render_frame(mut app.rt, mut d, "me", app.now_ns) }
+}
+
 fn fixture(first: u64) -> Room {
     let messages = Vec.new<Message>()
     for seq in first..first + 5 {

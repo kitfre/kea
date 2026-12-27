@@ -123,3 +123,49 @@ test "file peek: editor argv uses VISUAL first, with one literal path argument" 
     assert peek_editor("", "code", path, 7) is .Some(c) && c.args[0] == "-g" && c.args[1] == "/a dir/b;test:7"
     assert peek_editor("", "true", path, 7) is .Some(t) && t.args.len() == 1 && t.args[0] == path
 }
+
+test "file peek: narrow diff keeps source anchors and search backgrounds over syntax" {
+    let before = std.text.repeat("context\n", 9)
+    let gap = std.text.repeat("more\n", 12)
+    let parent: Option<PeekParent> = .Some(PeekParent { repo: .Git, text: "${before}fn gone() {}\n${gap}old\n" })
+    provide { ActiveTheme.Default, std.sys.MemFs, PeekVcs.Scripted(parent) } {
+        let d = peek_desk("")
+        let .Some(target) = parse_file_target("/demo.rs#L10-L14", "", "") else { assert false; return }
+        std.sys.write_text(target.path, "${before}fn pear() { /* 梨梨梨梨梨梨梨梨梨梨梨梨梨梨 */ }\n${gap}new\n")?
+        let _ = d.open_peek(target)
+        d.peek.apply_loaded(d.peek.ticket, read_file_peek(target))
+        let app = tui.TestApp.new<Intent>(42, 11)
+        let _ = app.draw { mut v => draw_peek(mut v, mut d.peek, "", 42, 11, true) }
+        assert app.contains("d diff") && app.contains("~ 10 │ fn pear")
+        let anchored = terminal.cell_style(app.rt.grid, 7, 4)
+        assert anchored.fg == lavender().to_term() && anchored.bg == base().tint(amber(), 22).to_term()
+        let _ = d.peek_key(tui.KeyEvent { code: '/' })
+        d.peek.search_editor.set_text("pear")
+        let _ = d.peek_key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert d.peek.hits == [9u64]
+        let _ = d.peek_key(tui.KeyEvent { code: 'd' })
+        assert d.peek.diff_mode && d.peek.hits == [5u64] && d.peek.current_line() == 10
+        for width in [42u16, 56u16] {
+            app.resize(width, 11)
+            let _ = app.draw { mut v => draw_peek(mut v, mut d.peek, "", width, 11, true) }
+            assert app.contains("[ ] hunk") && app.contains("@@ -7,7 +7,7 @@")
+            assert app.contains("-fn gone") && app.contains("+fn pear")
+            assert app.row(10).str_width() <= width.to_u64()
+            let hit = terminal.cell_style(app.rt.grid, 8, 6)
+            assert hit.fg == lavender().to_term() && hit.bg == highlight().to_term()
+            assert terminal.cell_style(app.rt.grid, 8, 5).bg == base().tint(rose(), 26).to_term()
+        }
+        let _ = d.peek_key(tui.KeyEvent { code: 'd' })
+        assert !d.peek.diff_mode && d.peek.current_line() == 10 && d.peek.hits == [9u64]
+        let _ = d.peek_key(tui.KeyEvent { code: 'd' })
+        let _ = d.peek_key(tui.KeyEvent { code: ']' })
+        assert d.peek.current_line() == 20 && d.peek.scroll <= d.peek.bottom()
+        let _ = d.peek_key(tui.KeyEvent { code: '[' })
+        assert d.peek.scroll == 0 && d.peek.current_line() == 7
+        d.peek.search_editor.set_text("gone")
+        d.peek.find()
+        assert d.peek.current_line() == 10
+        let _ = d.peek_key(tui.KeyEvent { code: 'd' })
+        assert d.peek.hits.is_empty() && d.peek.current_line() == 10
+    }
+}

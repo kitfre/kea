@@ -30,7 +30,7 @@ priv fn overview_desk() -> Desk {
 }
 
 test "Board overview: live failure outranks stale active and wide cards share a row" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = overview_desk()
         let app = tui.TestApp.new<Intent>(100, 28)
         let _ = app.draw { mut v => draw_board(mut v, mut d) }
@@ -57,7 +57,7 @@ test "Board overview: live failure outranks stale active and wide cards share a 
 }
 
 test "Board overview: phone stacks the cards, scrolls by line and clamps after refresh" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = overview_desk()
         let app = tui.TestApp.new<Intent>(47, 18)
         let _ = app.draw { mut v => draw_board(mut v, mut d) }

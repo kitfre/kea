@@ -1,0 +1,179 @@
+namespace kea
+
+test "theme picker previews Latte wide and narrow; Escape and section changes revert" {
+    let d = Desk.new(.Some(fixture(1)))
+    let _ = d.key(tui.KeyEvent { code: ',' })
+    assert d.key(tui.KeyEvent { code: '6' }) == .Stay && d.cfg.tab is .Theme
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
+    let latte = d.cfg.theme.entries[d.cfg.theme_cursor]
+    assert latte.id == "catppuccin-latte" && latte.colors.light && d.cfg.theme.saved == 0
+    provide { ActiveTheme.With(latte.colors) } { assert ActiveTheme.colors() == latte.colors }
+    provide { ActiveTheme.Default } { assert ActiveTheme.colors() == ThemeColors.frappe() }
+    let app = tui.TestApp.new<Intent>(100, 30)
+    for width in [100u16, 80u16, 56u16] {
+        app.resize(width, if width == 100 { 30 } else { 20 })
+        d.test_frame(mut app)
+        assert app.rt.mode is .Light && app.rt.view.theme.mode is .Light
+        assert app.contains("PREVIEW · Catppuccin Latte") && app.contains("[light]")
+        assert app.contains("Ready for review?") && app.contains("let tests = 42")
+        assert app.contains("Enter save") && app.contains("r reload") && app.contains("c create")
+        assert app.ansi_str().contains("239;241;245") && d.cfg.scroll.limit == 0
+    }
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Read
+    assert d.cfg.theme_cursor == 0
+    d.test_frame(mut app)
+    assert app.rt.mode is .Dark
+    let _ = d.key(tui.KeyEvent { code: ',' })
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.key(tui.KeyEvent { code: 'h' }) == .Stay && d.cfg.tab is .Extensions
+    assert d.key(tui.KeyEvent { code: 'l' }) == .Stay && d.cfg.tab is .Theme && d.cfg.theme_cursor == 0
+    assert d.key(tui.KeyEvent { code: '5' }) == .Stay && d.cfg.tab is .Extensions
+}
+
+test "theme picker creates, reloads, saves, and reports malformed custom themes" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        let d = Desk.new(.Some(fixture(1)))
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        let _ = d.key(tui.KeyEvent { code: '6' })
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = d.key(tui.KeyEvent { code: 'c', kind: terminal.KEY_REPEAT })
+        assert d.cfg.theme_action.is_none()
+        let _ = d.key(tui.KeyEvent { code: 'c' })
+        d.cfg.resolve_theme()
+        let file = "/config/kea/themes/custom.json"
+        assert d.cfg.notice.contains(file) && d.cfg.theme_cursor == 10 && d.cfg.theme.saved == 0
+        std.sys.write_text(file, r#"{"name":"Twilight","sky":"ABCDEF"}"#)?
+        std.sys.write_text("/config/kea/themes/broken.json", "{")?
+        let _ = d.key(tui.KeyEvent { code: 'r' })
+        d.cfg.resolve_theme()
+        assert d.cfg.theme.entries[d.cfg.theme_cursor].colors.sky == tui.Color.hex(0xabcdef)
+        let app = tui.TestApp.new<Intent>(56, 20)
+        d.test_frame(mut app)
+        assert app.contains("broken: invalid JSON") && app.contains("[custom]") && app.contains("PREVIEW · Twilight")
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        d.cfg.resolve_theme()
+        assert d.cfg.notice.contains("Saved Twilight") && d.cfg.theme.saved == 10
+        let _ = d.key(tui.KeyEvent { code: 'k' })
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.cfg.theme_cursor == 10 && ThemeCatalog.load().saved == 10
+    }
+}
+
+test "theme picker refuses stale custom files without replacing an inline palette" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/kea/themes")?
+        let file = "/config/kea/themes/cloud.json"
+        let config = "/config/kea/config.json"
+        let original = r##"{ "theme": {"mint":"#123456"}, "style":"auto" }"##
+        std.sys.write_text(config, original)?
+        for deleted in [true, false] {
+            std.sys.write_text(file, "{}")?
+            let d = Desk.new(.Some(fixture(1)))
+            d.cfg.load_theme()
+            let _ = d.key(tui.KeyEvent { code: ',' })
+            let _ = d.key(tui.KeyEvent { code: '6' })
+            let _ = d.key(tui.KeyEvent { code: 'k' })
+            assert d.cfg.theme.entries[d.cfg.theme_cursor].id == "cloud"
+            if deleted { std.sys.Fs.remove(file)? } else { std.sys.write_text(file, "{")? }
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+            d.cfg.resolve_theme()
+            assert std.sys.Fs.read_text(config)? == original
+            assert d.cfg.theme.index("cloud").is_none() && d.cfg.active_theme_colors().mint == tui.Color.hex(0x123456)
+            assert d.cfg.notice.contains("Not saved · cloud:")
+            assert d.cfg.notice.contains(if deleted { "cannot read" } else { "invalid JSON" })
+        }
+    }
+}
+
+priv fn code_chat() -> Desk {
+    Desk.new(.Some(Room { id: "ch-7", name: "garden", visibility: "private", messages: [
+        Message { seq: 1, sender: "fern", author: "fern", body: "```rust\nfn chat() {}\n```", ms: 1 },
+    ] }))
+}
+
+test "theme change recolors retained chat code and split File Peek diff cells" {
+    let parent: Option<PeekParent> = .Some(PeekParent { repo: .Git, text: "fn before() {}\n" })
+    provide { std.sys.Env.Test, std.sys.MemFs, PeekVcs.Scripted(parent) } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        let d = code_chat()
+        let target = FileTarget { path: "/demo.rs" }
+        std.sys.write_text(target.path, "fn after() {}\n")?
+        let _ = d.open_peek(target)
+        d.peek.apply_loaded(d.peek.ticket, read_file_peek(target))
+        let _ = d.key(tui.KeyEvent { code: 'd' })
+        assert d.peek.diff_mode
+        let app = tui.TestApp.new<Intent>(140, 18)
+        for idx in [0u64, 2u64] {
+            if idx == 2 {
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+                let _ = d.key(tui.KeyEvent { code: ',' })
+                let _ = d.key(tui.KeyEvent { code: '6' })
+                let _ = d.key(tui.KeyEvent { code: 'j' })
+                let _ = d.key(tui.KeyEvent { code: 'j' })
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                d.cfg.resolve_theme()
+                let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+            }
+            assert d.cfg.theme.saved == idx
+            let c = d.cfg.theme.entries[idx].colors
+            d.test_frame(mut app)
+            assert (app.rt.mode is .Light) == c.light
+            assert app.row(3).contains("fn chat") && app.row(3).contains("+fn after")
+            let chat = terminal.cell_style(app.rt.grid, 4, 3)
+            let added = terminal.cell_style(app.rt.grid, 85, 3)
+            assert chat.fg == c.lavender.to_term() && chat.bg == c.base.to_term()
+            assert added.fg == c.lavender.to_term() && added.bg == c.mine_bg().to_term()
+            assert terminal.cell_style(app.rt.grid, 84, 3).fg == c.mint.to_term()
+            assert terminal.cell_style(app.rt.grid, 85, 2).bg == c.base.tint(c.rose, 26).to_term()
+        }
+    }
+}
+
+test "theme preview and Escape refresh cached Markdown even behind Config" {
+    provide { std.sys.Clock.Fixed } {
+        let d = code_chat()
+        d.live.replies.push(LiveReply { session: "s", channel: "ch-7", author: "fern", text: "# Live" })
+        d.book = Book { chapters: [BookChapter { slug: "intro", title: "Intro", section: "Start", body: "# Chapter" }] }
+        let _ = d.book.layout(80, 12)
+        let _ = d.open_peek(FileTarget { path: "/guide.md" })
+        d.peek.apply_loaded(d.peek.ticket, FilePeekData { is_markdown: true, source: "# File", lines: ["# File"] })
+        let app = tui.TestApp.new<Intent>(140, 18)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        let _ = d.key(tui.KeyEvent { code: '6' })
+        for idx in [1u64, 0u64] {
+            let _ = d.key(tui.KeyEvent { code: if idx == 1 { 'j' } else { terminal.KEY_ESCAPE } })
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            let c = d.cfg.theme.entries[idx].colors
+            assert d.stream.history[2].content is .Body(code) && code.runs[0].style.foreground == c.lavender
+            assert d.stream.live_rows[1].content is .Body(live) && live.runs[0].style.foreground == c.sky
+            assert d.book.rows[0].content is .Body(chapter) && chapter.runs[0].style.foreground == c.sky
+            assert d.peek.md_rows[0].content is .Body(file) && file.runs[0].style.foreground == c.sky
+        }
+    }
+}
+
+test "theme startup uses the saved palette on the first frame, including custom overrides" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/kea/themes")?
+        std.sys.write_text("/config/kea/themes/cloud.json", r##"{"extends":"catppuccin-latte","lavender":"#351976"}"##)?
+        for setting in ["cloud", "nord", "missing", "{}"] {
+            let value = if setting == "{}" { "{}" } else { std.json.encode(setting) }
+            std.sys.write_text("/config/kea/config.json", "{\"theme\":$value}")?
+            let d = code_chat()
+            d.cfg.load_theme()
+            let app = tui.TestApp.new<Intent>(80, 18)
+            d.test_frame(mut app)
+            let want = if setting == "cloud" { tui.Color.hex(0x351976) }
+                else if setting == "nord" { tui.Color.hex(0xb48ead) } else { ThemeColors.frappe().lavender }
+            assert terminal.cell_style(app.rt.grid, 4, 3).fg == want.to_term()
+            assert (app.rt.mode is .Light) == (setting == "cloud")
+            assert d.cfg.theme.warning.is_empty() == (setting != "missing")
+        }
+    }
+}

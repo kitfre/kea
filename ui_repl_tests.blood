@@ -9,7 +9,7 @@ priv fn repl_screen() -> Desk {
 }
 
 test "room REPL shows the latest reply and a highlighted draft without painting chat" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = repl_screen()
         d.repl.history.push(ReplEntry { code: "(+ 1 2)", reply: .Some(ReplReply { text: "⇒ 3", is_error: false }) })
         let _ = d.repl.editor.paste("(print :ready)")
@@ -45,7 +45,7 @@ test "phone REPL reset identifies the room and separates confirmation from evalu
 }
 
 test "phone REPL scrolls recalled errors, keeps suggestions and clamps after resize" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = repl_screen()
         let code = "(do\n  (error :oops))"
         d.repl.history.push(ReplEntry { code: code.clone(), reply: .Some(ReplReply {
@@ -82,7 +82,7 @@ test "phone REPL scrolls recalled errors, keeps suggestions and clamps after res
 }
 
 test "Monty REPL preserves multiline strings, caret and hints at 47 columns" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let room = fixture(1)
         room.repl_epoch = .Some("epoch")
         let d = Desk.new(.Some(move room), "/work/demo")

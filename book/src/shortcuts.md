@@ -55,6 +55,8 @@ g / G        Top / bottom
 /            Search the file (Enter to find)
 n / N        Next / previous match
 r            Markdown / raw source
+d            Toggle diff against the working copy's parent
+[ / ]        Previous / next diff hunk
 |            Split / floating window (120+ columns)
 Tab          Switch focus between split and chat
 e            Open in $VISUAL or $EDITOR
@@ -79,10 +81,14 @@ b            Board (1 Overview, 2 Notes, 3 Ledger)
 n / N        Notes / handoff queue
 ;            Room REPL (Tab completes)
 f            Projects (h on a folder for Hooks)
-,            Config (5 for Extensions)
+,            Config (5 for Extensions, 6 for Theme)
 u            Usage when enabled
 v            Dictate with Voice enabled
 ```
+
+In Theme, press `j` or `k` to preview, `Enter` to save or `Esc` to
+revert. Press `c` to create a custom theme from the preview and `r`
+to reload after editing its JSON file.
 
 With agent cards focused:
 

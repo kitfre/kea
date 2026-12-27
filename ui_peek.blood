@@ -73,6 +73,8 @@ fn Desk.peek_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         else if c == 'g' || c == terminal.KEY_HOME { d.peek.seek(0) }
         else if press && c == '/' { d.peek.search_editor.clear(); d.peek.searching = true }
         else if c == 'n' || c == 'N' { d.peek.next_hit(c == 'n' && !shift) }
+        else if press && c == 'd' { d.peek_notice = d.peek.toggle_diff() }
+        else if c == '[' || c == ']' { d.peek.jump_hunk(c == ']') }
         else if press && c == 'r' && d.peek.is_markdown { d.peek.toggle_raw() }
         else if press && c == 'e' { return .EditPeek }
     }
@@ -104,7 +106,7 @@ priv fn peek_label(target: FileTarget, header: bool) -> str {
     if header { target.label.clone() } else { target.label.replace(":L", ":") }
 }
 
-priv fn peek_picker(mut v: tui.View<Intent>, p: FilePeek, screen: ui.tokens.Area) {
+priv fn peek_picker(mut v: tui.View<Intent>, p: FilePeek, screen: ui.tokens.Area) needs { ActiveTheme } {
     let width = std.num.min(66u16, screen.w)
     let page = std.num.min(std.num.min(9u64, p.picker.len()), screen.h.to_u64().saturating_sub(4))
     let start = std.num.min(p.picker_cursor.saturating_sub(page / 2), p.picker.len() - page)
@@ -125,7 +127,7 @@ priv fn peek_picker(mut v: tui.View<Intent>, p: FilePeek, screen: ui.tokens.Area
     }
 }
 
-fn peek_window(mut v: tui.View<Intent>, mut d: Desk, screen: ui.tokens.Area) {
+fn peek_window(mut v: tui.View<Intent>, mut d: Desk, screen: ui.tokens.Area) needs { ActiveTheme } {
     d.peek.focused = true
     if !d.peek.picker.is_empty() { peek_picker(mut v, d.peek, screen); return }
     let w = std.num.min(104u16, screen.w - 8)
@@ -138,7 +140,7 @@ fn peek_window(mut v: tui.View<Intent>, mut d: Desk, screen: ui.tokens.Area) {
     }
 }
 
-fn draw_peek_split(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { std.sys.Clock } {
+fn draw_peek_split(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
     let left = peek_left(screen.w)
     let right = screen.w - left - 1
     v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
@@ -152,31 +154,87 @@ fn draw_peek_split(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: u
     }
 }
 
-priv fn peek_body(mut v: tui.View<Intent>, p: FilePeek, target: FileTarget) {
+priv fn peek_code(mut v: tui.View<Intent>, text: str, spans: Vec<syntax.Span>) needs { ActiveTheme } {
+    for span in spans { v.span(text[span.start..span.end], code_style(span.tone)) }
+}
+
+priv fn peek_number(n: u64, digits: u64) -> str {
+    if n == 0 { return std.text.repeat(" ", digits) }
+    let pad = std.text.repeat(" ", digits.saturating_sub("$n".len()))
+    "$pad$n"
+}
+
+priv fn peek_mark(mut v: tui.View<Intent>, mark: PeekMark) needs { ActiveTheme } {
+    match mark {
+        .None => v.span(" "),
+        .Added => v.span("+", tinted(mint())),
+        .Modified => v.span("~", tinted(amber())),
+        .DeletedBelow => v.span("▾", tinted(rose())),
+    }
+}
+
+priv fn peek_body(mut v: tui.View<Intent>, p: FilePeek, target: FileTarget) needs { ActiveTheme } {
     let mark = if p.hit < p.hits.len() { p.hits[p.hit] } else { MAX_U64 }
-    let md = p.is_markdown && !p.raw
-    let count = if md { p.md_rows.len() } else { p.lines.len() }
     let digits = "${p.lines.len()}".len()
-    for i in p.scroll..std.num.min(count, p.scroll + p.page) {
+    let old_digits = "${p.changes.old_lines.len()}".len()
+    for i in p.scroll..std.num.min(p.row_count(), p.scroll + p.page) {
         let n = i + 1
-        let anchored = !md && target.start_line > 0 && n >= target.start_line && n <= std.num.max(target.start_line, target.end_line)
-        let bg = if i == mark { highlight() } else if anchored { base().tint(amber(), 22) } else { base() }
+        let old = 0u64
+        if p.diff_mode {
+            let row = p.changes.rows[i]
+            if !row.header.is_empty() {
+                v.text(" ${row.header}", tui.TextOptions { foreground: lavender(), height: .Fixed(1) })
+                continue
+            }
+            n = row.new
+            old = row.old
+        }
+        let anchored = !p.rendered() && target.start_line > 0 && n >= target.start_line && n <= std.num.max(target.start_line, target.end_line)
+        let bg = if i == mark { highlight() } else if anchored { base().tint(amber(), 22) }
+            else if n == 0 { base().tint(rose(), 26) } else if p.diff_mode && old == 0 { base().tint(mint(), 26) } else { base() }
         v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-            if md {
+            if p.rendered() {
                 v.span(if i == mark { "›" } else { " " }, tinted(amber()))
                 if p.md_rows[i].content is .Body(line) {
                     for run in line.runs { v.span(line.text[run.start..run.end], run.style) }
                 }
             } else {
-                let pad = std.text.repeat(" ", digits - "$n".len())
-                v.span(" $pad$n │ ", tinted(if anchored || i == mark { amber() } else { soft() }))
-                v.span(p.lines[i], tinted(ink()))
+                let number = peek_number(n, digits)
+                let gutter = tinted(if anchored || i == mark { amber() } else { soft() })
+                if p.diff_mode {
+                    v.span(" ${peek_number(old, old_digits)} $number ", gutter)
+                    if n == 0 { v.span("-", tinted(rose())) }
+                    else if old == 0 { v.span("+", tinted(mint())) }
+                    else { v.span(" ") }
+                } else {
+                    if !p.changes.marks.is_empty() { peek_mark(mut v, p.changes.marks[i]) }
+                    v.span(" $number │ ", gutter)
+                }
+                if n == 0 { peek_code(mut v, p.changes.old_lines[old - 1], p.changes.old_spans[old - 1]) }
+                else if n <= p.spans.len() { peek_code(mut v, p.lines[n - 1], p.spans[n - 1]) }
+                else { v.span(p.lines[n - 1], tinted(ink())) }
             }
         }
     }
 }
 
-priv fn peek_footer(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u16, split: bool) {
+priv fn peek_hints(p: FilePeek, width: u64, split: bool, wide: bool) -> str {
+    let hint = ""
+    if !p.hits.is_empty() { hint = "${p.hit + 1}/${p.hits.len()} n/N" }
+    else if !p.query.is_empty() { hint = "No matches" }
+    let mode = if p.diff_mode { "d file  [ ] hunk" } else if !p.changes.hunks.is_empty() { "d diff" } else { "" }
+    let raw = if p.is_markdown && !p.diff_mode { "r toggle" } else { "" }
+    let pane = if split { "Tab chat" } else if wide { "| split" } else { "" }
+    let float_hint = if split { "| float" } else { "" }
+    for item in [mode, "/ find", raw, "e edit", pane, float_hint, "Esc close"] {
+        if item.is_empty() { continue }
+        let sep = if hint.is_empty() { "" } else { "  " }
+        if hint.len() + sep.len() + item.len() < width { hint.push(sep); hint.push(item) }
+    }
+    move hint
+}
+
+priv fn peek_footer(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u16, split: bool) needs { ActiveTheme } {
     if p.searching {
         p.search_editor.sync_scroll(if w > 3 { w - 3 } else { 1u16 }, 1)
         v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
@@ -189,21 +247,16 @@ priv fn peek_footer(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u1
     }
     let hint = if !notice.is_empty() { notice.clone() }
         else if !p.focused { "Tab focus file" }
-        else if !p.hits.is_empty() { "${p.hit + 1}/${p.hits.len()}   n/N next/prev   / find   Esc close" }
-        else if !p.query.is_empty() { "No matches   / find   Esc close" }
-        else {
-            let pane = if split { "  Tab chat  | float" } else if v.cols >= 120 { "  | split" } else { "" }
-            let mode = if p.is_markdown { "  r toggle" } else { "" }
-            "/ find  e edit$mode$pane  Esc close"
-        }
+        else { peek_hints(p, w.to_u64(), split, v.cols >= 120) }
     v.text_untrusted(" $hint", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(),
         foreground: if notice.is_empty() { soft() } else { amber() } })
 }
 
-fn draw_peek(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u16, h: u16, split: bool) {
+fn draw_peek(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u16, h: u16, split: bool) needs { ActiveTheme } {
     let .Some(target) = p.target else { return }
     p.layout(std.num.max(1u64, w.to_u64().saturating_sub(2)), std.num.max(1u64, h.to_u64().saturating_sub(2)))
-    let mode = if !p.is_markdown { "" } else if p.raw { " · Raw" } else { " · Markdown" }
+    let mode = if p.diff_mode && p.changes.repo is .Some(repo) { " · Diff vs ${repo.revision()}" }
+        else if !p.is_markdown { "" } else if p.raw { " · Raw" } else { " · Markdown" }
     let tail = if p.truncated { " · truncated" } else { "" }
     let title = peek_label(target, true)
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>

@@ -69,7 +69,7 @@ fn CheckpointStats.matches(stats: CheckpointStats, sess: Session) -> bool {
     stats.checkpoint_id.is_empty() || stats.checkpoint_id == id
 }
 
-fn pressure_color(reading: CompactionReading) -> tui.Color {
+fn pressure_color(reading: CompactionReading) -> tui.Color needs { ActiveTheme } {
     match reading.plan.pressure { .Normal => mint(), .Warning => amber(), .Due => rose() }
 }
 
@@ -80,13 +80,13 @@ fn pressure_label(reading: CompactionReading) -> str {
     }
 }
 
-priv fn checkpoint_row(mut v: tui.View<Intent>, text: str, tint: tui.Color, bar: bool = false) {
+priv fn checkpoint_row(mut v: tui.View<Intent>, text: str, tint: tui.Color, bar: bool = false) needs { ActiveTheme } {
     v.text_untrusted(" $text", tui.TextOptions {
         width: .Fill, height: .Fixed(1), foreground: tint, background: if bar { panel() } else { base() }, bold: bar,
     })
 }
 
-priv fn checkpoint_agent(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool) {
+priv fn checkpoint_agent(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool) needs { ActiveTheme } {
     let lead = if selected { "›" } else { " " }
     let color = if a.compaction is .Some(r) { pressure_color(r) } else { soft() }
     let state = if a.compaction is .Some(r) { "  ${pressure_label(r)}" } else { "" }
@@ -98,7 +98,7 @@ priv fn checkpoint_agent(mut v: tui.View<Intent>, a: AgentState, width: u64, sel
     }
 }
 
-priv fn checkpoint_detail(mut v: tui.View<Intent>, a: AgentState, width: u64) {
+priv fn checkpoint_detail(mut v: tui.View<Intent>, a: AgentState, width: u64) needs { ActiveTheme } {
     let s = a.session
     if s.context_usage is .Some(u) && s.effective_window() > 0 {
         let source = if u.source == "exact" { "exact" } else if u.source == "estimated" { "estimated" } else { "source unknown" }
@@ -125,7 +125,7 @@ priv fn cap_label(cap: Option<u64>) -> str {
     if cap is .Some(n) { "$n%" } else { "Cant default" }
 }
 
-fn draw_checkpoint(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_checkpoint(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let .Some(p) = std.mem.replace(mut d.compaction.inspector, .None) else { return }
     let .Some(room) = d.room else { return }
     if room.id != p.room || !d.compaction_ready() { return }

@@ -159,7 +159,7 @@ priv fn Client.load_room(client: Client, id: str, open: bool, started_ns: u64) -
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, ProjectRunner, HookRunner, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     // A room reset can overtake reads on the other workers. A reply that
     // started before the reset must not repopulate chat or search results.
     let started_ns = std.sys.Clock.now()

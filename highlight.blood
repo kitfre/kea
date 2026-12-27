@@ -1,0 +1,40 @@
+namespace kea
+
+// Spans always index the sanitized display line. Only the painter needs a theme.
+fn code_style(tone: syntax.Tone) -> tui.Style needs { ActiveTheme } {
+    tinted(match tone {
+        .Keyword | .Info => lavender(),
+        .StringLit | .Addition => mint(),
+        .Comment | .Punctuation => soft(),
+        .Number | .Constant => amber(),
+        .Type | .Function | .Property => sky(),
+        .Deletion => rose(),
+        .Plain | .Space | .Variable | .Parameter | .Operator => ink(),
+    })
+}
+
+struct CodeLexer {
+    native: syntax.Lexer,
+    janet: bool,
+}
+
+fn CodeLexer.new(info: str) -> CodeLexer {
+    let end = std.bytes.find_byte2(info, 0, info.len(), ' ', '\t')
+    let tag = info[0..end].clone()
+    CodeLexer { native: syntax.start(tag), janet: std.text.ascii_lower_str(tag) == "janet" }
+}
+
+fn CodeLexer.lex(mut lexer: CodeLexer, line: str) -> Vec<syntax.Span> {
+    let spans = Vec.new<syntax.Span>()
+    if lexer.janet {
+        repl_spans(.Janet, line, 0, line.len()) { span => spans.push(span) }
+    } else { syntax.lex_line(mut lexer.native, line, mut spans) }
+    move spans
+}
+
+fn highlight_file(path: str, lines: Vec<str>) -> Vec<Vec<syntax.Span>> {
+    let lexer = CodeLexer.new(std.path.extension(path) ?? "")
+    let result = Vec.with_capacity<Vec<syntax.Span>>(lines.len())
+    for line in lines { result.push(lexer.lex(line)) }
+    move result
+}

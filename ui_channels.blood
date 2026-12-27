@@ -5,7 +5,7 @@ fn FolderInput.menu_rows(f: FolderInput, available: u64) -> u64 {
     std.num.min(available, std.num.min(3u64, f.paths.len()) + notice)
 }
 
-fn folder_menu(mut v: tui.View<Intent>, f: FolderInput, width: u64, rows: u64) {
+fn folder_menu(mut v: tui.View<Intent>, f: FolderInput, width: u64, rows: u64) needs { ActiveTheme } {
     if rows == 0 { return }
     let count = f.paths.len()
     let show_notice = !f.notice.is_empty() && (rows > 1 || count == 0)
@@ -52,7 +52,7 @@ fn channel_help(d: Desk, narrow: bool) -> str {
     else { "j/k select   Enter open   / filter   n new   r refresh   $leave" }
 }
 
-priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: bool, wide: bool) {
+priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: bool, wide: bool) needs { ActiveTheme } {
     let active = d.room is .Some(room) && room.id == ch.id
     let draft = if active { !d.draft.is_empty() }
                 else { d.saved.get_view(ch.id) is .Some(place) && !place.draft.is_empty() }
@@ -79,7 +79,7 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
     }
 }
 
-fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) {
+fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { ActiveTheme } {
     let focused = d.browsing()
     let count = d.nav.visible.len()
     let compact = d.mode is .NewRoom && width < 36

@@ -3,7 +3,7 @@ namespace kea
 test "file peek rebases both halves of a quoted link, its tag and every hanging footnote row" {
     let dest = "file:///tmp/notes.blood#L10-L15"
     let rows = Vec.new<Row>()
-    markdown_body(mut rows, 7, "> [abcdef**ghijk**]($dest)", 10)
+    provide { ActiveTheme.Default } { markdown_body(mut rows, 7, "> [abcdef**ghijk**]($dest)", 10) }
     let body = 0u64
     let notes = 0u64
     for row in rows {
@@ -38,8 +38,8 @@ test "file peek parses local targets, not web links, commands or timestamps" {
 
 test "file peek picker puts numbered targets before code and autolinks, deduplicating resolved locations" {
     let rows = Vec.new<Row>()
-    markdown_body(mut rows, 3, "`cant.blood:42` [one](a.rs) [two](b.md) <file:///tmp/foo> `12:30` `./a.rs`", 90)
-    markdown_body(mut rows, 4, "`another.md`", 90)
+    provide { ActiveTheme.Default } { markdown_body(mut rows, 3, "`cant.blood:42` [one](a.rs) [two](b.md) <file:///tmp/foo> `12:30` `./a.rs`", 90) }
+    provide { ActiveTheme.Default } { markdown_body(mut rows, 4, "`another.md`", 90) }
     let targets = collect_file_targets(rows, 3, "/repo", "")
     assert targets.len() == 4
     assert targets[0].path == "/repo/a.rs" && targets[1].path == "/repo/b.md"
@@ -69,7 +69,8 @@ test "file peek ignores stale results and preserves the editor line independentl
 }
 
 test "file peek reads bounded regular UTF-8, dropping hazards without losing source line breaks" {
-    provide { std.sys.MemFs } {
+    let parent: Option<PeekParent> = .None
+    provide { std.sys.MemFs, PeekVcs.Scripted(parent) } {
         let target = FileTarget { path: "/peek.MD" }
         assert !read_file_peek(target).error.is_empty()
         assert !read_file_peek(FileTarget { path: "/" }).error.is_empty()

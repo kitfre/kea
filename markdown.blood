@@ -60,7 +60,7 @@ fn code_wrap(text: str, width: u64, mut cursor: u64) -> ui.tokens.TextLine {
     ui.tokens.TextLine { start, end, cols }
 }
 
-fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: bool = false, footnote: str = "") {
+fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: bool = false, footnote: str = "") needs { ActiveTheme } {
     let width = m.available()
     let cursor = 0u64
     let i = 0u64
@@ -110,13 +110,13 @@ fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: b
     m.at.offset += line.text.len() + 1
 }
 
-fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: tui.Color, footnote: str = "") {
+fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: tui.Color, footnote: str = "") needs { ActiveTheme } {
     let line = RichLine {}
     line.add(text, tinted(color))
     m.emit(mut rows, line, false, footnote)
 }
 
-fn Markdown.close(mut m: Markdown, mut rows: Vec<Row>, count: u64) {
+fn Markdown.close(mut m: Markdown, mut rows: Vec<Row>, count: u64) needs { ActiveTheme } {
     for _ in 0..count {
         let last = m.prefixes.len() - 1
         if m.prefixes[last].start == rows.len() && m.prefixes[last].kind is .Item { m.emit(mut rows, RichLine {}) }
@@ -125,14 +125,14 @@ fn Markdown.close(mut m: Markdown, mut rows: Vec<Row>, count: u64) {
     m.gap = true
 }
 
-fn item_marker(kind: md.ListKind, task: md.TaskState, index: u64) -> Prefix {
+fn item_marker(kind: md.ListKind, task: md.TaskState, index: u64) -> Prefix needs { ActiveTheme } {
     if task is .Checked { return Prefix { marker: "☑ ", color: sky(), start: index } }
     if task is .Unchecked { return Prefix { marker: "☐ ", color: sky(), start: index } }
     let marker = match kind { .Bullet => "• ", .Ordered { start } => "$start. " }
     Prefix { marker, color: mint(), start: index }
 }
 
-fn alert(tag: str) -> Option<(str, tui.Color)> {
+fn alert(tag: str) -> Option<(str, tui.Color)> needs { ActiveTheme } {
     match tag {
         "[!NOTE]" => .Some(("i Note", sky())),
         "[!TIP]" => .Some(("★ Tip", mint())),
@@ -143,7 +143,7 @@ fn alert(tag: str) -> Option<(str, tui.Color)> {
     }
 }
 
-fn Markdown.paragraph(mut m: Markdown, mut rows: Vec<Row>, text: [u8], mut parser: md.Inlines) {
+fn Markdown.paragraph(mut m: Markdown, mut rows: Vec<Row>, text: [u8], mut parser: md.Inlines) needs { ActiveTheme } {
     let start = 0u64
     if !m.prefixes.is_empty() {
         let last = m.prefixes.len() - 1
@@ -169,7 +169,7 @@ fn Markdown.paragraph(mut m: Markdown, mut rows: Vec<Row>, text: [u8], mut parse
     m.emit(mut rows, line)
 }
 
-fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, mut parser: md.Inlines) {
+fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, mut parser: md.Inlines) needs { ActiveTheme } {
     let event = batch.events[i]
     m.at.block += 1
     m.at.offset = 0
@@ -204,10 +204,13 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
             let lang = clean(info.slice(batch.text)).trim()
             m.plain(mut rows, if lang.is_empty() { "▾ code" } else { "▾ $lang" }, soft())
             let body = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
+            let lexer = CodeLexer.new(lang)
             for line in body.lines() {
                 if m.source_lines { m.at.seq += 1 }
-                let code = RichLine {}
-                code.add(clean(line), tinted(mint()))
+                let code = RichLine { text: clean(line) }
+                for span in lexer.lex(code.text) {
+                    code.runs.push(Run { start: span.start, end: span.end, style: code_style(span.tone) })
+                }
                 m.emit(mut rows, code, true)
             }
         },
@@ -225,12 +228,12 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
     }
 }
 
-fn markdown(mut rows: Vec<Row>, msg: Message, width: u64) {
+fn markdown(mut rows: Vec<Row>, msg: Message, width: u64) needs { ActiveTheme } {
     markdown_body(mut rows, msg.seq, msg.body, width)
 }
 
 // For a standalone file, anchor rows to source lines rather than message IDs.
-fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64, source_lines: bool = false) {
+fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64, source_lines: bool = false) needs { ActiveTheme } {
     let m = Markdown { width, at: Anchor { seq }, source_lines }
     let offset = 0u64
     let number = 1u64

@@ -17,7 +17,7 @@ fn Desk.quit_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     .Stay
 }
 
-fn draw_quit(mut v: tui.View<Intent>, d: Desk) {
+fn draw_quit(mut v: tui.View<Intent>, d: Desk) needs { ActiveTheme } {
     if !d.confirm_quit { return }
     let width = std.num.min(v.cols, 38u16)
     let framed = width >= 24 && v.rows >= 5

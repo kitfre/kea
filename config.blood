@@ -1,7 +1,10 @@
 namespace kea
 
 @derive(Copy, Eq)
-enum ConfigTab { Room, Prompts, Skills, Agents, Extensions }
+enum ConfigTab { Room, Prompts, Skills, Agents, Extensions, Theme }
+
+@derive(Copy, Eq)
+enum ThemeAction { Save, Reload, Create }
 
 @derive(Copy, Eq)
 enum ConfigExtension { Usage, Voice, Compaction }
@@ -34,6 +37,9 @@ struct ConfigState {
     room_cursor: u64 = 0,
     prompt_cursor: u64 = 0,
     skill_cursor: u64 = 0,
+    theme: ThemeCatalog,
+    theme_cursor: u64 = 0,
+    theme_action: Option<ThemeAction> = .None,
     extension: ConfigExtension = .Usage,
     review_shown: Option<kea_ext.SetupStage> = .None,
     project_shown: Option<ProjectReview> = .None,
@@ -119,6 +125,7 @@ fn ConfigState.active_scope(cfg: ConfigState, d: Desk) -> Option<SkillScope> {
 }
 
 fn ConfigState.select_tab(mut cfg: ConfigState, tab: ConfigTab) -> Intent {
+    if cfg.tab is .Theme || tab is .Theme { cfg.revert_preview() }
     cfg.tab = tab
     cfg.scroll = ConfigScroll {}
     cfg.notice = ""
@@ -253,6 +260,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if c == terminal.KEY_ESCAPE || (key.mods == 0 && c == ',') {
         d.cfg.notice = ""
+        if d.cfg.tab is .Theme { d.cfg.revert_preview() }
         d.mode = .Read
         return .Stay
     }
@@ -266,8 +274,9 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == '3' { return d.cfg.select_tab(.Skills) }
     if c == '4' { return d.cfg.select_tab(.Agents) }
     if c == '5' { return d.cfg.select_tab(.Extensions) }
+    if c == '6' { return d.cfg.select_tab(.Theme) }
     if c == terminal.KEY_TAB || c == 'l' || c == terminal.KEY_RIGHT {
-        return d.cfg.select_tab(match tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Extensions, .Extensions => .Room })
+        return d.cfg.select_tab(match tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Extensions, .Extensions => .Theme, .Theme => .Room })
     }
     if c == 'h' && d.hook_folder() is .Some(path) {
         d.cfg.scroll.follow = true
@@ -279,7 +288,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if c == 'h' || c == terminal.KEY_LEFT {
-        return d.cfg.select_tab(match tab { .Room => .Extensions, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents })
+        return d.cfg.select_tab(match tab { .Room => .Theme, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents, .Theme => .Extensions })
     }
 
     d.cfg.scroll.follow = true
@@ -339,6 +348,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             }
             if c == 'c' || c == 'd' { return .ClearPrompt }
         },
+        .Theme => d.cfg.theme_key(key),
         .Extensions => return d.extension_key(key),
         .Agents => {
             if c == 'r' { return .LoadBackup }
@@ -380,4 +390,72 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         },
     }
     .Stay
+}
+
+fn ConfigState.active_theme_colors(cfg: ConfigState) -> ThemeColors {
+    cfg.theme.entries[cfg.theme_cursor].colors
+}
+
+fn ConfigState.revert_preview(mut cfg: ConfigState) {
+    cfg.theme_cursor = cfg.theme.saved
+    cfg.theme_action = .None
+}
+
+priv fn ConfigState.theme_key(mut cfg: ConfigState, key: tui.KeyEvent) {
+    let c = key.code
+    if c == terminal.KEY_UP || c == 'k' {
+        cfg.theme_cursor = cfg.theme_cursor.saturating_sub(1)
+        cfg.notice = ""
+    }
+    if c == terminal.KEY_DOWN || c == 'j' {
+        cfg.theme_cursor = std.num.min(cfg.theme_cursor + 1, cfg.theme.entries.len() - 1)
+        cfg.notice = ""
+    }
+    if key.kind != terminal.KEY_PRESS { return }
+    if c == terminal.KEY_ENTER { cfg.theme_action = .Some(.Save) }
+    if c == 'r' { cfg.theme_action = .Some(.Reload) }
+    if c == 'c' { cfg.theme_action = .Some(.Create) }
+}
+
+fn ConfigState.load_theme(mut cfg: ConfigState) needs { std.sys.Env, std.sys.Fs } {
+    cfg.theme = ThemeCatalog.load()
+    cfg.revert_preview()
+}
+
+// Resolve immediately after each input, before the next key can move the cursor.
+fn ConfigState.resolve_theme(mut cfg: ConfigState) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(action) = cfg.theme_action else { return }
+    cfg.theme_action = .None
+    let i = cfg.theme_cursor
+    try {
+        match action {
+            .Reload => {
+                let id = cfg.theme.entries[i].id.clone()
+                cfg.load_theme()
+                cfg.theme_cursor = cfg.theme.index(id) ?? cfg.theme.saved
+                cfg.notice = "Themes reloaded"
+            },
+            .Create => {
+                let entry = create_starter_theme(cfg.theme.entries[i])?
+                cfg.load_theme()
+                cfg.theme_cursor = cfg.theme.index(entry.id) ?? cfg.theme.saved
+                cfg.notice = "Created ${entry.path}"
+            },
+            .Save => {
+                if cfg.theme.entries[i].source is .Inline { cfg.notice = "Inline theme already saved"; return }
+                let id = cfg.theme.entries[i].id.clone()
+                save_theme_selection(id)?
+                cfg.load_theme()
+                let saved = cfg.theme.entries[cfg.theme.saved]
+                cfg.notice = if saved.id == id { "Saved ${saved.name} · config.json" } else { "$id unavailable · r reload" }
+            },
+        }
+    } catch {
+        Problem { reason } => {
+            if action is .Save && cfg.theme.entries[i].source is .Custom {
+                cfg.load_theme()
+                cfg.notice = "Not saved · $reason"
+            } else { cfg.notice = reason }
+        },
+    }
 }

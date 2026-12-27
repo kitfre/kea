@@ -131,9 +131,20 @@ struct FilePeekData {
     is_markdown: bool = false,
     source: str = "",
     lines: Vec<str> = [],
+    spans: Vec<Vec<syntax.Span>> = [],
+    changes: PeekDiff = PeekDiff {},
 }
 
-fn read_file_peek(target: FileTarget) -> FilePeekData needs { std.sys.Fs } {
+fn peek_lines(text: str) -> Vec<str> {
+    // Sanitize one line at a time so unterminated escapes can't eat later lines.
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        if terminal.has_term_hazard(lines[i]) { lines[i] = clean(lines[i]) }
+    }
+    move lines
+}
+
+fn read_file_peek(target: FileTarget) -> FilePeekData needs { std.sys.Fs, PeekVcs } {
     let fd = std.sys.Fs.open(target.path, .ReadNonBlock) ?? return FilePeekData { error: "Cannot open file" }
     defer std.sys.Fs.close_quiet(move fd)
     let meta = std.sys.Fs.stat_fd(fd) ?? return FilePeekData { error: "Cannot inspect file" }
@@ -153,16 +164,21 @@ fn read_file_peek(target: FileTarget) -> FilePeekData needs { std.sys.Fs } {
     let text = std.text.from_utf8_slice(data[0..end]) ?? return FilePeekData { binary: true, truncated }
     let name = std.text.ascii_lower_str(target.path)
     let is_markdown = name.ends_with(".md") || name.ends_with(".markdown")
-    // Clean one source line at a time: even unterminated escapes can't eat later lines.
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        if terminal.has_term_hazard(lines[i]) { lines[i] = terminal.sanitize(lines[i].replace("\t", "    ")) }
-    }
+    let lines = peek_lines(text)
     let source = std.text.join(lines, "\n")
-    FilePeekData { truncated, is_markdown, source: move source, lines: move lines }
+    let spans = highlight_file(target.path, lines)
+    let changes = PeekDiff {}
+    // We read through links, but the tracked blob for a link is its target path.
+    if !truncated && (try std.sys.Fs.lstat(target.path)) is .Ok(leaf) && leaf.kind is .File
+        && PeekVcs.parent_file(target.path) is .Some(parent) {
+        changes = peek_diff(target.path, parent, text, lines.len())
+    }
+    FilePeekData { truncated, is_markdown, source: move source, lines: move lines,
+        spans: move spans, changes: move changes }
 }
 
 struct FilePeek {
+    colors: ThemeColors = ThemeColors.frappe(),
     open: bool = false,
     focused: bool = false,
     floating: bool = false,
@@ -178,6 +194,9 @@ struct FilePeek {
     raw: bool = false,
     source: str = "",
     lines: Vec<str> = [],
+    spans: Vec<Vec<syntax.Span>> = [],
+    changes: PeekDiff = PeekDiff {},
+    diff_mode: bool = false,
     md_rows: Vec<Row> = [],
     scroll: u64 = 0,
     page: u64 = 1,
@@ -192,7 +211,7 @@ struct FilePeek {
 }
 
 fn FilePeek.close(mut p: FilePeek) {
-    p = FilePeek { ticket: p.ticket, floating: p.floating }
+    p = FilePeek { ticket: p.ticket, floating: p.floating, colors: p.colors }
 }
 
 fn FilePeek.open_picker(mut p: FilePeek, move targets: Vec<FileTarget>) {
@@ -221,6 +240,11 @@ fn FilePeek.apply_loaded(mut p: FilePeek, ticket: u64, move data: FilePeekData) 
     p.is_markdown = data.is_markdown
     p.source = move data.source
     p.lines = move data.lines
+    p.spans = move data.spans
+    p.changes = move data.changes
+    p.diff_mode = p.diff_mode && !p.changes.hunks.is_empty()
+    p.hits.clear()
+    p.hit = 0
     let start = if p.target is .Some(target) { target.start_line } else { 0u64 }
     // An explicit line reference is a source location, not a rendered block.
     p.raw = p.is_markdown && start > 0
@@ -231,14 +255,16 @@ fn FilePeek.apply_loaded(mut p: FilePeek, ticket: u64, move data: FilePeekData) 
 
 fn FilePeek.current_line(p: FilePeek) -> u64 { p.source_line }
 
-priv fn FilePeek.rendered(p: FilePeek) -> bool { p.is_markdown && !p.raw }
+fn FilePeek.rendered(p: FilePeek) -> bool { !p.diff_mode && p.is_markdown && !p.raw }
 
-fn FilePeek.bottom(p: FilePeek) -> u64 {
-    let count = if p.rendered() { p.md_rows.len() } else { p.lines.len() }
-    count.saturating_sub(p.page)
+fn FilePeek.row_count(p: FilePeek) -> u64 {
+    if p.diff_mode { p.changes.rows.len() } else if p.rendered() { p.md_rows.len() } else { p.lines.len() }
 }
 
+fn FilePeek.bottom(p: FilePeek) -> u64 { p.row_count().saturating_sub(p.page) }
+
 priv fn FilePeek.line_at(p: FilePeek, row: u64) -> u64 {
+    if p.diff_mode && row < p.changes.rows.len() { return p.changes.rows[row].source }
     if p.rendered() && row < p.md_rows.len() {
         return std.num.max(1u64, std.num.min(p.md_rows[row].at.seq, p.lines.len()))
     }
@@ -250,20 +276,41 @@ fn FilePeek.seek(mut p: FilePeek, row: u64) {
     p.source_line = p.line_at(p.scroll)
 }
 
-priv fn FilePeek.reflow(mut p: FilePeek) {
+fn FilePeek.retheme(mut p: FilePeek, colors: ThemeColors) {
+    if p.colors == colors { return }
+    p.colors = colors
+    // A color-only refresh must not snap a wrapped search hit to its source line.
+    if p.width > 0 && p.rendered() { p.wrap_markdown() }
+}
+
+priv fn FilePeek.wrap_markdown(mut p: FilePeek) {
     p.md_rows.clear()
+    provide { ActiveTheme.With(p.colors) } { markdown_body(mut p.md_rows, 1, p.source, p.width, true) }
+}
+
+priv fn FilePeek.reflow(mut p: FilePeek) {
     if p.rendered() {
-        markdown_body(mut p.md_rows, 1, p.source, p.width, true)
+        p.wrap_markdown()
         // First visual row of the requested source line, or the closest
         // following block when Markdown suppressed a blank line.
         p.scroll = 0
         while p.scroll + 1 < p.md_rows.len() && p.md_rows[p.scroll].at.seq < p.source_line { p.scroll += 1 }
     } else {
+        p.md_rows.clear()
         let context = std.num.min(3u64, p.page - 1)
         p.scroll = (p.source_line - 1).saturating_sub(context)
+        if p.diff_mode {
+            // Keep the header visible if the working line fits below it.
+            // An anchor in an omitted gap opens at the following hunk.
+            let header = p.changes.hunks[p.current_hunk()]
+            let i = header
+            while i + 1 < p.changes.rows.len() && p.changes.rows[i].source <= p.source_line
+                && p.changes.rows[i].new != p.source_line { i += 1 }
+            p.scroll = if i - header < p.page { header } else { i.saturating_sub(context) }
+        }
     }
     p.scroll = std.num.min(p.scroll, p.bottom())
-    p.index_hits()
+    p.index_hits(true)
 }
 
 fn FilePeek.layout(mut p: FilePeek, cols: u64, rows: u64) {
@@ -278,23 +325,65 @@ fn FilePeek.layout(mut p: FilePeek, cols: u64, rows: u64) {
 }
 
 fn FilePeek.toggle_raw(mut p: FilePeek) {
-    if !p.is_markdown { return }
+    if !p.is_markdown || p.diff_mode { return }
     p.raw = !p.raw
     if p.width > 0 { p.reflow() }
 }
 
-priv fn FilePeek.index_hits(mut p: FilePeek) {
+fn FilePeek.toggle_diff(mut p: FilePeek) -> str {
+    if p.truncated { return "Diff unavailable for truncated file" }
+    if p.changes.hunks.is_empty() {
+        if p.changes.repo is .Some(repo) { return "No changes vs ${repo.revision()}" }
+        return "No jj or git base for this file"
+    }
+    p.diff_mode = !p.diff_mode
+    p.reflow()
+    ""
+}
+
+// Use source positions, not scroll: several hunk headers may be on the last page.
+priv fn FilePeek.current_hunk(p: FilePeek) -> u64 {
+    for i in 1..p.changes.hunks.len() {
+        if p.line_at(p.changes.hunks[i] - 1) >= p.source_line { return i - 1 }
+    }
+    p.changes.hunks.len() - 1
+}
+
+fn FilePeek.jump_hunk(mut p: FilePeek, forward: bool) {
+    if !p.diff_mode { return }
+    let current = p.current_hunk()
+    let next = if forward { std.num.min(current + 1, p.changes.hunks.len() - 1) } else { current.saturating_sub(1) }
+    if next == current { return }
+    let row = p.changes.hunks[next]
+    p.scroll = std.num.min(row, p.bottom())
+    p.source_line = p.line_at(row)
+}
+
+priv fn FilePeek.index_hits(mut p: FilePeek, restore: bool = false) {
     p.hits.clear()
     p.hit = 0
     if p.query.is_empty() { return }
     let needle = std.text.lower(p.query)
-    if p.rendered() {
+    if p.diff_mode {
+        for i in 0..p.changes.rows.len() {
+            let r = p.changes.rows[i]
+            if !r.header.is_empty() { continue }
+            let text = if r.new == 0 { p.changes.old_lines[r.old - 1] } else { p.lines[r.new - 1] }
+            if std.text.lower(text).contains(needle) { p.hits.push(i) }
+        }
+    } else if p.rendered() {
         for i in 0..p.md_rows.len() {
             if p.md_rows[i].content is .Body(line) && std.text.lower(line.text).contains(needle) { p.hits.push(i) }
         }
     } else {
         for i in 0..p.lines.len() {
             if std.text.lower(p.lines[i]).contains(needle) { p.hits.push(i) }
+        }
+    }
+    if restore {
+        for i in 0..p.hits.len() {
+            let row = p.hits[i]
+            if p.line_at(row) == p.source_line && (!p.diff_mode || p.changes.rows[row].new != 0) { p.hit = i; return }
         }
     }
     for i in 0..p.hits.len() {

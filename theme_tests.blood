@@ -1,0 +1,78 @@
+namespace kea
+
+test "theme selection updates only the config value, keeps AskProfile, refuses broken files" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        let path = "/config/kea/config.json"
+        save_theme_selection("nord")?
+        let fresh = ThemeCatalog.load()
+        assert fresh.entries[fresh.saved].id == "nord" && fresh.warning.is_empty()
+        let config = r#"{"defaultSteward": { "driver":"pi", "model":"pinned" }, "theme":{}, "style":"auto", "n":1.00e+3}"#
+        std.sys.write_text(path, config)?
+        let empty = ThemeCatalog.load()
+        assert empty.saved == 0 && empty.entries.len() == 10 && empty.warning.is_empty()
+        save_theme_selection("catppuccin-latte")?
+        assert std.sys.Fs.read_text(path)? == config.replace("{}", "\"catppuccin-latte\"")
+        let profile = AskProfile.load()?
+        assert profile.driver == "pi" && profile.model == .Some("pinned")
+        for bad in ["[1]", "{bad", "{}[]", r#"{"theme":"nord","theme":"kanagawa"}"#] {
+            std.sys.write_text(path, bad)?
+            assert (try save_theme_selection("nord")) is .Err(_)
+            assert std.sys.Fs.read_text(path)? == bad
+        }
+    }
+}
+
+test "theme loading validates custom and inline palettes and falls back on invalid settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/demo")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative")
+        let dir = "/home/demo/.config/kea"
+        let path = "$dir/config.json"
+        std.sys.Fs.make_dir_all("$dir/themes")?
+        std.sys.write_text("$dir/themes/winter.json", r##"{"name":"Winter","extends":"catppuccin-latte","mint":"#123abc","sky":"A0B1C2"}"##)?
+        std.sys.write_text("$dir/themes/ash.json", "{}")?
+        std.sys.write_text(path, r#"{"theme":"winter"}"#)?
+        let valid = ThemeCatalog.load()
+        assert valid.warning.is_empty() && valid.saved == 11 && valid.entries[10].id == "ash"
+        let winter = valid.entries[valid.saved]
+        assert winter.name == "Winter" && winter.colors.light && winter.colors.base == valid.entries[2].colors.base
+        assert winter.colors.mint == tui.Color.hex(0x123abc) && winter.colors.sky == tui.Color.hex(0xa0b1c2)
+        std.sys.write_text(path, r#"{"theme":{"extends":"nord","light":true,"rose":"ababab"}}"#)?
+        let inline = ThemeCatalog.load()
+        let entry = inline.entries[inline.saved]
+        assert entry.source is .Inline && entry.colors.light && entry.colors.rose == tui.Color.hex(0xababab)
+        assert entry.colors.base == valid.entries[5].colors.base
+        for bad in ["{", r#"{"mint":"abcdef0"}"#, r#"{"sky":"zz1234"}"#, r#"{"rose":null}"#, r#"{"light":1}"#, r#"{"extends":"winter"}"#] {
+            std.sys.write_text("$dir/themes/bad.json", bad)?
+            let cat = ThemeCatalog.load()
+            assert cat.index("bad").is_none() && cat.index("winter").is_some() && !cat.warning.is_empty()
+        }
+        std.sys.Fs.remove("$dir/themes/bad.json")?
+        for bad in [r#"{"theme":"../winter"}"#, r#"{"theme":"missing"}"#, r##"{"theme":{"base":"#abc"}}"##] {
+            std.sys.write_text(path, bad)?
+            let cat = ThemeCatalog.load()
+            assert cat.saved == 0 && cat.entries[cat.saved].colors == ThemeColors.frappe() && !cat.warning.is_empty()
+        }
+    }
+}
+
+test "theme starter creation is exclusive and round-trips all ten colors and light mode" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-themes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let cat = ThemeCatalog.load()
+        let first = create_starter_theme(cat.entries[0])?
+        assert first.id == "custom" && first.path == tmp.join("kea/themes/custom.json")?
+        let edited = r#"{"name":"Harbor"}"#
+        std.sys.write_text(first.path, edited)?
+        let second = create_starter_theme(cat.entries[2])?
+        assert second.id == "custom-2" && second.path == tmp.join("kea/themes/custom-2.json")?
+        assert std.sys.Fs.read_text(first.path)? == edited
+        save_theme_selection(second.id)?
+        let saved = ThemeCatalog.load()
+        assert saved.warning.is_empty() && saved.entries[saved.saved].id == second.id
+        assert saved.entries[saved.saved].colors == cat.entries[2].colors
+    }
+}

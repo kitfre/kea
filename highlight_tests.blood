@@ -1,0 +1,20 @@
+namespace kea
+
+test "file peek: syntax aliases, Janet atoms and byte-exact UTF-8 runs" {
+    for (tag, lang) in [("blood", syntax.Lang.Blood), ("rs", .Rust), ("tsx", .WebScript), ("js", .WebScript),
+        ("py", .Python), ("sh", .Shell), ("json", .Json), ("h", .C), ("sql", .Sql), ("patch", .Diff), ("txt", .Plain)] {
+        let lexer = CodeLexer.new("$tag extra")
+        assert lexer.native.language == lang
+    }
+    let line = r#"(print :fruit "梨") # 文"#
+    let spans = highlight_file("fruit.JANET", [line.clone()])
+    let joined = ""
+    for span in spans[0] {
+        let text = line[span.start..span.end]
+        joined.push(text)
+        if text == "print" { assert span.tone is .Function }
+        if text == ":fruit" { assert span.tone is .Keyword }
+        if text == "\"梨\"" { assert span.tone is .StringLit }
+    }
+    assert joined == line && spans[0][spans[0].len() - 1].tone is .Comment
+}

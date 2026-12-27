@@ -1,6 +1,6 @@
 namespace kea
 
-fn formatted(body: str, width: u64) -> Vec<RichLine> {
+fn formatted(body: str, width: u64) -> Vec<RichLine> needs { ActiveTheme } {
     let rows = Vec.new<Row>()
     let msg = Message { seq: 1, author: "fern", sender: "kea-fern", body: body.clone(), ms: 0 }
     markdown(mut rows, msg, width)
@@ -16,19 +16,23 @@ fn formatted(body: str, width: u64) -> Vec<RichLine> {
 }
 
 test "wrap visible text across inline styles and sanitize decoded entities" {
-    let lines = formatted("a**bcdef** `x`\n&#x202e;ok", 4)
-    assert lines[0].text == "abcd" && lines[1].text == "ef x"
-    assert !lines[0].runs[0].style.bold && lines[0].runs[1].style.bold
-    assert lines[1].runs[0].style.bold && lines[1].runs[2].style.foreground == amber()
-    assert lines[2].text == "ok"
+    provide { ActiveTheme.Default } {
+        let lines = formatted("a**bcdef** `x`\n&#x202e;ok", 4)
+        assert lines[0].text == "abcd" && lines[1].text == "ef x"
+        assert !lines[0].runs[0].style.bold && lines[0].runs[1].style.bold
+        assert lines[1].runs[0].style.bold && lines[1].runs[2].style.foreground == amber()
+        assert lines[2].text == "ok"
+    }
 }
 
 test "a quoted task hangs under its text and code keeps literal spaces" {
-    let lines = formatted("> [!TIP]\n> - [x] hello world\n\n```blood\n  **abc**   x\n```", 10)
-    assert lines[0].text == "│ ★ Tip"
-    assert lines[1].text == "│ ☑ hello" && lines[2].text == "│   world"
-    assert lines[4].text == "▾ blood"
-    assert lines[5].text == "  **abc** " && lines[6].text == "  x"
+    provide { ActiveTheme.Default } {
+        let lines = formatted("> [!TIP]\n> - [x] hello world\n\n```blood\n  **abc**   x\n```", 10)
+        assert lines[0].text == "│ ★ Tip"
+        assert lines[1].text == "│ ☑ hello" && lines[2].text == "│   world"
+        assert lines[4].text == "▾ blood"
+        assert lines[5].text == "  **abc** " && lines[6].text == "  x"
+    }
 }
 
 test "table cards keep their record on resize and share link notes with prose" {
@@ -49,4 +53,17 @@ test "table cards keep their record on resize and share link notes with prose" {
     stream.seek(stream.top())
     stream.layout(room, 12, 3)
     assert stream.row(stream.top()).content is .Body(card) && card.text == "Name: Kea"
+}
+
+test "file peek: fenced code sanitizes before lexing and retains source anchors across wraps" {
+    provide { ActiveTheme.Default } {
+        let rows = Vec.new<Row>()
+        markdown_body(mut rows, 1, "```rust\nfn 梨() {\n/* hello\n\x1b[32mworld */\n}\n```", 8, true)
+        assert rows[1].at.seq == 2 && rows[2].at.seq == 2
+        assert rows[1].content is .Body(code) && code.runs[0].style.foreground == lavender()
+        assert rows[4].at.seq == 4 && rows[4].content is .Body(comment) && comment.text == "world */"
+            && comment.runs[0].style.foreground == soft()
+        let lines = formatted("```janet\n(print :fruit)\n```", 32)
+        assert lines[1].runs[1].style.foreground == sky()
+    }
 }

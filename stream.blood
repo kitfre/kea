@@ -59,6 +59,7 @@ fn Arrivals.observe(mut a: Arrivals, messages: Vec<Message>) -> u64 {
 }
 
 struct Stream {
+    colors: ThemeColors = ThemeColors.frappe(),
     pick: ChatPick = ChatPick {},
     history: Vec<Row> = [],
     history_blocks: Vec<Block> = [],
@@ -119,11 +120,17 @@ priv fn Stream.append_message(mut s: Stream, room: Room, b: Block, previous: Opt
     pos
 }
 
-fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply> = [], session: str = "") {
+fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply> = [],
+    session: str = "", colors: ThemeColors = ThemeColors.frappe()) {
+    provide { ActiveTheme.With(colors) } { stream.wrap(room, width, height, replies, session) }
+}
+
+priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply>, session: str) needs { ActiveTheme } {
     let spaced = height >= 12
     if spaced != (stream.height >= 12) { stream.live_dirty = true }
     stream.height = height
-    if stream.width != width || stream.viewer != session {
+    if stream.width != width || stream.viewer != session || stream.colors != ActiveTheme.colors() {
+        stream.colors = ActiveTheme.colors()
         stream.viewer = session.clone()
         stream.width = width
         stream.history.clear()

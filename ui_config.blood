@@ -1,6 +1,6 @@
 namespace kea
 
-priv fn config_tab_row(mut v: tui.View<Intent>, label: str, active: bool) {
+priv fn config_tab_row(mut v: tui.View<Intent>, label: str, active: bool) needs { ActiveTheme } {
     let lead = if active { "›" } else { " " }
     let bg = if active { highlight() } else { panel() }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
@@ -10,7 +10,7 @@ priv fn config_tab_row(mut v: tui.View<Intent>, label: str, active: bool) {
     }
 }
 
-priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) {
+priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     let .Some(room) = d.room else {
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
         return
@@ -112,7 +112,7 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
     }
 }
 
-priv fn draw_config_prompts(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) {
+priv fn draw_config_prompts(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     let .Some(room) = d.room else {
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
         return
@@ -158,7 +158,7 @@ priv fn draw_config_prompts(mut v: tui.View<Intent>, d: Desk, width: u64, height
     }
 }
 
-priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) {
+priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     if d.cfg.skill_doc is .Some(doc) {
         let meta = if doc.path.is_empty() { doc.origin_label.clone() } else { "${doc.origin_label} · ${doc.path}" }
         v.text_untrusted("  SKILL · ${doc.name}  (${make_preview(meta, width.saturating_sub(24))})", tui.TextOptions {
@@ -220,7 +220,7 @@ priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut foc
     }
 }
 
-priv fn backup_row(mut v: tui.View<Intent>, label: str, backup: Option<Backup>, selected: bool, width: u64) {
+priv fn backup_row(mut v: tui.View<Intent>, label: str, backup: Option<Backup>, selected: bool, width: u64) needs { ActiveTheme } {
     let lead = if selected { "  › " } else { "    " }
     let driver = if backup is .Some(fb) { fb.driver.label() } else { "Off" }
     let title = "$lead$label   $driver"
@@ -239,7 +239,7 @@ priv fn backup_row(mut v: tui.View<Intent>, label: str, backup: Option<Backup>, 
     }
 }
 
-priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64, height: u64, mut focus: Option<u32>) {
+priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64, height: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     let compact = height < 8
     v.text("  QUOTA ROLLOVER · ALL ROOMS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
     if !compact {
@@ -285,7 +285,7 @@ fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: tui.Col
     }
 }
 
-priv fn extension_row(mut v: tui.View<Intent>, name: str, shortcut: str, active: bool, enabled: bool, failed: bool, width: u64) {
+priv fn extension_row(mut v: tui.View<Intent>, name: str, shortcut: str, active: bool, enabled: bool, failed: bool, width: u64) needs { ActiveTheme } {
     let lead = if active { "  › " } else { "    " }
     let state = if failed { "Error" } else if enabled { "Enabled" } else { "Disabled" }
     let tint = if failed { amber() } else if enabled { mint() } else { soft() }
@@ -298,7 +298,7 @@ priv fn extension_row(mut v: tui.View<Intent>, name: str, shortcut: str, active:
     }
 }
 
-priv fn draw_compaction_config(mut v: tui.View<Intent>, e: Extensions, width: u64) {
+priv fn draw_compaction_config(mut v: tui.View<Intent>, e: Extensions, width: u64) needs { ActiveTheme } {
     if !e.compaction_error.is_empty() { extension_text(mut v, width, e.compaction_error, amber()) }
     extension_text(mut v, width, ":checkpoint · room controls", sky())
     extension_text(mut v, width, "Warn when an agent’s context fills up.", ink())
@@ -309,7 +309,7 @@ priv fn draw_compaction_config(mut v: tui.View<Intent>, e: Extensions, width: u6
     extension_text(mut v, width, "No messages, file access or agent resets.", soft())
 }
 
-priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) {
+priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     if d.voice_setup_open() { draw_voice_setup(mut v, d.voice, width); return }
     let compact = height < 12
     if !compact {
@@ -354,6 +354,8 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
     if !(d.cfg.edit is .None) { return "Enter save   Esc cancel" }
     if d.cfg.skill_doc.is_some() { return "j/k scroll   Esc back to skills" }
     match d.cfg.tab {
+        .Theme => if cols < 50 { "j/k  Enter save  r reload  c new" }
+            else { "j/k preview   Enter save   r reload   c create" },
         .Extensions => if d.cfg.scroll.selection_hidden { "Enter return  PgUp/PgDn" }
             else if d.cfg.extension is .Voice { voice_config_help(d.voice, cols, d.cfg.scroll.limit > 0) }
             else if cols < 35 { "Space toggle  r reload" }
@@ -365,15 +367,15 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
             else { "Enter inspect   h Hooks   + Attach   d Detach   j/k select   Tab section" }
         } else if cols < 54 { "Enter inspect  + Attach  d Detach" }
             else { "Enter inspect   + Attach folder   d Detach   j/k select   v visibility   t topic   Tab section" },
-        .Prompts => "1–5 or Tab section   j/k select   Enter edit   c clear   Esc back",
-        .Skills => "1–5 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
+        .Prompts => "1–6 or Tab section   j/k select   Enter edit   c clear   Esc back",
+        .Skills => "1–6 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
     }
 }
 
-priv fn compact_tab(mut v: tui.View<Intent>, key: str, name: str, active: bool, cols: u64) {
-    let label = if cols < 22 { if active { "[$key]" } else { " $key " } }
-        else if active { "[$key $name]" } else if cols < 26 { "$key " }
-        else if cols < 53 { " $key " } else { " $key $name " }
+priv fn compact_tab(mut v: tui.View<Intent>, key: str, name: str, active: bool, cols: u64) needs { ActiveTheme } {
+    let label = if cols < 24 { if active { "[$key]" } else { " $key " } }
+        else if active { "[$key $name]" } else if cols < 29 { "$key " }
+        else if cols < 62 { " $key " } else { " $key $name " }
     v.text(label, tui.TextOptions { foreground: if active { mint() } else { soft() }, bold: active })
 }
 
@@ -403,7 +405,7 @@ fn ConfigScroll.place(mut s: ConfigScroll, mut v: tui.View<Intent>, slot: u64, h
     v.decl.scrolls[slot].offset_y = s.top.to_u32()
 }
 
-priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64) {
+priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64) needs { ActiveTheme } {
     let focus: Option<u32> = .None
     let slot = v.decl.scrolls.len()
     let w = width.saturating_sub(1) // allow for a scrollbar
@@ -412,6 +414,7 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
             .Room => draw_config_room(mut v, d, w, mut focus),
             .Prompts => draw_config_prompts(mut v, d, w, height, mut focus),
             .Skills => draw_config_skills(mut v, d, w, mut focus),
+            .Theme => draw_config_theme(mut v, d.cfg, w, height),
             .Extensions => draw_config_extensions(mut v, d, w, height, mut focus),
             .Agents => draw_config_agents(mut v, d.cfg, w, height, mut focus),
         }
@@ -431,10 +434,10 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
     }
 }
 
-fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_config(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let cols = v.cols.to_u64()
     let rows = v.rows.to_u64()
-    let room_label = if d.cfg.tab is .Extensions { "local" } else if d.cfg.tab is .Agents { "all rooms" } else if d.room is .Some(r) { "#${r.name}" } else { "global" }
+    let room_label = if d.cfg.tab is .Extensions | .Theme { "local" } else if d.cfg.tab is .Agents { "all rooms" } else if d.room is .Some(r) { "#${r.name}" } else { "global" }
     v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
             v.text(if cols < 32 { "config " } else { "kea / config " }, tui.TextOptions { foreground: mint(), bold: true })
@@ -452,6 +455,7 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
                     config_tab_row(mut v, "3  Skills", d.cfg.tab is .Skills)
                     config_tab_row(mut v, "4  Agents", d.cfg.tab is .Agents)
                     config_tab_row(mut v, "5  Extensions", d.cfg.tab is .Extensions)
+                    config_tab_row(mut v, "6  Theme", d.cfg.tab is .Theme)
                 }
                 config_body(mut v, mut d, body_w, rows.saturating_sub(2))
             }
@@ -462,6 +466,7 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) {
                 compact_tab(mut v, "3", "Skills", d.cfg.tab is .Skills, cols)
                 compact_tab(mut v, "4", "Agents", d.cfg.tab is .Agents, cols)
                 compact_tab(mut v, "5", "Extensions", d.cfg.tab is .Extensions, cols)
+                compact_tab(mut v, "6", "Theme", d.cfg.tab is .Theme, cols)
             }
             config_body(mut v, mut d, cols, rows.saturating_sub(3))
         }

@@ -1,0 +1,112 @@
+namespace kea
+
+@derive(Copy, Eq)
+enum PeekRepo { Jj, Git }
+
+fn PeekRepo.revision(repo: PeekRepo) -> str { if repo is .Jj { "@-" } else { "HEAD" } }
+
+struct PeekParent { repo: PeekRepo, text: str }
+
+shareable service PeekVcs {
+    fn parent_file(path: str) -> Option<PeekParent>;
+}
+
+// The nearest checkout wins, including .git files in linked worktrees.
+fn peek_repo(path: str) -> Option<(PeekRepo, str)> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .None }
+    let dir = std.path.parent(path) ?? return .None
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, ".jj")) ?? false { return .Some((.Jj, move dir)) }
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return .Some((.Git, move dir)) }
+        if dir == "/" { return .None }
+        dir = std.path.parent(dir) ?? return .None
+    }
+}
+
+fn peek_command(repo: PeekRepo, dir: str, path: str) -> std.sys.Command {
+    let rel = std.path.relative(dir, path)
+    // No shell, pager, working-copy snapshot, fileset expansion or text conversion.
+    let cmd = match repo {
+        .Jj => std.sys.argv_command(["jj", "--ignore-working-copy", "--no-pager", "file", "show", "-r", "@-", "--", "root-file:$rel"]),
+        .Git => std.sys.argv_command(["git", "--no-pager", "show", "--no-textconv", "HEAD:$rel", "--"]),
+    }
+    cmd.cwd = dir.clone()
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 750_000_000
+    move cmd
+}
+
+layer PeekVcs.Live: PeekVcs needs { std.sys.Fs, std.sys.Process } {
+    fn parent_file(path: str) -> Option<PeekParent> {
+        let .Some((repo, dir)) = peek_repo(path) else { return .None }
+        capture_parent(repo, peek_command(repo, dir, path))
+    }
+}
+
+fn capture_parent(repo: PeekRepo, cmd: std.sys.Command) -> Option<PeekParent> needs { std.sys.Process } {
+    let out = std.sys.run_bytes(cmd, FILE_PEEK_MAX_BYTES) ?? return .None
+    if out.truncated || !(out.status is .Code(0)) { return .None }
+    let text = std.text.from_utf8(out.stdout) ?? return .None
+    if text.contains("\x00") { return .None }
+    .Some(PeekParent { repo, text: move text })
+}
+
+@derive(Copy, Eq)
+enum PeekMark { None, Added, Modified, DeletedBelow }
+
+// Line numbers are one-based; zero denotes a missing side. Even a removal
+// has a position in the working file for the editor and the return to File.
+struct PeekDiffRow { old: u64 = 0, new: u64 = 0, source: u64, header: str = "" }
+
+struct PeekDiff {
+    repo: Option<PeekRepo> = .None,
+    old_lines: Vec<str> = [],
+    old_spans: Vec<Vec<syntax.Span>> = [],
+    marks: Vec<PeekMark> = [],
+    rows: Vec<PeekDiffRow> = [],
+    hunks: Vec<u64> = [],
+}
+
+// Pair each replacement's deletes and inserts before marking any excess.
+priv fn mark_changes(mut marks: Vec<PeekMark>, edits: Vec<diff.Edit>) {
+    let i = 0u64
+    while i < edits.len() {
+        if edits[i].op is .Equal { i += 1; continue }
+        let start = edits[i].b_start
+        let removed = 0u64
+        let added = 0u64
+        while i < edits.len() && !(edits[i].op is .Equal) {
+            removed += edits[i].a_len
+            added += edits[i].b_len
+            i += 1
+        }
+        for j in 0..added { marks[start + j] = if j < removed { .Modified } else { .Added } }
+        if added == 0 && !marks.is_empty() { marks[start.saturating_sub(1)] = .DeletedBelow }
+    }
+}
+
+fn peek_diff(path: str, parent: PeekParent, text: str, count: u64) -> PeekDiff {
+    let result = PeekDiff { repo: .Some(parent.repo) }
+    if parent.text == text { return move result }
+    // Compare the original bytes (including final LF); paint only clean lines.
+    let edits = diff.diff_lines(parent.text, text)
+    result.old_lines = peek_lines(parent.text)
+    result.old_spans = highlight_file(path, result.old_lines)
+    for _ in 0..count { result.marks.push(.None) }
+    mark_changes(mut result.marks, edits)
+    let last = std.num.max(1u64, count)
+    for h in diff.group_hunks(edits.view_of(), 3) {
+        result.hunks.push(result.rows.len())
+        result.rows.push(PeekDiffRow { source: std.num.max(1u64, h.b_start),
+            header: "@@ -${h.a_start},${h.a_count} +${h.b_start},${h.b_count} @@" })
+        for e in h.edits {
+            for j in 0..std.num.max(e.a_len, e.b_len) {
+                let old = if e.a_len == 0 { 0u64 } else { e.a_start + j + 1 }
+                let new = if e.b_len == 0 { 0u64 } else { e.b_start + j + 1 }
+                let source = if new == 0 { std.num.min(last, e.b_start + 1) } else { new }
+                result.rows.push(PeekDiffRow { old, new, source })
+            }
+        }
+    }
+    move result
+}

@@ -1,7 +1,7 @@
 namespace kea
 
 test "chat drag respects both rails, the local gutter and Markdown style boundaries" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let room = Room { id: "ch-7", name: "garden", visibility: "private", messages: [
             Message { seq: 1, sender: "me", author: "local", body: "one **two** end", ms: 100 },
         ] }

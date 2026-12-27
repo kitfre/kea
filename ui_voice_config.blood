@@ -1,12 +1,12 @@
 namespace kea
 
-priv fn voice_status(mut v: tui.View<Intent>, s: VoiceState, width: u64) {
+priv fn voice_status(mut v: tui.View<Intent>, s: VoiceState, width: u64) needs { ActiveTheme } {
     if !s.title.is_empty() { extension_text(mut v, width, s.title, sky()) }
     if !s.error.is_empty() { extension_text(mut v, width, s.error, amber()) }
     if !s.detail.is_empty() { extension_text(mut v, width, s.detail, ink()) }
 }
 
-fn draw_voice_config(mut v: tui.View<Intent>, s: VoiceState, width: u64, compact: bool) {
+fn draw_voice_config(mut v: tui.View<Intent>, s: VoiceState, width: u64, compact: bool) needs { ActiveTheme } {
     voice_status(mut v, s, width)
     if width < 53 { extension_text(mut v, width, "t check · r reload", mint()) }
     extension_text(mut v, width, "In Read, press v to dictate. Space/Enter to send, Tab to review, Esc to cancel.", ink())
@@ -32,7 +32,7 @@ fn voice_config_help(s: VoiceState, cols: u64, scroll: bool) -> str {
 
 // Setup replaces the list. Its last line names the operation again, so a short
 // terminal cannot offer an unlabeled confirmation after paging down.
-fn draw_voice_setup(mut v: tui.View<Intent>, s: VoiceState, width: u64) {
+fn draw_voice_setup(mut v: tui.View<Intent>, s: VoiceState, width: u64) needs { ActiveTheme } {
     if s.stage is .Working {
         v.text("  VOICE", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
         if s.job is .Some(.Remove) {

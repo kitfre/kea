@@ -1,7 +1,7 @@
 namespace kea
 
 test "phone context follows whole panes and gives the inspected call its own viewport" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         for i in 10u64..22u64 {
             let _ = d.live.upsert_session(Session {
@@ -60,7 +60,7 @@ test "phone context follows whole panes and gives the inspected call its own vie
 }
 
 test "sidebar cards keep their height and focused session through completion and expiry" {
-    provide { std.sys.Clock.Fixed } {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         d.online = true
         let fern = Session { id: "f", handle: .Some("fern"), channel: .Some("ch-7"), status: "running", driver: "pi" }

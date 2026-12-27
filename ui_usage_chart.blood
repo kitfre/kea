@@ -1,6 +1,6 @@
 namespace kea
 
-fn usage_tint(name: str, index: u64, grouping: kea_ext.Grouping) -> tui.Color {
+fn usage_tint(name: str, index: u64, grouping: kea_ext.Grouping) -> tui.Color needs { ActiveTheme } {
     if name == "Other" { return soft() }
     if grouping is .Harness {
         if name == "Pi" { return lavender() }
@@ -65,7 +65,7 @@ priv fn block(eighths: u64) -> str {
     match eighths { 1 => "▁", 2 => "▂", 3 => "▃", 4 => "▄", 5 => "▅", 6 => "▆", 7 => "▇", _ => "█" }
 }
 
-priv fn usage_cell(mut v: tui.View<Intent>, bar: UsageBar, colors: Vec<tui.Color>, floor: u64, width: u64) {
+priv fn usage_cell(mut v: tui.View<Intent>, bar: UsageBar, colors: Vec<tui.Color>, floor: u64, width: u64) needs { ActiveTheme } {
     let top = bar.ends[bar.ends.len() - 1]
     if top <= floor {
         v.span(std.text.repeat(if floor == 0 { "·" } else { " " }, width), tui.Style { foreground: highlight() })
@@ -100,7 +100,7 @@ priv fn usage_ticks(p: UsagePlot, labels: Vec<str>) -> str {
     move out
 }
 
-fn draw_activity(mut v: tui.View<Intent>, p: UsagePlot, chart: UsageChart, dash: kea_ext.Dashboard) {
+fn draw_activity(mut v: tui.View<Intent>, p: UsagePlot, chart: UsageChart, dash: kea_ext.Dashboard) needs { ActiveTheme } {
     let window = match dash.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
     let metric = match dash.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
     let group = if dash.grouping is .Harness { "harness" } else { "model" }

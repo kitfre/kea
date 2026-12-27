@@ -6,7 +6,7 @@ priv fn reset_line(mut v: tui.View<Intent>, text: str, color: tui.Color, bold: b
     })
 }
 
-priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) {
+priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) needs { ActiveTheme } {
     match p.request.target {
         .Agent { session, handle } => {
             reset_line(mut v, make_preview("Reset agent @$handle?", width), amber(), true)
@@ -45,7 +45,7 @@ priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) {
     }
 }
 
-fn draw_reset(mut v: tui.View<Intent>, mut d: Desk) {
+fn draw_reset(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let .Some(p) = std.mem.replace(mut d.reset, .None) else { return }
     let removing = p.request.target is .Remove { .. }
     let minimum = 43u64
