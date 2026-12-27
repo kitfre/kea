@@ -1,16 +1,21 @@
 namespace kea
 
 fn Desk.quick_chat(d: Desk) -> bool {
-    d.mode is .Promote || (d.ask.active() && (d.mode is .Read | .Write))
+    d.ask.origin.is_some() && (d.mode is .Promote | .Read | .Write)
 }
 
-priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64) needs { ActiveTheme, std.sys.Clock } {
+fn Desk.quick_title(d: Desk) -> str {
+    if d.ask.origin.is_some() && d.nav.quick.name == "ask" { return "Ask" }
+    "✦ ${d.nav.quick.name}"
+}
+
+priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64, tint: tui.Color) needs { ActiveTheme, std.sys.Clock } {
     let count = a.recent.len()
     let focus = a.cursor ?? 0
     let start = std.num.min(focus.saturating_sub(height / 2), count.saturating_sub(height))
     let pos = if a.cursor.is_some() && focus < count { "${focus + 1}/$count" } else { "$count" }
     v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
-        v.text("Recent chats", tui.TextOptions { width: .Fill, foreground: if a.cursor.is_some() { mint() } else { ink() }, bold: true })
+        v.text(if a.surface is .Channel { .. } { "Recent (24h)" } else { "Recent chats" }, tui.TextOptions { width: .Fill, foreground: if a.cursor.is_some() { tint } else { ink() }, bold: true })
         v.text(pos, tui.TextOptions { foreground: soft() })
     }
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
@@ -23,7 +28,7 @@ priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64) nee
             } else { "" }
             let name = make_preview(ch.label(), width.saturating_sub(time.len() + 2))
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
-                v.text(if selected { "› " } else { "· " }, tui.TextOptions { foreground: if selected { mint() } else { soft() } })
+                v.text(if selected { "› " } else { "· " }, tui.TextOptions { foreground: if selected { tint } else { soft() } })
                 v.text_untrusted(name, tui.TextOptions { width: .Fill, foreground: ink(), bold: selected })
                 v.text(time, tui.TextOptions { foreground: soft() })
             }
@@ -69,15 +74,16 @@ fn ask_window(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tok
     let frame = ui.tokens.Area.new((screen.w - width) / 2, (screen.h - height) / 2, width, height)
     v.overlay("quick-ask", tui.Overlay {
         width: .Fixed(width), height: .Fixed(height), background: base(),
-        border: .Rounded, border_color: mint(), backdrop_alpha: 128,
+        border: .Rounded, border_color: d.nav.quick.color.tint(), backdrop_alpha: 128,
     }) { mut v =>
         ask_content(mut v, mut d, session, frame.inset(1, 1))
     }
 }
 
-priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
+fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
     if d.quick_chat() { conversation(mut v, mut d, session, pane, false); return }
     let a = d.ask
+    let tint = d.nav.quick.color.tint()
     let cols = pane.w.to_u64()
     let rows = pane.h.to_u64()
     let margin = std.num.clamp(cols.saturating_sub(78) / 2, 1u64, 255u64)
@@ -86,7 +92,7 @@ priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui
     let notice = clean_one_line(a.notice)
     let notice_h = if notice.is_empty() { 0u64 } else if rows >= 10 && notice.str_width() > width { 2u64 } else { 1u64 }
     let review = writing && !(a.review is .Ready)
-    let two_lines = width < 54 && rows >= 10 && writing && !a.busy && !review
+    let two_lines = width < 58 && rows >= 10 && writing && !a.busy && !review
     let gap = if rows >= 16 { 1u64 } else { 0u64 }
     // Header, project toggle, recent title and hints are fixed. Give even a short
     // terminal one recent row; the editor and list follow their own cursors.
@@ -100,13 +106,18 @@ priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui
                   else if width >= 27 { "Include project" } else { "Project" }
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), padding: tui.Insets.x(margin.to_u8()), clip: true }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
-            v.text("kea / Ask", tui.TextOptions { width: .Fill, foreground: mint(), bold: true })
-            v.text(if width < 32 { "Private" } else { "Private · 24h default" }, tui.TextOptions { foreground: soft() })
+            if a.surface is .Channel { .. } {
+                let title = make_preview(d.quick_title(), width.saturating_sub(16))
+                v.text_untrusted("$title · Private · 24h", tui.TextOptions { width: .Fill, foreground: tint, bold: true })
+            } else {
+                v.text_untrusted("kea / ${d.quick_title()}", tui.TextOptions { width: .Fill, foreground: tint, bold: true })
+                v.text(if width < 32 { "Private" } else { "Private · 24h default" }, tui.TextOptions { foreground: soft() })
+            }
         }
         if editor_h > 0 {
             v.col(tui.Box {
                 width: .Fill, height: .Fixed(editor_h.to_u16()), border: if border { .Rounded } else { .None },
-                border_color: if focus { mint() } else { highlight() }, padding: tui.Insets.x(1), background: panel(), clip: true,
+                border_color: if focus { tint } else { highlight() }, padding: tui.Insets.x(1), background: panel(), clip: true,
             }) { mut v =>
                 draw_wrapped_editor(mut v, a.editor, "Ask a question…", width.saturating_sub(edge + 2), editor_h - edge, focus)
             }
@@ -117,14 +128,16 @@ priv fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui
             v.text_untrusted(project, tui.TextOptions { width: .Fill, foreground: if included { amber() } else { soft() } })
         }
         if gap > 0 { v.text("", tui.TextOptions { height: .Fixed(1) }) }
-        ask_recent(mut v, a, width, body - editor_h)
+        ask_recent(mut v, a, width, body - editor_h, tint)
         if notice_h > 0 {
             v.text_untrusted(notice, tui.TextOptions { width: .Fill, height: .Fixed(notice_h.to_u16()), wrap: true, foreground: amber() })
         }
-        let opts = tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if a.busy { amber() } else { mint() }, background: panel() }
+        let opts = tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if a.busy { amber() } else { tint }, background: panel() }
         if two_lines { v.text("Enter ask   Alt+Enter newline", opts) }
-        let back = if a.recent.is_empty() { "Esc back" } else { "Tab recent   Esc back" }
-        let help = if a.busy { "Esc back · continues in background" }
+        let back = if a.surface is .Channel { .. } { "Tab recent   Esc channels" }
+                   else if a.recent.is_empty() { "Esc back" } else { "Tab recent   Esc back" }
+        let help = if a.busy && a.channel_starts.contains(a.ticket) { "Esc leave · restore on failure" }
+                   else if a.busy { "Esc back · continues in background" }
                    else if !writing { "↑↓  Enter open  Tab edit  Esc back" }
                    else if review { "Edit first  $back" }
                    else if two_lines { move back }

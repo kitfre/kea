@@ -1,7 +1,7 @@
 namespace kea
 
 enum AskJob {
-    Start { body: str, workspace: str, driver: str, model: Option<str> },
+    Start { body: str, workspace: str, profile: AskProfile },
     Open(str),
     Promote { id: str, name: str },
 }
@@ -17,11 +17,11 @@ enum AskReply {
 // must never turn into a second post, or a read that looks like confirmation.
 fn Client.run_ask(client: Client, move job: AskJob) -> AskReply needs { Cant } {
     match move job {
-        .Start { body, workspace, driver, model } => {
+        .Start { body, workspace, profile } => {
             let channel = try { client.open_ask(body, workspace)? } catch {
                 Problem { reason } => return .Failed("No message sent · ${clean_one_line(reason)}"),
             }
-            let session = try { client.start_ask(channel.id, workspace, driver, model)? } catch {
+            let session = try { client.start_ask(channel.id, workspace, profile)? } catch {
                 Problem { reason } => return .Failed("Room created · no message sent · ${clean_one_line(reason)}"),
             }
             let unconfirmed = "Agent started · send unconfirmed · check Recent before retrying"

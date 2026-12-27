@@ -280,6 +280,7 @@ fn Desk.apply_channel_meta(mut d: Desk, move ch: Channel) {
 // Commit only after a successful read. Keep the editor (including its caret
 // and undo history) and anchor, but never cache another room's rendered rows.
 fn Desk.switch_place(mut d: Desk, target: str) {
+    d.search.restrict(target, d.nav)
     d.runner.close()
     d.peek.close()
     d.history_read = FeedRead {}
@@ -311,7 +312,7 @@ fn Desk.reset_room_panels(mut d: Desk) {
 fn Desk.open(mut d: Desk, move room: Room) {
     d.folders.dismiss()
     if d.id() != room.id {
-        if d.room is .Some(old) { d.nav.previous = .Some(old.id.clone()) }
+        if d.room is .Some(old) && !old.ephemeral { d.nav.previous = .Some(old.id.clone()) }
         d.switch_place(room.id)
         d.reset_room_panels()
     }
@@ -436,15 +437,16 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         }
         return .Stay
     }
-    if d.ask.active() {
-        if c == terminal.KEY_ESCAPE { return d.leave_ask() }
+    if d.ask.active() || d.quick_topic() {
+        if d.ask.active() && c == terminal.KEY_ESCAPE { return d.leave_ask() }
         if (c == 'P' || (c == 'p' && key.mods == terminal.MOD_SHIFT)) && key.kind == terminal.KEY_PRESS {
             d.ask.name.clear()
             d.ask.notice = ""
             d.mode = .Promote
             return .Stay
         }
-        return d.read_key(key)
+        if d.ask.active() { return d.read_key(key) }
+        if key.mods == 0 && c == 'g' { return d.browse_channels() }
     }
     if (c == 'n' || c == 'N') && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && key.kind == terminal.KEY_PRESS {
         return d.open_notes(c == 'N' || key.mods == terminal.MOD_SHIFT)
@@ -514,7 +516,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if show { d.ctx.clamp(d.live, d.id()) }
         return .Stay
     }
-    if c == 'c' { d.mode = .Channels; d.nav.filter(d.id()); return .Reload }
+    if c == 'c' { return d.browse_channels() }
     if c == terminal.KEY_TAB { return d.nav.back() }
     if c == '[' || c == ']' { return d.nav.adjacent(d.id(), c == ']') }
     d.read_key(key)
@@ -658,6 +660,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             .Stay
         },
         .Mouse { kind, button, col, row, mods, .. } => {
+            if kind == terminal.MOUSE_PRESS && button == 0 && mods == 0 && d.rail_click(col, row) is .Some(intent) { return intent }
             if (d.mode is .Read | .Write) && !d.voice.recording() {
                 if d.peek_mouse(kind, button, col) { return .Stay }
                 if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {

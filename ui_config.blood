@@ -27,7 +27,7 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
         v.text(if s0 { "  › Visibility   " } else { "    Visibility   " }, tui.TextOptions { foreground: if s0 { mint() } else { soft() } })
         let vis_col = if room.visibility == "private" { amber() } else { mint() }
         v.text_untrusted(room.visibility, tui.TextOptions { foreground: vis_col, bold: true })
-        v.text("  (v / Enter toggle)", tui.TextOptions { width: .Fill, foreground: soft() })
+        v.text(if room.ephemeral { "  (P to keep first)" } else { "  (v / Enter toggle)" }, tui.TextOptions { width: .Fill, foreground: soft() })
     }
     if s0 { focus = v.last_node_index() }
     let s1 = d.cfg.room_cursor == 1
@@ -239,7 +239,8 @@ priv fn backup_row(mut v: tui.View<Intent>, label: str, backup: Option<Backup>, 
     }
 }
 
-priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64, height: u64, mut focus: Option<u32>) needs { ActiveTheme } {
+priv fn draw_config_agents(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>) needs { ActiveTheme } {
+    let cfg = d.cfg
     let compact = height < 8
     v.text("  QUOTA ROLLOVER · ALL ROOMS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
     if !compact {
@@ -247,7 +248,7 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64
         v.text("", tui.TextOptions { height: .Fixed(1) })
     }
     if cfg.edit is .Backup(driver) {
-        let title = if cfg.backup_target is .Main { "Main agents" } else { "Small agents" }
+        let title = if cfg.agent_row is .Backup(.Main) { "Main agents" } else { "Small agents" }
         v.text("  $title", tui.TextOptions { height: .Fixed(1), foreground: sky(), bold: true })
         let label = if driver is .Some(kind) { kind.label() } else { "Off" }
         v.text("  Driver   ‹ $label ›  Tab to cycle", tui.TextOptions { height: .Fixed(1), foreground: mint(), bold: true })
@@ -256,7 +257,7 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64
         } else {
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
                 v.text("  Model    ", tui.TextOptions { foreground: mint() })
-                let hint = if cfg.backup_target is .Small { "Blank: driver default" } else { "Backup model ID" }
+                let hint = if cfg.agent_row is .Backup(.Small) { "Blank: driver default" } else { "Backup model ID" }
                 draw_wrapped_editor(mut v, cfg.editor, hint, std.num.max(1u64, width.saturating_sub(12)), 1, true)
             }
         }
@@ -268,12 +269,35 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, cfg: ConfigState, width: u64
         .Saving => v.text("  Saving backup…", tui.TextOptions { foreground: soft() }),
         .Failed(reason) => v.text_untrusted("  $reason", tui.TextOptions { foreground: amber() }),
         .Ready(saved) => {
-            backup_row(mut v, "Main agents ", saved.main, cfg.backup_target is .Main, width)
-            if cfg.backup_target is .Main { focus = v.last_node_index() }
+            backup_row(mut v, "Main agents ", saved.main, cfg.agent_row is .Backup(.Main), width)
+            if cfg.agent_row is .Backup(.Main) { focus = v.last_node_index() }
             if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
-            backup_row(mut v, "Small agents", saved.small, cfg.backup_target is .Small, width)
-            if cfg.backup_target is .Small { focus = v.last_node_index() }
+            backup_row(mut v, "Small agents", saved.small, cfg.agent_row is .Backup(.Small), width)
+            if cfg.agent_row is .Backup(.Small) { focus = v.last_node_index() }
         },
+    }
+    if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    v.text("  DEFAULTS", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
+    for row in [AgentRow.Steward, .Name, .Color] {
+        let selected = cfg.agent_row == row
+        let lead = if selected { "›" } else { " " }
+        let label = if row is .Steward { "Default steward" } else if row is .Name { "Quick ask name" } else { "Quick ask color" }
+        let space = width.saturating_sub(20)
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
+            v.text(" $lead $label", tui.TextOptions { width: .Fixed(20), foreground: if selected { mint() } else { ink() }, bold: selected })
+            if selected && cfg.edit is .Default {
+                draw_wrapped_editor(mut v, cfg.editor, "", std.num.max(1u64, space), 1, true)
+            } else if row is .Color {
+                let color = d.nav.quick.color
+                let prefix = "‹ ${color.label()} ›  ✦ "
+                let name = make_preview(d.nav.quick.name, space.saturating_sub(prefix.str_width()))
+                v.text_untrusted("$prefix$name", tui.TextOptions { width: .Fill, foreground: color.tint(), bold: true })
+            } else {
+                let value = if row is .Steward { d.ask.profile.handle.clone() } else { d.nav.quick.name.clone() }
+                v.text_untrusted(make_preview(value, space), tui.TextOptions { width: .Fill, foreground: ink() })
+            }
+        }
+        if selected { focus = v.last_node_index() }
     }
 }
 
@@ -380,7 +404,8 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
             else if cols < 35 { "Space toggle  r reload" }
             else if cols < 53 || d.cfg.scroll.limit == 0 { "j/k select  Space toggle  r reload" }
             else { "j/k select  Space toggle  r reload  PgUp/PgDn scroll" },
-        .Agents => "j/k select   Enter edit   r reload   Esc back",
+        .Agents => if d.cfg.agent_row is .Color { "j/k select   ←/→ or Enter cycle & save   Esc back" }
+            else { "j/k select   Enter edit   r reload   Esc back" },
         .Room => if d.hook_folder().is_some() {
             if cols < 54 { "Enter view  h Hooks  d Detach" }
             else { "Enter inspect   h Hooks   + Attach   d Detach   j/k select   Tab section" }
@@ -435,7 +460,7 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
             .Skills => draw_config_skills(mut v, d, w, mut focus),
             .Theme => draw_config_theme(mut v, d.cfg, w, height),
             .Extensions => draw_config_extensions(mut v, d, w, height, mut focus),
-            .Agents => draw_config_agents(mut v, d.cfg, w, height, mut focus),
+            .Agents => draw_config_agents(mut v, d, w, height, mut focus),
         }
     }
     d.cfg.scroll.place(mut v, slot, height, focus)

@@ -209,12 +209,214 @@ test "Ask: late follow-up confirmation keeps a newer draft even if already parke
     }
 }
 
-test "Ask: reads just the default steward driver and model from Kea" {
+test "Ask: reads steward driver, model and canonical handle from Kea" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
         std.sys.Fs.make_dir_all("/config/kea")?
-        std.sys.write_text("/config/kea/config.json", r#"{"defaultSteward":{"driver":"pi","model":"pinned","handle":"other"},"theme":{}}"#)?
+        std.sys.write_text("/config/kea/config.json", r#"{"defaultSteward":{"driver":"pi","model":"pinned","handle":"Team__Guide-"},"theme":{}}"#)?
         let p = AskProfile.load()?
-        assert p.driver == "pi" && p.model == .Some("pinned")
+        assert p.driver == "pi" && p.model == .Some("pinned") && p.handle == "team-guide"
     }
+}
+
+test "Agents defaults splice just one leaf per save and reject malformed settings" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/kea")?
+        let path = "/config/kea/config.json"
+        let original = r#"{ "theme": {"light":true}, "style":"auto", "defaultSteward": { "driver":"pi", "model":"pinn\u0065d", "handle":"old" },"quickAsk":{"name":"before", "color":"bad", "x":1.00e+3}}"#
+        std.sys.write_text(path, original)?
+        assert WorkbenchPrefs.load()?.quick.color is .Amber
+        let d = Desk.new(.Some(fixture(1)))
+        let down = tui.KeyEvent { code: 'j' }
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        let _ = d.key(tui.KeyEvent { code: '4' })
+        let _ = d.key(down)
+        let _ = d.key(down)
+        let _ = d.key(enter)
+        assert d.cfg.edit is .Default
+        for bad in ["", " guide", "two words", "-bad", "_bad", "花", std.text.repeat("a", 33)] {
+            d.cfg.editor.set_text(bad.clone())
+            let _ = d.key(enter)
+            d.resolve_default()
+            assert d.cfg.edit is .Default && !d.cfg.notice.is_empty() && std.sys.Fs.read_text(path)? == original
+        }
+        d.cfg.editor.set_text("Team_-_Guide--")
+        let _ = d.key(enter)
+        d.resolve_default()
+        assert d.cfg.edit is .None && d.ask.profile.handle == "team-guide" && d.cfg.notice.contains("Saved")
+        let _ = d.key(down)
+        let _ = d.key(enter)
+        d.cfg.editor.set_text("  Ideas  ")
+        let _ = d.key(enter)
+        d.resolve_default()
+        let _ = d.key(down)
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+        d.resolve_default()
+        assert d.nav.quick.color is .Mint
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_RIGHT })
+        d.resolve_default()
+        let _ = d.key(enter)
+        d.resolve_default()
+        let prefs = WorkbenchPrefs.load()?
+        assert prefs.steward.driver == "pi" && prefs.steward.model == .Some("pinned") && prefs.steward.handle == "team-guide"
+        assert prefs.quick.name == "Ideas" && prefs.quick.color is .Lavender
+        assert std.sys.Fs.read_text(path)? == original.replace("old", "team-guide").replace("before", "Ideas").replace("bad", "lavender")
+        for broken in ["{", "{}[]", r#"{"quickAsk":42}"#, r#"{"quickAsk":{"color":1,"color":2}}"#, r#"{"quickAsk":{},"quickAsk":{}}"#] {
+            std.sys.write_text(path, broken.clone())?
+            let _ = d.key(enter)
+            d.resolve_default()
+            assert !d.cfg.notice.contains("Saved") && d.nav.quick.color is .Lavender && std.sys.Fs.read_text(path)? == broken
+        }
+        std.sys.Fs.remove(path)?
+        let _ = d.key(enter)
+        d.resolve_default()
+        assert WorkbenchPrefs.load()?.quick.color is .Sky
+        assert !valid_quick_name("\n") && !valid_quick_name(std.text.repeat("a", 25)) && valid_quick_name("花園")
+    }
+}
+
+test "configured steward is both spawn placeholder and launch default, never a peer override" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.ask.profile.handle = "guide"
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    let _ = d.key(tui.KeyEvent { code: 'n' })
+    assert d.mode is .SpawnAgent && d.ctx.spawn_handle.is_empty()
+    let app = tui.TestApp.new<Intent>(56, 18)
+    d.test_frame(mut app)
+    assert app.contains("guide")
+    let intent = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+    assert d.plan(intent) is .Some(.SpawnAgent { spec, .. }) && spec.role == "steward" && spec.handle == "guide"
+    d.ctx.spawn_handle.set_text("manual")
+    assert d.spawn_handle() == "manual"
+    d.ctx.spawn_handle.clear()
+    d.ctx.spawn_role = 1
+    assert d.spawn_handle().is_empty()
+}
+
+test "Pinned channel opens normal topics, resets the composer and never parks the previous room" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.draft.set_text("garden draft")
+    d.ask.editor.set_text("hidden modal draft")
+    d.ask.profile.handle = "guide"
+    let _ = d.apply(.ChannelsLoaded { channels: [choice("ch-7", "garden"),
+        Channel { id: "ch-9", name: .Some("why"), ephemeral: true, visibility: "private" }] }, 1)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let _ = d.key(tui.KeyEvent { code: 'k' })
+    assert d.nav.on_quick() && d.key(enter) == .Reload
+    assert d.mode is .Ask && d.ask.editor.is_empty() && d.ask.origin.is_none()
+    d.ask.editor.set_text("scratch")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let .Some(.Ask { ticket, job: .Open(id) }) = d.plan_ask() else { assert false; return }
+    assert id == "ch-9"
+    let _ = d.apply(.Ask { ticket, reply: .Opened(quick_room()) }, 2)
+    assert d.quick_topic() && d.id() == id && d.ask.parked.is_none() && d.ask.editor.text() == "hidden modal draft"
+    assert d.key(esc) == .Stay && d.id() == id
+    assert d.plan(.ToggleVisibility).is_none()
+    // A detour from a topic may open that same ID. Don't fork its reply draft.
+    d.draft.set_text("reply")
+    let _ = d.key(tui.KeyEvent { code: '?' })
+    assert d.ask.origin is .Some(.Read) && d.ask.editor.text() == "hidden modal draft"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let .Some(.Ask { ticket: nested, .. }) = d.plan_ask() else { assert false; return }
+    let _ = d.finish_ask(nested, .Opened(quick_room()), 2)
+    assert d.draft.text() == "reply" && d.key(esc) == .SyncRoom && d.quick_topic() && d.draft.text() == "reply"
+    let _ = d.key(tui.KeyEvent { code: 'a' })
+    assert d.mode is .Context
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    assert d.line.is_some() && !d.command_choices("ext").is_empty()
+    let _ = d.key(esc)
+    assert d.key(tui.KeyEvent { code: 'n' }) == .Notes(.Load)
+    let _ = d.key(esc)
+    assert d.key(tui.KeyEvent { code: 'g' }) == .Reload && d.nav.on_quick()
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.key(enter) == .Open(0)
+    let _ = d.apply(.RoomOpened { room: fixture(1) }, 3)
+    assert d.id() == "ch-7" && d.draft.text() == "garden draft"
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let _ = d.key(tui.KeyEvent { code: 'k' })
+    let _ = d.key(enter)
+    assert d.ask.editor.is_empty() && d.ask.recent.len() == 1
+    d.ask.editor.set_text("new question")
+    let .Some(.Ask { ticket: start, job: .Start { profile, .. } }) = d.plan_ask() else { assert false; return }
+    assert profile.handle == "guide"
+    let room = quick_room()
+    room.id = "ch-10"
+    let session = Session { id: "agent", status: "idle", channel: .Some("ch-10") }
+    let _ = d.finish_ask(start, .Started { room, session, sent: Sent {} }, 4)
+    assert d.quick_topic() && d.id() == "ch-10" && d.ask.parked.is_none()
+    let _ = d.key(tui.KeyEvent { code: 'g' })
+    let _ = d.key(enter)
+    assert d.ask.editor.is_empty() && d.ask.recent[0].id == "ch-10"
+    let _ = d.key(esc)
+    let _ = d.key(esc)
+    let _ = d.key(tui.KeyEvent { code: 'P' })
+    d.ask.name.set_text("kept")
+    let .Some(.Ask { ticket: keep, job: .Promote { id: target, .. } }) = d.plan_ask() else { assert false; return }
+    let _ = d.finish_ask(keep, .Promoted(choice(target, "kept")), 5)
+    assert d.mode is .Read && !d.quick_topic() && d.room is .Some(r) && !r.ephemeral && r.name == "kept"
+    assert d.nav.back() == .Open(0)
+}
+
+test "Pinned late failure recovers without replacing the hidden modal question or resending" {
+    let d = Desk.new(.Some(fixture(1)))
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.open_ask()
+    d.ask.editor.set_text("modal draft")
+    let _ = d.key(esc)
+    let _ = d.open_quick_channel()
+    let app = tui.TestApp.new<Intent>(56, 18)
+    assert d.ask.editor.is_empty() && d.has_drafts()
+    let _ = d.key(tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL })
+    d.test_frame(mut app)
+    assert d.confirm_quit && app.contains("discard unsent drafts?")
+    let _ = d.key(esc)
+    d.ask.editor.set_text("pinned question")
+    let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+    let _ = d.key(esc)
+    assert d.mode is .Channels && d.ask.editor.text() == "modal draft"
+    assert d.finish_ask(ticket, .Failed("No message sent"), 1) is .Some(.ReloadChannels)
+    assert d.mode is .Channels && d.ask.editor.text() == "modal draft"
+    d.test_frame(mut app)
+    assert app.contains("recover draft") && !app.contains("pinned question")
+    let _ = d.key(enter)
+    assert d.ask.editor.text() == "pinned question" && d.ask.review is .Recovered
+    assert d.key(enter) == .Stay && d.plan_ask().is_none()
+    let _ = d.key(esc)
+    let _ = d.open_ask()
+    assert d.ask.editor.text() == "modal draft" && d.ask.review is .Ready
+    d.ask.editor.clear()
+    let _ = d.key(esc)
+    assert d.has_drafts()
+    let _ = d.open_quick_channel()
+    assert d.ask.editor.text() == "pinned question" && d.key(enter) == .Stay
+    let _ = d.key(tui.KeyEvent { code: '!' })
+    assert d.key(enter) == .SubmitAsk
+}
+
+test "Leaving a pinned topic removes its cached private search snippets and jump targets" {
+    let d = Desk.new()
+    d.nav.update([choice("ch-7", "garden")], "")
+    d.open(quick_room())
+    let _ = d.key(tui.KeyEvent { code: '/' })
+    d.search.query.set_text("note")
+    let _ = d.apply(.SearchDone { room_id: "ch-9", query: "note", hits: [
+        SearchHit { channel_id: "ch-9", seq: 1, author: "fern", snippet: "private note" },
+        SearchHit { channel_id: "ch-7", seq: 2, author: "fern", snippet: "garden note" },
+    ] }, 0)
+    assert d.search.visible.len() == 1 && d.search.hits[d.search.visible[0]].channel_id == "ch-9"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    d.open(fixture(1))
+    let _ = d.key(tui.KeyEvent { code: '/' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert !d.search.room_only && d.search.hits.len() == 1 && d.search.visible.len() == 1
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .JumpHit(0) && d.search.hits[0].channel_id == "ch-7"
+    let app = tui.TestApp.new<Intent>(80, 20)
+    d.test_frame(mut app)
+    assert app.contains("garden note") && !app.contains("private note")
 }

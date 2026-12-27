@@ -9,10 +9,25 @@ enum ThemeAction { Save, Reload, Create }
 @derive(Copy, Eq)
 enum ConfigExtension { Usage, Voice, Compaction, External(u64) }
 
+@derive(Copy, Eq)
+enum AgentRow { Backup(BackupTarget), Steward, Name, Color }
+
+fn AgentRow.step(row: AgentRow, down: bool) -> AgentRow {
+    match row {
+        .Backup(.Main) => if down { .Backup(.Small) } else { row },
+        .Backup(.Small) => if down { .Steward } else { .Backup(.Main) },
+        .Steward => if down { .Name } else { .Backup(.Small) },
+        .Name => if down { .Color } else { .Steward },
+        .Color => if down { row } else { .Name },
+    }
+}
+
+enum DefaultChange { Steward(str), Name(str), Color(QuickAccent) }
+
 enum BackupState { Unloaded, Loading, Saving, Ready(Backups), Failed(str) }
 
 @derive(Copy, Eq)
-enum ConfigEdit { None, Topic, AddWorkspace, Prompt, Backup(Option<BackupDriver>) }
+enum ConfigEdit { None, Topic, AddWorkspace, Prompt, Default, Backup(Option<BackupDriver>) }
 
 // Paging and the wheel move independently of keyboard selection.
 @derive(Copy)
@@ -32,7 +47,8 @@ fn ConfigScroll.by(mut s: ConfigScroll, down: bool, amount: u64) {
 struct ConfigState {
     tab: ConfigTab = .Room,
     edit: ConfigEdit = .None,
-    backup_target: BackupTarget = .Main,
+    agent_row: AgentRow = .Backup(.Main),
+    default_change: Option<DefaultChange> = .None,
     backup: BackupState = .Unloaded,
     room_cursor: u64 = 0,
     prompt_cursor: u64 = 0,
@@ -213,10 +229,17 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.cfg.notice = ""
             return .Stay
         }
+        if d.cfg.edit is .Default {
+            if c == terminal.KEY_ENTER && key.kind == terminal.KEY_PRESS {
+                let value = d.cfg.editor.text()
+                d.cfg.default_change = if d.cfg.agent_row is .Steward { .Some(.Steward(value)) } else { .Some(.Name(value.trim())) }
+            } else if d.cfg.editor.handle_key(key) is .Changed { d.cfg.notice = "" }
+            return .Stay
+        }
         if d.cfg.edit is .Backup(driver) {
             if c == terminal.KEY_TAB {
                 let next: Option<BackupDriver> = match driver {
-                    .Some(.Agy) => .Some(.Pi), .Some(.Pi) => if d.cfg.backup_target is .Main { .Some(.Codex) } else { .None },
+                    .Some(.Agy) => .Some(.Pi), .Some(.Pi) => if d.cfg.agent_row is .Backup(.Main) { .Some(.Codex) } else { .None },
                     .Some(.Codex) => .None, .None => .Some(.Agy),
                 }
                 d.cfg.edit = .Backup(next)
@@ -284,6 +307,13 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == '4' { return d.cfg.select_tab(.Agents) }
     if c == '5' { return d.cfg.select_tab(.Extensions) }
     if c == '6' { return d.cfg.select_tab(.Theme) }
+    if tab is .Agents && d.cfg.agent_row is .Color && (c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT || c == terminal.KEY_ENTER) {
+        d.cfg.scroll.follow = true
+        if key.kind == terminal.KEY_PRESS && !d.cfg.scroll.selection_hidden {
+            d.cfg.default_change = .Some(.Color(d.nav.quick.color.step(c != terminal.KEY_LEFT)))
+        }
+        return .Stay
+    }
     if c == terminal.KEY_TAB || c == 'l' || c == terminal.KEY_RIGHT {
         return d.cfg.select_tab(match tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Extensions, .Extensions => .Theme, .Theme => .Room })
     }
@@ -361,11 +391,22 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         .Extensions => return d.extension_key(key),
         .Agents => {
             if c == 'r' { return .LoadBackup }
-            if c == terminal.KEY_DOWN || c == 'j' { d.cfg.backup_target = .Small; d.cfg.notice = "" }
-            if c == terminal.KEY_UP || c == 'k' { d.cfg.backup_target = .Main; d.cfg.notice = "" }
-            if (c == terminal.KEY_ENTER || c == 'e') && key.kind == terminal.KEY_PRESS && d.cfg.backup is .Ready(saved) {
+            let down = c == terminal.KEY_DOWN || c == 'j'
+            if down || c == terminal.KEY_UP || c == 'k' {
+                d.cfg.agent_row = d.cfg.agent_row.step(down)
+                d.cfg.notice = ""
+            }
+            if (c == terminal.KEY_ENTER || c == 'e') && key.kind == terminal.KEY_PRESS {
                 d.cfg.editor = tui.TextInputState.single_line()
-                if saved.get(d.cfg.backup_target) is .Some(fb) {
+                if d.cfg.agent_row is .Steward | .Name {
+                    d.cfg.edit = .Default
+                    d.cfg.editor.set_text(if d.cfg.agent_row is .Steward { d.ask.profile.handle.clone() } else { d.nav.quick.name.clone() })
+                    d.cfg.notice = ""
+                    return .Stay
+                }
+                let .Backup(target) = d.cfg.agent_row else { return .Stay }
+                let .Ready(saved) = d.cfg.backup else { return .Stay }
+                if saved.get(target) is .Some(fb) {
                     d.cfg.edit = .Backup(.Some(fb.driver))
                     d.cfg.editor.set_text(fb.model.clone())
                 } else {
@@ -466,5 +507,32 @@ fn ConfigState.resolve_theme(mut cfg: ConfigState) needs { std.sys.Env, std.sys.
                 cfg.notice = "Not saved · $reason"
             } else { cfg.notice = reason }
         },
+    }
+}
+
+// As with theme selection, publish the new default only after the atomic commit.
+fn Desk.resolve_default(mut d: Desk) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(change) = std.mem.replace(mut d.cfg.default_change, .None) else { return }
+    try {
+        match move change {
+            .Steward(raw) => {
+                let handle = steward_handle(raw) ?? fail Problem { reason: "Use 1–32 letters/digits, - or _; start with alnum" }
+                save_config_setting("defaultSteward", "handle", handle)?
+                d.ask.profile.handle = move handle
+            },
+            .Name(name) => {
+                if !valid_quick_name(name) { fail Problem { reason: "Use 1–24 visible characters" } }
+                save_config_setting("quickAsk", "name", name)?
+                d.nav.quick.name = move name
+            },
+            .Color(color) => {
+                save_config_setting("quickAsk", "color", color.label())?
+                d.nav.quick.color = color
+            },
+        }
+        d.cfg.edit = .None
+        d.cfg.notice = "Saved · config.json"
+    } catch {
+        Problem { reason } => d.cfg.notice = reason,
     }
 }

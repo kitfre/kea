@@ -1,7 +1,7 @@
 namespace kea
 
 priv fn quick_question() -> AskJob {
-    .Start { body: "hello", workspace: "", driver: "pi", model: .None }
+    .Start { body: "hello", workspace: "", profile: AskProfile { driver: "pi" } }
 }
 
 test "Ask worker: start only sends once, after opening the room and starting its agent" {

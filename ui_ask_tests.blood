@@ -4,7 +4,7 @@ namespace kea
 priv fn floating_over_garden(app: tui.TestApp<Intent>) -> bool needs { ActiveTheme } {
     app.row(0).contains("#garden") && app.row(1).contains("@fern") && app.row(2).contains("line 10")
         && terminal.cell_style(app.rt.grid, 2, 1).fg != sky().to_term()
-        && terminal.cell_style(app.rt.grid, 17, 2).fg == mint().to_term()
+        && terminal.cell_style(app.rt.grid, 17, 2).fg == amber().to_term()
 }
 
 test "Ask floats over an unread room, fills a narrow terminal and restores the room on Esc" {
@@ -67,16 +67,16 @@ test "Channels marks the room with a draft both while active and after switching
         let app = tui.TestApp.new<Intent>(60, 14)
         let _ = d.key(tui.KeyEvent { code: 'c' })
         let _ = app.draw { mut v => draw(mut v, mut d, "you") }
-        assert app.row(2).contains("● garden") && app.row(2).contains("✎")
-        assert !app.row(3).contains("✎")
+        assert app.row(4).contains("● garden") && app.row(4).contains("✎")
+        assert !app.row(5).contains("✎")
         let woods = fixture(30)
         woods.id = "ch-8"
         woods.name = "woods"
         d.open(move woods)
         let _ = d.key(tui.KeyEvent { code: 'c' })
         let _ = app.draw { mut v => draw(mut v, mut d, "you") }
-        assert app.row(2).contains("# garden") && app.row(2).contains("✎")
-        assert app.row(3).contains("● woods") && !app.row(3).contains("✎")
+        assert app.row(4).contains("# garden") && app.row(4).contains("✎")
+        assert app.row(5).contains("● woods") && !app.row(5).contains("✎")
     }
 }
 
@@ -134,5 +134,65 @@ test "Ask chat uses one pane even on wide screens and keeps the conversation beh
         d.ask.notice = "Room name taken"
         let _ = app.draw { mut v => draw(mut v, mut d, "you") }
         assert app.contains("Room name taken") && app.contains("garden-plan")
+    }
+}
+
+test "Quick channel rail and defaults follow the palette, filter and resize without a backdrop" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.online = true
+    d.nav.quick = QuickPrefs { name: "Ideas", color: .Rose }
+    let _ = d.apply(.ChannelsLoaded { channels: [choice("ch-7", "garden"),
+        Channel { id: "ch-9", name: .Some("Orchard"), visibility: "private", updated_ms: 300_000, ephemeral: true }] }, 1)
+    d.live.seed([Session { id: "agent", status: "running", channel: .Some("ch-9") }], 1)
+    let app = tui.TestApp.new<Intent>(140, 24)
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    for palette in [0u64, 2u64] {
+        d.cfg.theme.saved = palette
+        d.cfg.revert_preview()
+        let colors = d.cfg.active_theme_colors()
+        for width in [56u16, 140u16] {
+            app.resize(width, 24)
+            let _ = d.key(tui.KeyEvent { code: 'c' })
+            d.test_frame(mut app)
+            assert app.row(2).contains("✦ Ideas") && app.row(2).contains("◐") && app.row(2).contains("1")
+            assert terminal.cell_style(app.rt.grid, 2, 2).fg == colors.rose.to_term()
+            assert app.row(3).contains("───") && app.row(4).contains("● garden")
+            for c in "/gar".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+            d.test_frame(mut app)
+            assert !d.nav.pinned() && !app.contains("✦ Ideas") && d.nav.selected() == "ch-7"
+            let _ = d.key(esc)
+            for c in "/ide".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+            d.test_frame(mut app)
+            assert d.nav.on_quick() && d.nav.visible.len() == 1
+            let mouse = terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 3, row: 2, mods: 0 }
+            assert d.input(mouse, b"") == .Reload && d.mode is .Ask
+            d.test_frame(mut app)
+            assert app.contains("✦ Ideas · Private · 24h") && !app.contains("line 5")
+            assert app.contains("Recent (24h)") && app.contains("Orchard") && app.contains("Esc channels")
+            if width == 140 {
+                assert app.row(2).contains("› ✦ Ideas") && app.contains("kea / channels")
+                assert terminal.cell_style(app.rt.grid, 2, 2).fg == colors.rose.to_term()
+            } else { assert !app.contains("kea / channels") }
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+            let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+            let topic = fixture(10)
+            topic.id = "ch-9"
+            topic.name = "Orchard"
+            topic.ephemeral = true
+            let _ = d.finish_ask(ticket, .Opened(move topic), 2)
+            d.test_frame(mut app)
+            assert app.row(0).contains("✦ Ideas") && app.contains("Private · 24h") && app.contains("P keep")
+            assert app.contains("line 14") && !app.contains("line 5")
+            if width == 140 { assert app.contains("kea / channels") && app.contains("AGENTS") }
+            let _ = d.key(tui.KeyEvent { code: ',' })
+            let _ = d.key(tui.KeyEvent { code: '4' })
+            let _ = d.apply(.BackupLoaded(Backups { main: .None, small: .None }), 2)
+            d.test_frame(mut app)
+            assert app.contains("Main agents") && app.contains("Small agents") && app.contains("DEFAULTS")
+            assert app.contains("Default steward") && app.contains("Quick ask name") && app.contains("Quick ask color")
+            assert app.contains("‹ rose ›  ✦ Ideas") && d.cfg.scroll.limit == 0
+            let _ = d.key(esc)
+            d.open(fixture(1))
+        }
     }
 }

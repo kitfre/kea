@@ -10,6 +10,19 @@ struct Search {
     notice: str = "",
 }
 
+// Cant's global results carry no visibility metadata. The active room is
+// the only exception to the permanent-room allowlist, even for cached hits.
+fn Navigator.searchable(n: Navigator, id: str, active: str) -> bool {
+    if id == active { return true }
+    for ch in n.channels { if ch.id == id { return true } }
+    false
+}
+
+fn Search.restrict(mut s: Search, active: str, nav: Navigator) {
+    s.hits.retain { hit => nav.searchable(hit.channel_id, active) }
+    s.filter(active)
+}
+
 fn Search.filter(mut s: Search, active_room: str) {
     s.visible.clear()
     // Put hits from the active room first; when room_only is true, keep only them.

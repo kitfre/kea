@@ -37,6 +37,12 @@ fn spawn_role_name(idx: u64) -> str {
     if idx % 2 == 0 { "steward" } else { "peer" }
 }
 
+fn Desk.spawn_handle(d: Desk) -> str {
+    let typed = d.ctx.spawn_handle.text().trim()
+    if typed.is_empty() && spawn_role_name(d.ctx.spawn_role) == "steward" { return d.ask.profile.handle.clone() }
+    move typed
+}
+
 fn Context.shown(ctx: Context, cols: u16) -> bool {
     match ctx.dock {
         .Auto => cols >= 132,
@@ -341,7 +347,7 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.ctx.select_row(d.live, agents, row)
     }
     if c == 'a' { d.ctx.dock = .Closed; d.ctx.notice = ""; d.mode = .Read; return .Stay }
-    if c == 'c' { d.mode = .Channels; d.nav.filter(rid); return .Reload }
+    if c == 'c' { return d.browse_channels() }
     if c == 'i' { d.mode = .Write; return .Stay }
     if c == 'n' {
         d.ctx.spawn_driver = 0

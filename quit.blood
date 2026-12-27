@@ -4,6 +4,8 @@ namespace kea
 // The new-question editor is independent and may be hidden behind a chat.
 fn Desk.has_drafts(d: Desk) -> bool {
     if !d.draft.is_empty() || !d.ask.editor.is_empty() { return true }
+    if d.ask.surface is .Channel { modal_editor, .. } && !modal_editor.is_empty() { return true }
+    if !d.ask.failed_questions.is_empty() { return true }
     for id in d.saved.keys_view() {
         if d.saved.get_view(id) is .Some(place) && !place.draft.is_empty() { return true }
     }

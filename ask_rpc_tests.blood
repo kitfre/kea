@@ -19,13 +19,14 @@ test "Ask RPC: explicit empty mounts, neutral cwd, steward options and daemon ti
         assert mounts.next_elem()?.is_none() && req.get_field("message")?.is_none()
         assert !opened.line.contains("/unrelated")
 
-        assert replies.try_send(r#"{"type":"session_started","session":{"id":"s","status":"starting","channelId":"ch-7","driver":"pi","model":"small","handle":"steward","role":"steward","cwd":"/"}}"#) is .Ok(_)
-        let agent = client.start_ask(ch.id, "", "pi", .Some("small"))?
+        assert replies.try_send(r#"{"type":"session_started","session":{"id":"s","status":"starting","channelId":"ch-7","driver":"pi","model":"small","handle":"guide","role":"steward","cwd":"/"}}"#) is .Ok(_)
+        let agent = client.start_ask(ch.id, "", AskProfile { driver: "pi", model: .Some("small"), handle: "guide" })?
         assert agent.id == "s" && agent.model is .Some("small")
         let .Ok(started) = calls.try_recv() else { assert false; return }
         let start = std.json.Cursor.new(started.line)
         assert start.field("type")?.as_str()? == "session_start" && start.field("channel")?.as_str()? == "ch-7"
         assert start.field("cwd")?.as_str()? == "/" && start.field("role")?.as_str()? == "steward"
+        assert start.field("handle")?.as_str()? == "guide"
         assert start.field("model")?.as_str()? == "small" && start.field("driver")?.as_str()? == "pi"
         assert calls.try_recv() is .Err(.Empty)
 
@@ -77,7 +78,7 @@ test "Ask RPC: reject foreign membership, unexpected mounts and a misdirected as
             if bad == "model" { s.model = .None }
             if bad == "cwd" { s.cwd = "/wrong" }
             assert replies.try_send(std.json.encode(Reply.SessionStarted { session: move s })) is .Ok(_)
-            let _ = client.start_ask("ch-7", "/repo", "pi", .Some("small")) ?? continue
+            let _ = client.start_ask("ch-7", "/repo", AskProfile { driver: "pi", model: .Some("small") }) ?? continue
             assert false
         }
     }

@@ -83,9 +83,10 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
                 else if count > 1 { "↓ $count new messages · t" }
                 else if paused { "↑ paused" } else { "● live" }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
-        if d.quick_chat() {
-            v.text("Ask  ", tui.TextOptions { foreground: mint(), bold: true })
-            let scope = if room.visibility != "private" { "Not private" } else if room.ephemeral { "Private · 24h default" } else { "Private" }
+        if d.quick_chat() || d.quick_topic() {
+            let scope = if room.visibility != "private" { "Not private" } else if room.ephemeral { "Private · 24h" } else { "Private" }
+            let title = make_preview(d.quick_title(), cols.saturating_sub(scope.str_width() + label.str_width() + 6))
+            v.text_untrusted("$title  ", tui.TextOptions { foreground: d.nav.quick.color.tint(), bold: true })
             if cols >= 52 {
                 v.text_untrusted(clean_one_line(room.name), tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
             }
@@ -341,6 +342,9 @@ fn hints(d: Desk, narrow: bool) -> str {
             else { "Ctrl+X interrupt & run queued    Esc back" }
         } else if narrow { "Enter send   Esc keep" }
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
+    } else if d.quick_topic() {
+        if narrow { "g channels   P keep   a live   n notes   i reply" }
+        else { "g channels   P keep   ? Ask   a live   n notes   o peek   : commands   i reply" }
     } else if d.quick_chat() {
         if d.ask.editor.is_empty() { "? new   P keep   Esc back" } else { "? draft   P keep   Esc back" }
     } else if queued {
@@ -404,11 +408,11 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) needs
     let tint = if writing || d.browsing() || d.mode is .Search { mint() } else { soft() }
     let lead = if d.browsing() {
         if d.mode is .NewRoom { " ── New Room " }
-        else if d.nav.visible.is_empty() { " ── Channels " }
-        else {
-            let ch = d.nav.channels[d.nav.visible[d.nav.cursor]]
+        else if d.nav.on_quick() { " ── Open ✦ ${d.nav.quick.name} · private " }
+        else if !d.nav.visible.is_empty() && d.nav.visible[d.nav.cursor] is .Room(i) {
+            let ch = d.nav.channels[i]
             " ── Open #${ch.label()} · ${ch.visibility} "
-        }
+        } else { " ── Channels " }
     } else if d.mode is .Search {
         let destination = if d.room is .Some(room) { "#${room.name}" } else { "Rooms" }
         " ── Search · $destination "
@@ -570,7 +574,12 @@ priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { A
         return
     }
     if stage is .AskPage {
-        ask_window(mut v, mut d, session, screen)
+        if d.ask.surface is .Channel { .. } && cols >= 100 {
+            v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                channels(mut v, mut d, RAIL_WIDTH, true)
+                ask_content(mut v, mut d, session, ui.tokens.Area.new(RAIL_WIDTH, 0, cols - RAIL_WIDTH, screen.h))
+            }
+        } else { ask_window(mut v, mut d, session, screen) }
         return
     }
     if stage is .BoardPage {
@@ -609,7 +618,7 @@ priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { A
 
     match stage {
         .ThreeCol => {
-            let left = 24u16
+            let left = RAIL_WIDTH
             let right = 36u16
             v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
                 channels(mut v, mut d, left, true)
@@ -618,7 +627,7 @@ priv fn draw_scene(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { A
             }
         },
         .SplitLeft => {
-            let rail = 24u16
+            let rail = RAIL_WIDTH
             v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
                 channels(mut v, mut d, rail, true)
                 conversation(mut v, mut d, session, ui.tokens.Area.new(rail, 0, cols - rail, screen.h), true)

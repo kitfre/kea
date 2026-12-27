@@ -516,7 +516,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
     if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
     // Keep the foreground view bound to its room, including pending REPL and book search pastes.
     if d.approval.is_some() || d.reset.is_some() || d.line.is_some() || d.colon.is_some()
-        || d.compaction.inspector.is_some() || d.ask.active() || d.mode is .Repl | .Board | .Book {
+        || d.compaction.inspector.is_some() || d.ask.active() || d.mode is .Promote | .Repl | .Board | .Book {
         if outcome is .RoomOpened { .. } | .RoomCreated { .. } | .HitJumped { .. } { return .None }
         if outcome is .RoomOpenFailed { .. } | .RoomCreateFailed { .. } | .HitJumpFailed { .. } { return .None }
     }
@@ -586,6 +586,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             d.projects.sync_channels(channels)
             d.ask.update(channels)
             d.nav.update(move channels, d.id())
+            d.search.restrict(d.id(), d.nav)
             let _ = d.nav.sync_working(d.live.working_channels(d.nav.channels))
         },
         .ChannelsFailed { reason } => {
@@ -745,13 +746,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         },
         .SearchDone { room_id, query, hits, started_ns } => {
             if d.id() != room_id || !d.current_read(room_id, started_ns) { return .None }
-            // Global Cant hits include ephemeral rooms and have no visibility metadata.
-            // Discard their snippets before they can be displayed or selected for JumpHit.
-            hits.retain { hit =>
-                if !d.current_read(hit.channel_id, started_ns) { return false }
-                if hit.channel_id == room_id { return true }
-                for ch in d.nav.channels { if ch.id == hit.channel_id { break true } } else { false }
-            }
+            hits.retain { hit => d.current_read(hit.channel_id, started_ns) && d.nav.searchable(hit.channel_id, room_id) }
             d.search.apply(query, move hits, room_id)
         },
         .SearchFailed { reason } => d.search.notice = "Search: $reason",

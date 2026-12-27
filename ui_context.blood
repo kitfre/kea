@@ -268,11 +268,12 @@ priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) needs { ActiveT
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if f2 { highlight() } else { panel() } }) { mut v =>
         v.text(if f2 { "› handle  " } else { "  handle  " }, tui.TextOptions { foreground: if f2 { mint() } else { soft() } })
         if f2 {
-            tui.text_input(mut v, "spawn-handle", mut d.ctx.spawn_handle, "optional", tui.TextInputOptions {
+            let hint = if rol == "steward" { d.ask.profile.handle.clone() } else { "optional" }
+            tui.text_input(mut v, "spawn-handle", mut d.ctx.spawn_handle, hint, tui.TextInputOptions {
                 height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
             })
         } else {
-            let shown = if d.ctx.spawn_handle.is_empty() { "(default)" } else { d.ctx.spawn_handle.text() }
+            let shown = if rol == "peer" && d.ctx.spawn_handle.is_empty() { "(default)" } else { d.spawn_handle() }
             v.text_untrusted(shown, tui.TextOptions { width: .Fill, foreground: soft() })
         }
     }

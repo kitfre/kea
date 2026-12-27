@@ -1,8 +1,13 @@
 namespace kea
 
-// The composer sits over the current destination. Only a confirmed open parks
-// that room; the normal per-room Place owns both drafts throughout the detour.
+// Only a modal detour owns an origin and parks a room. A channel visit
+// borrows the notebook UI with a fresh editor, then hands off to Desk.open.
+enum AskSurface {
+    Modal,
+    Channel { modal_editor: tui.TextInputState, review: AskReview },
+}
 struct Ask {
+    surface: AskSurface = .Modal,
     origin: Option<Mode> = .None,
     parked: Option<Room> = .None,
     backdrop: Stream = Stream {},
@@ -14,7 +19,9 @@ struct Ask {
     cursor: Option<u64> = .None,
     notice: str = "",
     busy: bool = false,
-    submitted: Option<(u64, str)> = .None, // Only another Start supersedes a detached submission.
+    submitted: Option<(u64, str)> = .None, // Only another modal Start supersedes this submission.
+    channel_starts: Map<u64, str>,
+    failed_questions: Vec<str> = [],
     review: AskReview = .Ready,
     ticket: u64 = 0,
     profile: AskProfile = AskProfile {},
@@ -49,10 +56,47 @@ fn Ask.resume_edit(mut a: Ask) {
 }
 
 fn Ask.new() -> Ask {
-    Ask { editor: tui.TextInputState.multiline(), name: tui.TextInputState.single_line() }
+    Ask { editor: tui.TextInputState.multiline(), name: tui.TextInputState.single_line(), channel_starts: Map.new<u64, str>() }
 }
 
-fn Ask.active(a: Ask) -> bool { a.origin.is_some() }
+fn Ask.active(a: Ask) -> bool { a.origin.is_some() || a.surface is .Channel { .. } }
+
+// A topic opened from the pin is a normal room, not an active detour.
+fn Desk.quick_topic(d: Desk) -> bool { d.room is .Some(r) && r.ephemeral && !d.ask.active() }
+
+fn Desk.open_quick_channel(mut d: Desk) -> Intent {
+    if d.ask.active() { return .Stay }
+    d.nav.query.clear()
+    d.nav.filter("")
+    d.nav.cursor = 0
+    let modal_editor = std.mem.replace(mut d.ask.editor, tui.TextInputState.multiline())
+    d.ask.surface = .Channel { modal_editor, review: d.ask.review }
+    d.ask.resume_edit()
+    d.ask.restore_question()
+    d.ask.workspace = ""
+    d.mode = .Ask
+    .Reload
+}
+
+// A detached failure belongs to the pin, never the hidden modal. Restore it
+// only into an empty composer and require an edit before it can be sent.
+priv fn Ask.restore_question(mut a: Ask) {
+    if !(a.surface is .Channel { .. }) || a.busy || a.cursor.is_some() || !a.editor.is_empty() { return }
+    let text = a.failed_questions.pop() ?? return
+    a.editor.set_text(move text)
+    a.review = .Recovered
+    a.notice = a.review.hint()
+}
+
+priv fn Ask.close_channel_editor(mut a: Ask) {
+    if std.mem.replace(mut a.surface, .Modal) is .Channel { modal_editor, review } {
+        if a.review is .Recovered { a.failed_questions.push(a.editor.text()) }
+        a.editor = move modal_editor
+        a.review = review
+        a.cursor = .None
+        a.workspace = ""
+    }
+}
 
 fn Desk.can_ask(d: Desk) -> bool {
     match d.mode {
@@ -66,8 +110,12 @@ fn Desk.can_ask(d: Desk) -> bool {
 priv fn Desk.restore_origin(mut d: Desk) {
     d.ask.hidden = .Some(d.id())
     let target = if d.ask.parked is .Some(room) { room.id.clone() } else { "" }
-    d.switch_place(target)
-    d.room = std.mem.replace(mut d.ask.parked, .None)
+    // A modal opened from a pinned topic can select that very same ID.
+    // There is only one Place (and one reply draft) for it.
+    if target != d.id() {
+        d.switch_place(target)
+        d.room = std.mem.replace(mut d.ask.parked, .None)
+    } else { d.ask.parked = .None }
     d.ask.backdrop = Stream {}
 }
 
@@ -83,6 +131,12 @@ fn Desk.open_ask(mut d: Desk) -> Intent {
 }
 
 fn Desk.leave_ask(mut d: Desk) -> Intent {
+    if d.ask.surface is .Channel { .. } {
+        d.ask.close_channel_editor()
+        d.ask.busy = false
+        d.mode = .Channels
+        return .Stay
+    }
     let thread = !(d.mode is .Ask)
     if thread { d.restore_origin() }
     d.mode = d.ask.origin ?? .Channels
@@ -105,11 +159,15 @@ priv fn Desk.toggle_ask_workspace(mut d: Desk) {
 
 // A one-shot return target, not a pin or a change to Recent ordering.
 priv fn Ask.tab_recent(mut a: Ask) {
-    if a.cursor.is_some() { a.resume_edit(); return }
+    if a.cursor.is_some() {
+        if a.surface is .Channel { .. } && a.review is .Recovered { a.cursor = .None; a.notice = a.review.hint() }
+        else { a.resume_edit() }
+        return
+    }
     if a.recent.is_empty() { a.missing_recent(); return }
     a.notice = ""
     a.cursor = .Some(0)
-    if std.mem.replace(mut a.hidden, .None) is .Some(id) {
+    if a.surface is .Modal && std.mem.replace(mut a.hidden, .None) is .Some(id) {
         for i in 0..a.recent.len() {
             if a.recent[i].id == id { a.cursor = .Some(i); break }
         }
@@ -120,7 +178,11 @@ fn Desk.ask_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     let press = key.kind == terminal.KEY_PRESS
     if c == terminal.KEY_ESCAPE {
-        if d.mode is .Promote && !d.ask.busy { d.mode = .Read; return .Stay }
+        if d.mode is .Promote && (!d.ask.busy || !d.ask.active()) {
+            d.ask.busy = false
+            d.mode = .Read
+            return .Stay
+        }
         return d.leave_ask()
     }
     if d.ask.busy { return .Stay }
@@ -152,7 +214,7 @@ fn Desk.ask_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 }
 
 fn Desk.plan_ask(mut d: Desk) -> Option<Command> {
-    if d.ask.busy || !d.ask.active() { return .None }
+    if d.ask.busy { return .None }
     let job: AskJob = if d.mode is .Promote {
         let name = d.ask.name.text().trim()
         if name.is_empty() { d.ask.notice = "Enter a room name"; return .None }
@@ -160,7 +222,7 @@ fn Desk.plan_ask(mut d: Desk) -> Option<Command> {
         if !room.ephemeral { d.ask.notice = "Already kept"; return .None }
         d.ask.notice = "Keeping room…"
         .Promote { id: room.id.clone(), name }
-    } else if !(d.mode is .Ask) { return .None }
+    } else if !(d.mode is .Ask) || !d.ask.active() { return .None }
     else if d.ask.cursor is .Some(i) {
         if i >= d.ask.recent.len() { return .None }
         d.ask.notice = "Opening…"
@@ -170,11 +232,14 @@ fn Desk.plan_ask(mut d: Desk) -> Option<Command> {
         let body = d.ask.editor.text().trim()
         if body.is_empty() { return .None }
         d.ask.notice = "Starting private chat…"
-        .Start { body, workspace: d.ask.workspace.clone(), driver: d.ask.profile.driver.clone(), model: d.ask.profile.model.clone() }
+        .Start { body, workspace: d.ask.workspace.clone(), profile: d.ask.profile.clone() }
     }
     d.ask.ticket += 1
     d.ask.busy = true
-    if job is .Start { .. } { d.ask.submitted = .Some((d.ask.ticket, d.ask.editor.text())) }
+    if job is .Start { .. } {
+        if d.ask.surface is .Channel { .. } { d.ask.channel_starts.insert(d.ask.ticket, d.ask.editor.text()) }
+        else { d.ask.submitted = .Some((d.ask.ticket, d.ask.editor.text())) }
+    }
     .Some(.Ask { ticket: d.ask.ticket, job: move job })
 }
 
@@ -182,11 +247,20 @@ fn Desk.finish_ask(mut d: Desk, ticket: u64, move reply: AskReply, now_ns: u64) 
     // Esc detaches the UI, not a potentially committed write. A late result
     // may refresh Recent but must never open a room or clear a newer draft.
     let active = d.ask.busy && ticket == d.ask.ticket
+    if d.ask.channel_starts.remove(ticket) is .Some(text) && !active && reply is .Failed(_) {
+        d.ask.failed_questions.push(move text)
+        d.ask.restore_question()
+    }
     if d.ask.submitted is .Some((id, text)) && id == ticket {
-        if !active && reply is .Failed(_) && d.ask.editor.is_empty() {
-            d.ask.editor.set_text(text.clone())
-            d.ask.review = .Recovered
-            if !d.ask.busy && d.mode is .Ask { d.ask.notice = d.ask.review.hint() }
+        if !active && reply is .Failed(_) {
+            if std.mem.replace(mut d.ask.surface, .Modal) is .Channel { modal_editor, review } {
+                if modal_editor.is_empty() { modal_editor.set_text(text.clone()); review = .Recovered }
+                d.ask.surface = .Channel { modal_editor, review }
+            } else if d.ask.editor.is_empty() {
+                d.ask.editor.set_text(text.clone())
+                d.ask.review = .Recovered
+                if !d.ask.busy && d.mode is .Ask { d.ask.notice = d.ask.review.hint() }
+            }
         }
         d.ask.submitted = .None
     }
@@ -198,11 +272,12 @@ fn Desk.finish_ask(mut d: Desk, ticket: u64, move reply: AskReply, now_ns: u64) 
         .Failed(reason) => { d.ask.notice = reason; return .Some(.ReloadChannels) },
         .Promoted(channel) => {
             if !(d.mode is .Promote) || channel.id != d.id() { return .None }
-            if d.ask.parked is .Some(old) { d.nav.previous = .Some(old.id.clone()) }
+            if d.ask.parked is .Some(old) && !old.ephemeral { d.nav.previous = .Some(old.id.clone()) }
             d.ask.parked = .None
             d.ask.backdrop = Stream {}
             d.ask.origin = .None
             d.reset_room_panels()
+            d.ask.recent.retain { ch => ch.id != channel.id }
             d.apply_channel_meta(move channel)
             d.mode = .Read
             d.status = "Kept as a private room"
@@ -213,14 +288,29 @@ fn Desk.finish_ask(mut d: Desk, ticket: u64, move reply: AskReply, now_ns: u64) 
                 if report.peer == session.id && report.status == "failed" { delivery_failed = true }
             }
             if d.live.find_agent(session.id).is_none() { let _ = d.live.upsert_session(move session, now_ns) }
+            // Make the confirmed topic immediately reachable while Sync is in flight.
+            if d.ask.surface is .Channel { .. } {
+                let ms = if sent.message is .Some(m) { m.ms } else { 0u64 }
+                let recent: Vec<Channel> = [Channel { id: room.id.clone(), name: .Some(room.name.clone()), visibility: room.visibility.clone(),
+                    ephemeral: true, updated_ms: ms }]
+                for old in move std.mem.replace(mut d.ask.recent, []) { if old.id != room.id { recent.push(move old) } }
+                d.ask.recent = move recent
+            }
             let _ = d.live.record_sent(room.id, d.ask.editor.text(), sent)
             d.ask.editor.clear()
             move room
         },
         .Opened(room) => move room,
     }
+    if d.ask.surface is .Channel { .. } {
+        d.ask.close_channel_editor()
+        d.open(move room)
+        d.nav.cursor = 0
+        if delivery_failed { d.status = "Posted · assistant delivery failed" }
+        return .Some(.Sync { active_room: d.id() })
+    }
     d.ask.hidden = .None
-    d.switch_place(room.id)
+    if room.id != d.id() { d.switch_place(room.id) }
     d.ask.parked = std.mem.replace(mut d.room, .None)
     d.refresh(move room)
     if delivery_failed { d.status = "Posted · assistant delivery failed" }

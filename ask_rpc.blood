@@ -13,8 +13,8 @@ priv enum AskRpc {
     ChannelUpdate { channel: str, session_id: str, name: str, visibility: str, ephemeral: bool },
 }
 
-// Mirror Cant's normalize_room_name so a confirmed rename can be compared exactly.
-priv fn ask_slug(text: str) -> str {
+// Cant uses the same slug rules for room names and peer handles.
+fn ask_slug(text: str) -> str {
     let out = ""
     let dash = false
     for c in text.chars() {
@@ -67,17 +67,17 @@ priv fn Client.create_ask(client: Client, move name: Option<str>, workspace: str
     fail Problem { reason: "Private quick chat not confirmed" }
 }
 
-fn Client.start_ask(client: Client, id: str, workspace: str, driver: str, model: Option<str>) -> Session
+fn Client.start_ask(client: Client, id: str, workspace: str, profile: AskProfile) -> Session
     needs { Cant } fails { Problem } {
     if !id.starts_with("ch-") || id.len() <= 3 { fail Problem { reason: "Invalid quick chat ID" } }
     let cwd = ask_cwd(workspace.trim())
     let reply = client.exchange_json(AskRpc.SessionStart {
-        channel: id.clone(), cwd: cwd.clone(), driver: driver.clone(), model: model.clone(),
-        handle: "steward", role: "steward",
+        channel: id.clone(), cwd: cwd.clone(), driver: profile.driver.clone(), model: profile.model.clone(),
+        handle: profile.handle.clone(), role: "steward",
     }, SLOW_RPC_NS)?
     if reply is .SessionStarted { session } && session.channel is .Some(room) && room == id
         && !session.id.trim().is_empty() && session.id != client.session && session.role == "steward"
-        && session.cwd == cwd && session.driver == driver && (model.is_none() || session.model == model)
+        && session.cwd == cwd && session.driver == profile.driver && (profile.model.is_none() || session.model == profile.model)
         && (session.status == "starting" || session.status == "idle" || session.status == "running") {
         return session.clone()
     }

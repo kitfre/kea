@@ -1,17 +1,76 @@
 namespace kea
 
-// Read only Kea's model preference, never its prompts or project context.
-@derive(std.Json)
-struct AskProfile { driver: str = "agy", model: Option<str> = .None }
+// Only launch options cross into the worker, never prompts or UI settings.
+struct AskProfile { driver: str = "agy", model: Option<str> = .None, handle: str = "steward" }
 
-@derive(std.Json)
-struct AskConfig { @std.Json(rename: "defaultSteward") steward: AskProfile = AskProfile {} }
+@derive(Copy, Eq)
+enum QuickAccent { Amber, Lavender, Sky, Rose, Mint }
+
+fn QuickAccent.label(color: QuickAccent) -> str {
+    match color { .Amber => "amber", .Lavender => "lavender", .Sky => "sky", .Rose => "rose", .Mint => "mint" }
+}
+
+fn QuickAccent.step(color: QuickAccent, next: bool) -> QuickAccent {
+    match color {
+        .Amber => if next { .Lavender } else { .Mint },
+        .Lavender => if next { .Sky } else { .Amber },
+        .Sky => if next { .Rose } else { .Lavender },
+        .Rose => if next { .Mint } else { .Sky },
+        .Mint => if next { .Amber } else { .Rose },
+    }
+}
+
+fn QuickAccent.tint(color: QuickAccent) -> tui.Color needs { ActiveTheme } {
+    match color { .Amber => amber(), .Lavender => lavender(), .Sky => sky(), .Rose => rose(), .Mint => mint() }
+}
+
+struct QuickPrefs { name: str = "ask", color: QuickAccent = .Amber }
+struct WorkbenchPrefs { steward: AskProfile = AskProfile {}, quick: QuickPrefs = QuickPrefs {} }
+
+// Reject invalid input before canonicalizing: don't silently drop disallowed characters.
+fn steward_handle(handle: str) -> Option<str> {
+    if handle.is_empty() || handle.len() > 32 { return .None }
+    let first = true
+    for c in handle.chars() {
+        if c >= 128 || (!std.text.is_ascii_alnum(c.to_u8()) && (first || (c != '-' && c != '_'))) { return .None }
+        first = false
+    }
+    .Some(ask_slug(handle))
+}
+
+fn valid_quick_name(name: str) -> bool {
+    if terminal.has_term_hazard(name) || name.str_width() == 0 { return false }
+    let n = 0u64
+    for _ in name.chars() { n += 1 }
+    n <= 24
+}
+
+// One malformed display preference must not silently change the driver or model.
+fn WorkbenchPrefs.load() -> WorkbenchPrefs needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let prefs = WorkbenchPrefs {}
+    let dir = config_dir() ?? return move prefs
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/config.json", MAX_CONFIG_BYTES)?
+    let root = std.json.Value.parse_bytes(bytes.view_of())?
+    if root.get_view("defaultSteward") is .Some(s) {
+        if s.get_view("driver") is .Some(v) && v.as_str() is .Some(driver) { prefs.steward.driver = driver.clone() }
+        if s.get_view("model") is .Some(v) && v.as_str() is .Some(model) { prefs.steward.model = .Some(model.clone()) }
+        if s.get_view("handle") is .Some(v) && v.as_str() is .Some(raw) && steward_handle(raw) is .Some(handle) {
+            prefs.steward.handle = move handle
+        }
+    }
+    if root.get_view("quickAsk") is .Some(q) {
+        if q.get_view("name") is .Some(v) && v.as_str() is .Some(name) && valid_quick_name(name.trim()) {
+            prefs.quick.name = name.trim()
+        }
+        if q.get_view("color") is .Some(v) && v.as_str() is .Some(color) {
+            for c in [QuickAccent.Amber, .Lavender, .Sky, .Rose, .Mint] {
+                if c.label() == color { prefs.quick.color = c; break }
+            }
+        }
+    }
+    move prefs
+}
 
 fn AskProfile.load() -> AskProfile needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
-    let dir = if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(root) && root.starts_with("/") { root.clone() }
-              else if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") { "$home/.config" }
-              else { return AskProfile {} }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/kea/config.json", MAX_CONFIG_BYTES)?
-    let config = std.json.decode_bytes<AskConfig>(bytes.view_of())?
-    config.steward
+    WorkbenchPrefs.load()?.steward
 }

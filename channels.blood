@@ -1,9 +1,13 @@
 namespace kea
 
+@derive(Copy, Eq)
+enum ChannelRow { Quick, Room(u64) }
+
 // The cursor belongs to the filtered list, never to the send destination.
 struct Navigator {
+    quick: QuickPrefs = QuickPrefs {},
     channels: Vec<Channel> = [],
-    visible: Vec<u64> = [],
+    visible: Vec<ChannelRow> = [.Quick],
     cursor: u64 = 0,
     query: tui.TextInputState,
     new_name: tui.TextInputState,
@@ -71,9 +75,13 @@ fn Channel.label(ch: Channel) -> view str {
     ch.id
 }
 
+fn Navigator.pinned(n: Navigator) -> bool { !n.visible.is_empty() && n.visible[0] is .Quick }
+
+fn Navigator.on_quick(n: Navigator) -> bool { n.cursor == 0 && n.pinned() }
+
 fn Navigator.selected(n: Navigator) -> str {
-    if n.visible.is_empty() { return "" }
-    n.channels[n.visible[n.cursor]].id.clone()
+    if !n.visible.is_empty() && n.visible[n.cursor] is .Room(i) { return n.channels[i].id.clone() }
+    ""
 }
 
 fn Navigator.filter(mut n: Navigator, prefer: str) {
@@ -81,19 +89,24 @@ fn Navigator.filter(mut n: Navigator, prefer: str) {
     if needle.starts_with("#") { needle = needle[1..needle.len()].clone() }
     n.visible.clear()
     n.cursor = 0
+    if std.text.lower(n.quick.name).contains(needle) { n.visible.push(.Quick) }
+    // Keep Home's first real room as the default on an unfiltered load.
+    let prefer_room = needle.is_empty()
     for i in 0..n.channels.len() {
         let ch = n.channels[i]
         let name = std.text.lower(ch.label())
         if !needle.is_empty() && !name.contains(needle) && !ch.id.contains(needle) { continue }
         // A typed “kea” should beat “demo-kea”; a list refresh keeps the chosen ID.
         let exact = !needle.is_empty() && (name == needle || ch.id == needle)
-        if ch.id == prefer || (prefer.is_empty() && exact) { n.cursor = n.visible.len() }
-        n.visible.push(i)
+        if prefer_room || ch.id == prefer || (prefer.is_empty() && exact) { n.cursor = n.visible.len() }
+        prefer_room = false
+        n.visible.push(.Room(i))
     }
     n.notice = ""
 }
 
 fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) {
+    let quick = n.on_quick() && !n.channels.is_empty()
     let selected = n.selected()
     // Adjacent, back and direct opens index channels, not just the visible rows.
     channels.retain { ch => !ch.ephemeral }
@@ -104,9 +117,11 @@ fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) 
     for ch in channels { n.reconcile(ch.id, ch.unread) }
     n.channels = move channels
     n.filter(if selected.is_empty() { active } else { selected })
+    if quick && n.pinned() { n.cursor = 0 }
 }
 
 fn Navigator.remove(mut n: Navigator, id: str) {
+    let quick = n.on_quick() && !n.channels.is_empty()
     let selected = n.selected()
     n.channels.retain { ch => ch.id != id }
     n.working.retain { room => room != id }
@@ -114,6 +129,7 @@ fn Navigator.remove(mut n: Navigator, id: str) {
     let _ = n.last_seq.remove(id)
     if n.previous is .Some(old) && old == id { n.previous = .None }
     n.filter(selected)
+    if quick && n.pinned() { n.cursor = 0 }
 }
 
 fn Navigator.step(mut n: Navigator, down: bool) {
@@ -142,7 +158,40 @@ fn Navigator.back(n: Navigator) -> Intent {
     .Stay
 }
 
+// Only permanent rows scroll. Share the offset with mouse hit testing.
+fn Navigator.window_start(n: Navigator, height: u64) -> u64 {
+    let first = if n.pinned() { 1u64 } else { 0u64 }
+    std.num.max(first, std.num.min(n.cursor.saturating_sub(height / 2), n.visible.len().saturating_sub(height)))
+}
+
+fn Desk.rail_click(mut d: Desk, col: u32, row: u32) -> Option<Intent> {
+    if d.voice.recording() || d.peek_visible() || d.mode is .NewRoom || d.ask.origin.is_some() { return .None }
+    let stage = d.stage(d.cols)
+    let notebook = d.ask.surface is .Channel { .. }
+    let docked = stage is .ThreeCol | .SplitLeft || (notebook && d.cols >= 100)
+    if !(stage is .Channels) && !(docked && col < RAIL_WIDTH.to_u32()) { return .None }
+    if !(d.mode is .Channels | .Filter | .Read | .Write | .Ask) || d.ask.busy { return .None }
+    if row == 2 && d.nav.pinned() { return .Some(d.open_quick_channel()) }
+    let first = if d.nav.pinned() { 4u64 } else { 2u64 }
+    let height = d.rows.to_u64().saturating_sub(first + 1)
+    let y = row.to_u64()
+    if y < first || y >= first + height { return .None }
+    let i = d.nav.window_start(height) + y - first
+    if i >= d.nav.visible.len() { return .None }
+    let .Room(index) = d.nav.visible[i] else { return .None }
+    if notebook { let _ = d.leave_ask() }
+    d.nav.cursor = i
+    .Some(.Open(index))
+}
+
 fn Desk.browsing(d: Desk) -> bool { d.mode is .Channels | .Filter | .NewRoom }
+
+fn Desk.browse_channels(mut d: Desk) -> Intent {
+    d.mode = .Channels
+    d.nav.filter(d.id())
+    if d.quick_topic() { d.nav.cursor = 0 }
+    .Reload
+}
 
 fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
@@ -177,13 +226,22 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     let typing = d.mode is .Filter
     if c == terminal.KEY_ESCAPE {
-        if typing { d.mode = .Channels; d.nav.query.clear(); d.nav.filter(d.nav.selected()) }
+        if typing {
+            let quick = d.nav.on_quick()
+            d.mode = .Channels
+            d.nav.query.clear()
+            d.nav.filter(d.nav.selected())
+            if quick { d.nav.cursor = 0 }
+        }
         else if d.room.is_some() { d.mode = .Read; d.nav.filter(d.id()) }
         return .Stay
     }
     if c == terminal.KEY_ENTER {
-        if key.kind == terminal.KEY_PRESS && !d.nav.visible.is_empty() { return .Open(d.nav.visible[d.nav.cursor]) }
-        return .Stay
+        if key.kind != terminal.KEY_PRESS || d.nav.visible.is_empty() { return .Stay }
+        return match d.nav.visible[d.nav.cursor] {
+            .Quick => d.open_quick_channel(),
+            .Room(index) => .Open(index),
+        }
     }
     if c == terminal.KEY_UP || c == terminal.KEY_DOWN { d.nav.step(c == terminal.KEY_DOWN); return .Stay }
     if typing {

@@ -5,7 +5,7 @@ namespace kea
 fn Ask.update(mut a: Ask, channels: Vec<Channel>) {
     let recent = Vec.new<Channel>()
     for ch in channels {
-        if ch.ephemeral && ch.visibility == "private" { recent.push(ch.clone()) }
+        if ch.ephemeral && ch.visibility == "private" && !ch.closed && ch.archived_at.is_none() { recent.push(ch.clone()) }
     }
     recent.sort_by { x, y =>
         if x.updated_ms != y.updated_ms { return if x.updated_ms > y.updated_ms { .Less } else { .Greater } }
