@@ -4,7 +4,7 @@ fn draw_command_line(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme }
     let .Some(line) = std.mem.replace(mut d.line, .None) else { return }
     let query = line.query()
     let room = d.mode is .Read
-    let items = command_choices(query, room, d.extensions.compaction)
+    let items = d.command_choices(query)
     let count = items.len()
     let cursor = line.selected ?? 0
     let width = v.cols
@@ -17,6 +17,7 @@ fn draw_command_line(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme }
         else if count > 0 { keys.clone() }
         else if query.starts_with("book ") { "Unknown chapter · try :book for the list" }
         else if !room { "Home: :book · :lang default · :help · :quit" }
+        else if query.starts_with("ext ") { "Unknown extension · :ext to browse" }
         else if query.starts_with("lang ") { "Try :lang then Tab for options" }
         else { "Unknown command · try :help" }
     line.editor.sync_scroll(if width > 2 { width - 2 } else { 1u16 }, 1)

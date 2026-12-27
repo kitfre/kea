@@ -169,3 +169,95 @@ test "file peek: narrow diff keeps source anchors and search backgrounds over sy
         assert d.peek.hits.is_empty() && d.peek.current_line() == 10
     }
 }
+
+priv fn peek_reply(mut d: Desk) -> Outcome needs { std.sys.Fs, PeekVcs } {
+    let .Some(.LoadPeek { ticket, target, pinned_rev }) = d.plan(.LoadPeek) else {
+        assert false
+        return .PeekLoaded { ticket: 0, data: FilePeekData {} }
+    }
+    .PeekLoaded { ticket, data: read_file_peek(target, pinned_rev) }
+}
+
+test "file peek: older creations survive close and reopen; only matching revisions mark the file" {
+    let log = "aabbccdd change\n1234abcdef12 plant the first sapling in the orchard\n"
+    let blobs = Map.new<str, str>()
+    blobs.insert("@-", "fn pear() {}\n")
+    blobs.insert("aabbccdd", "fn pear() {}\n")
+    blobs.insert("aabbccdd-", "fn seed() {}\nfn grow() {}\n")
+    blobs.insert("1234abcdef12", "fn seed() {}\nfn grow() {}\n")
+    provide { ActiveTheme.Default, std.sys.MemFs, PeekVcs.Revisions(PeekRepo.Jj, log, blobs) } {
+        let d = peek_desk("")
+        let target = FileTarget { path: "/demo.rs", label: "demo.rs" }
+        std.sys.write_text(target.path, "fn pear() {}\n")?
+        let _ = d.open_peek(target)
+        let first = peek_reply(mut d)
+        let _ = d.apply(move first, 0)
+        assert d.peek_key(tui.KeyEvent { code: '<' }) == .LoadPeek
+        let older = peek_reply(mut d)
+        let _ = d.apply(move older, 0)
+        assert d.peek.diff_mode && d.peek.changes.marks.is_empty() && d.peek.changes.old_lines.is_empty()
+        assert d.peek.visible_spans()[1][0].tone is .Keyword && d.peek.lines == ["fn pear() {}"]
+        let app = tui.TestApp.new<Intent>(42, 9)
+        for width in [42u16, 56u16] {
+            app.resize(width, 9)
+            let _ = app.draw { mut v => draw_peek(mut v, mut d.peek, "", width, 9, true) }
+            assert app.contains("Diff 1234abcd (2/2)") && app.contains("< > rev")
+            assert app.contains("+fn seed") && app.contains("+fn grow") && !app.contains("pear")
+            assert app.row(0).str_width() <= width.to_u64() && app.row(8).str_width() <= width.to_u64()
+            if width == 56 { assert app.contains("plant the first") }
+        }
+        d.peek.search_editor.set_text("grow")
+        d.peek.find()
+        assert d.peek.hits == [2u64]
+        assert d.peek_key(tui.KeyEvent { code: '<' }) == .Stay && d.peek_notice.contains("oldest")
+        let _ = d.peek_key(tui.KeyEvent { code: 'd' })
+        let _ = app.draw { mut v => draw_peek(mut v, mut d.peek, "", 56, 9, true) }
+        assert app.contains("1 │ fn pear") && !app.contains("+ 1 │") && d.peek.hits.is_empty()
+        let _ = d.peek_key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = d.open_peek(FileTarget { path: "/other.rs" })
+        assert !d.peek.diff_mode
+        let _ = d.open_peek(target)
+        d.peek.layout(42, 9)
+        let reopened = peek_reply(mut d)
+        let _ = d.apply(move reopened, 0)
+        assert d.peek.diff_mode && d.peek.changes.active == .Some("1234abcdef12")
+        assert d.peek_key(tui.KeyEvent { code: '>' }) == .LoadPeek
+        let newest = peek_reply(mut d)
+        let _ = d.apply(move newest, 0)
+        assert d.peek.changes.active == .Some("aabbccdd") && d.peek.changes.marks == [PeekMark.Modified]
+        std.sys.write_text(target.path, "fn cherry() {}\n")?
+        assert d.peek_key(tui.KeyEvent { code: '>' }) == .LoadPeek && d.peek.pinned_revs.is_empty()
+        let working = peek_reply(mut d)
+        let _ = d.apply(move working, 0)
+        assert d.peek.diff_mode && d.peek.changes.active.is_none() && d.peek.visible_lines() == ["fn cherry() {}"]
+        assert d.peek_key(tui.KeyEvent { code: '>' }) == .Stay && d.peek_notice.contains("newest")
+    }
+}
+
+test "file peek: rapid revision steps use the pending pin and reject superseded tickets" {
+    let log = "11111111 new\n22222222 middle\n33333333 initial\n"
+    let blobs = Map.new<str, str>()
+    blobs.insert("HEAD", "one")
+    blobs.insert("11111111", "one")
+    blobs.insert("22222222", "two")
+    blobs.insert("33333333", "three")
+    provide { std.sys.MemFs, PeekVcs.Revisions(PeekRepo.Git, log, blobs) } {
+        let d = peek_desk("")
+        std.sys.write_text("/demo.rs", "working")?
+        let _ = d.open_peek(FileTarget { path: "/demo.rs" })
+        let first = peek_reply(mut d)
+        let _ = d.apply(move first, 0)
+        assert d.peek_key(tui.KeyEvent { code: '<' }) == .LoadPeek
+        let a = peek_reply(mut d)
+        assert d.peek_key(tui.KeyEvent { code: '<' }) == .LoadPeek
+        let b = peek_reply(mut d)
+        assert d.peek_key(tui.KeyEvent { code: ',', mods: terminal.MOD_SHIFT }) == .LoadPeek
+        let c = peek_reply(mut d)
+        let _ = d.apply(move b, 0)
+        assert d.peek.loading
+        let _ = d.apply(move c, 0)
+        let _ = d.apply(move a, 0)
+        assert !d.peek.loading && d.peek.diff_mode && d.peek.changes.active == .Some("33333333")
+        assert d.peek.visible_lines() == ["three"]
+    }
+}

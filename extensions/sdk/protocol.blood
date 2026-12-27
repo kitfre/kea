@@ -1,48 +1,58 @@
 namespace kea_ext
 
-@derive(bind.Pack, Copy, Eq)
+@derive(std.Json, Copy, Eq)
 pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate, Lifecycle(LifecycleEvent), Compaction(CompactionSample) }
 
-@derive(bind.Pack, Copy)
+@derive(std.Json, Copy)
 pub struct Viewport { columns: u64, rows: u64 }
 
-@derive(bind.Pack)
+@derive(std.Json)
 pub struct View {
     text: str = "",
     dashboard: Option<Dashboard> = .None,
     setup: Option<Setup> = .None,
 }
 
-@derive(bind.Pack)
+@derive(std.Json)
 pub enum Effect { None, Notice(str), Refresh, OpenSelected, Lifecycle(LifecycleAction), Compaction(CompactionPlan) }
 
-pub struct Transition<S> { state: S, effect: Effect = .None }
-
-// kea_v3 is positional. The host holds the state bytes but never interprets them.
-@derive(bind.Pack, Copy)
+@derive(std.Json, Copy)
 pub enum Hook { Update(Event), Render }
 
-@derive(bind.Pack)
 pub struct Request {
     state: Option<buf<u8>>,
     hook: Hook,
     viewport: Viewport,
 }
 
-@derive(bind.Pack)
 pub struct Reply { state: buf<u8>, view: View, effect: Effect }
 
-pub fn encode<T: bind.Pack>(value: T) -> buf<u8> {
-    let out = std.buf.new<u8>()
-    value.pack(mut out)
-    move out
+// JSON is private to the native bridge. Base64 keeps a full 2048-byte state
+// within the 4096-byte frame, including when every byte is 255.
+@derive(std.Json)
+struct WireRequest { state: Option<str>, hook: Hook, viewport: Viewport }
+
+@derive(std.Json)
+struct WireReply { state: str, view: View, effect: Effect }
+
+pub fn Request.encode(req: Request) -> str {
+    let state: Option<str> = match req.state {
+        .Some(bytes) => .Some(std.enc.base64_str(bytes.view_of(), .Standard)),
+        .None => .None,
+    }
+    std.json.encode(WireRequest { state: move state, hook: req.hook, viewport: req.viewport })
 }
 
-pub fn decode<T: bind.Pack>(bytes: [u8]) -> T fails { std.Malformed } {
-    let r = try { bind.reader(bytes)? } catch {
-        bind.TooLarge { .. } => fail std.Malformed { at: 0 },
-    }
-    let value: T = bind.Pack.unpack(bytes, mut r)?
-    bind.finished(bytes, r)?
-    move value
+pub fn Reply.encode(reply: Reply) -> str {
+    std.json.encode(WireReply {
+        state: std.enc.base64_str(reply.state.view_of(), .Standard),
+        view: reply.view.clone(), effect: reply.effect.clone(),
+    })
+}
+
+pub fn decode_reply(bytes: [u8]) -> Reply fails { std.json.Bad, std.Malformed } {
+    let reply = std.json.decode<WireReply>(std.text.from_utf8_slice(bytes)?)?
+    let state = std.buf.new<u8>()
+    let _ = std.enc.base64_decode(reply.state, .Standard, mut state)?
+    Reply { state: move state, view: move reply.view, effect: move reply.effect }
 }

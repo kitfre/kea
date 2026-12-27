@@ -60,6 +60,7 @@ fn Arrivals.observe(mut a: Arrivals, messages: Vec<Message>) -> u64 {
 
 struct Stream {
     colors: ThemeColors = ThemeColors.frappe(),
+    known_refs: KnownRefs = KnownRefs {},
     pick: ChatPick = ChatPick {},
     history: Vec<Row> = [],
     history_blocks: Vec<Block> = [],
@@ -121,16 +122,17 @@ priv fn Stream.append_message(mut s: Stream, room: Room, b: Block, previous: Opt
 }
 
 fn Stream.layout(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply> = [],
-    session: str = "", colors: ThemeColors = ThemeColors.frappe()) {
-    provide { ActiveTheme.With(colors) } { stream.wrap(room, width, height, replies, session) }
+    session: str = "", colors: ThemeColors = ThemeColors.frappe(), known: KnownRefs = KnownRefs {}) {
+    provide { ActiveTheme.With(colors) } { stream.wrap(room, width, height, replies, session, known) }
 }
 
-priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply>, session: str) needs { ActiveTheme } {
+priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, replies: Vec<LiveReply>, session: str, known: KnownRefs) needs { ActiveTheme } {
     let spaced = height >= 12
     if spaced != (stream.height >= 12) { stream.live_dirty = true }
     stream.height = height
-    if stream.width != width || stream.viewer != session || stream.colors != ActiveTheme.colors() {
+    if stream.width != width || stream.viewer != session || stream.colors != ActiveTheme.colors() || stream.known_refs != known {
         stream.colors = ActiveTheme.colors()
+        stream.known_refs = known.clone()
         stream.viewer = session.clone()
         stream.width = width
         stream.history.clear()
@@ -155,7 +157,7 @@ priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, rep
             let rail = if m.sender == session { ChatRail.Mine }
                 else if m.origin.is_some() { ChatRail.Visitor } else { ChatRail.Plain }
             let body_width = if rail is .Mine { std.num.max(1u64, width.saturating_sub(5)) } else { width }
-            markdown(mut stream.history, m, body_width)
+            markdown(mut stream.history, m, body_width, stream.known_refs)
             stream.history_blocks.push(Block { item, start, end: stream.history.len(), rail })
         }
         stream.live_dirty = true
@@ -183,7 +185,7 @@ priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, rep
         let seq = LIVE_SEQ_BASE + slot
         // Another room's reply can disappear and shift global slots without invalidating this layout.
         stream.live_rows.push(Row { at: Anchor { seq }, content: .LiveByline(replies[item.index].author.clone()) })
-        markdown_body(mut stream.live_rows, seq, replies[item.index].text, width)
+        markdown_body(mut stream.live_rows, seq, replies[item.index].text, width, false, stream.known_refs)
         // Mark the growing edge with a subtle cursor on the final body row.
         if stream.live_rows.len() > start + 1 {
             let last = stream.live_rows.len() - 1

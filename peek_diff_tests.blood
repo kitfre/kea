@@ -1,7 +1,26 @@
 namespace kea
 
 layer PeekVcs.Scripted(parent: Option<PeekParent>): PeekVcs {
-    fn parent_file(path: str) -> Option<PeekParent> { parent.clone() }
+    fn checkout(path: str) -> Option<PeekCheckout> {
+        let .Some(base) = parent else { return .None }
+        .Some(PeekCheckout { repo: base.repo, dir: "/", rel: path.clone() })
+    }
+    fn history(file: PeekCheckout) -> str { "" }
+    fn blob(file: PeekCheckout, rev: str) -> PeekBlob {
+        if parent is .Some(base) { return .Text(base.text.clone()) }
+        .Unavailable
+    }
+}
+
+layer PeekVcs.Revisions(repo: PeekRepo, log: str, blobs: Map<str, str>): PeekVcs {
+    fn checkout(path: str) -> Option<PeekCheckout> {
+        .Some(PeekCheckout { repo, dir: "/", rel: path.clone() })
+    }
+    fn history(file: PeekCheckout) -> str { log.clone() }
+    fn blob(file: PeekCheckout, rev: str) -> PeekBlob {
+        if blobs.lookup(rev) is .Some(text) { return .Text(move text) }
+        .Missing
+    }
 }
 
 test "file peek: nearest checkout, jj before git, literal root-relative operands" {
@@ -12,13 +31,19 @@ test "file peek: nearest checkout, jj before git, literal root-relative operands
         std.sys.Fs.create_dir("/demo/src")?
         std.sys.write_text("/demo/src/.git", "worktree")?
         let path = "/demo/src/-[name] file.rs"
-        assert peek_repo(path) is .Some((.Git, dir)) && dir == "/demo/src"
+        assert peek_repo(path) is .Some(file) && file.repo is .Git && file.dir == "/demo/src"
         std.sys.Fs.create_dir("/demo/src/.jj")?
-        assert peek_repo(path) is .Some((.Jj, dir)) && dir == "/demo/src"
-        let jj = peek_command(.Jj, "/demo/src", path)
+        let .Some(a) = peek_repo(path) else { assert false; return }
+        assert a.repo is .Jj && a.dir == "/demo/src"
+        let jj = a.show("@-")
         assert jj.program == "jj" && jj.cwd == "/demo/src" && jj.timeout_ns > 0
         assert jj.args[jj.args.len() - 1] == "root-file:-[name] file.rs"
-        let git = peek_command(.Git, "/demo", path)
+        let log = a.log()
+        assert log.args[log.args.len() - 1] == "root-file:-[name] file.rs" && log.timeout_ns == 750_000_000
+        let b = PeekCheckout { repo: .Git, dir: "/demo", rel: std.path.relative("/demo", path) }
+        let git = b.show("HEAD")
+        let commits = b.log()
+        assert commits.args[1] == "--literal-pathspecs" && commits.args[commits.args.len() - 1] == "src/-[name] file.rs"
         assert git.program == "git" && git.args[3] == "HEAD:src/-[name] file.rs"
     }
 }
@@ -66,20 +91,19 @@ test "file peek: live parent capture rejects failed, stalled, binary and oversiz
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("kea-peek")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let cmd = peek_command(.Git, temp.path(), temp.join("file.rs")?)
+        let cmd = PeekCheckout { repo: .Git, dir: temp.path().clone(), rel: "file.rs" }.show("HEAD")
         cmd.program = "/bin/sh"
         cmd.args = ["-c", "printf 'parent\\n'"]
-        assert capture_parent(.Git, cmd) is .Some(base) && base.text == "parent\n"
+        assert capture_peek(cmd) is .Some(base) && base == "parent\n"
         for script in ["exit 1", "printf '\\000'", "printf '\\377'", "printf '%262145s' x"] {
             cmd.args = ["-c", script.clone()]
-            assert capture_parent(.Git, cmd).is_none()
+            assert capture_peek(cmd).is_none()
         }
         cmd.timeout_ns = 50_000_000
         cmd.args = ["-c", "exec sleep 5"]
-        assert capture_parent(.Git, cmd).is_none()
+        assert capture_peek(cmd).is_none()
     }
 }
-
 
 test "file peek: symlinks preview the referent without comparing it to the tracked link path" {
     let parent: Option<PeekParent> = .Some(PeekParent { repo: .Git, text: "source.rs" })
@@ -89,5 +113,64 @@ test "file peek: symlinks preview the referent without comparing it to the track
         let data = read_file_peek(FileTarget { path: "/link.rs" })
         assert data.error.is_empty() && data.lines == ["fn demo() {}"] && data.spans[0][0].tone is .Keyword
         assert data.changes.repo.is_none() && data.changes.hunks.is_empty() && data.changes.marks.is_empty()
+    }
+}
+
+test "file peek: a clean checkout shows the last touching commit, while edits keep the working base" {
+    let log = "--option ignore\naabbccdd tidy\t orchard\n1234abcd create\n"
+    for repo in [PeekRepo.Jj, PeekRepo.Git] {
+        let blobs = Map.new<str, str>()
+        blobs.insert(repo.revision(), "fn pear() {}\n")
+        blobs.insert("aabbccdd", "fn pear() {}\n")
+        blobs.insert(if repo is .Jj { "aabbccdd-" } else { "aabbccdd^" }, "fn apple() {}\n")
+        provide { std.sys.MemFs, PeekVcs.Revisions(repo, log, blobs) } {
+            let target = FileTarget { path: "/demo.rs" }
+            std.sys.write_text(target.path, "fn pear() {}\n")?
+            let p = FilePeek {}
+            let ticket = p.open_target(target)
+            p.apply_loaded(ticket, read_file_peek(target))
+            assert p.toggle_diff().is_empty() && p.diff_mode
+            assert p.changes.history.len() == 2 && p.changes.history[0].subject == "tidy orchard"
+            assert p.changes.active == .Some("aabbccdd") && p.changes.old_lines == ["fn apple() {}"]
+            assert p.changes.snapshot.is_none() && p.changes.marks == [PeekMark.Modified]
+            assert p.changes.old_spans[0][0].tone is .Keyword && p.visible_spans()[0][0].tone is .Keyword
+            std.sys.write_text(target.path, "fn cherry() {}\n")?
+            let dirty = read_file_peek(target)
+            assert dirty.changes.active.is_none() && dirty.changes.old_lines == ["fn pear() {}"]
+            assert dirty.changes.history.len() == 2 && dirty.changes.marks == [PeekMark.Modified]
+        }
+    }
+}
+
+layer PeekVcs.GitBoundary(commit: str): PeekVcs {
+    fn checkout(path: str) -> Option<PeekCheckout> {
+        .Some(PeekCheckout { repo: .Git, dir: "/", rel: path.clone() })
+    }
+    fn history(file: PeekCheckout) -> str { "aabbccdd boundary\n" }
+    fn blob(file: PeekCheckout, rev: str) -> PeekBlob {
+        if rev == "aabbccdd^" { return peek_unresolved_git_parent(commit) }
+        .Text("one\ntwo\n")
+    }
+}
+
+test "file peek: a shallow Git boundary is not a root creation" {
+    let tree = "tree ${std.text.repeat("a", 40)}\n"
+    let parent = "parent ${std.text.repeat("b", 40)}\n"
+    let identity = "Demo <demo@example.com> 1 +0000"
+    let people = "author $identity\ncommitter $identity"
+    let root = "${tree}${people}\n\nparent in the message is not a header\n"
+    let shallow = "${tree}${parent}${people}\n\nunchanged file\n"
+    assert peek_unresolved_git_parent("$tree$people") is .Unavailable
+    assert peek_unresolved_git_parent(shallow) is .Unavailable
+    assert peek_unresolved_git_parent(root) is .Missing
+    for raw in [root, shallow.clone()] {
+        provide { PeekVcs.GitBoundary(raw) } {
+            let changes = load_peek_diff("/demo.txt", "one\ntwo\n", 2, .None)
+            if raw == shallow {
+                assert changes.hunks.is_empty() && changes.marks.is_empty()
+            } else {
+                assert changes.hunks.len() == 1 && changes.marks == [PeekMark.Added, .Added]
+            }
+        }
     }
 }

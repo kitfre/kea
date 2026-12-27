@@ -9,6 +9,7 @@ struct Extensions {
     compaction_error: str = "",
     notice: str = "",
     dir: str = "",
+    external: Vec<str> = [],
 }
 
 // Legacy files default Voice off and Compaction on. Reject unknown settings.
@@ -34,11 +35,36 @@ priv fn read_extension_prefs(dir: str) -> ExtensionPrefs needs { std.sys.Fs } fa
     std.json.decode_bytes<ExtensionPrefs>(bytes.view_of())?
 }
 
+priv fn valid_extension_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+// Metadata only. The worker opens the selected file afresh without following links.
+priv fn Extensions.discover(mut e: Extensions) needs { std.sys.Fs } {
+    let dir = "${e.dir}/extensions"
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { .. } => { e.notice = "Cannot list extensions · r reload"; return },
+    }
+    for entry in entries {
+        let name = entry.name.strip_suffix(".wasm") ?? continue
+        if !valid_extension_name(name) { continue }
+        let meta = std.sys.Fs.lstat("$dir/${entry.name}") ?? continue
+        if meta.kind is .File { e.external.push(move name) }
+    }
+    e.external.sort()
+}
+
 fn Extensions.load() -> Extensions needs { std.sys.Fs, std.sys.Env } {
     let dir = extension_dir()
     if dir.is_empty() { return Extensions { notice: "Cannot locate config directory" } }
     // A broken config may have opted out. Only enable guests after a valid read.
     let e = Extensions { dir: move dir, enabled: false, compaction: false }
+    e.discover()
     try {
         let prefs = read_extension_prefs(e.dir)?
         e.enabled = prefs.usage

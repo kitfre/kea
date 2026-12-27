@@ -1,8 +1,66 @@
 namespace kea
 
+// One compiler at a time, with at most one queued request. A separate return
+// channel transfers ownership of live handles without making every Outcome linear.
+struct LoadExternalExt { ticket: u64, name: str, path: str }
+linear struct ExternalExtLoaded { ticket: u64, reply: Result<kea_host.Plugin, Problem> }
+linear struct ExternalLoader {
+    loads: std.sync.Channel<LoadExternalExt>,
+    results: std.sync.Channel<ExternalExtLoaded>,
+}
+
+fn ExternalLoader.new() -> ExternalLoader {
+    ExternalLoader {
+        loads: std.sync.Channel.new<LoadExternalExt>(1),
+        results: std.sync.Channel.unbounded<ExternalExtLoaded>(),
+    }
+}
+
+fn ExternalExtLoaded.discard(move result: ExternalExtLoaded) needs { kea_host.Wasm } {
+    let ExternalExtLoaded { reply, .. } = move result
+    if move reply is .Ok(plugin) { kea_host.Plugin.close(move plugin) }
+}
+
+// After join: a load may have finished between closing the UI and stopping the worker.
+fn ExternalLoader.close(move loader: ExternalLoader) needs { kea_host.Wasm } {
+    let ExternalLoader { loads, results } = move loader
+    std.sync.Channel.release(move loads)
+    std.sync.Channel.close_drain(move results) { move result => ExternalExtLoaded.discard(move result) }
+}
+
+priv fn load_external(path: str) -> kea_host.Plugin needs { std.sys.Fs, kea_host.Wasm } fails { Problem } {
+    let limit = 64u64 * 1024 * 1024
+    let meta = std.sys.Fs.lstat(path) ?? fail Problem { reason: "File missing or inaccessible" }
+    if !(meta.kind is .File) { fail Problem { reason: "Expected regular file · no symlinks" } }
+    if meta.len > limit { fail Problem { reason: "File exceeds 64 MiB" } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail Problem { reason: "Cannot read component" }
+    try { kea_host.load(bytes.view_of(), kea_host.Grants { notices: true })? } catch {
+        kea_host.Fault.InvalidModule => fail Problem { reason: "Invalid Wasm component" },
+        fault => fail Problem { reason: guest_fault(fault) },
+    }
+}
+
+fn LoadExternalExt.load(job: LoadExternalExt) -> ExternalExtLoaded needs { std.sys.Fs, kea_host.Wasm } {
+    let reply = try load_external(job.path)
+    ExternalExtLoaded { ticket: job.ticket, reply: move reply }
+}
+
+fn external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.Channel<ExternalExtLoaded>, waker: terminal.Waker)
+    needs { std.sys.Fs, terminal.TermWakeSys, kea_host.Wasm } {
+    loop {
+        let job = try { loads.recv()? } catch { std.sync.ChannelClosed => break }
+        if loads.is_closed() { break }
+        let result = job.load()
+        match results.try_send(move result) {
+            .Ok(_) => { let _ = waker.wake() },
+            .Err(.Closed { item }) | .Err(.Full { item }) => ExternalExtLoaded.discard(move item),
+        }
+    }
+}
+
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
-    LoadPeek { ticket: u64, target: FileTarget },
+    LoadPeek { ticket: u64, target: FileTarget, pinned_rev: Option<str> },
     Repl { ticket: u64, target: ReplTarget, request: ReplOp },
     BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: ReplOp },
     Hook { ticket: u64, job: HookJob },
@@ -164,8 +222,8 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
     // started before the reset must not repopulate chat or search results.
     let started_ns = std.sys.Clock.now()
     match cmd {
-        .LoadPeek { ticket, target } => {
-            let data = read_file_peek(target)
+        .LoadPeek { ticket, target, pinned_rev } => {
+            let data = read_file_peek(target, pinned_rev)
             emit_outcome(sink, waker, .PeekLoaded { ticket, data: move data })
         },
         .BookRepl { ticket, guest, cwd, request } => {

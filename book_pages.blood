@@ -480,33 +480,45 @@ event.event === "check/finished" &&
         section: r#"Tools"#,
         body: r#"# Extensions & Commands
 
-A Kea extension is a small, pure program compiled to WebAssembly (Wasm). The simplest example in the Kea repository keeps a count. Each time you ask for the next number it adds one. What happens to that number when you make the terminal narrower?
+The smallest extension in the Kea repository is a counter. Press `n` twice and you see `Count: 2`. Give it just eight columns and it reads `2`. Widen the window and the label comes back. Where did the counter keep the number?
 
-Kea runs the extension as a guest in a sandbox with no imports. The host, `kea`, owns the terminal and handles all access to files and the network. Between calls it keeps the guest's state as bytes. Only the guest knows what those bytes mean.
-
-Each call goes through a function named `kea_v3`. Kea sends the state and the size of the available space (the viewport) in a `Request`. A hook in that request tells the guest what to do. The `Reply` gives Kea the next state and a view to draw. There's also a field for an `Effect`, a typed request for the host to do something, such as show a notice. It defaults to `None`.
+Kea keeps it for the counter. Each time Kea calls the extension it hands back the bytes from the last successful update. The counter knows how to read those bytes. Kea knows when to save them.
 
 ## 1. Step the counter
 
-The counter keeps one number in its `State`. The Blood function `update` takes the current state and an event and returns a `Transition`. We call a function like this a reducer.
+The counter is a WebAssembly component. Its contract with Kea fits in one file, `extensions/wit/kea.wit`. WIT stands for WebAssembly Interface Types. Look at the last three lines:
 
-```blood
-@derive(bind.Pack, Copy)
-struct State { count: u64 = 0 }
-
-fn update(s: State, event: kea_ext.Event) -> kea_ext.Transition<State> {
-    match event {
-        .Opened => kea_ext.Transition { state: s },
-        .Next => kea_ext.Transition { state: State { count: s.count + 1 } },
-        .Reset => kea_ext.Transition { state: State {}, effect: .Notice("Counter reset") },
-        _ => kea_ext.Transition { state: s },
-    }
+```wit
+world extension {
+    export reducer;
 }
 ```
 
-`State {}` starts the count at zero. `Opened` keeps the current count and `Next` adds one. Look at the `Reset` line. Along with a fresh `State {}`, Kea gets a `Notice` with a message to show you.
+A world lists what the component needs and what it offers. This one has no host imports. It exports one interface, `reducer`, in the package `kea:extension@0.1.0`. The interface has one function:
 
-Let's run the same rules in the scratch REPL. We'll write each `Transition` as a pair with the count first and the effect second. Press `1` on the page, then `Enter`.
+```wit
+handle: func(req: request) -> result<reply, string>;
+```
+
+Kea sends the saved state, a hook and the size of the available space (the viewport). The hook says whether to update the state for an event or just draw it. In reply, the counter gives Kea the next state, a view to draw and an effect, such as a request to show a notice. If it can't read the state it can return an error instead.
+
+In `extensions/guests/counter/src/lib.rs`, `wit_bindgen::generate!` reads the WIT file and gives us a Rust trait called `Guest`. `Counter` implements that trait. Here's the part of `handle` that responds to events:
+
+```rust,ignore
+let mut effect = Effect::None;
+match req.hook {
+    Hook::Update(Event::Next) => count = count.wrapping_add(1),
+    Hook::Update(Event::Reset) => {
+        count = 0;
+        effect = Effect::Notice("Counter reset".into());
+    }
+    _ => {}
+}
+```
+
+The count starts at zero. `Next` adds one and `Reset` sets it back to zero. The last arm, `_`, covers opening the counter and drawing it again. Both leave the count alone.
+
+Let's step through those events in the scratch REPL. We'll write each result as a pair with the count first and the effect second. Press `1` on the page, then `Enter`.
 
 {{snippet:0}}
 
@@ -519,51 +531,103 @@ Read the first number in each pair. You should see `0`, `1`, `2` and `0`. Each c
 
 ## 2. Fit the view to the width
 
-Suppose we stop at `2`. Kea tells the guest how many columns it has for the counter. The guest can decide how to use them without asking the terminal for its size. Here's the whole `view` function.
+Suppose we stop at `2`. Here's how the Rust counter uses the width Kea sent it:
 
-```blood
-fn view(s: State, viewport: kea_ext.Viewport) -> kea_ext.View {
-    let text = if viewport.columns < 12 { "${s.count}" } else { "Count: ${s.count}" }
-    kea_ext.View { text: move text }
-}
+```rust,ignore
+let text = if req.viewport.columns < 12 {
+    count.to_string()
+} else {
+    format!("Count: {count}")
+};
 ```
 
 Let's give the counter 20 columns. Press `Esc` to return to the page, then `2` and `Enter` to see the text of the view.
 
 {{snippet:1}}
 
-You should see `Count: 2`. The test `viewport.columns < 12` tells `view` when to leave out the label and show just the number.
+You should see `Count: 2`. Now press `Ctrl+P`, change `20` to `8` and run it again. What happens at exactly `12`?
 
-## Give it a try
+A resize sends `Render`. Kea uses only the view from this reply. It keeps the bytes from the last successful update and refuses any effect. If you resize just after `Reset`, you still see zero and you don't get a second notice.
 
-- Press `Ctrl+P` and change `20` to `8`. Run it again. The label disappears and the number stays at `2`.
-- Try `12`. Is that enough room for the label? Check the comparison in the first line of the function body.
+## 3. Read the same bytes in Python
 
-## 3. Put the two functions together
+The Rust counter reads an unsigned 64-bit number with `u64::from_le_bytes`. It writes the next count with `count.to_le_bytes().to_vec()`. That's eight bytes, least significant byte first. What would the same reducer look like in Python?
 
-The last few lines of the counter give Kea a way to call it.
+Here is `extensions/examples/counter-py/counter.py`. Look for the two places where it says `"little"`.
 
-```blood
-@export("kea_v3")
-pub fn dispatch(request: [u8], mut output: [u8]) -> i32 {
-    kea_ext.serve(request, mut output, State {}, update, view)
-}
+```python
+from componentize_py_types import Err
+from wit.exports.kea.extension_v0_1 import reducer as r
+
+
+@r.guest
+class Counter:
+    def handle(self, req: r.Request) -> r.Reply:
+        if req.state is not None and len(req.state) != 8:
+            raise Err("invalid counter state")
+        count = int.from_bytes(req.state or b"", "little")
+        effect = r.Effect_None_()
+        match req.hook:
+            case r.Hook_Update(r.Event_Next()):
+                count = (count + 1) % (1 << 64)
+            case r.Hook_Update(r.Event_Reset()):
+                count = 0
+                effect = r.Effect_Notice("Counter reset")
+
+        text = str(count) if req.viewport.columns < 12 else f"Count: {count}"
+        return r.Reply(count.to_bytes(8, "little"), r.View(text, None, None), effect)
 ```
 
-`kea_ext.serve` reads the request and unpacks the saved state. On the first call it uses the `State {}` you see above. The hook in the request decides which functions run.
+The decorator `@r.guest` marks the implementation of the reducer. The names under `r` come from the same WIT file that gives Rust its `Guest` trait. You can also use JavaScript, TypeScript, Go or C with tools that build WebAssembly components from WIT.
 
-- `Hook.Update(event)` calls `update` and passes the resulting state to `view`.
-- `Hook.Render` calls `view` with the state Kea sent. It leaves the effect at `None`.
+## 4. Run a component
 
-Now imagine the window gets narrower just after a `Next` takes the count to `2`. Kea sends `Render` with the new width. The label can disappear without another `Next`. A redraw after `Reset` works the same way. You see the notice once.
+Try both counters from a shell at the root of the Kea repository. With Blood, Rust and Cargo installed, build the Rust counter and a small host that plays a few events for you:
 
-You can read the complete program in `extensions/examples/counter/counter.blood`. The build command is in `extensions/README.md`.
+```sh
+rustup target add wasm32-unknown-unknown
+./extensions/build.sh
+./extensions/demo extensions/counter.wasm
+```
+
+For the Python counter you'll also need `uv`. Run these commands from the same directory:
+
+```sh
+cd extensions/examples/counter-py
+uvx componentize-py==0.26.0 -d ../../wit -w extension \
+  componentize counter -o counter-py.wasm
+../../demo counter-py.wasm
+cd ../../..
+```
+
+Compare the two runs. The demo opens the counter, adds one, narrows the viewport to eight columns and resets the count.
+
+```text
+Opened: Count: 0
+Next: Count: 1
+Resize: 1
+Reset: Count: 0
+Notice: Counter reset
+```
+
+To try the Rust counter in a room, put the finished component in Kea's extensions directory:
+
+```sh
+mkdir -p ~/.config/kea/extensions
+cp -i extensions/counter.wasm ~/.config/kea/extensions/
+```
+
+Press `Esc` in the scratch editor and `q` on the page to close the book. In a room, press `,` then `5` for Extensions. Press `r` to rescan, select `counter` with `j` or `k` and press `Enter`. You can also type `:ext counter` in Read mode. The name comes from the file without `.wasm`. Press `n` for the next number, `r` to reset and `Esc` to close. Try copying `counter-py.wasm` into the same directory and opening it with `:ext counter-py`. Each time you open a counter it starts at zero.
+
+## Who can show a notice?
+
+Kea checks the whole reply against the permissions it gave the component, called `Grants`. A component from disk can ask for a notice on an update. If it asks Kea to refresh usage instead, Kea rejects the whole reply, including the change to the count.
+
+Kea runs components up to 64 MiB in Wasmtime. It gives each start and each call 100 million units of fuel to spend on Wasm instructions. The three built-ins, Usage, Compaction and Voice, import nothing and have up to 8 MiB of linear memory each. Runtimes such as Python and JavaScript can use WASI, the WebAssembly System Interface. Kea gives these components up to 128 MiB and an empty WASI environment, with no access to your files, network or environment variables. Fuel doesn't limit the time it takes to compile a component. Run code you trust.
 
 ## Extensions in a room
 
-Compaction, Usage and Voice ship with Kea as Wasm modules. Each exports `kea_v3`. When you open Usage it asks the host for a `Refresh`. Compaction receives a reading of how full an agent's context is. Its `CompactionPlan` can suggest an earlier checkpoint.
-
-Press `Esc` in the editor and `q` on the page to close the book. In a room, press `,` then `5` for Extensions. Choose one with `j` or `k`. `Space` turns it on or off across rooms. `r` reloads preferences and the bundled modules. Reloading Compaction clears the temporary room cap.
+In Extensions, select a built-in with `j` or `k`. `Space` turns it on or off across rooms. Reloading with `r` also reloads preferences and the bundled components and clears the temporary room cap.
 
 Usage and Compaction start on. Press `u` in Read mode for Usage. Opening it or pressing `r` can contact providers through their command-line tools. Voice starts off. Press `v` in Extensions to review setup. If you record with `v` in Read mode, `Tab` stops for draft review and `Esc` cancels. **Space or Enter stops and sends** if you started with an empty draft.
 
@@ -719,6 +783,7 @@ n / N        Notes / handoff queue
 ;            Room REPL (Tab completes)
 f            Projects (h on a folder for Hooks)
 ,            Config (5 for Extensions, 6 for Theme)
+:ext <name>  Run a local component (n next, r reset, Esc close)
 u            Usage when enabled
 v            Dictate with Voice enabled
 ```

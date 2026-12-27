@@ -38,6 +38,8 @@ enum Intent {
     ToggleVoice,
     Lifecycle(kea_ext.LifecycleEvent),
     ReloadUsage,
+    LoadExternalExt(u64),
+    ExternalEvent(kea_ext.Event),
     UsageEvent(kea_ext.Event),
     RefreshUsage,
     Notes(NoteAction),
@@ -75,6 +77,7 @@ struct Desk {
     hooks: Hooks = Hooks {},
     folders: FolderInput = FolderInput {},
     extensions: Extensions = Extensions {},
+    runner: ExtRunner = ExtRunner {},
     usage: UsageState = UsageState {},
     compaction: Compaction = Compaction {},
     rotation_ready: bool = false,
@@ -172,9 +175,31 @@ fn Desk.seek_seq(mut d: Desk, seq: u64) {
     d.stream.reading = .Some(Anchor { seq, block: 0, offset: 0 })
 }
 
+fn Desk.known_refs(d: Desk) -> KnownRefs {
+    let active = d.id()
+    let handles = Vec.new<str>()
+    for a in d.live.agents {
+        if a.session.handle is .Some(h) && !h.trim().is_empty() { handles.push(h.clone()) }
+    }
+    let channels = Vec.new<str>()
+    for ch in d.nav.channels {
+        if ch.name is .Some(n) && !n.trim().is_empty() { channels.push(n.clone()) }
+        if ch.id == active {
+            for h in ch.member_handles {
+                if !h.trim().is_empty() { handles.push(h.clone()) }
+            }
+        }
+    }
+    if d.room is .Some(room) && !room.name.trim().is_empty() {
+        channels.push(room.name.clone())
+    }
+    KnownRefs.new(handles, channels)
+}
+
 fn Desk.layout(mut d: Desk, width: u64, height: u64, session: str = "") {
     if d.room is .Some(room) {
-        d.stream.layout(room, width, height, d.live.replies, session, d.cfg.active_theme_colors())
+        let known = d.known_refs()
+        d.stream.layout(room, width, height, d.live.replies, session, d.cfg.active_theme_colors(), known)
         // Several keys can move the reader before the next paint.
         d.stream.painted_top = d.stream.top()
     }
@@ -255,6 +280,7 @@ fn Desk.apply_channel_meta(mut d: Desk, move ch: Channel) {
 // Commit only after a successful read. Keep the editor (including its caret
 // and undo history) and anchor, but never cache another room's rendered rows.
 fn Desk.switch_place(mut d: Desk, target: str) {
+    d.runner.close()
     d.peek.close()
     d.history_read = FeedRead {}
     let next = d.saved.remove(target) ?? Place { draft: tui.TextInputState.multiline() }
@@ -351,6 +377,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == terminal.KEY_ESCAPE { d.stream.deselect(); return .Stay }
     }
     let intent = if ctrl_c { Intent.Quit }
+        else if !(d.runner.phase is .Closed) { d.runner.key(key) }
         else if d.compaction.inspector.is_some() { d.checkpoint_key(key) }
         else if d.colon.is_some() { d.colon_key(key) }
         else if d.line.is_some() { d.command_key(key) }
@@ -525,9 +552,61 @@ priv fn Desk.read_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     .Stay
 }
 
+priv fn Desk.follow_channel(mut d: Desk, name: str) -> Intent {
+    let target: Option<u64> = .None
+    for i in 0..d.nav.channels.len() {
+        let ch = d.nav.channels[i]
+        if !std.text.eq_ignore_ascii_case(ch.label(), name) { continue }
+        target = .Some(i)
+        if ch.archived_at.is_none() && !ch.closed { break }
+    }
+    let .Some(i) = target else {
+        d.status = "Channel #$name not found"
+        return .Stay
+    }
+    if d.nav.channels[i].id == d.id() {
+        d.status = "Already in #$name"
+        return .Stay
+    }
+    // The normal room switch closes File Peek once the read succeeds.
+    .Open(i)
+}
+
+priv fn Desk.follow_mention(mut d: Desk, handle: str) {
+    if d.ctx.focus_handle(d.live, d.id(), handle) {
+        d.peek.close()
+        d.ctx.dock = .Open
+        d.ctx.notice = ""
+        d.mode = .Context
+        return
+    }
+    for agent in d.live.agents {
+        let s = agent.session
+        let .Some(id) = s.channel else { continue }
+        if s.status == "stopped" || !std.text.eq_ignore_ascii_case(agent_handle(s), handle) { continue }
+        for ch in d.nav.channels {
+            if ch.id == id {
+                d.status = "@$handle is in #${ch.label()}"
+                return
+            }
+        }
+    }
+    d.status = "No agent @$handle in this room"
+}
+
+priv fn Desk.follow_link(mut d: Desk, link: str) -> Intent {
+    if (try link.strip_prefix("kea-channel:")) is .Ok(name) { return d.follow_channel(name) }
+    if (try link.strip_prefix("kea-mention:")) is .Ok(handle) {
+        d.follow_mention(handle)
+        return .Stay
+    }
+    if parse_file_target(link, d.project_dir(), d.home) is .Some(target) { return d.open_peek(target) }
+    .Stay
+}
+
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
     if !(event is .Key { .. }) {
-        if d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some()
+        if !(d.runner.phase is .Closed) || d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some()
             || d.compaction.inspector.is_some() { return .Stay }
         if d.line.is_some() && !(event is .Paste { .. }) { return .Stay }
     }
@@ -585,9 +664,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 } else {
                     d.stream.pick_mouse(kind, button, col, row, mods)
                     if std.mem.replace(mut d.stream.pick.clicked, .None) is .Some(link) {
-                        if parse_file_target(link, d.project_dir(), d.home) is .Some(target) {
-                            return d.open_peek(target)
-                        }
+                        return d.follow_link(link)
                     }
                     return .Stay
                 }

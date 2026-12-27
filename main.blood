@@ -112,6 +112,8 @@ fn run(client: Client, mut desk: Desk)
     defer std.sync.Channel.release(move cmd_ch)
     let out_ch = std.sync.Channel.unbounded<Outcome>()
     defer std.sync.Channel.release(move out_ch)
+    let loader = ExternalLoader.new()
+    defer ExternalLoader.close(move loader)
     // Closing the answer channel also wakes the adapter on shutdown.
     let answers = std.sync.Channel.unbounded<ProjectAnswer>()
     defer std.sync.Channel.release(move answers)
@@ -124,7 +126,11 @@ fn run(client: Client, mut desk: Desk)
         let t2 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
         let t3 = fork { worker_loop(client, cmd_ch, out_ch, waker) }
         let adapter = fork { project_loop(client, out_ch, waker, answers) }
-        run_loop(mut screen, mut host, wake, mut desk, client, cmd_ch, out_ch, answers)
+        let loads = loader.loads
+        let results = loader.results
+        let compiler = fork { external_worker(loads, results, waker) }
+        run_loop(mut screen, mut host, wake, mut desk, client, cmd_ch, out_ch, answers, loader)
+        std.sync.Channel.close(loader.loads)
         std.sync.Channel.close(answers)
         std.sync.Channel.close(cmd_ch)
         // Restore the terminal before waiting for a long-running project command.
@@ -132,6 +138,7 @@ fn run(client: Client, mut desk: Desk)
         if desk.projects.current is .Some(r) && r.receipt.status == "running" {
             std.sys.Stdio.eprintln("Waiting for Blood ${r.kind.title()} to finish before exiting…")
         }
+        std.tasks.Task.join_ok(move compiler)
         std.tasks.Task.join_ok(move adapter)
         std.tasks.Task.join_ok(move t1)
         std.tasks.Task.join_ok(move t2)
@@ -166,7 +173,7 @@ fn Changes.drain(mut changes: Changes, fd: std.os.Fd, mut pending: std.bytes.Byt
 priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                  mut desk: Desk, client: Client,
                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
-                 answers: std.sync.Channel<ProjectAnswer>)
+                 answers: std.sync.Channel<ProjectAnswer>, loader: ExternalLoader)
     needs { std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
     let runtime = ExtensionRuntime { plugin: .None }
@@ -207,7 +214,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                     if feed_seq.is_none() { feed_epoch = .None }
                     fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" }
                 }
-                if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Feed(feed.borrow())) { return }
+                if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, loader, .Feed(feed.borrow())) { return }
             }
         } catch {
             std.sys.IoError { .. } => {
@@ -216,7 +223,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
             },
         }
         let retry = std.sys.Clock.now() + 1_500_000_000
-        if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, .Retry(retry)) { return }
+        if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, loader, .Retry(retry)) { return }
     }
 }
 
@@ -352,7 +359,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .Quit | .Stay | .CopySelection | .EditPeek => .None,
         .LoadPeek => {
             let .Some(target) = d.peek.target else { return .None }
-            .Some(.LoadPeek { ticket: d.peek.ticket, target: target.clone() })
+            .Some(.LoadPeek { ticket: d.peek.ticket, target: target.clone(), pinned_rev: d.peek.pinned_revs.lookup(target.path) })
         },
         .Reload => .Some(.ReloadChannels),
         .SubmitAsk => d.plan_ask(),
@@ -483,6 +490,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             d.cfg.backup = .Saving
             .Some(.Backup(.Save { target, expected, next }))
         },
+        .LoadExternalExt(_) | .ExternalEvent(_) => .None,
         .ToggleVoice | .Lifecycle(_) | .ToggleUsage | .ToggleCompaction | .ReloadUsage | .UsageEvent(_) => .None, // handled with the runtime in pump
         .RefreshUsage => {
             if !d.extensions.enabled || d.usage.loading ||
@@ -699,6 +707,7 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
             .Err(_) => break,
         }
     }
+    if d.runner.phase is .Closed { runtime.set_external(.None) }
     d.check_approval()
     d.check_colon()
 }
@@ -783,7 +792,7 @@ priv fn Screen.edit_peek(mut screen: Screen, mut host: terminal.Host, mut d: Des
 fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                mut d: Desk, mut runtime: ExtensionRuntime, client: Client,
                cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
-               answers: std.sync.Channel<ProjectAnswer>, until: Until) -> bool
+               answers: std.sync.Channel<ProjectAnswer>, loader: ExternalLoader, until: Until) -> bool
     needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
             std.sys.Fs, std.sys.Env, std.sys.Process, kea_host.Wasm, Voice } {
     let (extra, deadline) = match until {
@@ -793,6 +802,11 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
         drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
+        while loader.results.try_recv() is .Ok(result) {
+            let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport
+            d.runner.loaded(mut runtime, move result, size)
+            screen.rt.mark_dirty()
+        }
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
         if d.online && (d.snapshot_read.retry_ns != 0 || d.history_read.retry_ns != 0) {
             if d.feed_command(Changes {}, std.sys.Clock.now()) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
@@ -823,6 +837,9 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             if wake_at == 0 || poll_at < wake_at { wake_at = poll_at }
         }
         if screen.rt.is_dirty() {
+            if d.runner.phase is .Ready {
+                d.runner.resize(mut runtime, RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport)
+            }
             d.observe_compaction(mut runtime)
             if d.mode is .Usage {
                 d.usage.tick_quotas(quota_now())
@@ -863,6 +880,9 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             screen.rt.mark_dirty()
             let input = d.input(event, screen.rt.rx.view_of())
             d.cfg.resolve_theme()
+            if input is .LoadExternalExt(_) | .ExternalEvent(_) || runtime.external.is_some() {
+                d.resolve_external(mut runtime, loader, input, RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport)
+            }
             if input is .EditPeek { edit = true; break }
             if input is .CopySelection {
                 let text = d.stream.pick.text()

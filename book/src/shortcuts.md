@@ -82,6 +82,7 @@ n / N        Notes / handoff queue
 ;            Room REPL (Tab completes)
 f            Projects (h on a folder for Hooks)
 ,            Config (5 for Extensions, 6 for Theme)
+:ext <name>  Run a local component (n next, r reset, Esc close)
 u            Usage when enabled
 v            Dictate with Voice enabled
 ```

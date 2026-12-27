@@ -1,5 +1,48 @@
 namespace kea
 
+test "ext runs only an exact discovered name in Read mode; bare ext opens Config 5" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.extensions.external = ["counter"]
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    for bad in ["ext count", "ext ../counter", "ext counter.wasm", "ext counter --arg"] {
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste(bad)
+        assert d.key(enter) == .Stay && d.line.is_some()
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    }
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste(":ext")
+    let _ = d.key(enter)
+    assert d.line.is_none() && d.mode is .Config && d.cfg.tab is .Extensions
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste("ext counter")
+    assert d.key(enter) == .Stay && d.line.is_some()
+}
+
+test "ext completion displays installed names and dispatches their original indices after filtering" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.extensions.external = ["alpha", "counter", "counter-py"]
+    let app = tui.TestApp.new<Intent>(62, 14)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste("ext co")
+    d.test_frame(mut app)
+    assert app.contains(":ext counter") && app.contains(":ext counter-py") && !app.contains("alpha")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+    assert d.key(enter) == .LoadExternalExt(2)
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste("ext co")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.line is .Some(line) && line.editor.text() == "ext counter"
+    assert d.key(enter) == .LoadExternalExt(1)
+    let _ = d.key(tui.KeyEvent { code: ':' })
+    d.command_paste("ext missing")
+    d.test_frame(mut app)
+    assert app.contains("Unknown extension") && d.key(enter) == .Stay && d.line.is_some()
+}
+
 test "Commands: paste and a partial prefix never submit a review or touch chat" {
     let d = Desk.new(.Some(fixture(1)))
     d.draft.set_text("keep me")

@@ -112,6 +112,17 @@ priv fn Context.select_row(mut ctx: Context, live: Live, agents: Vec<u64>, row: 
     ctx.agent_id = if agents.is_empty() { "" } else { live.agents[agents[row]].session.id.clone() }
 }
 
+fn Context.focus_handle(mut ctx: Context, live: Live, channel: str, handle: str) -> bool {
+    let agents = ctx.room_agents(live, channel)
+    for row in 0..agents.len() {
+        if std.text.eq_ignore_ascii_case(agent_handle(live.agents[agents[row]].session), handle) {
+            ctx.select_row(live, agents, row)
+            return true
+        }
+    }
+    false
+}
+
 fn Context.focus_live(mut ctx: Context, live: Live, channel: str) {
     let agents = ctx.room_agents(live, channel)
     let row = for i in 0..agents.len() {

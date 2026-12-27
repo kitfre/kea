@@ -75,9 +75,34 @@ fn caret_visual_row(lines: Vec<WrapLine>, caret: u64, width: u64) -> u64 {
     lines.len().saturating_sub(1)
 }
 
+priv fn draw_editor_slice(mut v: tui.View<Intent>, text: str, start: u64, end: u64, refs: Vec<RefSpan>) needs { ActiveTheme } {
+    if start >= end { return }
+    if refs.is_empty() {
+        v.span(terminal.sanitize(text[start..end].clone()), tui.Style { foreground: ink() })
+        return
+    }
+    let pos = start
+    for r in refs {
+        if r.end <= pos { continue }
+        if r.start >= end { break }
+        if r.start > pos {
+            v.span(terminal.sanitize(text[pos..r.start].clone()), tui.Style { foreground: ink() })
+        }
+        let hi_start = std.num.max(pos, r.start)
+        let hi_end = std.num.min(end, r.end)
+        let fg = if r.channel { mint() } else { lavender() }
+        v.span(terminal.sanitize(text[hi_start..hi_end].clone()), tui.Style { foreground: fg, bold: true })
+        pos = hi_end
+        if pos >= end { return }
+    }
+    if pos < end {
+        v.span(terminal.sanitize(text[pos..end].clone()), tui.Style { foreground: ink() })
+    }
+}
+
 // Render a soft-wrapped multiline editor with visible caret and vertical scroll.
 fn draw_wrapped_editor(mut v: tui.View<Intent>, state: tui.TextInputState, placeholder: str,
-                       width: u64, height: u64, focused: bool) needs { ActiveTheme } {
+                       width: u64, height: u64, focused: bool, known: KnownRefs = KnownRefs {}) needs { ActiveTheme } {
     let w = std.num.max(1u64, width)
     let h = std.num.max(1u64, height)
     let text = state.text()
@@ -95,6 +120,7 @@ fn draw_wrapped_editor(mut v: tui.View<Intent>, state: tui.TextInputState, place
             return
         }
         let lines = wrap_editor_lines(text, w)
+        let refs: Vec<RefSpan> = find_reference_spans(text, known)
         let caret = std.num.min(state.caret(), text.len())
         let c_row = caret_visual_row(lines, caret, w)
         let start = if c_row >= h { c_row + 1 - h } else { 0u64 }
@@ -103,15 +129,17 @@ fn draw_wrapped_editor(mut v: tui.View<Intent>, state: tui.TextInputState, place
             let ln = lines[row]
             if focused && row == c_row {
                 let c_pos = std.num.clamp(caret, ln.start, ln.end)
-                let before = if c_pos > ln.start { terminal.sanitize(text[ln.start..c_pos].clone()) } else { "" }
                 let has_ch = c_pos < ln.end
                 let next = if has_ch { std.text.cluster_bounded(text, c_pos, ln.end).end } else { c_pos }
                 let cur_ch = if has_ch { terminal.sanitize(text[c_pos..next].clone()) } else { " " }
-                let after = if next < ln.end { terminal.sanitize(text[next..ln.end].clone()) } else { "" }
                 v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
-                    if !before.is_empty() { v.span(before, tui.Style { foreground: ink() }) }
+                    draw_editor_slice(mut v, text, ln.start, c_pos, refs)
                     v.span(cur_ch, tui.Style { foreground: base(), background: mint() })
-                    if !after.is_empty() { v.span(after, tui.Style { foreground: ink() }) }
+                    draw_editor_slice(mut v, text, next, ln.end, refs)
+                }
+            } else if !refs.is_empty() {
+                v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+                    draw_editor_slice(mut v, text, ln.start, ln.end, refs)
                 }
             } else {
                 v.text_untrusted(text[ln.start..ln.end].clone(), tui.TextOptions {

@@ -1,7 +1,7 @@
 use super::Job;
 use std::path::{Path, PathBuf};
 
-#[path = "../../../voice/catalog.rs"]
+#[path = "catalog.rs"]
 mod catalog;
 use catalog::VOICE;
 

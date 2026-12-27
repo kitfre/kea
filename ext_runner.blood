@@ -1,0 +1,90 @@
+namespace kea
+
+@derive(Copy)
+enum ExtPhase { Closed, Loading, Ready, Failed }
+
+struct ExtRunner {
+    phase: ExtPhase = .Closed,
+    ticket: u64 = 0,
+    name: str = "",
+    text: str = "",
+    notice: str = "",
+    viewport: kea_ext.Viewport = kea_ext.Viewport { columns: 0, rows: 0 },
+}
+
+fn ExtRunner.close(mut r: ExtRunner) {
+    r = ExtRunner { ticket: r.ticket }
+}
+
+fn ExtensionRuntime.set_external(mut runtime: ExtensionRuntime, move next: Option<kea_host.Plugin>) needs { kea_host.Wasm } {
+    let previous = std.mem.replace(mut runtime.external, move next)
+    if move previous is .Some(p) { kea_host.Plugin.close(move p) }
+}
+
+fn ExtRunner.key(mut r: ExtRunner, key: tui.KeyEvent) -> Intent {
+    if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
+    if key.code == terminal.KEY_ESCAPE { r.close(); return .Stay }
+    if r.phase is .Ready {
+        if key.code == 'n' { return .ExternalEvent(.Next) }
+        if key.code == 'r' { return .ExternalEvent(.Reset) }
+    }
+    .Stay
+}
+
+priv fn ExtRunner.error(mut r: ExtRunner, reason: str) {
+    r.phase = .Failed
+    r.text = reason.clone()
+    r.notice = ""
+}
+
+fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: ExternalLoader, input: Intent,
+                         size: kea_ext.Viewport) needs { kea_host.Wasm } {
+    if d.runner.phase is .Closed { runtime.set_external(.None) }
+    if input is .ExternalEvent(event) { d.runner.dispatch(mut runtime, event, size); return }
+    let .LoadExternalExt(index) = input else { return }
+    if index >= d.extensions.external.len() { return }
+    let name = d.extensions.external[index]
+    d.runner = ExtRunner { ticket: d.runner.ticket + 1, name: name.clone(), phase: .Loading }
+    let job = LoadExternalExt { ticket: d.runner.ticket, name: name.clone(), path: "${d.extensions.dir}/extensions/$name.wasm" }
+    if loader.loads.try_send(move job) is .Err(_) { d.runner.error("Loader busy · try again") }
+}
+
+fn ExtRunner.dispatch(mut r: ExtRunner, mut runtime: ExtensionRuntime, event: kea_ext.Event, size: kea_ext.Viewport)
+    needs { kea_host.Wasm } {
+    let .Some(p) = std.mem.replace(mut runtime.external, .None) else { return }
+    let frame = try { p.dispatch(event, size)? } catch {
+        fault => { kea_host.Plugin.close(move p); r.error(guest_fault(fault)); return },
+    }
+    runtime.set_external(.Some(move p))
+    r.phase = .Ready
+    r.viewport = size
+    r.text = move frame.view.text
+    r.notice = if frame.effect is .Notice(msg) { msg.clone() } else { "" }
+}
+
+fn ExtRunner.loaded(mut r: ExtRunner, mut runtime: ExtensionRuntime, move result: ExternalExtLoaded, size: kea_ext.Viewport)
+    needs { kea_host.Wasm } {
+    if !(r.phase is .Loading) || r.ticket != result.ticket {
+        ExternalExtLoaded.discard(move result)
+        return
+    }
+    let ExternalExtLoaded { reply, .. } = move result
+    match move reply {
+        .Err(problem) => r.error(problem.reason),
+        .Ok(p) => {
+            runtime.set_external(.Some(move p))
+            r.dispatch(mut runtime, .Opened, size)
+        },
+    }
+}
+
+fn ExtRunner.resize(mut r: ExtRunner, mut runtime: ExtensionRuntime, size: kea_ext.Viewport) needs { kea_host.Wasm } {
+    if r.viewport.columns == size.columns && r.viewport.rows == size.rows { return }
+    if runtime.external is .Some(p) {
+        let view = try { p.render(size)? } catch {
+            fault => { runtime.set_external(.None); r.error(guest_fault(fault)); return },
+        }
+        r.viewport = size
+        r.text = move view.text
+    }
+}

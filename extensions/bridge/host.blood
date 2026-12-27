@@ -1,6 +1,6 @@
 namespace kea_host
 
-pub extern service Wasm {
+pub shareable extern service Wasm {
     fn bundled_voice() -> i64 = "kea_voice_load";
     fn bundled_usage() -> i64 = "kea_usage_load";
     fn bundled_compaction() -> i64 = "kea_compaction_load";
@@ -86,7 +86,7 @@ priv fn allows_lifecycle(hook: kea_ext.Hook, action: kea_ext.LifecycleAction, st
 }
 
 fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.Reply fails { Fault } {
-    let reply = kea_ext.decode<kea_ext.Reply>(bytes) ?? fail .BadReply
+    let reply = kea_ext.decode_reply(bytes) ?? fail .BadReply
     // Leave space for the event and viewport in the next request.
     if reply.state.len() > 2048 { fail .Limit }
     check_label(reply.view.text)?
@@ -129,9 +129,9 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
 priv fn Plugin.invoke(plugin: Plugin, hook: kea_ext.Hook, viewport: kea_ext.Viewport)
     -> kea_ext.Reply needs { Wasm } fails { Fault } {
     if hook is .Update(.Compaction(_)) && !plugin.grants.compaction { fail .Denied }
-    let request = kea_ext.encode(kea_ext.Request { state: plugin.state.clone(), hook, viewport })
+    let request = kea_ext.Request { state: plugin.state.clone(), hook, viewport }.encode()
     let output = std.bytes.Bytes.zeroed(4096)
-    let n = Wasm.call(plugin.handle, request.view_of(), mut output.slice_mut(0, 4096))
+    let n = Wasm.call(plugin.handle, request, mut output.slice_mut(0, 4096))
     if n < 0 { fail fault(n.to_i64()) }
     if n.to_u64() > output.len() { fail .BadReply }
     accept(output.view_range(0, n.to_u64()), plugin.grants, hook)?

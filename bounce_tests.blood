@@ -42,7 +42,8 @@ test "Bounce: only confirmation sends the exact revision and both source documen
         let docs = wire.field("documents")?.decode<Vec<str>>()?
         assert docs == workbench_skills() && docs.len() == 1
         assert docs[0].starts_with("---\nname: kea-extensions\ndescription: ")
-        assert docs[0].contains("\n---\n") && docs[0].contains("kea_v3")
+        assert docs[0].contains("\n---\n") && docs[0].contains("extensions/wit/kea.wit")
+        assert docs[0].contains("~/.config/kea/extensions/") && docs[0].contains(":ext counter")
         assert calls.try_recv() is .Err(.Empty)
     }
 }

@@ -12,7 +12,7 @@ fn Markdown.table(mut m: Markdown, mut rows: Vec<Row>, text: [u8], columns: [md.
     let widths = Vec.new<u64>()
     let heading = tui.Style { foreground: sky(), bold: true }
     for col in columns {
-        let cell = inline_text(mut parser, col.cell.slice(text), heading, mut m.notes, true)
+        let cell = inline_text(mut parser, col.cell.slice(text), heading, mut m.notes, true, m.known)
         widths.push(cell.text.str_width())
         header.push(move cell)
     }
@@ -25,7 +25,7 @@ fn Markdown.table(mut m: Markdown, mut rows: Vec<Row>, text: [u8], columns: [md.
         md.split_table_row(row, mut spans)
         let record = Vec.new<RichLine>()
         for i in 0..std.num.min(columns.len, spans.len()) {
-            let cell = inline_text(mut parser, spans[i].slice(row), tinted(ink()), mut m.notes, true)
+            let cell = inline_text(mut parser, spans[i].slice(row), tinted(ink()), mut m.notes, true, m.known)
             widths[i] = std.num.max(widths[i], cell.text.str_width())
             record.push(move cell)
         }

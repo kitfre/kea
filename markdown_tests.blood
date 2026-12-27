@@ -1,9 +1,9 @@
 namespace kea
 
-fn formatted(body: str, width: u64) -> Vec<RichLine> needs { ActiveTheme } {
+fn formatted(body: str, width: u64, known: KnownRefs = KnownRefs {}) -> Vec<RichLine> needs { ActiveTheme } {
     let rows = Vec.new<Row>()
     let msg = Message { seq: 1, author: "fern", sender: "kea-fern", body: body.clone(), ms: 0 }
-    markdown(mut rows, msg, width)
+    markdown(mut rows, msg, width, known)
     let lines = Vec.new<RichLine>()
     for row in rows {
         if row.content is .Body(line) {

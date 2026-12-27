@@ -1,0 +1,14 @@
+[workspace]
+members = ["usage", "voice", "compaction", "counter", "componentize"]
+default-members = ["usage", "voice", "compaction", "counter"]
+resolver = "3"
+
+[workspace.dependencies]
+wit-bindgen = { version = "0.64", default-features = false, features = ["macros", "realloc", "std"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"

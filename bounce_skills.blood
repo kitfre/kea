@@ -3,21 +3,28 @@ namespace kea
 fn workbench_skills() -> Vec<str> {
     [r#"---
 name: kea-extensions
-description: Build and test Kea's bundled Wasm extensions or reload local Janet project hooks.
+description: Build and run Kea WIT components or reload local Janet project hooks.
 ---
 
 # Kea extensions
 
-Start with `extensions/examples/counter/counter.blood`. The `kea_v3` export
-passes a packed request to `kea_ext.serve` in `extensions/sdk/guest.blood`.
-See `extensions/sdk/protocol.blood` for the request and reply types. Keep
-state in the reply. An update can request a typed effect for Kea to check;
-a render only calls the view. Guests have no imports or direct file access.
+Use the reducer in `extensions/wit/kea.wit` (package `kea:extension@0.1.0`,
+world `extension`). See `extensions/guests/counter/src/lib.rs` for Rust or
+`extensions/examples/counter-py/counter.py` for Python. Return state bytes
+in the reply. Kea validates the whole update before committing state.
+Render returns a view without effects.
 
-Run `./extensions/build.sh` from the repository root, then rebuild Kea.
-Press `,` then `5`, select a guest with `j` or `k`, and use `Space` to toggle
-or `r` to reload. Kea reloads embedded guests, not modules from disk.
-See `extensions/README.md` for the demo, tests and host limits.
+From the repository root, run `rustup target add wasm32-unknown-unknown`,
+`./extensions/build.sh` and `./extensions/demo extensions/counter.wasm`.
+Rebuild Kea for changes to bundled guests. Press `,` then `5` and use
+`Space` to toggle a built-in.
+
+For a local extension, copy a trusted Wasm component (up to 64 MiB) to
+`~/.config/kea/extensions/`. Press `r` in Extensions to rescan. Open
+`counter.wasm` with `:ext counter` or select it and press `Enter`.
+Press `n` for Next, `r` for Reset and `Esc` to close. Components from
+disk get only the notices grant. See `extensions/README.md` for builds,
+tests, Wasmtime limits and the empty WASI environment.
 
 For local automation, review `examples/hooks.janet` before copying it to
 `~/.config/kea/hooks.janet`. It replaces the defaults and can run project

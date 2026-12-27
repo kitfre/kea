@@ -1,0 +1,169 @@
+namespace kea
+
+test "Config 5 discovers only safe regular stems, sorted, and reload keeps the selected name" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-external")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        let dir = tmp.join(".config/kea/extensions")?
+        std.sys.Fs.make_dir_all("$dir/folder.wasm")?
+        for file in ["x-1.wasm", "x.wasm", "A_3.wasm", "a.wasm.wasm", "a b.wasm", ".hidden.wasm", "é.wasm", ".wasm", "demo.txt"] {
+            std.sys.write_text("$dir/$file", "not wasm")?
+        }
+        std.sys.Fs.symlink("$dir/x.wasm", "$dir/link.wasm")?
+        let d = Desk.new(.Some(fixture(1)))
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        d.reload_usage(mut runtime)
+        assert d.extensions.external == ["A_3", "x", "x-1"]
+        let _ = d.key(tui.KeyEvent { code: ',' })
+        let _ = d.key(tui.KeyEvent { code: '5' })
+        d.voice.checked = true
+        for _ in 0..4 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
+        let app = tui.TestApp.new<Intent>(60, 18)
+        d.test_frame(mut app)
+        assert app.contains("EXTERNAL (.wasm)") && app.contains(":ext x · notices only")
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .LoadExternalExt(1)
+        assert d.key(tui.KeyEvent { code: ' ' }) == .Stay
+        std.sys.write_text("$dir/b.wasm", "")?
+        let reload = d.key(tui.KeyEvent { code: 'r' })
+        assert d.resolve_usage(mut runtime, reload, RunnerLayout.new(60, 18).viewport) == .Stay
+        assert d.cfg.extension == .External(2) && d.extensions.external[2] == "x"
+    }
+}
+
+test "worker transfers a real counter to the modal, which follows its viewport and closes on Escape" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.tasks.PoolTasks, std.os.Libc,
+              terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-counter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea/extensions")?
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file("extensions/counter.wasm", "$dir/counter.wasm")?
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions = Extensions.load()
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let loader = ExternalLoader.new()
+        defer ExternalLoader.close(move loader)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let wide = RunnerLayout.new(80, 24).viewport
+        let app = tui.TestApp.new<Intent>(80, 24)
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("ext counter")
+        let open = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        assert open == .LoadExternalExt(0) && d.mode is .Read
+        d.resolve_external(mut runtime, loader, open, wide)
+        d.test_frame(mut app)
+        assert d.runner.phase is .Loading && app.contains("Loading counter…")
+        let loads = loader.loads
+        let results = loader.results
+        scope {
+            let task = fork { external_worker(loads, results, waker) }
+            let loaded = results.recv_timeout(10_000_000_000)
+            std.sync.Channel.close(loads)
+            std.tasks.Task.join_ok(move task)
+            let .Ok(result) = move loaded else { assert false; return }
+            d.runner.loaded(mut runtime, move result, wide)
+        }
+        d.test_frame(mut app)
+        assert app.contains("Count: 0") && d.runner.viewport.columns == 62 && d.runner.viewport.rows == 5
+        let next = d.key(tui.KeyEvent { code: 'n' })
+        d.resolve_external(mut runtime, loader, next, wide)
+        assert d.runner.text == "Count: 1" && !(d.mode is .Notes)
+        let narrow = RunnerLayout.new(11, 6).viewport
+        d.runner.resize(mut runtime, narrow)
+        assert d.runner.text == "1"
+        d.runner.resize(mut runtime, wide)
+        let reset = d.key(tui.KeyEvent { code: 'r' })
+        d.resolve_external(mut runtime, loader, reset, wide)
+        d.test_frame(mut app)
+        assert app.contains("Count: 0") && app.contains("Counter reset")
+        let close = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        d.resolve_external(mut runtime, loader, close, wide)
+        assert d.runner.phase is .Closed && runtime.external.is_none() && d.mode is .Read
+    }
+}
+
+test "late loads are discarded after escape or replacement; an external Usage cannot refresh" {
+    provide { std.sys.SystemFs, kea_host.Wasm } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        let size = RunnerLayout.new(60, 18).viewport
+        let job = LoadExternalExt { ticket: 1, name: "counter", path: "extensions/counter.wasm" }
+        d.runner = ExtRunner { ticket: 1, phase: .Loading }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        d.runner.loaded(mut runtime, job.load(), size)
+        assert d.runner.phase is .Closed && runtime.external.is_none()
+        d.runner = ExtRunner { ticket: 2, phase: .Loading }
+        d.runner.loaded(mut runtime, job.load(), size)
+        assert d.runner.phase is .Loading && runtime.external.is_none()
+        let denied = LoadExternalExt { ticket: 2, name: "usage", path: "extensions/usage.wasm" }
+        d.runner.loaded(mut runtime, denied.load(), size)
+        assert d.runner.phase is .Failed && d.runner.text == "Permission denied"
+        assert runtime.external.is_none() && !d.usage.loading
+    }
+}
+
+test "a room switch releases the installed handle and shutdown drains any undelivered load" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, kea_host.Wasm } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let d = Desk.new(.Some(fixture(1)))
+        let job = LoadExternalExt { ticket: 1, name: "counter", path: "extensions/counter.wasm" }
+        d.runner = ExtRunner { ticket: 1, phase: .Loading }
+        d.runner.loaded(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
+        assert runtime.external.is_some()
+        let commands = std.sync.Channel.unbounded<Command>()
+        defer std.sync.Channel.release(move commands)
+        let outcomes = std.sync.Channel.unbounded<Outcome>()
+        defer std.sync.Channel.release(move outcomes)
+        let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+        defer std.sync.Channel.release(move answers)
+        let next = fixture(2)
+        next.id = "ch-8"
+        assert outcomes.try_send(.RoomOpened { room: move next }) is .Ok(_)
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(80, 24, caps, tui.RunConfig {})
+        drain_outcomes(mut screen, mut d, mut runtime, commands, outcomes, answers)
+        assert d.id() == "ch-8" && d.runner.phase is .Closed && runtime.external.is_none()
+        let loader = ExternalLoader.new()
+        defer ExternalLoader.close(move loader)
+        match loader.results.try_send(job.load()) {
+            .Ok(_) => assert loader.results.len() == 1,
+            .Err(.Closed { item }) | .Err(.Full { item }) => { ExternalExtLoaded.discard(move item); assert false },
+        }
+    }
+}
+
+test "runner reports missing, symlink, invalid and oversized components without leaving Config" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-bad-components")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text("$dir/bad.wasm", "not wasm")?
+        std.sys.Fs.symlink("$dir/bad.wasm", "$dir/link.wasm")?
+        let fd = std.sys.Fs.open("$dir/large.wasm", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, 64 * 1024 * 1024, "x")?
+        let d = Desk.new(.Some(fixture(1)))
+        d.mode = .Config
+        d.cfg.tab = .Extensions
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let size = RunnerLayout.new(60, 18).viewport
+        for (name, reason) in [("missing", "missing"), ("link", "no symlinks"), ("bad", "Invalid Wasm"), ("large", "64 MiB")] {
+            let job = LoadExternalExt { ticket: 1, name: name.clone(), path: "$dir/$name.wasm" }
+            d.runner = ExtRunner { ticket: 1, phase: .Loading }
+            d.runner.loaded(mut runtime, job.load(), size)
+            assert d.runner.phase is .Failed && d.runner.text.contains(reason) && runtime.external.is_none()
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+            assert d.runner.phase is .Closed && d.mode is .Config && d.cfg.tab is .Extensions
+        }
+    }
+}

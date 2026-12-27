@@ -431,7 +431,7 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) needs
         let editor_w = std.num.max(8u64, cols.saturating_sub(4))
         v.row(tui.Box { width: .Fill, height: .Fixed(input_h.to_u16()) }) { mut v =>
             v.text(" › ", tui.TextOptions { foreground: mint(), bold: true })
-            draw_wrapped_editor(mut v, d.draft, "Write a message…", editor_w, input_h, !d.peek.focused)
+            draw_wrapped_editor(mut v, d.draft, "Write a message…", editor_w, input_h, !d.peek.focused, d.known_refs())
         }
     }
     let help = hints(d, cols < 60)
@@ -535,7 +535,7 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
     let colors = d.cfg.active_theme_colors()
     // Config can cover the conversation while the palette changes. Refresh
     // retained rows even then; offsets, selection and scroll stay untouched.
-    if d.stream.width > 0 && d.stream.colors != colors {
+    if d.stream.width > 0 && (d.stream.colors != colors || d.stream.known_refs != d.known_refs()) {
         d.layout(d.stream.width, d.stream.height, session)
     }
     d.book.retheme(colors)
@@ -544,6 +544,7 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
         draw_scene(mut v, mut d, session)
         if d.confirm_quit { draw_quit(mut v, d) }
         else if d.reset.is_some() { draw_reset(mut v, mut d) }
+        else if !(d.runner.phase is .Closed) && d.approval.is_none() { draw_ext_runner(mut v, d.runner) }
         else if d.line.is_some() { draw_command_line(mut v, mut d) }
     }
 }

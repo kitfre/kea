@@ -1,21 +1,31 @@
-//! Host ABI for import-free Blood extensions. Only the compiled module survives a call.
-
+//! Host ABI for WIT reducers. Only the Blood bridge may commit state or grant effects.
 mod setup;
 mod voice;
+mod wire;
 
-use std::{collections::BTreeMap, panic::catch_unwind, sync::Mutex};
-use wasmi::{
-    CompilationMode, Config, EnforcedLimits, Engine, ExternType, FuncType, Instance, Module, Store,
-    StoreLimitsBuilder, TrapCode,
-    ValType::I32,
-    errors::{ErrorKind, InstantiationError},
+use std::{
+    collections::BTreeMap,
+    panic::catch_unwind,
+    sync::{Arc, Mutex},
 };
+use wasmtime::{
+    Config, Engine, ResourceLimiter, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    component::{Component, Linker, ResourceTable},
+};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-const MODULE_BYTES: usize = 1024 * 1024;
-const MEMORY_BYTES: usize = 8 * 1024 * 1024;
+wasmtime::component::bindgen!({
+    path: "../wit",
+    world: "extension",
+    additional_derives: [serde::Serialize, serde::Deserialize],
+});
+use exports::kea::extension::reducer::{Reply, Request};
+
+const MODULE_BYTES: usize = 64 * 1024 * 1024;
 const IO_BYTES: usize = 4096;
-const FUEL: u64 = 1_000_000;
+const FUEL: u64 = 100_000_000;
 
+#[derive(Debug)]
 #[repr(i32)]
 enum Error {
     Invalid = -1,
@@ -25,98 +35,160 @@ enum Error {
     Other = -5,
 }
 
-impl From<wasmi::Error> for Error {
-    fn from(err: wasmi::Error) -> Self {
-        use InstantiationError::*;
-        match err.as_trap_code() {
-            Some(
-                TrapCode::OutOfFuel | TrapCode::GrowthOperationLimited | TrapCode::StackOverflow,
-            ) => Self::Limit,
+impl Error {
+    fn guest(err: wasmtime::Error, fallback: Self) -> Self {
+        match err.downcast_ref::<Trap>() {
+            Some(Trap::OutOfFuel | Trap::StackOverflow | Trap::AllocationTooLarge) => Self::Limit,
+            Some(Trap::InvalidDiscriminant | Trap::ListOutOfBounds | Trap::StringOutOfBounds) => {
+                Self::Reply
+            }
             Some(_) => Self::Trap,
-            None => match err.kind() {
-                ErrorKind::UserLimits(_)
-                | ErrorKind::ImplementationLimits(_)
-                | ErrorKind::Instantiation(
-                    TooManyTables
-                    | TooManyMemories
-                    | FailedToInstantiateMemory(_)
-                    | FailedToInstantiateTable(_),
-                ) => Self::Limit,
-                _ => Self::Invalid,
-            },
+            None if err.is::<wasmtime_wasi::I32Exit>() => Self::Trap,
+            None => fallback,
         }
     }
 }
 
-fn compile(bytes: &[u8]) -> Result<Module, Error> {
-    let mut config = Config::default();
-    config
-        .consume_fuel(true)
-        // Avoid charging translation to the first caller's fuel budget.
-        .compilation_mode(CompilationMode::Eager)
-        .ignore_custom_sections(true)
-        .enforced_limits(EnforcedLimits::strict());
-    let module = Module::new(&Engine::new(&config), bytes)?;
-    let function = |name, signature| matches!(module.get_export(name), Some(ExternType::Func(ty)) if ty == signature);
-    if module.imports().next().is_some()
-        || !matches!(module.get_export("memory"), Some(ExternType::Memory(_)))
-        || !function("blood_alloc", FuncType::new([I32; 2], [I32]))
-        || !function("kea_v3", FuncType::new([I32; 4], [I32]))
-        || (module.get_export("__wasm_call_ctors").is_some()
-            && !function("__wasm_call_ctors", FuncType::new([], [])))
-    {
-        return Err(Error::Invalid);
-    }
-    Ok(module)
+struct Sandbox {
+    limits: StoreLimits,
+    wasi: WasiCtx,
+    table: ResourceTable,
 }
 
-fn execute(module: &Module, request: &[u8], cap: usize) -> Result<Vec<u8>, Error> {
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(MEMORY_BYTES)
-        .memories(1)
-        .tables(1)
-        .table_elements(4096)
-        .trap_on_grow_failure(true)
-        .build();
-    let mut store = Store::new(module.engine(), limits);
-    store.limiter(|limits| limits);
-    store.set_fuel(FUEL)?; // Instance::new runs the start function.
-    let guest = Instance::new(&mut store, module, &[])?;
-    if let Some(ctors) = guest.get_func(&store, "__wasm_call_ctors") {
-        ctors.typed::<(), ()>(&store)?.call(&mut store, ())?;
+// StoreLimits reports growth traps as untyped errors. Tag them at the
+// source so a malformed canonical-ABI result isn't mistaken for a limit.
+impl ResourceLimiter for Sandbox {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        max: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits
+            .memory_growing(current, desired, max)
+            .map_err(|_| Trap::AllocationTooLarge.into())
     }
-    let memory = guest.get_memory(&store, "memory").ok_or(Error::Invalid)?;
-    let alloc = guest.get_typed_func::<(i32, i32), i32>(&store, "blood_alloc")?;
-    let run = guest.get_typed_func::<(i32, i32, i32, i32), i32>(&store, "kea_v3")?;
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        max: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.limits
+            .table_growing(current, desired, max)
+            .map_err(|_| Trap::AllocationTooLarge.into())
+    }
+    fn memory_grow_failed(&mut self, _: wasmtime::Error) -> wasmtime::Result<()> {
+        Err(Trap::AllocationTooLarge.into())
+    }
+    fn table_grow_failed(&mut self, _: wasmtime::Error) -> wasmtime::Result<()> {
+        Err(Trap::AllocationTooLarge.into())
+    }
+    fn memories(&self) -> usize {
+        self.limits.memories()
+    }
+    fn tables(&self) -> usize {
+        self.limits.tables()
+    }
+    fn instances(&self) -> usize {
+        self.limits.instances()
+    }
+}
 
-    // Two disjoint aligned slices. Dropping the store frees both, even on a trap.
-    let ptr = alloc.call(&mut store, ((2 * IO_BYTES) as i32, 16))?;
-    if ptr == 0 {
-        return Err(Error::Limit);
+impl WasiView for Sandbox {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
     }
-    if ptr < 0 || ptr as usize + 2 * IO_BYTES > memory.data_size(&store) {
-        return Err(Error::Invalid);
+}
+
+struct Guest {
+    pre: ExtensionPre<Sandbox>,
+    wasi: bool,
+    live: Option<(Store<Sandbox>, Extension)>,
+}
+
+impl Guest {
+    fn load(bytes: &[u8]) -> Result<Self, Error> {
+        let engine = Engine::new(Config::new().consume_fuel(true)).map_err(|_| Error::Other)?;
+        let component = Component::from_binary(&engine, bytes).map_err(|_| Error::Invalid)?;
+        let wasi = component.component_type().imports(&engine).len() != 0;
+        let mut linker = Linker::new(&engine);
+        if wasi {
+            // This is the entire import namespace. Unresolved names and wrong
+            // signatures fail pre-instantiation; no fallback definitions.
+            wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|_| Error::Other)?;
+        }
+        let pre = linker
+            .instantiate_pre(&component)
+            .and_then(ExtensionPre::new)
+            .map_err(|_| Error::Invalid)?;
+        let mut guest = Self {
+            pre,
+            wasi,
+            live: None,
+        };
+        guest.live = Some(guest.start()?);
+        Ok(guest)
     }
-    let out = ptr + IO_BYTES as i32;
-    memory
-        .write(&mut store, ptr as usize, request)
-        .map_err(|_| Error::Invalid)?;
-    let len = run.call(&mut store, (ptr, request.len() as i32, out, cap as i32))?;
-    if len < 0 || len as usize > cap {
-        return Err(Error::Reply);
+
+    fn start(&self) -> Result<(Store<Sandbox>, Extension), Error> {
+        // StoreLimits caps each memory, so allow only one per store.
+        let memory_mib = if self.wasi { 128 } else { 8 };
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(memory_mib * 1024 * 1024)
+            .memories(1)
+            .instances(128)
+            .tables(8)
+            .table_elements(if self.wasi { 131_072 } else { 4096 })
+            .trap_on_grow_failure(true)
+            .build();
+        let mut table = ResourceTable::new();
+        table.set_max_capacity(1024);
+        let mut store = Store::new(
+            self.pre.engine(),
+            Sandbox {
+                limits,
+                table,
+                wasi: WasiCtxBuilder::new().build(),
+            },
+        );
+        store.limiter(|s| s);
+        store.set_fuel(FUEL).map_err(|_| Error::Other)?; // Also bound core start functions.
+        let instance = self
+            .pre
+            .instantiate(&mut store)
+            .map_err(|err| Error::guest(err, Error::Limit))?;
+        Ok((store, instance))
     }
-    let start = out as usize;
-    Ok(memory.data(&store)[start..start + len as usize].to_vec())
+
+    fn call(&mut self, req: &Request) -> Result<Reply, Error> {
+        // Once a component traps it may not be re-entered. Reuse only on
+        // normal return (including a reducer's typed error).
+        let (mut store, instance) = match self.live.take() {
+            Some(live) => live,
+            None => self.start()?,
+        };
+        store.set_fuel(FUEL).map_err(|_| Error::Other)?;
+        let reply = instance
+            .kea_extension_reducer()
+            .call_handle(&mut store, req)
+            .map_err(|err| Error::guest(err, Error::Reply))?;
+        self.live = Some((store, instance));
+        reply.map_err(|_| Error::Reply)
+    }
 }
 
 struct Registry {
     last: i64,
-    modules: BTreeMap<i64, Module>,
+    guests: BTreeMap<i64, Arc<Mutex<Guest>>>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     last: 0,
-    modules: BTreeMap::new(),
+    guests: BTreeMap::new(),
 });
 
 fn guard<T: From<i32>>(f: impl FnOnce() -> Result<T, Error> + std::panic::UnwindSafe) -> T {
@@ -125,7 +197,7 @@ fn guard<T: From<i32>>(f: impl FnOnce() -> Result<T, Error> + std::panic::Unwind
         .unwrap_or_else(|e| T::from(e as i32))
 }
 
-/// Load a module and return a positive handle to release with `kea_drop`.
+/// Load a component and return a positive handle to release with `kea_drop`.
 ///
 /// # Safety
 /// `wasm` must be readable for `n` bytes.
@@ -138,11 +210,11 @@ pub unsafe extern "C" fn kea_load(wasm: *const u8, n: usize) -> i64 {
         if wasm.is_null() {
             return Err(Error::Invalid);
         }
-        let module = compile(unsafe { std::slice::from_raw_parts(wasm, n) })?;
+        let guest = Guest::load(unsafe { std::slice::from_raw_parts(wasm, n) })?;
         let mut registry = REGISTRY.lock().map_err(|_| Error::Other)?;
         let id = registry.last.checked_add(1).ok_or(Error::Other)?;
         registry.last = id;
-        registry.modules.insert(id, module);
+        registry.guests.insert(id, Arc::new(Mutex::new(guest)));
         Ok(id)
     })
 }
@@ -198,14 +270,16 @@ pub unsafe extern "C" fn kea_call(
             unsafe { std::slice::from_raw_parts(req, len) }
         };
         // Release the lock before running any guest code.
-        let module = REGISTRY
+        let guest = REGISTRY
             .lock()
             .map_err(|_| Error::Other)?
-            .modules
+            .guests
             .get(&handle)
             .cloned()
             .ok_or(Error::Other)?;
-        let reply = execute(&module, request, cap)?;
+        let request = wire::decode(request)?;
+        let reply = guest.lock().map_err(|_| Error::Other)?.call(&request)?;
+        let reply = wire::encode(reply, cap)?;
         if !reply.is_empty() {
             unsafe { std::ptr::copy_nonoverlapping(reply.as_ptr(), out, reply.len()) };
         }
@@ -216,9 +290,12 @@ pub unsafe extern "C" fn kea_call(
 #[unsafe(no_mangle)]
 pub extern "C" fn kea_drop(handle: i64) {
     let _ = catch_unwind(|| {
-        if let Ok(mut registry) = REGISTRY.lock() {
-            registry.modules.remove(&handle);
-        }
+        let Ok(mut registry) = REGISTRY.lock() else {
+            return;
+        };
+        let guest = registry.guests.remove(&handle);
+        drop(registry);
+        drop(guest);
     });
 }
 

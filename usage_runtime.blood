@@ -5,10 +5,12 @@ linear struct ExtensionRuntime {
     plugin: Option<kea_host.Plugin>,
     voice: Option<kea_host.Plugin> = .None,
     compaction: Option<kea_host.Plugin> = .None,
+    external: Option<kea_host.Plugin> = .None,
 }
 
 fn ExtensionRuntime.close(move runtime: ExtensionRuntime) needs { kea_host.Wasm } {
-    let ExtensionRuntime { plugin, voice, compaction } = move runtime
+    let ExtensionRuntime { plugin, voice, compaction, external } = move runtime
+    if move external is .Some(p) { kea_host.Plugin.close(move p) }
     if move compaction is .Some(p) { kea_host.Plugin.close(move p) }
     if move voice is .Some(p) { kea_host.Plugin.close(move p) }
     if move plugin is .Some(p) { kea_host.Plugin.close(move p) }
@@ -21,7 +23,20 @@ fn ExtensionRuntime.install(mut runtime: ExtensionRuntime, move next: Option<kea
 
 fn Desk.reload_usage(mut d: Desk, mut runtime: ExtensionRuntime)
     needs { std.sys.Env, std.sys.Fs, kea_host.Wasm } {
-    d.extensions = Extensions.load()
+    d.runner.close()
+    runtime.set_external(.None)
+    let next = Extensions.load()
+    if d.cfg.extension is .External(i) {
+        // Never run a different component under an old selection after reload.
+        d.cfg.extension = .Compaction
+        if i < d.extensions.external.len() {
+            for j in 0..next.external.len() {
+                if next.external[j] == d.extensions.external[i] { d.cfg.extension = .External(j); break }
+            }
+        }
+        d.cfg.scroll = ConfigScroll {}
+    }
+    d.extensions = move next
     d.reset_usage(mut runtime)
     d.reset_compaction(mut runtime)
 }

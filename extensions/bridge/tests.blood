@@ -14,18 +14,22 @@ test "the host checks both labels, state size and exact framing" {
     let reply = kea_ext.Reply {
         state: std.buf.new<u8>(), view: kea_ext.View { text: "ok" }, effect: .None,
     }
-    let good = kea_ext.encode(reply)
-    let _ = accept(good.view_of(), Grants {})?
-    good.push(0)
-    assert rejected(good.view_of())?
+    let good = reply.encode()
+    let _ = accept(good, Grants {})?
+    good.push("!")
+    assert rejected(good)?
     reply.view.text = "first\nsecond"
-    assert rejected(kea_ext.encode(reply).view_of())?
+    assert rejected(reply.encode())?
     reply.view.text = "ok"
     reply.effect = .Notice("\x1b[2J")
-    assert rejected(kea_ext.encode(reply).view_of())?
+    assert rejected(reply.encode())?
     reply.effect = .None
+    reply.state = std.buf.filled(2048, 255u8)
+    assert reply.encode().len() <= 4096
+    let accepted = accept(reply.encode(), Grants {})?
+    assert accepted.state.len() == 2048 && accepted.state[2047] == 255
     reply.state = std.buf.filled(2049, 0u8)
-    assert rejected(kea_ext.encode(reply).view_of())?
+    assert rejected(reply.encode())?
 }
 test "dashboard effects need both a grant and the corresponding user gesture" {
     let reply = kea_ext.Reply {
@@ -33,17 +37,17 @@ test "dashboard effects need both a grant and the corresponding user gesture" {
         view: kea_ext.View { dashboard: .Some(kea_ext.Dashboard { page: .Sessions, panels: [.Context] }) },
         effect: .OpenSelected,
     }
-    let encoded = kea_ext.encode(reply)
+    let encoded = reply.encode()
     let grants = Grants { usage: true }
-    let _ = accept(encoded.view_of(), grants, .Update(.Activate))?
+    let _ = accept(encoded, grants, .Update(.Activate))?
     let hooks: Vec<kea_ext.Hook> = [.Render, .Update(.Opened), .Update(.Refresh), .Update(.CycleMetric)]
     for hook in hooks {
-        let denied = try { let _ = accept(encoded.view_of(), grants, hook)?; false } catch {
+        let denied = try { let _ = accept(encoded, grants, hook)?; false } catch {
             Fault.Denied => true, _ => ?,
         }
         assert denied
     }
-    let denied = try { let _ = accept(encoded.view_of(), Grants {}, .Update(.Activate))?; false } catch {
+    let denied = try { let _ = accept(encoded, Grants {}, .Update(.Activate))?; false } catch {
         Fault.Denied => true, _ => ?,
     }
     assert denied
@@ -51,7 +55,7 @@ test "dashboard effects need both a grant and the corresponding user gesture" {
 
 priv fn refused(reply: kea_ext.Reply, grants: Grants, hook: kea_ext.Hook) -> bool fails { Fault } {
     try {
-        let _ = accept(kea_ext.encode(reply).view_of(), grants, hook)?
+        let _ = accept(reply.encode(), grants, hook)?
         false
     } catch {
         Fault.Denied | Fault.BadReply => true,
@@ -66,7 +70,7 @@ test "voice needs its exact catalog recipe and cannot mix in a dashboard" {
     reply.view.setup = .Some(kea_ext.Setup { dependencies: [.Recorder, .LocalSpeech, .Nemotron, .SherpaMic], stage: .Idle })
     assert refused(reply, voice, .Render)?
     reply.view.setup = .Some(kea_ext.Setup { dependencies: [.Recorder, .LocalSpeech, .SherpaMic, .Nemotron], stage: .Idle })
-    let _ = accept(kea_ext.encode(reply).view_of(), voice, .Render)?
+    let _ = accept(reply.encode(), voice, .Render)?
     assert refused(reply, Grants {}, .Render)?
     reply.view.dashboard = .Some(kea_ext.Dashboard { panels: [.Activity] })
     assert refused(reply, Grants { usage: true }, .Render)?
@@ -86,7 +90,7 @@ test "voice setup effects require confirmation, never review, resize or completi
     let actions: Vec<kea_ext.LifecycleAction> = [.Install, .Remove]
     for action in actions {
         reply.effect = .Lifecycle(action)
-        let _ = accept(kea_ext.encode(reply).view_of(), voice, confirm)?
+        let _ = accept(reply.encode(), voice, confirm)?
         assert refused(reply, Grants {}, confirm)?
         assert refused(reply, voice, .Render)?
         assert refused(reply, voice, .Update(.Lifecycle(.Install)))?
@@ -104,7 +108,7 @@ test "only the compaction hook and grant permit a plan, within the supplied auth
     let hook = kea_ext.Hook.Update(.Compaction(s))
     let plan = kea_ext.CompactionPlan { pressure: .Due, limit: .Some(75), rotate: true }
     let reply = kea_ext.Reply { state: std.buf.new<u8>(), view: kea_ext.View {}, effect: .Compaction(plan) }
-    let _ = accept(kea_ext.encode(reply).view_of(), grants, hook)?
+    let _ = accept(reply.encode(), grants, hook)?
     assert refused(reply, Grants { notices: true }, hook)?
     assert refused(reply, grants, .Render)?
     assert refused(reply, grants, .Update(.Opened))?

@@ -17,11 +17,12 @@ It's written in [Blood](https://github.com/anomalyco/blood) and built on **[Cant
 
 ## Quick start
 
-On Linux you'll need Blood 0.0.19, `wasm-ld` and a current stable Rust
-toolchain with Cargo. Start a Cant v2 daemon, then run these commands from
+On Linux you'll need Blood 0.0.19 and a current stable Rust toolchain
+with Cargo and rustup. Start a Cant v2 daemon, then run these commands from
 the repository root:
 
 ```sh
+rustup target add wasm32-unknown-unknown
 blood pkg fetch
 ./extensions/build.sh
 blood build --release -o kea
@@ -106,12 +107,15 @@ the event types, commands and agent tools.
 
 ### Usage and extensions
 
-Kea ships three sandboxed Wasm extensions. Each implements `kea_v3` and runs
-without imports. Kea checks requests for effects, such as refreshing usage.
-Press `,` then `5` to select an extension, `Space` to toggle it across rooms
-or `r` to reload the embedded modules and preferences. Settings live in
-`~/.config/kea/extensions.json`. See the [extension guide](extensions/README.md)
-for the protocol and a working counter.
+Kea runs Wasm components in Wasmtime. Each implements the same
+[WIT reducer](extensions/wit/kea.wit). Press `,` then `5` for Extensions.
+Use `Space` to toggle a built-in across rooms. Kea saves these settings
+in `~/.config/kea/extensions.json`.
+
+To try your own component, copy it to `~/.config/kea/extensions/` and
+press `r` in Extensions to reload. Open `counter.wasm` with `:ext counter`.
+Components from disk can display text and request notices. See the
+[extension guide](extensions/README.md) for Rust and Python counters.
 
 Usage and Compaction start enabled. Compaction can suggest an earlier
 checkpoint when you set a room cap. Press `u` to view local usage history
@@ -146,8 +150,8 @@ for the keys in each panel.
 
 ## Development
 
-Run `./extensions/build.sh` after changing a guest, the SDK or the Rust
-runtime. Rebuild Kea to link the updated library and bundled guests.
+Run `./extensions/build.sh` after changing the WIT contract, bundled guests
+or Rust runtime. Rebuild Kea to link the updated library and bundled guests.
 
 ```sh
 blood check

@@ -1,0 +1,148 @@
+namespace kea
+
+priv fn sample_refs() -> KnownRefs {
+    KnownRefs.new(["steward", "a_b", "7_", "fern", "fox", "x", "other"], ["garden", "pond", "ab-c", "cant"])
+}
+
+test "chat references: skip unknown names, emails, ticket/line numbers, invalid names and non-prose" {
+    provide { ActiveTheme.Default } {
+        let known = sample_refs()
+        let long = std.text.repeat("a", 33)
+        let lines = formatted("@derive @unknown #todo #missing kit@example.com foo#bar #1534 #42 #L10 #L10-L20 #L10-20 #a #1a @_x @host.com @x@y @$long #$long", 220, known)
+        for line in lines {
+            for link in line.links { assert link.dest == "mailto:kit@example.com" }
+        }
+        let refs = formatted("`@steward` [#garden](https://example.com) [@fern]() <i title='@fox'> <https://example.com/#pond>", 120, known)
+        assert refs[0].links.len() == 2 && refs[0].links[0].dest == "https://example.com"
+        assert refs[0].links[1].dest == "https://example.com/#pond"
+        assert refs[0].runs[0].style.foreground == amber()
+        assert refs[0].runs[2].style.underline && refs[0].runs[2].style.foreground == sky()
+    }
+}
+
+test "chat references: theme only known prose names without losing emphasis or including punctuation" {
+    provide { ActiveTheme.Default } {
+        let known = sample_refs()
+        let lines = formatted("Ask *@steward* (not @derive), or check (~~#pond~~ / #nope)!", 80, known)
+        let line = lines[0]
+        assert line.text == "Ask @steward (not @derive), or check (#pond / #nope)!" && line.links.len() == 2
+        let user = line.links[0]
+        let room = line.links[1]
+        assert line.text[user.start..user.end] == "@steward" && user.dest == "kea-mention:steward"
+        assert line.text[room.start..room.end] == "#pond" && room.dest == "kea-channel:pond"
+        let a = line.runs[1].style
+        let b = line.runs[3].style
+        assert a.bold && a.italic && a.foreground == lavender()
+        assert b.bold && b.strike && b.foreground == mint()
+        let more = formatted("界·@a_b—#ab-c,@7_", 60, known)
+        assert more[0].links.len() == 3 && more[0].links[2].dest == "kea-mention:7_"
+    }
+}
+
+test "chat references: every wrapped fragment retains the full destination" {
+    provide { ActiveTheme.Default } {
+        let lines = formatted("@steward #pond", 4, sample_refs())
+        assert lines.len() == 4
+        for i in 0..lines.len() {
+            let dest = if i < 2 { "kea-mention:steward" } else { "kea-channel:pond" }
+            for j in 0..lines[i].text.len() { assert lines[i].link_at_byte(j) is .Some(link) && link == dest }
+        }
+    }
+}
+
+priv fn reference_desk(body: str) -> Desk {
+    let d = Desk.new(.Some(Room { id: "ch-7", name: "garden", visibility: "private", messages: [
+        Message { seq: 1, sender: "fern", author: "Fern", body: body.clone(), ms: 1 },
+    ] }))
+    let old = choice("ch-1", "pond")
+    old.archived_at = .Some(1)
+    d.nav.update([move old, choice("ch-13", "Pond"), choice("ch-7", "garden")], "ch-7")
+    d.cols = 140
+    d.layout(60, 12, "me")
+    d.stream.pick_view(0, 0, 66)
+    move d
+}
+
+// After the byline, offset by the four-cell peer gutter.
+priv fn click_reference(mut d: Desk, offset: u32) -> Intent {
+    let col = offset + 4
+    let _ = d.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col, row: 1, mods: 0 }, b"")
+    d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col, row: 1, mods: 0 }, b"")
+}
+
+test "chat references: copy plain text, skip unknown/file picker and use the normal room switch" {
+    let d = reference_desk("#garden #missing #pond @42")
+    d.stream.pick_mouse(terminal.MOUSE_PRESS, 0, 21, 1)
+    d.stream.pick_mouse(terminal.MOUSE_RELEASE, 0, 29, 1)
+    assert d.stream.pick.text() == "#pond @42"
+    d.stream.deselect()
+    assert d.key(tui.KeyEvent { code: 'o' }) == .Stay && d.status == "No file links in view"
+    assert click_reference(mut d, 0) == .Stay && d.status == "Already in #garden"
+    // Unknown #missing is neither highlighted nor clickable.
+    d.status = ""
+    assert click_reference(mut d, 8) == .Stay && d.status == ""
+    d.peek.open = true
+    let intent = click_reference(mut d, 17)
+    assert intent is .Open(_)
+    assert d.plan(intent) is .Some(.ReadRoom { id, open }) && id == "ch-13" && open
+    d.open(Room { id: "ch-13", name: "Pond", visibility: "private", messages: [] })
+    assert !d.peek.open && d.nav.previous == .Some("ch-7")
+}
+
+test "chat references: prefer live local cards, refresh known handles on draw, and ignore unknown mentions" {
+    let d = reference_desk("@steward @other @fern @derive")
+    d.live.agents = [
+        AgentState { session: Session { id: "old", handle: .Some("steward"), status: "stopped", channel: .Some("ch-7") } },
+        AgentState { session: Session { id: "new", handle: .Some("Steward"), status: "idle", channel: .Some("ch-7") } },
+        AgentState { session: Session { id: "away", handle: .Some("other"), status: "running", channel: .Some("ch-13") } },
+    ]
+    for i in 0..d.nav.channels.len() { if d.nav.channels[i].id == "ch-7" { d.nav.channels[i].member_handles = ["fern"] } }
+    // Draw refreshes retained stream rows when known handles arrive after initial layout.
+    let app = tui.TestApp.new<Intent>(140, 12)
+    d.test_frame(mut app)
+    d.stream.pick_view(0, 0, 66)
+    assert click_reference(mut d, 9) == .Stay && d.status == "@other is in #Pond"
+    assert click_reference(mut d, 16) == .Stay && d.status == "No agent @fern in this room"
+    // Unknown @derive is not clickable.
+    d.status = ""
+    assert click_reference(mut d, 22) == .Stay && d.status == ""
+    d.peek.open = true
+    d.ctx.in_history = true
+    assert click_reference(mut d, 0) == .Stay && d.mode is .Context
+    assert d.ctx.agent_id == "new" && !d.ctx.in_history && d.ctx.dock == .Open && !d.peek.open
+}
+
+test "composer highlights only known @handle and #channel while typing and skips code spans" {
+    let known = KnownRefs.new(["steward", "peer"], ["cant"])
+    let text = "Ask @steward (@derive) in #cant (#todo `@steward` #1534 kit@example.com)\n```\n@steward #cant\n```\nping @peer"
+    let spans = find_reference_spans(text, known)
+    assert spans.len() == 3
+    assert text[spans[0].start..spans[0].end] == "@steward" && !spans[0].channel
+    assert text[spans[1].start..spans[1].end] == "#cant" && spans[1].channel
+    assert text[spans[2].start..spans[2].end] == "@peer" && !spans[2].channel
+
+    let c = ThemeColors.frappe()
+    let d = reference_desk("")
+    d.live.agents = [AgentState { session: Session { id: "s1", handle: .Some("steward"), status: "idle", channel: .Some("ch-7") } }]
+    d.mode = .Write
+    let _ = d.draft.paste("Ask @steward @nope in #pond #fake `@steward`")
+    let app = tui.TestApp.new<Intent>(72, 14)
+    d.test_frame(mut app)
+    let row = 0u64
+    let found = false
+    for r in 0u64..14u64 {
+        if app.row(r).contains("Ask @steward @nope") { row = r; found = true; break }
+    }
+    assert found
+    let line = app.row(row)
+    let at_ok = std.bytes.find_byte(line, 0, line.len(), '@')
+    let at_bad = std.bytes.find_byte(line, at_ok + 1, line.len(), '@')
+    let hash_ok = std.bytes.find_byte(line, at_bad, line.len(), '#')
+    let hash_bad = std.bytes.find_byte(line, hash_ok + 1, line.len(), '#')
+    let tick_at = std.bytes.find_byte(line, hash_bad, line.len(), '@')
+    assert terminal.cell_style(app.rt.grid, at_ok, row).fg == c.lavender.to_term()
+    assert terminal.cell_style(app.rt.grid, at_bad, row).fg == c.ink.to_term()
+    assert terminal.cell_style(app.rt.grid, hash_ok, row).fg == c.mint.to_term()
+    assert terminal.cell_style(app.rt.grid, hash_bad, row).fg == c.ink.to_term()
+    assert terminal.cell_style(app.rt.grid, tick_at, row).fg == c.ink.to_term()
+}

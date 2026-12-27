@@ -1,107 +1,214 @@
 use super::*;
+use serde_json::{Value, json};
+use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
 
 fn load(bytes: &[u8]) -> i64 {
     unsafe { kea_load(bytes.as_ptr(), bytes.len()) }
-}
-
-fn guest(extra: &str, body: &str) -> String {
-    format!(
-        r#"(module
-        {extra}
-        (memory (export "memory") 1)
-        (func (export "blood_alloc") (param i32 i32) (result i32) i32.const 16)
-        (func (export "kea_v3") (param i32 i32 i32 i32) (result i32) {body}))"#
-    )
-}
-
-fn open(wat: &str) -> i64 {
-    let id = load(&wat::parse_str(wat).unwrap());
-    assert!(id > 0, "load returned {id}");
-    id
 }
 
 fn call(id: i64, req: &[u8], out: &mut [u8]) -> i32 {
     unsafe { kea_call(id, req.as_ptr(), req.len(), out.as_mut_ptr(), out.len()) }
 }
 
-fn fails(wat: &str, code: i32) {
-    let id = open(wat);
-    let mut out = [123];
-    assert_eq!(call(id, &[], &mut out), code);
-    assert_eq!(out, [123]);
-    kea_drop(id);
+const RENDER: &[u8] = br#"{"state":null,"hook":"Render","viewport":{"columns":80,"rows":24}}"#;
+
+// Exercise actual component lowering, starts, and warm memory. Zeroed memory
+// at offset zero is an Ok reply with empty state/view and no effect.
+fn fixture(extra: &str, body: &str) -> Vec<u8> {
+    let mut module = wat::parse_str(format!(
+        r#"(module
+        {extra}
+        (memory (export "memory") 1)
+        (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
+        (func (export "kea:extension/reducer@0.1.0#handle")
+            (param i32 i32 i32 i32 i32 i64 i64 i32 i32 i64 i32 i64 i64 i64) (result i32)
+            {body} i32.const 0))"#
+    ))
+    .unwrap();
+    let mut resolve = wit_parser::Resolve::default();
+    let pkg = resolve
+        .push_str("kea.wit", include_str!("../../wit/kea.wit"))
+        .unwrap();
+    let world = resolve.select_world(&[pkg], None).unwrap();
+    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8, false).unwrap();
+    ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap()
 }
 
 #[test]
-fn rejects_bad_binaries_imports_and_signatures_at_load() {
+fn rejects_bad_binaries_unknown_imports_and_missing_exports() {
     assert_eq!(load(b"invalid"), -1);
     assert_eq!(load(&vec![0; MODULE_BYTES + 1]), -2);
-    for wat in [
-        guest(r#"(import "env" "foo" (func))"#, "i32.const 0"),
-        guest("", "i32.const 0").replace("i32 i32 i32 i32", "i32 i32"),
-        guest("", "i32.const 0").replace("blood_alloc", "alloc"),
-    ] {
+    for wat in ["(module)", "(component)"] {
         assert_eq!(load(&wat::parse_str(wat).unwrap()), -1);
     }
+    // Append just the import section to an otherwise valid reducer; don't
+    // let a missing export mask an accidentally permissive linker.
+    let mut component = fixture("", "");
+    let import = wat::parse_str(r#"(component (import "unknown" (type (sub resource))))"#).unwrap();
+    component.extend_from_slice(&import[8..]);
+    Component::from_binary(&Engine::default(), &component).unwrap();
+    assert_eq!(load(&component), -1);
 }
 
 #[test]
-fn fuel_covers_start_and_entrypoint() {
-    fails(
-        &guest("(func $spin (loop br 0)) (start $spin)", "i32.const 0"),
-        -2,
+fn limits_cover_starts_initial_tables_fuel_and_memory_growth() {
+    assert_eq!(load(&fixture("(table 4097 funcref)", "")), -2);
+    assert_eq!(
+        load(&fixture("(func $spin (loop br 0)) (start $spin)", "")),
+        -2
     );
-    fails(&guest("", "(loop br 0) unreachable"), -2);
+    for body in ["(loop br 0)", "i32.const 128 memory.grow drop"] {
+        let id = load(&fixture("", body));
+        assert!(id > 0);
+        for _ in 0..2 {
+            let mut out = [123];
+            assert_eq!(call(id, RENDER, &mut out), -2);
+            assert_eq!(out, [123]);
+        }
+        kea_drop(id);
+    }
 }
 
 #[test]
-fn limits_initial_resources_and_growth() {
-    let base = guest("", "i32.const 0");
-    fails(&base.replace(r#""memory") 1"#, r#""memory") 129"#), -2);
-    fails(&guest("", "i32.const 128 memory.grow drop i32.const 0"), -2);
-    fails(&guest("(table 4097 funcref)", "i32.const 0"), -2);
-}
-
-#[test]
-fn checks_both_io_limits_and_rejects_invalid_replies() {
-    let id = open(&guest(
-        "",
-        "local.get 2 local.get 0 local.get 1 memory.copy local.get 1",
+fn warm_after_success_fresh_after_trap() {
+    let id = load(&fixture(
+        "(global $called (mut i32) (i32.const 0))",
+        "global.get $called if unreachable end i32.const 1 global.set $called",
     ));
+    assert!(id > 0);
     let mut out = [0; IO_BYTES];
-    assert_eq!(call(id, &[42; IO_BYTES], &mut out), IO_BYTES as i32);
-    assert_eq!(out, [42; IO_BYTES]);
-    assert_eq!(call(id, &[0; IO_BYTES + 1], &mut out), -2);
-    assert_eq!(call(id, &[], &mut [0; IO_BYTES + 1]), -2);
+    assert!(call(id, RENDER, &mut out) > 0);
+    assert_eq!(call(id, RENDER, &mut out), -3);
+    assert!(call(id, RENDER, &mut out) > 0);
     kea_drop(id);
-    for len in [-1, 2] {
-        fails(
-            &guest(
-                "",
-                &format!("local.get 2 i32.const 42 i32.store8 i32.const {len}"),
-            ),
-            -4,
-        );
+    assert_eq!(call(id, RENDER, &mut out), -5);
+}
+
+#[test]
+fn typed_error_and_malformed_result_are_not_replies() {
+    for discriminant in [1, 2] {
+        let id = load(&fixture(
+            "",
+            &format!("i32.const 0 i32.const {discriminant} i32.store8"),
+        ));
+        assert!(id > 0);
+        assert_eq!(call(id, RENDER, &mut [0; IO_BYTES]), -4);
+        kea_drop(id);
     }
 }
 
 #[test]
-fn fresh_instance_and_ctors_after_trap_and_success() {
-    let id = open(&guest(
-        r#"(global $x (mut i32) (i32.const 0))
-           (func (export "__wasm_call_ctors") global.get $x i32.const 1 i32.add global.set $x)"#,
-        "local.get 2 global.get $x
-         i32.const 10 global.set $x
-         local.get 1 i32.eqz if unreachable end
-         local.get 0 i32.load8_u i32.add i32.store8 i32.const 1",
-    ));
-    let mut out = [0];
-    assert_eq!(call(id, &[], &mut out), -3);
-    for _ in 0..2 {
-        assert_eq!(call(id, &[41], &mut out), 1);
-        assert_eq!(out, [42]);
+fn checks_io_bounds_and_never_publishes_partial_replies() {
+    let id = load(&fixture("", ""));
+    assert!(id > 0);
+    let mut out = [123; 8];
+    assert_eq!(call(id, &[0; IO_BYTES + 1], &mut out), -2);
+    assert_eq!(call(id, RENDER, &mut [0; IO_BYTES + 1]), -2);
+    assert_eq!(call(id, b"bad", &mut out), -4);
+    assert_eq!(call(id, RENDER, &mut out), -4);
+    assert_eq!(out, [123; 8]);
+    kea_drop(id);
+}
+
+#[cfg(feature = "bundled-guests")]
+#[test]
+fn built_components_need_no_imports() {
+    let engine = Engine::default();
+    for bytes in [
+        include_bytes!("../../usage.wasm").as_slice(),
+        include_bytes!("../../compaction.wasm"),
+        include_bytes!("../../voice.wasm"),
+        include_bytes!("../../counter.wasm"),
+    ] {
+        let component = Component::from_binary(&engine, bytes).unwrap();
+        assert_eq!(component.component_type().imports(&engine).len(), 0);
+    }
+}
+
+#[test]
+#[ignore = "set KEA_PY_COUNTER per examples/counter-py/README.md"]
+fn python_counter() {
+    let id = load(&std::fs::read(std::env::var_os("KEA_PY_COUNTER").unwrap()).unwrap());
+    assert!(id > 0, "load: {id}");
+    let mut state = Value::Null;
+    for (event, columns, text) in [
+        ("Opened", 80, "Count: 0"),
+        ("Next", 8, "1"),
+        ("Next", 80, "Count: 2"),
+        ("Reset", 80, "Count: 0"),
+    ] {
+        let req = json!({"state": state, "hook": {"Update":{"0":event}}, "viewport":{"columns":columns,"rows":24}});
+        let mut out = [0; IO_BYTES];
+        let n = call(id, req.to_string().as_bytes(), &mut out);
+        assert!(n > 0, "call: {n}");
+        let reply: Value = serde_json::from_slice(&out[..n as usize]).unwrap();
+        assert_eq!(reply["view"]["text"], text);
+        assert_eq!(
+            reply["effect"],
+            if event == "Reset" {
+                json!({"Notice":{"0":"Counter reset"}})
+            } else {
+                json!("None")
+            }
+        );
+        state = reply["state"].clone();
     }
     kea_drop(id);
-    assert_eq!(call(id, &[41], &mut out), -5);
+}
+
+#[test]
+#[ignore = "requires uvx and componentize-py"]
+fn python_has_no_host_environment_or_files() {
+    use std::{fs, process::Command};
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker");
+    assert!(std::env::var_os("PATH").is_some());
+    let source = format!(
+        r#"from wit.exports.kea.extension_v0_1 import reducer as r
+import os
+
+@r.guest
+class Probe:
+    def handle(self, req):
+        try:
+            with open({marker:?}) as f:
+                f.read()
+        except OSError:
+            if os.getenv('PATH') is None:
+                return r.Reply(b'', r.View('isolated', None, None), r.Effect_None_())
+        raise RuntimeError('unexpected file or environment access')
+"#
+    );
+    fs::write(dir.path().join("probe.py"), source).unwrap();
+    assert!(
+        Command::new("uvx")
+            .current_dir(dir.path())
+            .args(["componentize-py==0.26.0", "-d"])
+            .arg(fs::canonicalize("../wit").unwrap())
+            .args([
+                "-w",
+                "extension",
+                "componentize",
+                "probe",
+                "-o",
+                "probe.wasm"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(&marker, "host only").unwrap();
+    let id = load(&fs::read(dir.path().join("probe.wasm")).unwrap());
+    assert!(id > 0);
+    let mut out = [0; IO_BYTES];
+    let n = call(id, RENDER, &mut out);
     kea_drop(id);
+    assert!(n > 0, "call: {n}");
+    let reply: Value = serde_json::from_slice(&out[..n as usize]).unwrap();
+    assert_eq!(reply["view"]["text"], "isolated");
 }

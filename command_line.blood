@@ -3,7 +3,7 @@ namespace kea
 // The same closed list drives completion and dispatch. A prefix is never an
 // executable command. Only a chapter argument may be a unique prefix.
 @derive(Copy)
-enum LineAction { Help, Book(u64), Shortcut(u32), Bounce, Refresh, Lang, Checkpoint }
+enum LineAction { Help, Book(u64), Shortcut(u32), Bounce, Refresh, Lang, Checkpoint, Extensions, RunExternal(u64) }
 struct LineChoice { name: str, hint: str, action: LineAction }
 struct CommandLine {
     editor: tui.TextInputState,
@@ -21,11 +21,12 @@ fn CommandLine.query(line: CommandLine) -> str {
     std.text.join(words, " ")
 }
 
-fn command_choices(query: str, room: bool, compaction: bool) -> Vec<LineChoice> {
+fn Desk.command_choices(d: Desk, query: str) -> Vec<LineChoice> {
+    let room = d.mode is .Read
     let items = Vec.new<LineChoice>()
     if room {
         items.push(LineChoice { name: "bounce", hint: "Review skill refresh & agent restarts", action: .Bounce })
-        if compaction { items.push(LineChoice { name: "checkpoint", hint: "Inspect context & rotation policy", action: .Checkpoint }) }
+        if d.extensions.compaction { items.push(LineChoice { name: "checkpoint", hint: "Inspect context & rotation policy", action: .Checkpoint }) }
         items.push(LineChoice { name: "refresh-prompts", hint: "Review replacing room prompts", action: .Refresh })
     }
     items.push(LineChoice { name: "lang", hint: "Review REPL language", action: .Lang })
@@ -52,6 +53,12 @@ fn command_choices(query: str, room: bool, compaction: bool) -> Vec<LineChoice> 
         items.push(LineChoice { name: "agents", hint: "a  Agents & activity", action: .Shortcut('a') })
         items.push(LineChoice { name: "repl", hint: ";  Room REPL", action: .Shortcut(';') })
         items.push(LineChoice { name: "config", hint: ",  Configuration", action: .Shortcut(',') })
+        items.push(LineChoice { name: "ext", hint: "Extensions · :ext <name> to run", action: .Extensions })
+        if query.starts_with("ext") {
+            for i in 0..d.extensions.external.len() {
+                items.push(LineChoice { name: "ext ${d.extensions.external[i]}", hint: "Run · notices only", action: .RunExternal(i) })
+            }
+        }
         items.push(LineChoice { name: "usage", hint: "u  Usage", action: .Shortcut('u') })
     }
     items.push(LineChoice { name: "book", hint: "Read the Kea book", action: .Book(0) })
@@ -91,7 +98,7 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.mods == 0 && key.kind == terminal.KEY_PRESS && c == terminal.KEY_ESCAPE { return .Stay }
     if key.mods == 0 && (arrow || c == terminal.KEY_TAB || c == terminal.KEY_ENTER) {
         let query = line.query()
-        let items = command_choices(query, d.mode is .Read, d.extensions.compaction)
+        let items = d.command_choices(query)
         let count = items.len()
         if count > 0 && arrow {
             let next = if c == terminal.KEY_DOWN { ((line.selected ?? (count - 1)) + 1) % count }
@@ -101,10 +108,10 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         } else if count > 0 && key.kind == terminal.KEY_PRESS {
             let i = line.selected ?? 0
             if c == terminal.KEY_TAB {
-                // Tab descends one word at a time; Enter can still run :book or :lang.
+                // Tab descends one word at a time; Enter can still run the parent command.
                 if line.selected.is_none() && count > 1 && items[0].name == query && line.editor.text().ends_with(" ") { i = 1 }
                 let name = items[i].name
-                let more = name == "book" || name == "lang" || name == "lang channel" || name == "lang default"
+                let more = name == "ext" || name == "book" || name == "lang" || name == "lang channel" || name == "lang default"
                 line.editor.set_text(if more { "$name " } else { name.clone() })
                 line.edited()
             } else if line.selected.is_some() || items[i].name == query || (count == 1 && query.starts_with("book ")) {
@@ -113,6 +120,11 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
                     .Shortcut(code) => return d.mode_key(tui.KeyEvent { code }),
                     .Book(index) => return d.open_book(index),
                     .Checkpoint => return d.open_checkpoint(),
+                    .Extensions => {
+                        let _ = d.cfg.select_tab(.Extensions)
+                        return d.mode_key(tui.KeyEvent { code: ',' })
+                    },
+                    .RunExternal(index) => return .LoadExternalExt(index),
                     .Bounce => return d.start_colon(.Bounce),
                     .Refresh => return d.start_colon(.RefreshPrompts),
                     .Lang => return d.start_colon(.Lang((items[i].name.strip_prefix("lang") ?? "").trim())),

@@ -299,9 +299,13 @@ test "file peek: LoadPeek worker lexes both sides before trimming hunk context" 
     let script = UsageScript {}
     let prefix = "/*\n"
     prefix.push(std.text.repeat("still in comment\n", 20))
-    let parent: Option<PeekParent> = .Some(PeekParent { repo: .Jj, text: "${prefix}old\x1b[31m\n*/\n" })
+    let blobs = Map.new<str, str>()
+    blobs.insert("@-", "${prefix}old\x1b[31m\n*/\n")
+    blobs.insert("abcdef01", "${prefix}earlier\n*/\n")
+    blobs.insert("abcdef01-", "${prefix}original\n*/\n")
+    let log = "abcdef01 earlier\n"
     provide {
-        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        PeekVcs.Revisions(PeekRepo.Jj, log, blobs), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
         HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.MemFs,
         std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
@@ -309,11 +313,17 @@ test "file peek: LoadPeek worker lexes both sides before trimming hunk context" 
         defer terminal.WakeChannel.close(move wake)
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
         std.sys.write_text("/example.rs", "${prefix}new\n*/\n")?
-        execute_command(client, .LoadPeek { ticket: 23, target: FileTarget { path: "/example.rs" } }, outcomes, wake.waker())
+        let target = FileTarget { path: "/example.rs" }
+        execute_command(client, .LoadPeek { ticket: 23, pinned_rev: .None, target: target.clone() }, outcomes, wake.waker())
         let .Ok(.PeekLoaded { ticket, data }) = outcomes.try_recv() else { assert false; return }
         assert ticket == 23 && data.changes.hunks.len() == 1
         assert data.changes.rows[1].new == 19 && data.changes.rows[4].old == 22 && data.changes.rows[5].new == 22
         assert data.changes.old_lines[21] == "old" && data.changes.old_spans[21][0].tone is .Comment
         assert data.spans[21][0].tone is .Comment && data.spans[18][0].tone is .Comment
+        execute_command(client, .LoadPeek { ticket: 24, pinned_rev: .Some("abcdef01"), target: move target }, outcomes, wake.waker())
+        let .Ok(.PeekLoaded { ticket: 24, data: pinned }) = outcomes.try_recv() else { assert false; return }
+        let .Some(side) = pinned.changes.snapshot else { assert false; return }
+        assert side.lines[21] == "earlier" && side.spans[21][0].tone is .Comment
+        assert pinned.changes.old_lines[21] == "original" && pinned.changes.old_spans[21][0].tone is .Comment
     }
 }

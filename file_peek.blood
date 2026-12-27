@@ -144,7 +144,7 @@ fn peek_lines(text: str) -> Vec<str> {
     move lines
 }
 
-fn read_file_peek(target: FileTarget) -> FilePeekData needs { std.sys.Fs, PeekVcs } {
+fn read_file_peek(target: FileTarget, pinned_rev: Option<str> = .None) -> FilePeekData needs { std.sys.Fs, PeekVcs } {
     let fd = std.sys.Fs.open(target.path, .ReadNonBlock) ?? return FilePeekData { error: "Cannot open file" }
     defer std.sys.Fs.close_quiet(move fd)
     let meta = std.sys.Fs.stat_fd(fd) ?? return FilePeekData { error: "Cannot inspect file" }
@@ -169,9 +169,8 @@ fn read_file_peek(target: FileTarget) -> FilePeekData needs { std.sys.Fs, PeekVc
     let spans = highlight_file(target.path, lines)
     let changes = PeekDiff {}
     // We read through links, but the tracked blob for a link is its target path.
-    if !truncated && (try std.sys.Fs.lstat(target.path)) is .Ok(leaf) && leaf.kind is .File
-        && PeekVcs.parent_file(target.path) is .Some(parent) {
-        changes = peek_diff(target.path, parent, text, lines.len())
+    if !truncated && (try std.sys.Fs.lstat(target.path)) is .Ok(leaf) && leaf.kind is .File {
+        changes = load_peek_diff(target.path, text, lines.len(), pinned_rev)
     }
     FilePeekData { truncated, is_markdown, source: move source, lines: move lines,
         spans: move spans, changes: move changes }
@@ -182,6 +181,7 @@ struct FilePeek {
     open: bool = false,
     focused: bool = false,
     floating: bool = false,
+    pinned_revs: Map<str, str> = Map.new<str, str>(),
     picker: Vec<FileTarget> = [],
     picker_cursor: u64 = 0,
     target: Option<FileTarget> = .None,
@@ -211,7 +211,8 @@ struct FilePeek {
 }
 
 fn FilePeek.close(mut p: FilePeek) {
-    p = FilePeek { ticket: p.ticket, floating: p.floating, colors: p.colors }
+    let pins = std.mem.take(mut p.pinned_revs)
+    p = FilePeek { ticket: p.ticket, floating: p.floating, colors: p.colors, pinned_revs: move pins }
 }
 
 fn FilePeek.open_picker(mut p: FilePeek, move targets: Vec<FileTarget>) {
@@ -228,6 +229,7 @@ fn FilePeek.open_target(mut p: FilePeek, target: FileTarget) -> u64 {
     p.focused = true
     p.loading = true
     p.target = .Some(target.clone())
+    p.diff_mode = p.pinned_revs.contains(target.path)
     p.ticket
 }
 
@@ -253,7 +255,47 @@ fn FilePeek.apply_loaded(mut p: FilePeek, ticket: u64, move data: FilePeekData) 
     if p.width > 0 { p.reflow() }
 }
 
-fn FilePeek.current_line(p: FilePeek) -> u64 { p.source_line }
+fn FilePeek.visible_lines(p: FilePeek) -> view Vec<str> {
+    if p.diff_mode && p.changes.snapshot is .Some(side) { return side.lines }
+    p.lines
+}
+
+fn FilePeek.visible_spans(p: FilePeek) -> view Vec<Vec<syntax.Span>> {
+    if p.diff_mode && p.changes.snapshot is .Some(side) { return side.spans }
+    p.spans
+}
+
+fn FilePeek.current_line(p: FilePeek) -> u64 {
+    std.num.min(p.source_line, std.num.max(1u64, p.lines.len()))
+}
+
+fn PeekDiff.position(changes: PeekDiff, id: str) -> Option<u64> {
+    for i in 0..changes.history.len() {
+        if changes.history[i].id == id { return .Some(i + 1) }
+    }
+    .None
+}
+
+// Position zero means the working copy. While a load is in flight the pin,
+// not the last reply, is the cursor for the next keystroke.
+fn FilePeek.step_revision(mut p: FilePeek, newer: bool) -> str {
+    let .Some(target) = p.target else { return "No file selected" }
+    let pin = p.pinned_revs.lookup(target.path)
+    if newer && pin.is_none() { return "Already at newest revision" }
+    // A saved pin may have aged out of the bounded history since we closed.
+    let pos = if pin is .Some(id) { p.changes.position(id) ?? (p.changes.history.len() + 1) }
+        else if !p.loading && p.changes.active.is_some() { 1u64 } else { 0u64 }
+    if !newer && pos >= p.changes.history.len() {
+        return if pos == 0 { "No revision history" } else { "Already at oldest revision" }
+    }
+    let next = if newer { pos - 1 } else { pos + 1 }
+    if next == 0 { let _ = p.pinned_revs.remove(target.path) }
+    else { p.pinned_revs.insert(target.path.clone(), p.changes.history[next - 1].id.clone()) }
+    p.diff_mode = true
+    p.ticket += 1
+    p.loading = true
+    ""
+}
 
 fn FilePeek.rendered(p: FilePeek) -> bool { !p.diff_mode && p.is_markdown && !p.raw }
 
@@ -299,7 +341,7 @@ priv fn FilePeek.reflow(mut p: FilePeek) {
         p.md_rows.clear()
         let context = std.num.min(3u64, p.page - 1)
         p.scroll = (p.source_line - 1).saturating_sub(context)
-        if p.diff_mode {
+        if p.diff_mode && !p.changes.hunks.is_empty() {
             // Keep the header visible if the working line fits below it.
             // An anchor in an omitted gap opens at the following hunk.
             let header = p.changes.hunks[p.current_hunk()]
@@ -333,10 +375,12 @@ fn FilePeek.toggle_raw(mut p: FilePeek) {
 fn FilePeek.toggle_diff(mut p: FilePeek) -> str {
     if p.truncated { return "Diff unavailable for truncated file" }
     if p.changes.hunks.is_empty() {
+        if p.changes.active.is_some() { return "No diff for this revision" }
         if p.changes.repo is .Some(repo) { return "No changes vs ${repo.revision()}" }
         return "No jj or git base for this file"
     }
     p.diff_mode = !p.diff_mode
+    if !p.diff_mode { p.source_line = p.current_line() }
     p.reflow()
     ""
 }
@@ -368,7 +412,7 @@ priv fn FilePeek.index_hits(mut p: FilePeek, restore: bool = false) {
         for i in 0..p.changes.rows.len() {
             let r = p.changes.rows[i]
             if !r.header.is_empty() { continue }
-            let text = if r.new == 0 { p.changes.old_lines[r.old - 1] } else { p.lines[r.new - 1] }
+            let text = if r.new == 0 { p.changes.old_lines[r.old - 1] } else { p.visible_lines()[r.new - 1] }
             if std.text.lower(text).contains(needle) { p.hits.push(i) }
         }
     } else if p.rendered() {

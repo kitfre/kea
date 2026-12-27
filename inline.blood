@@ -35,10 +35,194 @@ struct InlineText {
     line: RichLine = RichLine {},
     style: tui.Style,
     stack: Vec<tui.Style> = [],
-    url: str = "",
+    prose: str = "",
+    url: Option<str> = .None,
     label: u64 = 0,
     image_depth: u64 = 0,
     alt: str = "",
+    known: KnownRefs = KnownRefs {},
+}
+
+@derive(Copy, Eq)
+struct RefSpan { start: u64, end: u64, channel: bool }
+
+@derive(Eq)
+struct KnownRefs { handles: Vec<str> = [], channels: Vec<str> = [] }
+
+priv fn sorted_unique(move items: Vec<str>) -> Vec<str> {
+    items.sort_by { a, b => std.text.cmp(a, b) }
+    let out = Vec.new<str>()
+    for s in move items {
+        if out.is_empty() || out[out.len() - 1] != s { out.push(move s) }
+    }
+    move out
+}
+
+fn KnownRefs.new(handles: Vec<str>, channels: Vec<str>) -> KnownRefs {
+    let hs = Vec.new<str>()
+    for h in handles {
+        let t = std.text.lower(h.trim())
+        if !t.is_empty() { hs.push(move t) }
+    }
+    let cs = Vec.new<str>()
+    for c in channels {
+        let t = std.text.lower(c.trim())
+        if !t.is_empty() { cs.push(move t) }
+    }
+    KnownRefs { handles: sorted_unique(move hs), channels: sorted_unique(move cs) }
+}
+
+fn KnownRefs.is_empty(k: KnownRefs) -> bool { k.handles.is_empty() && k.channels.is_empty() }
+
+fn KnownRefs.has_handle(k: KnownRefs, name: str) -> bool {
+    if k.handles.is_empty() { return false }
+    let needle = std.text.lower(name)
+    for h in k.handles { if h == needle { return true } }
+    false
+}
+
+fn KnownRefs.has_channel(k: KnownRefs, name: str) -> bool {
+    if k.channels.is_empty() { return false }
+    let needle = std.text.lower(name)
+    for c in k.channels { if c == needle { return true } }
+    false
+}
+
+priv fn reference_boundary(text: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let prev = text.floor_char_boundary(at - 1)
+    std.text.is_whitespace(std.text.decode_char(text, prev).c) || "([{\"'>:/·—–,".contains(text[prev..at])
+}
+
+// File anchors #L10, #L10-20 and #L10-L20 aren't rooms.
+priv fn line_anchor(name: str) -> bool {
+    if !name.starts_with("L") || !std.text.is_ascii_digit(name.byte(1)) { return false }
+    let i = name.skip_bytes(1, std.text.is_ascii_digit)
+    if i == name.len() { return true }
+    if name.byte(i) != '-' { return false }
+    i += 1
+    if i < name.len() && name.byte(i) == 'L' { i += 1 }
+    i < name.len() && name.skip_bytes(i, std.text.is_ascii_digit) == name.len()
+}
+
+priv fn match_reference(text: str, i: u64, prev_text: str, known: KnownRefs) -> Option<RefSpan> {
+    if known.is_empty() { return .None }
+    let sigil = text.byte(i)
+    if sigil != '@' && sigil != '#' { return .None }
+    if i == 0 {
+        if !reference_boundary(prev_text, prev_text.len()) { return .None }
+    } else if !reference_boundary(text, i) { return .None }
+    let start = i + 1
+    if start == text.len() || !std.text.is_ascii_alnum(text.byte(start)) { return .None }
+    let end = text.skip_bytes(start, is_handle_char)
+    if end - start > 32 { return .None }
+    let name = text[start..end]
+    if sigil == '@' {
+        if end < text.len() && text.byte(end) == '@' { return .None }
+        if end + 1 < text.len() && text.byte(end) == '.' && std.text.is_ascii_alnum(text.byte(end + 1)) { return .None }
+        if !known.has_handle(name) { return .None }
+        return .Some(RefSpan { start: i, end, channel: false })
+    }
+    if name.len() < 2 || !std.text.is_ascii_alpha(name.byte(0)) || line_anchor(name) { return .None }
+    if !known.has_channel(name) { return .None }
+    .Some(RefSpan { start: i, end, channel: true })
+}
+
+priv fn tick_run(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) == '`' { i += 1 }
+    i - at
+}
+
+priv fn fence_open(text: str, line_start: u64) -> u64 {
+    let i = line_start
+    let spaces = 0u64
+    while i < text.len() && text.byte(i) == ' ' && spaces < 3 { i += 1; spaces += 1 }
+    let ticks = tick_run(text, i)
+    if ticks >= 3 { ticks } else { 0u64 }
+}
+
+// Scan raw composer text for known @handle and #channel spans, skipping Markdown code.
+fn find_reference_spans(text: str, known: KnownRefs) -> Vec<RefSpan> {
+    if known.is_empty() { return [] }
+    let out = Vec.new<RefSpan>()
+    let i = 0u64
+    let line_start = true
+    let fence = 0u64
+    while i < text.len() {
+        if fence > 0 {
+            let nl = std.bytes.find_byte(text, i, text.len(), '\n')
+            if line_start && fence_open(text, i) >= fence {
+                let j = i
+                while j < nl && text.byte(j) == ' ' { j += 1 }
+                j += tick_run(text, j)
+                while j < nl && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
+                if j == nl { fence = 0 }
+            }
+            i = if nl < text.len() { nl + 1 } else { text.len() }
+            line_start = true
+            continue
+        }
+        if line_start {
+            let opened = fence_open(text, i)
+            if opened >= 3 {
+                fence = opened
+                let nl = std.bytes.find_byte(text, i, text.len(), '\n')
+                i = if nl < text.len() { nl + 1 } else { text.len() }
+                line_start = true
+                continue
+            }
+        }
+        let b = text.byte(i)
+        if b == '\n' { i += 1; line_start = true; continue }
+        line_start = false
+        if b == '`' {
+            let ticks = tick_run(text, i)
+            let j = i + ticks
+            let closed = 0u64
+            while j < text.len() {
+                if text.byte(j) == '`' {
+                    let n = tick_run(text, j)
+                    if n == ticks { closed = j + n; break }
+                    j += n
+                } else {
+                    j += 1
+                }
+            }
+            if closed > 0 { i = closed; continue }
+            i += ticks
+            continue
+        }
+        if match_reference(text, i, "", known) is .Some(span) {
+            out.push(span)
+            i = span.end
+            continue
+        }
+        i += 1
+    }
+    move out
+}
+
+priv fn InlineText.flush_prose(mut t: InlineText) needs { ActiveTheme } {
+    if t.prose.is_empty() { return }
+    let text = std.mem.replace(mut t.prose, "")
+    let first = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let .Some(span) = match_reference(text, i, t.line.text, t.known) else { i += 1; continue }
+        let name = text[span.start + 1..span.end]
+        let style = t.style
+        style.bold = true
+        style.foreground = if span.channel { mint() } else { lavender() }
+        let dest = if span.channel { "kea-channel:$name" } else { "kea-mention:$name" }
+        t.line.add(text[first..span.start], t.style)
+        let offset = t.line.text.len()
+        t.line.add(text[span.start..span.end], style)
+        t.line.link(offset, t.line.text.len(), dest)
+        first = span.end
+        i = span.end
+    }
+    t.line.add(text[first..text.len()], t.style)
 }
 
 fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) needs { ActiveTheme } {
@@ -58,6 +242,12 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) needs
         }
         return
     }
+    // Literal Markdown delimiters (e.g. a trailing underscore) can split a name.
+    if ev is .Text { text } && t.url.is_none() {
+        t.prose.push(clean(text))
+        return
+    }
+    t.flush_prose()
     match ev {
         .Text { text } | .Html { text } => t.line.add(clean(text), t.style),
         .Break { .. } => t.line.add("\n", t.style),
@@ -67,7 +257,7 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) needs
             let start = t.line.text.len()
             let value = clean(text)
             t.line.add(value, code)
-            if t.url.is_empty() && parse_file_target(value, "/", "/").is_some() {
+            if t.url.is_none() && parse_file_target(value, "/", "/").is_some() {
                 t.line.link(start, t.line.text.len(), value)
             }
         },
@@ -100,31 +290,32 @@ fn InlineText.event(mut t: InlineText, ev: md.Inline, mut notes: Vec<str>) needs
             t.stack.push(t.style)
             t.style.foreground = sky()
             t.style.underline = true
-            t.url = clean(dest).trim()
+            t.url = .Some(clean(dest).trim())
             t.label = t.line.text.len()
         },
         .EndLink => {
-            if t.label == t.line.text.len() { t.line.add(t.url, t.style) }
+            let url = std.mem.replace(mut t.url, .None) ?? ""
+            if t.label == t.line.text.len() { t.line.add(url, t.style) }
             t.style = t.stack.pop() ?? t.style
             let label = t.line.text[t.label..t.line.text.len()]
-            if !t.url.is_empty() && label != t.url && "mailto:$label" != t.url {
+            if !url.is_empty() && label != url && "mailto:$label" != url {
                 let i = 0u64
-                while i < notes.len() && notes[i] != t.url { i += 1 }
-                if i == notes.len() { notes.push(t.url.clone()) }
+                while i < notes.len() && notes[i] != url { i += 1 }
+                if i == notes.len() { notes.push(url.clone()) }
                 t.line.add("[${i + 1}]", tinted(soft()))
             }
-            t.line.link(t.label, t.line.text.len(), t.url)
-            t.url = ""
+            t.line.link(t.label, t.line.text.len(), url)
         },
     }
 }
 
-fn inline_text(mut parser: md.Inlines, bytes: [u8], style: tui.Style, mut notes: Vec<str>, cell: bool = false) -> RichLine needs { ActiveTheme } {
-    let t = InlineText { style }
+fn inline_text(mut parser: md.Inlines, bytes: [u8], style: tui.Style, mut notes: Vec<str>, cell: bool = false, known: KnownRefs = KnownRefs {}) -> RichLine needs { ActiveTheme } {
+    let t = InlineText { style, known: known.clone() }
     if cell {
         parser.parse_cell(bytes) { ev => t.event(ev, mut notes) }
     } else {
         parser.parse(bytes) { ev => t.event(ev, mut notes) }
     }
+    t.flush_prose()
     move t.line
 }

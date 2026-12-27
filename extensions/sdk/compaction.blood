@@ -1,7 +1,7 @@
 namespace kea_ext
 
 // Effective token window and percentages only. No session identity or content.
-@derive(bind.Pack, Copy, Eq)
+@derive(std.Json, Copy, Eq)
 pub struct CompactionSample {
     used: u64,
     window: u64,
@@ -10,10 +10,10 @@ pub struct CompactionSample {
     earlier: Option<u64> = .None,
 }
 
-@derive(bind.Pack, Copy, Eq)
+@derive(std.Json, Copy, Eq)
 pub enum Pressure { Normal, Warning, Due }
 
-@derive(bind.Pack, Copy, Eq)
+@derive(std.Json, Copy, Eq)
 pub struct CompactionPlan {
     pressure: Pressure,
     limit: Option<u64>,

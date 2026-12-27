@@ -7,48 +7,120 @@ fn PeekRepo.revision(repo: PeekRepo) -> str { if repo is .Jj { "@-" } else { "HE
 
 struct PeekParent { repo: PeekRepo, text: str }
 
+struct PeekCheckout { repo: PeekRepo, dir: str, rel: str }
+struct PeekRevision { id: str, subject: str }
+enum PeekBlob { Text(str), Missing, Unavailable }
+
 shareable service PeekVcs {
-    fn parent_file(path: str) -> Option<PeekParent>;
+    fn checkout(path: str) -> Option<PeekCheckout>;
+    fn history(file: PeekCheckout) -> str;
+    fn blob(file: PeekCheckout, rev: str) -> PeekBlob;
 }
 
 // The nearest checkout wins, including .git files in linked worktrees.
-fn peek_repo(path: str) -> Option<(PeekRepo, str)> needs { std.sys.Fs } {
+fn peek_repo(path: str) -> Option<PeekCheckout> needs { std.sys.Fs } {
     if !path.starts_with("/") { return .None }
     let dir = std.path.parent(path) ?? return .None
     loop {
-        if std.sys.Fs.exists(std.path.join(dir, ".jj")) ?? false { return .Some((.Jj, move dir)) }
-        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { return .Some((.Git, move dir)) }
+        for repo in [PeekRepo.Jj, PeekRepo.Git] {
+            let marker = if repo is .Jj { ".jj" } else { ".git" }
+            if std.sys.Fs.exists(std.path.join(dir, marker)) ?? false {
+                let rel = std.path.relative(dir, path)
+                return .Some(PeekCheckout { repo, dir: move dir, rel: move rel })
+            }
+        }
         if dir == "/" { return .None }
         dir = std.path.parent(dir) ?? return .None
     }
 }
 
-fn peek_command(repo: PeekRepo, dir: str, path: str) -> std.sys.Command {
-    let rel = std.path.relative(dir, path)
-    // No shell, pager, working-copy snapshot, fileset expansion or text conversion.
-    let cmd = match repo {
-        .Jj => std.sys.argv_command(["jj", "--ignore-working-copy", "--no-pager", "file", "show", "-r", "@-", "--", "root-file:$rel"]),
-        .Git => std.sys.argv_command(["git", "--no-pager", "show", "--no-textconv", "HEAD:$rel", "--"]),
-    }
+priv fn peek_command(dir: str, argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
     cmd.cwd = dir.clone()
     cmd.stdout = .Capture
     cmd.timeout_ns = 750_000_000
     move cmd
 }
 
-layer PeekVcs.Live: PeekVcs needs { std.sys.Fs, std.sys.Process } {
-    fn parent_file(path: str) -> Option<PeekParent> {
-        let .Some((repo, dir)) = peek_repo(path) else { return .None }
-        capture_parent(repo, peek_command(repo, dir, path))
+fn PeekCheckout.show(file: PeekCheckout, rev: str) -> std.sys.Command {
+    // No shell, pager, working-copy snapshot, fileset expansion or text conversion.
+    match file.repo {
+        .Jj => peek_command(file.dir, ["jj", "--ignore-working-copy", "--no-pager", "file", "show", "-r", rev.clone(), "--", "root-file:${file.rel}"]),
+        .Git => peek_command(file.dir, ["git", "--no-pager", "show", "--no-textconv", "$rev:${file.rel}", "--"]),
     }
 }
 
-fn capture_parent(repo: PeekRepo, cmd: std.sys.Command) -> Option<PeekParent> needs { std.sys.Process } {
+fn PeekCheckout.log(file: PeekCheckout) -> std.sys.Command {
+    // Start at the same base as the working diff. In particular @ isn't a commit to step through.
+    match file.repo {
+        .Jj => peek_command(file.dir, ["jj", "--ignore-working-copy", "--no-pager", "log", "--no-graph", "-n", "12",
+            "-r", "ancestors(@-)", "-T", r#"commit_id ++ " " ++ description.first_line() ++ "\n""#, "--", "root-file:${file.rel}"]),
+        .Git => peek_command(file.dir, ["git", "--no-pager", "--literal-pathspecs", "log", "--no-color", "--no-show-signature",
+            "-n", "12", "--format=%H %s", "HEAD", "--", file.rel.clone()]),
+    }
+}
+
+fn capture_peek(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
     let out = std.sys.run_bytes(cmd, FILE_PEEK_MAX_BYTES) ?? return .None
     if out.truncated || !(out.status is .Code(0)) { return .None }
     let text = std.text.from_utf8(out.stdout) ?? return .None
     if text.contains("\x00") { return .None }
-    .Some(PeekParent { repo, text: move text })
+    .Some(move text)
+}
+
+priv fn peek_hex(id: str) -> bool {
+    for i in 0..id.len() { if !std.text.is_ascii_hexdigit(id.byte(i)) { return false } }
+    true
+}
+
+// A shallow boundary looks like a root to revision walkers. Only a complete
+// raw commit header can confirm a root when the parent tree is unavailable.
+fn peek_unresolved_git_parent(commit: str) -> PeekBlob {
+    let parts = commit.split_once("\n\n") ?? return .Unavailable
+    let lines = parts.before.lines()
+    if lines.len() < 3 || !lines[0].starts_with("tree ") { return .Unavailable }
+    let tree = lines[0][5..lines[0].len()]
+    if (tree.len() != 40 && tree.len() != 64) || !peek_hex(tree) { return .Unavailable }
+    for line in lines { if line.starts_with("parent ") { return .Unavailable } }
+    if !lines[1].starts_with("author ") || !lines[2].starts_with("committer ") { return .Unavailable }
+    .Missing
+}
+
+// A failed read alone doesn't mean a creation: a binary, huge or timed-out
+// parent must never turn into a diff claiming the whole file was added.
+priv fn PeekCheckout.failed_parent(file: PeekCheckout, rev: str) -> PeekBlob needs { std.sys.Process } {
+    let cmd = match file.repo {
+        .Jj => peek_command(file.dir, ["jj", "--ignore-working-copy", "--no-pager", "file", "list", "-r", rev.clone(), "--", "root-file:${file.rel}"]),
+        .Git => peek_command(file.dir, ["git", "--no-pager", "--literal-pathspecs", "ls-tree", rev.clone(), "--", file.rel.clone()]),
+    }
+    if capture_peek(cmd) is .Some(paths) { return if paths.is_empty() { .Missing } else { .Unavailable } }
+    if file.repo is .Git && rev.ends_with("^") {
+        let raw = peek_command(file.dir, ["git", "--no-pager", "cat-file", "commit", rev[0..rev.len() - 1].clone()])
+        return peek_unresolved_git_parent(capture_peek(raw) ?? return .Unavailable)
+    }
+    .Unavailable
+}
+
+layer PeekVcs.Live: PeekVcs needs { std.sys.Fs, std.sys.Process } {
+    fn checkout(path: str) -> Option<PeekCheckout> { peek_repo(path) }
+    fn history(file: PeekCheckout) -> str { capture_peek(file.log()) ?? "" }
+    fn blob(file: PeekCheckout, rev: str) -> PeekBlob {
+        if capture_peek(file.show(rev)) is .Some(text) { return .Text(move text) }
+        if (rev.ends_with("^") || rev.ends_with("-")) && rev != "@-" { return file.failed_parent(rev) }
+        .Unavailable
+    }
+}
+
+priv fn peek_history(log: str) -> Vec<PeekRevision> {
+    let history = Vec.new<PeekRevision>()
+    for line in log.lines() {
+        let part = line.split_once(" ") ?? continue
+        let id = part.before
+        if id.len() < 8 || id.len() > 64 || !peek_hex(id) { continue }
+        history.push(PeekRevision { id: id.clone(), subject: clean_one_line(part.after) })
+        if history.len() == 12 { break }
+    }
+    move history
 }
 
 @derive(Copy, Eq)
@@ -58,7 +130,13 @@ enum PeekMark { None, Added, Modified, DeletedBelow }
 // has a position in the working file for the editor and the return to File.
 struct PeekDiffRow { old: u64 = 0, new: u64 = 0, source: u64, header: str = "" }
 
+struct PeekSnapshot { lines: Vec<str>, spans: Vec<Vec<syntax.Span>> }
+
 struct PeekDiff {
+    history: Vec<PeekRevision> = [],
+    active: Option<str> = .None,
+    // Absent when the right side is byte-identical to the file already highlighted on disk.
+    snapshot: Option<PeekSnapshot> = .None,
     repo: Option<PeekRepo> = .None,
     old_lines: Vec<str> = [],
     old_spans: Vec<Vec<syntax.Span>> = [],
@@ -85,15 +163,17 @@ priv fn mark_changes(mut marks: Vec<PeekMark>, edits: Vec<diff.Edit>) {
     }
 }
 
-fn peek_diff(path: str, parent: PeekParent, text: str, count: u64) -> PeekDiff {
+fn peek_diff(path: str, parent: PeekParent, text: str, count: u64, mark_disk: bool = true) -> PeekDiff {
     let result = PeekDiff { repo: .Some(parent.repo) }
     if parent.text == text { return move result }
     // Compare the original bytes (including final LF); paint only clean lines.
     let edits = diff.diff_lines(parent.text, text)
     result.old_lines = peek_lines(parent.text)
     result.old_spans = highlight_file(path, result.old_lines)
-    for _ in 0..count { result.marks.push(.None) }
-    mark_changes(mut result.marks, edits)
+    if mark_disk {
+        for _ in 0..count { result.marks.push(.None) }
+        mark_changes(mut result.marks, edits)
+    }
     let last = std.num.max(1u64, count)
     for h in diff.group_hunks(edits.view_of(), 3) {
         result.hunks.push(result.rows.len())
@@ -109,4 +189,38 @@ fn peek_diff(path: str, parent: PeekParent, text: str, count: u64) -> PeekDiff {
         }
     }
     move result
+}
+
+fn load_peek_diff(path: str, disk: str, count: u64, pinned_rev: Option<str>) -> PeekDiff needs { PeekVcs } {
+    let file = PeekVcs.checkout(path) ?? return PeekDiff {}
+    let history = peek_history(PeekVcs.history(file))
+    let id = if pinned_rev is .Some(pin) { pin.clone() } else {
+        let .Text(base) = PeekVcs.blob(file, file.repo.revision()) else { return PeekDiff { history: move history } }
+        if base != disk || history.is_empty() {
+            let changes = peek_diff(path, PeekParent { repo: file.repo, text: move base }, disk, count)
+            changes.history = move history
+            return move changes
+        }
+        history[0].id.clone()
+    }
+    let parent = if file.repo is .Jj { "$id-" } else { "$id^" }
+    let .Text(right) = PeekVcs.blob(file, id) else { return PeekDiff { history: move history, active: .Some(move id) } }
+    let left = match PeekVcs.blob(file, parent) {
+        .Text(text) => move text,
+        .Missing => "",
+        .Unavailable => return PeekDiff { history: move history, active: .Some(move id) },
+    }
+    let snapshot: Option<PeekSnapshot> = .None
+    let size = count
+    if right != disk {
+        let lines = peek_lines(right)
+        let spans = highlight_file(path, lines)
+        size = lines.len()
+        snapshot = .Some(PeekSnapshot { lines: move lines, spans: move spans })
+    }
+    let changes = peek_diff(path, PeekParent { repo: file.repo, text: move left }, right, size, snapshot.is_none())
+    changes.snapshot = move snapshot
+    changes.history = move history
+    changes.active = .Some(move id)
+    move changes
 }

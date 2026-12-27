@@ -17,6 +17,7 @@ struct Markdown {
     notes: Vec<str> = [],
     source_lines: bool = false,
     gap: bool = false,
+    known: KnownRefs = KnownRefs {},
 }
 
 // Leave room for content even inside deeply nested lists on a tiny terminal.
@@ -165,7 +166,7 @@ fn Markdown.paragraph(mut m: Markdown, mut rows: Vec<Row>, text: [u8], mut parse
         if p.kind is .Quote { style = tui.Style { foreground: soft(), italic: true } }
         if p.kind is .Alert { style = tinted(ink()) }
     }
-    let line = inline_text(mut parser, text[start..text.len], style, mut m.notes)
+    let line = inline_text(mut parser, text[start..text.len], style, mut m.notes, false, m.known)
     m.emit(mut rows, line)
 }
 
@@ -194,7 +195,7 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
         },
         .Heading { level, text } => {
             let style = tui.Style { foreground: if level <= 2 { sky() } else { lavender() }, bold: true }
-            let title = inline_text(mut parser, text.slice(batch.text), style, mut m.notes)
+            let title = inline_text(mut parser, text.slice(batch.text), style, mut m.notes, false, m.known)
             m.emit(mut rows, title)
             if level == 1 { m.plain(mut rows, std.text.repeat("─", std.num.min(m.available(), title.text.str_width())), soft()) }
         },
@@ -228,13 +229,13 @@ fn Markdown.block(mut m: Markdown, mut rows: Vec<Row>, batch: md.Batch, i: u64, 
     }
 }
 
-fn markdown(mut rows: Vec<Row>, msg: Message, width: u64) needs { ActiveTheme } {
-    markdown_body(mut rows, msg.seq, msg.body, width)
+fn markdown(mut rows: Vec<Row>, msg: Message, width: u64, known: KnownRefs = KnownRefs {}) needs { ActiveTheme } {
+    markdown_body(mut rows, msg.seq, msg.body, width, false, known)
 }
 
 // For a standalone file, anchor rows to source lines rather than message IDs.
-fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64, source_lines: bool = false) needs { ActiveTheme } {
-    let m = Markdown { width, at: Anchor { seq }, source_lines }
+fn markdown_body(mut rows: Vec<Row>, seq: u64, body: str, width: u64, source_lines: bool = false, known: KnownRefs = KnownRefs {}) needs { ActiveTheme } {
+    let m = Markdown { width, at: Anchor { seq }, source_lines, known: known.clone() }
     let offset = 0u64
     let number = 1u64
     md.parse_events(body, .Gfm) { batch, mut parser =>

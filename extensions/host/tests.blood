@@ -84,7 +84,9 @@ test "bundled compaction can advise earlier, never later, and estimates only rep
         assert estimate.effect is .Compaction(p) && p.pressure is .Due && !p.rotate
         assert guest.render(size)?.text == ""
     }
-}test "loading a module from disk cannot acquire the bundled compaction grant" {
+}
+
+test "loading a module from disk cannot acquire the bundled compaction grant" {
     provide { std.sys.Host, kea_host.Wasm } {
         let wasm = read_module("counter.wasm")?
         let denied = try {
@@ -96,5 +98,56 @@ test "bundled compaction can advise earlier, never later, and estimates only rep
             _ => ?,
         }
         assert denied
+    }
+}
+
+priv fn plan(mut guest: kea_host.Plugin, sample: kea_ext.CompactionSample)
+    -> kea_ext.CompactionPlan needs { kea_host.Wasm } fails { kea_host.Fault } {
+    let frame = guest.dispatch(.Compaction(sample), kea_ext.Viewport { columns: 0, rows: 0 })?
+    let .Compaction(p) = frame.effect else { fail .BadReply }
+    p
+}
+
+test "pressure uses the raw ratio, even at the largest token window" {
+    provide { kea_host.Wasm } {
+        let guest = kea_host.bundled_compaction()?
+        defer kea_host.Plugin.close(move guest)
+        let s = kea_ext.CompactionSample { used: 649, window: 1000, exact: true, threshold: .Some(80) }
+        assert plan(mut guest, s)?.pressure is .Normal
+        s.used = 650
+        assert plan(mut guest, s)?.pressure is .Warning
+        s.used = 799
+        let warning = plan(mut guest, s)?
+        assert warning.pressure is .Warning && !warning.rotate
+        s.used = 800
+        let due = plan(mut guest, s)?
+        assert due.pressure is .Due && due.rotate
+        s.window = 18446744073709551615u64
+        s.used = 14757395258967641291u64
+        assert !plan(mut guest, s)?.rotate
+        s.used += 1
+        assert plan(mut guest, s)?.rotate
+        s.window = 0
+        let empty = plan(mut guest, s)?
+        assert empty.pressure is .Normal && !empty.rotate
+    }
+}
+
+test "Off still shows 70/85 pressure but a cap cannot enable rotation" {
+    provide { kea_host.Wasm } {
+        let guest = kea_host.bundled_compaction()?
+        defer kea_host.Plugin.close(move guest)
+        let s = kea_ext.CompactionSample { used: 69, window: 100, exact: true, earlier: .Some(55) }
+        assert plan(mut guest, s)?.pressure is .Normal
+        s.used = 70
+        assert plan(mut guest, s)?.pressure is .Warning
+        s.used = 85
+        let due = plan(mut guest, s)?
+        assert due.pressure is .Due && due.limit.is_none() && !due.rotate
+        s.threshold = .Some(0)
+        assert !plan(mut guest, s)?.rotate
+        s.threshold = .Some(1)
+        s.used = 0
+        assert !plan(mut guest, s)?.rotate
     }
 }

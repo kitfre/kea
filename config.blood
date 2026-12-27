@@ -7,7 +7,7 @@ enum ConfigTab { Room, Prompts, Skills, Agents, Extensions, Theme }
 enum ThemeAction { Save, Reload, Create }
 
 @derive(Copy, Eq)
-enum ConfigExtension { Usage, Voice, Compaction }
+enum ConfigExtension { Usage, Voice, Compaction, External(u64) }
 
 enum BackupState { Unloaded, Loading, Saving, Ready(Backups), Failed(str) }
 
@@ -172,8 +172,16 @@ priv fn Desk.extension_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let up = c == terminal.KEY_UP || c == 'k'
     if down || up || c == 'v' {
         d.cfg.extension = if c == 'v' { .Voice }
-            else if down { match current { .Usage => .Voice, .Voice | .Compaction => .Compaction } }
-            else { match current { .Usage | .Voice => .Usage, .Compaction => .Voice } }
+            else if down { match current {
+                .Usage => .Voice,
+                .Voice => .Compaction,
+                .Compaction => if d.extensions.external.is_empty() { .Compaction } else { .External(0) },
+                .External(i) => if i + 1 < d.extensions.external.len() { .External(i + 1) } else { current },
+            } } else { match current {
+                .Usage | .Voice => .Usage,
+                .Compaction => .Voice,
+                .External(i) => if i == 0 { .Compaction } else { .External(i - 1) },
+            } }
         d.cfg.scroll = ConfigScroll {}
         d.cfg.notice = ""
         if current != d.cfg.extension && d.cfg.extension is .Voice && !d.voice.checked { return .Lifecycle(.Check) }
@@ -181,8 +189,9 @@ priv fn Desk.extension_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
     if c == 'r' { return .ReloadUsage }
+    if c == terminal.KEY_ENTER && current is .External(i) { return .LoadExternalExt(i) }
     if c == ' ' {
-        return match current { .Usage => .ToggleUsage, .Voice => .ToggleVoice, .Compaction => .ToggleCompaction }
+        return match current { .Usage => .ToggleUsage, .Voice => .ToggleVoice, .Compaction => .ToggleCompaction, .External(_) => .Stay }
     }
     if !(current is .Voice) { return .Stay }
     if c == 't' { return .Lifecycle(.Check) }

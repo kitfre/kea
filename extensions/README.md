@@ -1,16 +1,89 @@
 # Kea extensions
 
-Three Wasm guests ship with the client. [Usage](usage/usage.blood) and [Compaction](compaction/compaction.blood) are on by default; [Voice](voice/voice.blood) is opt-in. The native Config → 5 Extensions tab remains usable even if the guest fails. The app and this workspace share `sdk/` and `bridge/`. The build script compiles the guests first, then embeds `usage.wasm`, `compaction.wasm` and `voice.wasm` in the Rust static library and builds an independent counter demo. Rebuild the client from the repository root after running the script.
+A Kea extension is a WebAssembly component. The [WIT contract](wit/kea.wit) defines the `reducer` interface in package `kea:extension@0.1.0`. The `extension` world exports that interface and declares no imports. The [Rust counter](guests/counter/src/lib.rs) and [Python counter](examples/counter-py/counter.py) implement the same `handle` function.
 
-Usage owns page selection, time window, metric, grouping and panel layout. It returns a bounded [dashboard](sdk/dashboard.blood) with symbolic panel requests. The host resolves those requests locally; no quota readings, logs, model names, room IDs or history aggregates cross into Wasm. Refresh is permitted only on open or explicit refresh, and navigation only on activation of the selected session. A resize cannot issue an effect. The native host runs fixed [quota checks](../README.md#usage-and-extensions) in parallel with the history scan and drops late results after disable or reload. The guest cannot select an executable, provider, command argument or network address.
+## Run the counter
 
-[Compaction](compaction/compaction.blood) receives only a typed numeric `CompactionSample` and an exact/estimated flag, never a session ID or transcript. Its `CompactionPlan` classifies pressure and can vote for earlier rotation. The bridge accepts that effect only from the bundled guest for a matching update, never from a render. It checks the proposed limit, exact reading and threshold crossing. Cards cache plans; painting never sends a rotation request.
+From this directory on Linux, with Blood 0.0.19 and a current stable Rust toolchain with Cargo:
+
+```sh
+rustup target add wasm32-unknown-unknown
+./build.sh
+./demo counter.wasm
+```
+
+The build script compiles the Rust guests, wraps each core module in a component and checks that it has no imports. It embeds Usage, Compaction and Voice in the native library and builds the standalone demo. Rebuild Kea from the repository root after changing a built-in. The counter runs from disk.
+
+The demo opens at `Count: 0`. `Next` gives `Count: 1`. A resize to eight columns shows `1`. `Reset` gives `Count: 0` and the notice `Counter reset`. Try the same sequence with Python and [uv](https://docs.astral.sh/uv/):
+
+```sh
+cd examples/counter-py
+uvx componentize-py==0.26.0 -d ../../wit -w extension \
+  componentize counter -o counter-py.wasm
+../../demo counter-py.wasm
+cd ../..
+```
+
+## Open it in Kea
+
+Copy the finished component, not the intermediate module under `guests/target/`:
+
+```sh
+mkdir -p ~/.config/kea/extensions
+cp -i counter.wasm ~/.config/kea/extensions/
+```
+
+If `XDG_CONFIG_HOME` is an absolute path, use `$XDG_CONFIG_HOME/kea/extensions/` instead. Kea lists regular `*.wasm` files directly in this directory. Use ASCII letters, digits, `-` or `_` in the name. Symlinks are skipped.
+
+In a room press `,` then `5` for Extensions. Press `r` to rescan, select `counter` with `j` or `k` and press `Enter`. Or run `:ext counter` in Read mode. Use `n` for Next, `r` for Reset and `Esc` to close. To run the Python version, copy `examples/counter-py/counter-py.wasm` to the same directory, rescan and run `:ext counter-py`.
+
+## Write a reducer
+
+Generate bindings from `wit/kea.wit` for the `extension` world. Rust uses `wit-bindgen` and Python uses `componentize-py`. Other languages with Component Model tooling, including JavaScript, TypeScript, Go and C, can target the same interface.
+
+```wit
+record request { state: option<list<u8>>, hook: hook, viewport: viewport }
+record reply { state: list<u8>, view: view, effect: effect }
+handle: func(req: request) -> result<reply, string>;
+```
+
+- **State** starts absent. Both counters return eight little-endian bytes. Keep the state you need between calls in the reply rather than a guest global.
+- **Update** receives an event. The runner sends `opened`, `next` or `reset`. Return the new state, a view and one effect (`none` if there's nothing to request).
+- **Render** receives the current state and viewport. Return the view with effect `none`. Kea ignores any returned state and refuses effects on render.
+
+The [Blood bridge](bridge/host.blood) checks the complete reply against the hook and the host's `Grants` before saving the next state. The external runner and demo grant only `notices`: use plain `view.text`, leave `dashboard` and `setup` absent, and request at most a notice on update. If Kea denies the effect, it also discards the state change and the runner shows an error.
+
+## Sandbox
+
+The [Wasmtime host](runtime/src/lib.rs) keeps an instance warm between calls. After a trap it starts a new instance on the next call. Closing the handle releases the instance and its saved state.
+
+- Component file: up to 64 MiB. Instantiation and each call get separate budgets of 100 million units of fuel.
+- One linear memory: up to 8 MiB for import-free components, including all three built-ins. Runtimes such as Python and JavaScript can import WASI Preview 2 and get up to 128 MiB. Kea provides an empty WASI context with no host files, network access or inherited environment variables. Other imports fail to link.
+- [Bridge messages](runtime/src/wire.rs): 4 KiB per direction after encoding. State: up to 2 KiB before encoding. Text and notices: at most 256 UTF-8 bytes each, with C0/C1 controls and DEL rejected.
+
+Only run components you trust. Wasmtime runs in Kea's process. Fuel limits Wasm execution, not compilation time, blocking host calls or total host resources.
+
+## Built-ins
+
+Usage and Compaction start enabled. Voice is opt-in. In Extensions, `Space` toggles a built-in across rooms. The native settings panel remains available if a component fails.
+
+[Usage](guests/usage/src/lib.rs) owns page selection, time window, metric, grouping and panel layout. It returns a bounded [dashboard](sdk/dashboard.blood) with symbolic panel requests. The host resolves those requests locally; no quota readings, logs, model names, room IDs or history aggregates cross into Wasm. Refresh is permitted only on open or explicit refresh, and navigation only on activation of the selected session. A resize cannot issue an effect. The native host runs fixed [quota checks](../README.md#usage-and-extensions) in parallel with the history scan and drops late results after disable or reload. The guest cannot select an executable, provider, command argument or network address.
+
+[Compaction](guests/compaction/src/lib.rs) receives only a typed numeric `CompactionSample` and an exact/estimated flag, never a session ID or transcript. Its `CompactionPlan` classifies pressure and can vote for earlier rotation. The bridge accepts that effect only from the bundled guest for a matching update, never from a render. It checks the proposed limit, exact reading and threshold crossing. Cards cache plans; painting never sends a rotation request.
 
 The Projects adapter negotiates `rotation_policy_v1` on attach. Cant can then ask once at an eligible turn boundary, not through an agent-callable tool. The host checks the room opt-in, roster and driver, dispatches the fresh measurement, and replies on the same call ID. No vote, late reply or disconnect means native policy. The guest cannot replace the session or choose checkpoint contents.
 
-## Run it
+## Setup and dictation
 
-From this directory, on Linux with Blood 0.0.19, `wasm-ld` and a current stable Rust toolchain:
+[Voice](guests/voice/src/lib.rs) uses the [lifecycle protocol](sdk/lifecycle.blood). Its view names catalog dependencies, not executable instructions. The adapter grants this exact recipe only to the bundled Voice guest. The reducer manages review, work, listening and stopping. The native UI gates confirmation on a displayed review and a fresh key press. The host also checks the previous stage so a removal cannot replace a confirmed installation.
+
+The [trusted catalog](runtime/src/voice/catalog.rs) pins release URLs, byte lengths, SHA-256 digests and the files to keep. The shared [installer](runtime/src/setup.rs) checks each archive before unpacking, stages selected files under a private directory and publishes without replacement. A new recipe needs host review and a rebuild. Wasm cannot supply a URL, command, path or service unit. The [Voice worker](runtime/src/voice.rs) uses one replaceable progress snapshot, not a queue of audio frames. Drafts, audio and transcript text never go into Wasm. See [Voice setup and controls](../README.md#voice).
+
+The Blood app requests the typed `Voice` service. [Production](../main.blood) provides `Voice.Live`, the only [layer](../voice.blood) that calls the native worker. [Tests](../voice_tests.blood) provide `Voice.Scripted` instead, so they can drive the same keys, Wasm reducer and draft editor with a late transcript or a failed poll, without opening the microphone.
+
+## Check changes
+
+From `extensions/`, rebuild first so tests see current components. The benchmark reports load time without file I/O, then the mean of 10,000 warm `Next` calls.
 
 ```sh
 ./build.sh
@@ -19,30 +92,4 @@ blood check && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test
 (cd runtime && cargo test --locked --all-features)
 ```
 
-The benchmark times module load without file I/O, then averages 10,000 `Next` dispatches including instantiation, state, update, view and validation. The integration tests read `counter.wasm` at runtime, so rebuild it and bypass cached verdicts after guest changes. Iterating on just the guest doesn't need Cargo:
-
-```sh
-blood build counter --release --target wasm32-unknown-unknown --emit cdylib -o counter.wasm
-```
-
-## Write a guest
-
-[The counter](examples/counter/counter.blood) is the whole example. Define a `@derive(bind.Pack)` state, an `update` that returns the next state and optionally one effect, and a `view` that describes one line of text. Pass the initial state and the two functions to `kea_ext.serve` in one exported adapter. No JSON, pointers or allocator calls in the reducer. The sample declares no Blood capabilities.
-
-The host sends `Opened`, `Next` or `Reset`. A resize calls **only** `view`; the host neither adopts returned state nor allows effects on a render call. At 80 columns the demo prints `Count: 1`; resizing to 8 prints `1`, not `2`. `Reset` requests a notice. [The host](bridge/host.blood) denies notices by default; the demo explicitly grants them. Denying a notice rejects the entire transition, including its state change.
-
-## Setup and dictation
-
-[Voice](voice/voice.blood) uses the [lifecycle protocol](sdk/lifecycle.blood). Its [view](voice/setup.blood) names catalog dependencies, not executable instructions. The adapter grants this exact recipe only to the bundled Voice guest. The reducer manages review, work, listening and stopping. The native UI gates confirmation on a displayed review and a fresh key press. The host also checks the previous stage so a removal cannot replace a confirmed installation.
-
-The [trusted catalog](voice/catalog.rs) pins release URLs, byte lengths, SHA-256 digests and the files to keep. The shared [installer](runtime/src/setup.rs) checks each archive before unpacking, stages selected files under a private directory and publishes without replacement. A new recipe needs host review and a rebuild. Wasm cannot supply a URL, command, path or service unit. The [Voice worker](runtime/src/voice.rs) uses one replaceable progress snapshot, not a queue of audio frames. Drafts, audio and transcript text never go into Wasm. See [Voice setup and controls](../README.md#voice).
-
-The Blood app requests the typed `Voice` service. [Production](../main.blood) provides `Voice.Live`, the only [layer](../voice.blood) that calls the native worker. [Tests](../voice_tests.blood) provide `Voice.Scripted` instead, so they can drive the same keys, Wasm reducer and draft editor with a late transcript or a failed poll, without opening the microphone.
-
-## Boundary
-
-- [Protocol](sdk/protocol.blood): `kea_v3` names the positional `bind.Pack` schema. One `Request` in, one `Reply` out; no trailing bytes. Change the export for incompatible wire changes. The state is opaque to the host and lives only for the plugin handle's lifetime.
-- [Runtime](runtime/src/lib.rs): Wasmi validates the module and export signatures once. No imports, including WASI. Each call starts a fresh store with fuel enabled before instantiation. The bridge runs optional `__wasm_call_ctors`, allocates scratch with `blood_alloc`, then calls `kea_v3(request_ptr, len, output_ptr, capacity) -> i32`. All arguments are wasm32 integers. The guest returns the reply length; a negative or oversized length fails the call. Closing the linear Blood handle releases the compiled module.
-- Limits: 1 MiB module, 8 MiB guest linear memory, one table of up to 4,096 entries, 1,000,000 fuel per call, 4 KiB per direction, 2 KiB state, 256 UTF-8 bytes per label with C0/C1 controls and DEL rejected. Initial memory/table limits apply at instantiation, not load.
-
-This is an in-process prototype, not a guarantee that arbitrary third-party code is safe. Fuel doesn't bound compilation or total host resource use. Only try modules you control. There is no third-party discovery or installation. The browser reloads the embedded modules, not Wasm from disk. Preferences and explicitly installed artifacts persist; guest state does not.
+See the [Python example](examples/counter-py/README.md) for the optional counter and WASI isolation tests.
