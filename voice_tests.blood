@@ -41,16 +41,16 @@ test "voice: only a fresh host stop sends the final transcript once, through nor
             assert calls.try_recv() is .Ok(.Start(.Record))
             assert d.key(tui.KeyEvent { code: key, kind: terminal.KEY_REPEAT }) == .Stay
             assert d.key(tui.KeyEvent { code: key, mods: terminal.MOD_SHIFT }) == .Stay
-            assert !d.voice.send_on_stop
+            assert d.voice.target is .Review
             d.press_voice(mut runtime, key)
-            assert calls.try_recv() is .Ok(.Stop) && d.voice.send_on_stop
+            assert calls.try_recv() is .Ok(.Stop) && d.voice.target is .Send
             d.press_voice(mut runtime, key)
             assert calls.try_recv() is .Err(.Empty)
             assert reports.try_send(VoiceReport { text: "partial" }) is .Ok(_)
             assert d.poll_voice(mut runtime) is .Some(.Stay) && d.draft.is_empty()
             assert reports.try_send(VoiceReport { done: true, text: "  final\nwords " }) is .Ok(_)
             let .Some(intent) = d.poll_voice(mut runtime) else { assert false; return }
-            assert intent == .Send && !d.voice.send_on_stop && d.mode is .Read
+            assert intent == .Send && d.voice.target is .Review && d.mode is .Read
             let .Some(.Send { room_id, body }) = d.plan(intent) else { assert false; return }
             assert room_id == "ch-7" && body == "final words" && d.draft.text() == body && d.sending
             assert d.plan(.Send).is_none()
@@ -86,7 +86,7 @@ test "voice: Tab, non-key Stop and spontaneous completion are review only" {
                 assert d.resolve_voice(mut runtime, .Lifecycle(.Stop), size) == .Stay
             }
             if source != "spontaneous" { assert calls.try_recv() is .Ok(.Stop) }
-            assert calls.try_recv() is .Err(.Empty) && !d.voice.send_on_stop
+            assert calls.try_recv() is .Err(.Empty) && d.voice.target is .Review
             assert reports.try_send(VoiceReport { done: true, text: "review me" }) is .Ok(_)
             assert d.poll_voice(mut runtime) is .Some(.Stay)
             assert d.mode is .Write && d.draft.text() == "review me" && !d.sending
@@ -94,7 +94,7 @@ test "voice: Tab, non-key Stop and spontaneous completion are review only" {
     }
 }
 
-test "voice: partial text stays private and an existing draft always gets an undoable review" {
+test "voice: partial text stays private and Space with an existing draft gets an undoable review" {
     let calls = std.sync.Channel.unbounded<VoiceCall>()
     defer std.sync.Channel.release(move calls)
     let reports = std.sync.Channel.unbounded<VoiceReport>()
@@ -120,7 +120,7 @@ test "voice: partial text stays private and an existing draft always gets an und
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Err(.Empty)
         d.press_voice(mut runtime, ' ')
-        assert !d.voice.send_on_stop
+        assert d.voice.target is .Review
         assert calls.try_recv() is .Ok(.Stop) && d.voice.stage is .Stopping
         d.press_voice(mut runtime, terminal.KEY_ENTER)
         assert calls.try_recv() is .Err(.Empty)
@@ -143,30 +143,33 @@ test "voice: cancel, room switch and worker failures disarm a stopped recording"
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
         d.extensions.voice = true
-        d.press_voice(mut runtime, 'v')
-        d.press_voice(mut runtime, terminal.KEY_ENTER)
-        assert d.voice.send_on_stop
-        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
-        let screen = Screen.new(60, 8, caps, tui.RunConfig {})
-        screen.rt.step_host_bytes(b"\x1b", false, 100, mut screen.events)
-        assert screen.events.is_empty() && !screen.voice_ready(d.voice)
-        screen.rt.step_host_bytes(b"", false, 25_000_100, mut screen.events)
-        assert screen.events.len() == 1 && screen.events[0] is .Key { code, .. } && code == terminal.KEY_ESCAPE
-        d.press_voice(mut runtime, terminal.KEY_ESCAPE)
-        assert screen.voice_ready(d.voice) && !d.voice.send_on_stop
-        assert calls.try_recv() is .Ok(.Start(.Record))
-        assert calls.try_recv() is .Ok(.Stop)
-        assert calls.try_recv() is .Ok(.Cancel)
-        d.press_voice(mut runtime, 'v') // Don't let a new recording inherit the late result.
-        assert calls.try_recv() is .Err(.Empty)
-        assert reports.try_send(VoiceReport { done: true, text: "late" }) is .Ok(_)
-        assert d.poll_voice(mut runtime) is .Some(.Stay)
-        assert d.voice.job.is_none() && d.draft.is_empty() && d.mode is .Read
+        let stops: Vec<u32> = [terminal.KEY_ENTER, 'n']
+        for stop in stops {
+            d.press_voice(mut runtime, 'v')
+            d.press_voice(mut runtime, stop)
+            assert d.voice.target == (if stop == 'n' { VoiceTarget.Note } else { .Send })
+            let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+            let screen = Screen.new(60, 8, caps, tui.RunConfig {})
+            screen.rt.step_host_bytes(b"\x1b", false, 100, mut screen.events)
+            assert screen.events.is_empty() && !screen.voice_ready(d.voice)
+            screen.rt.step_host_bytes(b"", false, 25_000_100, mut screen.events)
+            assert screen.events.len() == 1 && screen.events[0] is .Key { code, .. } && code == terminal.KEY_ESCAPE
+            d.press_voice(mut runtime, terminal.KEY_ESCAPE)
+            assert screen.voice_ready(d.voice) && d.voice.target is .Review
+            assert calls.try_recv() is .Ok(.Start(.Record))
+            assert calls.try_recv() is .Ok(.Stop)
+            assert calls.try_recv() is .Ok(.Cancel)
+            d.press_voice(mut runtime, 'v') // Don't let a new recording inherit the late result.
+            assert calls.try_recv() is .Err(.Empty)
+            assert reports.try_send(VoiceReport { done: true, text: "late" }) is .Ok(_)
+            assert d.poll_voice(mut runtime) is .Some(.Stay)
+            assert d.voice_notes.is_empty() && d.voice.job.is_none() && d.draft.is_empty() && d.mode is .Read
+        }
 
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Ok(.Start(.Record))
         d.press_voice(mut runtime, ' ')
-        assert calls.try_recv() is .Ok(.Stop) && d.voice.send_on_stop
+        assert calls.try_recv() is .Ok(.Stop) && d.voice.target is .Send
         let other = fixture(1)
         other.id = "ch-8"
         d.open(move other)
@@ -180,7 +183,7 @@ test "voice: cancel, room switch and worker failures disarm a stopped recording"
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Ok(.Start(.Record))
         d.press_voice(mut runtime, ' ')
-        assert calls.try_recv() is .Ok(.Stop) && d.voice.send_on_stop
+        assert calls.try_recv() is .Ok(.Stop) && d.voice.target is .Send
         assert reports.try_send(VoiceReport { done: true, text: "ignored", error: "disconnected" }) is .Ok(_)
         assert d.poll_voice(mut runtime) is .Some(.Stay)
         assert d.status == "disconnected" && d.draft.is_empty() && d.mode is .Read
@@ -190,7 +193,7 @@ test "voice: cancel, room switch and worker failures disarm a stopped recording"
         assert calls.try_recv() is .Ok(.Start(.Record)) && calls.try_recv() is .Ok(.Stop)
         assert reports.try_send(VoiceReport { done: true, text: " \n\t " }) is .Ok(_)
         assert d.poll_voice(mut runtime) is .Some(.Stay)
-        assert d.status == "No speech recognized" && d.draft.is_empty() && !d.voice.send_on_stop
+        assert d.status == "No speech recognized" && d.draft.is_empty() && d.voice.target is .Review
 
         d.press_voice(mut runtime, 'v')
         assert calls.try_recv() is .Ok(.Start(.Record))
@@ -199,5 +202,100 @@ test "voice: cancel, room switch and worker failures disarm a stopped recording"
         assert calls.try_recv() is .Ok(.Shutdown)
         assert d.voice.stage is .Idle && d.voice.job.is_none() && d.status == "worker closed"
         assert d.draft.is_empty() && d.mode is .Read
+    }
+}
+
+
+test "voice: n saves through Notes CAS, not chat, and keeps unconfirmed dictation in its room" {
+    let calls = std.sync.Channel.unbounded<VoiceCall>()
+    defer std.sync.Channel.release(move calls)
+    let reports = std.sync.Channel.unbounded<VoiceReport>()
+    defer std.sync.Channel.release(move reports)
+    let requests = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move requests)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let parent: Option<PeekParent> = .None
+    let capture = ProjectCapture.Error("No project run expected")
+    let script = UsageScript {}
+    provide {
+        Voice.Scripted(calls, reports), Cant.Scripted(requests, replies), kea_host.Wasm, std.sys.MemFs,
+        PeekVcs.Scripted(parent), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        std.sys.Clock.Test, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        for result in ["saved", "loading", "disconnected", "away"] {
+            let d = Desk.new(.Some(fixture(1)))
+            d.extensions.voice = true
+            let _ = d.draft.paste("Unrelated draft")
+            let edits = d.draft.undo_len()
+            d.press_voice(mut runtime, 'v')
+            assert calls.try_recv() is .Ok(.Start(.Record))
+            assert reports.try_send(VoiceReport { text: "partial" }) is .Ok(_)
+            assert d.poll_voice(mut runtime) is .Some(.Stay)
+            assert d.key(tui.KeyEvent { code: 'n', kind: terminal.KEY_REPEAT }) == .Stay
+            assert d.key(tui.KeyEvent { code: 'n', mods: terminal.MOD_SHIFT }) == .Stay
+            d.press_voice(mut runtime, 'n')
+            assert calls.try_recv() is .Ok(.Stop) && d.voice.target is .Note
+            assert reports.try_send(VoiceReport { done: true, text: "  Pack\nlunch " }) is .Ok(_)
+            let .Some(intent) = d.poll_voice(mut runtime) else { assert false; return }
+            assert intent == .SaveVoiceNote && d.voice.target is .Review
+            let .Some(cmd) = d.plan(intent) else { assert false; return }
+            assert d.plan(intent).is_none() && d.mode is .Read && !d.sending
+            let before = r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":15,"bindings":[{"key":"room/notes","kind":"value","rev":5,"doc":"Shared","value":[{"id":"N8","text":"before"}]}]}}"#
+            assert replies.try_send(before) is .Ok(_)
+            if result == "saved" || result == "loading" {
+                let after = r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":16,"bindings":[{"key":"room/notes","kind":"value","rev":16,"doc":"Shared","value":[{"id":"N8","text":"before"},{"id":"N9","text":"Pack lunch","tone":"mint","status":"queued"}]}]}}"#
+                assert replies.try_send(after) is .Ok(_)
+            }
+            execute_command(client, move cmd, outcomes, wake.waker())
+            let .Ok(get) = requests.try_recv() else { assert false; return }
+            assert get.line.contains("room_env_snapshot")
+            let .Ok(set) = requests.try_recv() else { assert false; return }
+            let cas = std.json.Cursor.new(set.line)
+            assert cas.field("type")?.as_str()? == "room_env_compare_and_set"
+            assert cas.field("channel")?.as_str()? == "ch-7" && cas.field("name")?.as_str()? == "notes"
+            assert cas.field("expected_rev")?.as_u64()? == 5 && cas.field("doc")?.as_str()? == "Shared"
+            let note = cas.field("value")?.index(1)?
+            assert note.field("text")?.as_str()? == "Pack lunch" && note.field("id")?.as_str()? == "N9"
+            assert note.field("tone")?.as_str()? == "mint" && requests.try_recv() is .Err(.Empty)
+            let read = 0u64
+            if result == "loading" {
+                let open = d.key(tui.KeyEvent { code: 'n' })
+                let .Some(.Notes { ticket, task: .Read, .. }) = d.plan(open) else { assert false; return }
+                read = ticket
+            }
+            if result == "away" {
+                let other = fixture(1)
+                other.id = "ch-8"
+                d.open(move other)
+            }
+            let .Ok(outcome) = outcomes.try_recv() else { assert false; return }
+            assert d.apply(move outcome, 1).is_none()
+            if result == "away" {
+                assert d.mode is .Read && d.draft.is_empty() && d.status.contains("recover")
+                d.open(fixture(1))
+                assert d.key(tui.KeyEvent { code: 'n' }) == .Stay
+            }
+            if result == "saved" {
+                assert d.mode is .Read && d.status == "Saved note N9"
+            } else if result == "loading" {
+                let _ = d.finish_notes("ch-7", read, .Loaded(NoteBook {}))
+                assert d.mode is .Notes && d.notes.work is .Idle && d.notes.loaded
+                assert d.notes.book.rev == 16 && d.notes.book.items[1].text == "Pack lunch"
+            } else {
+                assert d.mode is .Notes && d.notes.mode is .Add && d.notes.stale
+                assert d.notes.editor.text() == "Pack lunch" && d.notes.notice.contains("Cant disconnected")
+                assert d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }) == .Notes(.Load)
+            }
+            assert d.draft.text() == "Unrelated draft" && d.draft.undo_len() == edits && !d.sending
+            assert d.voice_notes.is_empty()
+        }
     }
 }

@@ -63,6 +63,20 @@ fn Desk.open_notes(mut d: Desk, queue: bool) -> Intent {
     d.notes.ticket = ticket
     if queue { d.notes.mode = .Queue }
     d.mode = .Notes
+    if !queue {
+        for i in 0..d.voice_notes.len() {
+            let note = d.voice_notes[i]
+            if note.room != d.id() { continue }
+            let .Failed(reason) = note.state else { continue }
+            d.status = ""
+            d.notes.notice = "Note unconfirmed · $reason"
+            d.notes.mode = .Add
+            d.notes.stale = true
+            let recovered = d.voice_notes.swap_remove(i) ?? continue
+            d.notes.editor.set_text(move recovered.text)
+            return .Stay
+        }
+    }
     .Notes(.Load)
 }
 

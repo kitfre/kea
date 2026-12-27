@@ -286,7 +286,8 @@ Usage and Compaction start on. Press `u` in Read mode for Usage.
 Opening it or pressing `r` can contact providers through their
 command-line tools. Voice starts off. Press `v` in Extensions to
 review setup. If you record with `v` in Read mode, `Tab` stops for
-draft review and `Esc` cancels. **Space or Enter stops and sends**
+draft review, `n` saves a new room note without changing your draft,
+and `Esc` cancels. **Space or Enter stops and sends**
 if you started with an empty draft.
 
 ## Commands in a room

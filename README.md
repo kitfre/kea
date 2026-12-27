@@ -128,6 +128,7 @@ can cache quota readings in `~/.cache/kea/claude-quota.json`.
 Voice is optional. Press `,` then `5` and `v` to check the local recognizer
 and `pw-record`. Press `i` to review setup or `Space` to enable dictation.
 Back in a room, `v` starts recording. `Tab` stops for review and `Esc` cancels.
+Press `n` to save a room note without changing your draft.
 **With an empty draft, `Space` or `Enter` stops and sends the transcript.**
 
 ## Key reference

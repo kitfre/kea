@@ -13,6 +13,7 @@ struct LabelBatch {
 // invalidates even an old read for that room. Only a confirmed CAS replaces the book.
 enum NoteTask {
     Read,
+    QuickAdd(str),
     Generate(LabelBatch, str),
     Write { expected: u64, doc: Option<str>, raw: str, cursor: u64 },
     Send { rev: u64, target: NoteTarget, text: str },
@@ -22,6 +23,16 @@ enum NoteReply { Generated(LabelBatch), Loaded(NoteBook), Saved(NoteBook, u64), 
 fn Client.run_notes(client: Client, room: str, move task: NoteTask) -> NoteReply needs { Cant } fails { Problem } {
     match move task {
         .Read => .Loaded(client.read_notes(room)?),
+        .QuickAdd(text) => {
+            let book = client.read_notes(room)?
+            let raw = book.patch(.Add(text.clone(), .Mint))?
+            let saved = client.save_notes(room, book.rev, book.doc, raw)?
+            let cursor = book.items.len()
+            if cursor >= saved.items.len() || saved.items[cursor].text != text {
+                fail Problem { reason: "Note not confirmed" }
+            }
+            .Saved(move saved, cursor)
+        },
         .Generate(batch, text) => {
             let index = batch.targets[batch.patches.len()]
             let label = client.generate_note_label(room, text)?
@@ -105,14 +116,68 @@ priv fn Desk.start_notes(mut d: Desk, move task: NoteTask) -> Command {
             NoteWork.Labeling
         },
         .Read => { d.notes.observed = 0; NoteWork.Loading },
-        .Write { .. } => .Saving,
+        .Write { .. } | .QuickAdd(_) => .Saving,
         .Send { .. } => .Sending,
     }
     d.notes.ticket += 1
     .Notes { room: d.id(), ticket: d.notes.ticket, task: move task }
 }
 
+// The Notes view can be opened, edited or closed during the RPC. Share its
+// ticket sequence but keep dictation outside the view until the CAS is confirmed.
+enum VoiceNoteState { Ready, Saving(u64), Failed(str) }
+struct VoiceNote { room: str, text: str, state: VoiceNoteState = .Ready }
+
+fn Desk.plan_voice_note(mut d: Desk) -> Option<Command> {
+    for note in mut d.voice_notes {
+        if !(note.state is .Ready) { continue }
+        d.notes.ticket += 1
+        note.state = .Saving(d.notes.ticket)
+        return .Some(.Notes { room: note.room.clone(), ticket: d.notes.ticket, task: .QuickAdd(note.text.clone()) })
+    }
+    .None
+}
+
+priv fn Desk.finish_voice_note(mut d: Desk, room: str, index: u64, move reply: NoteReply) {
+    if reply is .Failed(reason) {
+        d.voice_notes[index].state = .Failed(clean_one_line(reason))
+        if d.id() == room && d.mode is .Read && !d.voice.recording() {
+            let _ = d.open_notes(false)
+        } else {
+            d.status = "Note unconfirmed · n in $room to recover"
+        }
+        return
+    }
+    let .Saved(book, cursor) = move reply else { return }
+    let _ = d.voice_notes.swap_remove(index) ?? return
+    if room != d.id() { return }
+    d.status = "Saved note ${book.items[cursor].id}"
+    if !(d.mode is .Notes) || book.rev <= d.notes.book.rev { return }
+    // Don't change the revision under an editor, marked queue or pending write.
+    d.notes.observed = std.num.max(d.notes.observed, book.rev)
+    if d.notes.editing() || !d.notes.marked.is_empty() || !(d.notes.work is .Idle | .Loading) {
+        d.notes.stale = true
+        return
+    }
+    // A read already in flight may still return the pre-save snapshot.
+    if d.notes.work is .Loading {
+        d.notes.ticket += 1
+        d.notes.work = .Idle
+    }
+    d.notes.book = move book
+    d.notes.loaded = true
+    d.notes.stale = d.notes.observed > d.notes.book.rev
+    d.notes.clamp()
+}
+
 fn Desk.finish_notes(mut d: Desk, room: str, ticket: u64, move reply: NoteReply) -> Option<Command> {
+    for i in 0..d.voice_notes.len() {
+        let note = d.voice_notes[i]
+        if note.room == room && note.state is .Saving(id) && id == ticket {
+            d.finish_voice_note(room, i, move reply)
+            return .None
+        }
+    }
     if !(d.mode is .Notes) || d.id() != room || ticket != d.notes.ticket { return .None }
     let work = d.notes.work
     d.notes.work = .Idle

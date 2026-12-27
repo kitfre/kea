@@ -9,7 +9,7 @@ priv fn voice_status(mut v: tui.View<Intent>, s: VoiceState, width: u64) needs {
 fn draw_voice_config(mut v: tui.View<Intent>, s: VoiceState, width: u64, compact: bool) needs { ActiveTheme } {
     voice_status(mut v, s, width)
     if width < 53 { extension_text(mut v, width, "t check · r reload", mint()) }
-    extension_text(mut v, width, "In Read, press v to dictate. Space/Enter to send, Tab to review, Esc to cancel.", ink())
+    extension_text(mut v, width, "In Read, press v to dictate. Space/Enter to send, Tab to review, n for a room note, Esc to cancel.", ink())
     extension_text(mut v, width, "Already have a draft? Press Enter or Space to review the combined text instead.", ink())
     if !compact { v.text("", tui.TextOptions { height: .Fixed(1) }) }
     v.text("  LOCAL ONLY", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })

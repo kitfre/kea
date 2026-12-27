@@ -43,6 +43,9 @@ layer Voice.Live: Voice needs { VoiceIO } {
     fn shutdown() { VoiceIO.signal(3) }
 }
 
+@derive(Copy, Eq)
+enum VoiceTarget { Review, Send, Note }
+
 struct VoiceState {
     stage: kea_ext.SetupStage = .Idle,
     title: str = "Voice setup",
@@ -55,7 +58,7 @@ struct VoiceState {
     error: str = "",
     job: Option<VoiceJob> = .None,
     room: str = "",
-    send_on_stop: bool = false,
+    target: VoiceTarget = .Review,
     preview: str = "",
     level: Option<u64> = .None,
 }
@@ -78,16 +81,20 @@ fn VoiceState.recording(s: VoiceState) -> bool { s.stage is .Listening | .Stoppi
 fn Desk.voice_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if key.kind != terminal.KEY_PRESS { return .Stay }
     if key.code == terminal.KEY_ESCAPE || (key.mods & terminal.MOD_CTRL != 0 && key.code == 'c') {
+        d.voice.target = .Review
         return .Lifecycle(.Cancel)
     }
     if !(d.voice.stage is .Listening) || key.mods != 0 { return .Stay }
-    if key.code == terminal.KEY_TAB { return .Lifecycle(.Stop) }
-    if key.code == ' ' || key.code == terminal.KEY_ENTER {
-        // Only this fresh host key can request a send. A lifecycle Stop alone cannot.
-        d.voice.send_on_stop = d.draft.is_empty() && d.mode is .Read && d.id() == d.voice.room
-        return .Lifecycle(.Stop)
-    }
-    .Stay
+    // Only a fresh host key can authorize a send or save. A lifecycle Stop cannot.
+    let here = d.mode is .Read && d.id() == d.voice.room
+    if key.code == terminal.KEY_TAB {
+        d.voice.target = .Review
+    } else if key.code == 'n' {
+        d.voice.target = if here { VoiceTarget.Note } else { .Review }
+    } else if key.code == ' ' || key.code == terminal.KEY_ENTER {
+        d.voice.target = if here && d.draft.is_empty() { VoiceTarget.Send } else { .Review }
+    } else { return .Stay }
+    .Lifecycle(.Stop)
 }
 
 priv fn ExtensionRuntime.drop_voice(mut runtime: ExtensionRuntime) needs { kea_host.Wasm } {
@@ -147,14 +154,14 @@ fn Desk.resolve_voice(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent,
         if !(d.mode is .Config) || !(d.cfg.tab is .Extensions) || !(d.cfg.extension is .Voice) { return .Stay }
     }
     if event is .Stop && !(d.voice.stage is .Listening) { return .Stay }
-    if event is .Cancel | .Start { d.voice.send_on_stop = false }
+    if event is .Cancel | .Start { d.voice.target = .Review }
     d.voice.error = ""
     let result = d.voice.step(mut runtime, event, size) ?? {
         d.voice_fault(mut runtime, "Voice extension unavailable · r reload")
         return .Stay
     }
     let .Some(action) = result else {
-        if event is .Stop { d.voice.send_on_stop = false }
+        if event is .Stop { d.voice.target = .Review }
         return .Stay
     }
     let job: VoiceJob = match action {
@@ -186,19 +193,22 @@ fn Desk.resolve_voice(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent,
     .Stay
 }
 
-// Keep streaming text out of chat. The final edit goes through the normal
-// draft/ack path, even when the user explicitly chose to send it.
-priv fn Desk.finish_voice(mut d: Desk, report: VoiceReport, send: bool) -> Intent {
+// Only chat dictation enters the draft/ack path. Notes own their own recovery text.
+priv fn Desk.finish_voice(mut d: Desk, report: VoiceReport, target: VoiceTarget) -> Intent {
     if d.voice.room != d.id() || !(d.mode is .Read) || d.sending { return .Stay }
     if !report.error.is_empty() { d.status = report.error.clone(); return .Stay }
     let spoken = clean_one_line(report.text).trim()
     if spoken.is_empty() { d.status = "No speech recognized"; return .Stay }
+    if target is .Note {
+        d.voice_notes.push(VoiceNote { room: d.id(), text: move spoken })
+        return .SaveVoiceNote
+    }
     let base = d.draft.text()
     let end = base.len()
     let suffix = if base.is_empty() || base.ends_with(" ") || base.ends_with("\n") { spoken } else { " $spoken" }
     if !d.draft.replace_range(end, end, suffix) { d.status = "Could not append dictation"; return .Stay }
     d.status = ""
-    if send && base.is_empty() { return .Send }
+    if target is .Send && base.is_empty() { return .Send }
     d.mode = .Write
     .Stay
 }
@@ -224,11 +234,11 @@ priv fn Desk.apply_voice(mut d: Desk, mut runtime: ExtensionRuntime, move report
         d.voice.progress = report.progress
         return .Stay
     }
-    let send = d.voice.send_on_stop && d.voice.stage is .Stopping
-    d.voice.send_on_stop = false
+    let target = if d.voice.stage is .Stopping { d.voice.target } else { VoiceTarget.Review }
+    d.voice.target = .Review
     let _ = d.voice.step(mut runtime, .Finished, kea_ext.Viewport { columns: 0, rows: 0 })?
     if job is .Record {
-        let intent = d.finish_voice(report, send)
+        let intent = d.finish_voice(report, target)
         d.voice.preview = ""
         d.voice.room = ""
         return intent
@@ -254,7 +264,7 @@ fn Desk.poll_voice(mut d: Desk, mut runtime: ExtensionRuntime) -> Option<Intent>
         Voice.cancel()
         runtime.drop_voice()
         d.voice.stage = .Idle
-        d.voice.send_on_stop = false
+        d.voice.target = .Review
         d.voice.preview = ""
         d.voice.room = ""
     }

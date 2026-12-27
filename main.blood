@@ -384,6 +384,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         },
         .SyncRoom => .Some(.Sync { active_room: d.id() }),
         .Notes(action) => d.plan_notes(action),
+        .SaveVoiceNote => d.plan_voice_note(),
         .LoadBoard => d.plan_board(),
         .Pool => d.pool.plan(),
         .Open(index) => {
@@ -739,7 +740,7 @@ priv fn Desk.invalidate_review(mut d: Desk) {
 // A lone Esc takes up to 25 ms to decode. Let an already-buffered cancel
 // win over a final transcript; wait_deadline wakes us to finish the key.
 fn Screen.voice_ready(screen: Screen, voice: VoiceState) -> bool {
-    if voice.send_on_stop && screen.rt.keys.cursor.mode is .Key && screen.rt.keys.deadline != 0 { return false }
+    if voice.target is .Send | .Note && screen.rt.keys.cursor.mode is .Key && screen.rt.keys.deadline != 0 { return false }
     voice.job.is_some()
 }
 

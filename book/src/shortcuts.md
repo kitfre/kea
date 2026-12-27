@@ -79,6 +79,17 @@ Esc          Keep draft and read
 Ctrl+X       Interrupt and send a nonempty draft
 ```
 
+## Voice recording
+
+With Voice enabled, press `v` in Read mode to start recording.
+
+```text
+Space / Enter  Send to chat, or append for review if you have a draft
+Tab            Append to the draft for review
+n              Save as a new room note without changing the draft
+Esc            Cancel recording or transcription
+```
+
 ## Overlays and tools from Read
 
 ```text

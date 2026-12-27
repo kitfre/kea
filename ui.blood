@@ -318,6 +318,11 @@ fn hints(d: Desk, narrow: bool) -> str {
     if !d.status.is_empty() { return d.status.clone() }
     let rid = d.id()
     if d.mode is .Read && d.room is .Some(room) {
+        for note in d.voice_notes {
+            if note.room != rid { continue }
+            if note.state is .Failed(_) { return "Note unconfirmed · n recover" }
+            return "Saving note…"
+        }
         for a in d.live.agents {
             if a.session.status == "waiting_permission" && a.session.channel is .Some(id) && id == rid {
                 return if narrow { "a agents → p review permission   i write" }
@@ -390,14 +395,19 @@ priv fn voice_composer(mut v: tui.View<Intent>, d: Desk, height: u64, cols: u64)
     }
     let help = if stopping {
         if cols < 34 { " Esc cancel" }
-        else if s.send_on_stop { " Preparing to send…  Esc cancel" } else { " Finishing for review…  Esc cancel" }
+        else { match s.target {
+            .Send => " Preparing to send…  Esc cancel",
+            .Note => " Saving as note…  Esc cancel",
+            .Review => " Finishing for review…  Esc cancel",
+        } }
     } else if !d.draft.is_empty() {
-        if cols >= 46 { " Space/Enter/Tab append for review  Esc cancel" }
-        else if cols >= 36 { " Space/Enter/Tab append & review Esc" }
-        else { " Space/Enter/Tab review  Esc" }
-    } else if cols >= 45 { " Space/Enter send    Tab review    Esc cancel" }
-        else if cols >= 32 { " Space/Enter send Tab review Esc" }
-        else { " Space/↵ send Tab review Esc" }
+        if cols >= 54 { " Space/Enter/Tab append for review  n note  Esc cancel" }
+        else if cols >= 34 { " Space/Enter/Tab review n note Esc" }
+        else { " Space/↵/Tab review n note Esc" }
+    } else if cols >= 49 { " Space/Enter send  Tab review  n note  Esc cancel" }
+        else if cols >= 39 { " Space/Enter send Tab review n note Esc" }
+        else if cols >= 35 { " Space/↵ send Tab review n note Esc" }
+        else { " ↵ send Tab review n note Esc" }
     v.text(help, tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: mint() })
 }
 
