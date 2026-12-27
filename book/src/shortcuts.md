@@ -102,6 +102,8 @@ r            Follow card hint: wake, retry or refresh
 n            Add an agent
 m            Pick a model
 R / D        Review reset / removal
+s            Show or hide stopped peers
+P            Prune all stopped peers in this room (y confirms, Esc cancels)
 Esc          Return to chat
 ```
 

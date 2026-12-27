@@ -200,7 +200,7 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
     }
 }
 
-priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, width: u64, height: u64) needs { ActiveTheme } {
+priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, width: u64, height: u64) needs { ActiveTheme, std.sys.Clock } {
     let focused = d.mode is .Context
     let cursor = if focused { d.ctx.cursor } else { 0u64 }
     let room = if d.room is .Some(r) { " · #${r.name}" } else { "" }
@@ -211,13 +211,21 @@ priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, widt
         }
         if agents.len() > 1 { v.text(" ${cursor + 1}/${agents.len()} ", tui.TextOptions { foreground: soft() }) }
     }
-    if agents.is_empty() {
+    if height < 2 { return }
+    let room_id = d.id()
+    let stopped = 0u64
+    for a in d.live.agents {
+        if a.session.stopped_peer(room_id) { stopped += 1 }
+    }
+    if agents.is_empty() && stopped == 0 {
         context_line(mut v, "No agents yet", soft())
         return
     }
-    if height < 2 { return }
-    let compact = height - 1 < PANE_ROWS
-    let count = if compact { 1u64 } else { (height - 1) / PANE_ROWS }
+    let summary = stopped > 0 && (height >= 3 || agents.is_empty())
+    let rows = height - 1 - (if summary { 1u64 } else { 0u64 })
+    let compact = rows < PANE_ROWS
+    let count = if compact { 1u64 } else { rows / PANE_ROWS }
+    let now_ms = std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
     let top = std.num.min(cursor.saturating_sub(count / 2), agents.len().saturating_sub(count))
     for i in top..std.num.min(agents.len(), top + count) {
         let idx = agents[i]
@@ -225,8 +233,18 @@ priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, widt
         if d.live.agents[idx].history is .Cold && (selected || d.ctx.next_history.is_none()) {
             d.ctx.next_history = .Some(idx)
         }
-        if compact { activity_compact(mut v, d.live.agents[idx], width, 0) }
-        else { activity_pane(mut v, d.live.agents[idx], width, selected) }
+        if compact { activity_compact(mut v, d.live.agents[idx], width, 0, now_ms) }
+        else { activity_pane(mut v, d.live.agents[idx], width, selected, 0, now_ms) }
+    }
+    if summary {
+        let arrow = if d.ctx.show_stopped { "▾" } else { "▸" }
+        let toggle = if d.ctx.show_stopped { "hide" } else { "show" }
+        let label = make_preview("$arrow $stopped stopped", width.saturating_sub(1))
+        let keys = " · s $toggle  P prune"
+        if !focused { keys = "" }
+        else if label.str_width() + keys.str_width() + 1 > width { keys = " · s/P" }
+        if label.str_width() + keys.str_width() + 1 <= width { label.push(keys) }
+        context_line(mut v, label, soft())
     }
 }
 
@@ -267,9 +285,9 @@ priv fn spawn_form(mut v: tui.View<Intent>, mut d: Desk, w: u64) needs { ActiveT
 
 fn context_panel(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { ActiveTheme, std.sys.Clock } {
     let rid = d.id()
-    d.ctx.clamp(d.live, rid)
-    let agents = d.ctx.room_agents(d.live, rid)
-    let selected = d.ctx.selected_agent(d.live, rid)
+    let agents = d.ctx.visible_agents(d.live, rid)
+    let row = d.ctx.reconcile(d.live, agents)
+    let selected = agents.get_cloned(row)
     let w = std.num.min(width, v.cols).to_u64()
     let controls = d.mode is .Context && !d.ctx.in_history && v.rows >= 8 && !agents.is_empty()
     let height = v.rows.to_u64().saturating_sub(if controls { 2u64 } else { 1u64 })

@@ -18,6 +18,16 @@ priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) needs
             reset_line(mut v, "Cannot be undone.", amber())
             reset_line(mut v, "y reset agent    Esc cancel", ink(), true)
         },
+        .PruneStopped { sessions } => {
+            reset_line(mut v, "Remove ${stopped_peers_label(sessions.len())} permanently?", amber(), true)
+            reset_line(mut v, "#${p.room_name}", ink())
+            reset_line(mut v, p.request.room, soft())
+            reset_line(mut v, "Deletes their sessions, history", ink())
+            reset_line(mut v, "and peer-owned bindings.", ink())
+            reset_line(mut v, "Room chat, Notes and room/* stay.", mint())
+            reset_line(mut v, "Cannot be undone.", amber())
+            reset_line(mut v, "y prune    Esc cancel", ink(), true)
+        },
         .Remove { session, handle } => {
             reset_line(mut v, "Remove peer @$handle?", amber(), true)
             reset_line(mut v, "#${p.room_name}", ink())
@@ -47,8 +57,13 @@ priv fn reset_warning(mut v: tui.View<Intent>, p: ResetPrompt, width: u64) needs
 
 fn draw_reset(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let .Some(p) = std.mem.replace(mut d.reset, .None) else { return }
-    let removing = p.request.target is .Remove { .. }
+    let removing = p.request.target.removing()
     let minimum = 43u64
+    if p.request.target is .PruneStopped { sessions } {
+        minimum = std.num.max(minimum, "Remove ${stopped_peers_label(sessions.len())} permanently?".len() + 2)
+        minimum = std.num.max(minimum, p.room_name.str_width() + 3)
+        minimum = std.num.max(minimum, p.request.room.str_width() + 2)
+    }
     if p.request.target is .Remove { session, handle } {
         // Never ask for confirmation with a clipped identity.
         minimum = std.num.max(minimum, handle.str_width() + "Remove peer @?".len() + 2)

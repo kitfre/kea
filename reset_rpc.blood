@@ -1,6 +1,6 @@
 namespace kea
 
-enum ResetReceipt { Agent(Session), Removed, Room }
+enum ResetReceipt { Agent(Session), Removed, Pruned { removed: Vec<str>, failure: Option<ResetFailure> }, Room }
 struct ResetFailure { reason: str, uncertain: bool = false }
 
 // A separate tag is the retention guarantee: an older daemon must reject
@@ -26,6 +26,44 @@ priv enum ResetReply {
     Error { message: str },
 }
 
+priv fn Client.reset_exchange(client: Client, rpc: ResetRpc) -> ResetReply needs { Cant } fails { ResetFailure } {
+    // The reset may already have committed. Never retry, including on EOF.
+    let bytes = Cant.exchange(client.socket, std.json.encode(rpc), SLOW_RPC_NS) ?? {
+        fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant unavailable" }
+    }
+    if bytes.is_empty() { fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant disconnected" } }
+    let reply = std.json.decode_bytes<ResetReply>(bytes.view_of()) ?? fail ResetFailure { uncertain: true, reason: "Outcome unknown · invalid Cant response" }
+    if reply is .Error { message } { fail ResetFailure { reason: "Cant: ${make_preview(message, 160)}" } }
+    move reply
+}
+
+priv enum PeerCheck { Handle(str), Stopped }
+
+// Cant accepts only an ID. Read the roster immediately before *each*
+// destructive exchange, not just once at the start of a batch.
+priv fn Client.remove_peer(client: Client, room: str, session: str, check: PeerCheck) needs { Cant } fails { ResetFailure } {
+    if session.trim().is_empty() || session == client.session { fail ResetFailure { reason: "Invalid peer target" } }
+    let sessions = client.sessions() ?? fail ResetFailure { reason: "Could not verify peer with Cant" }
+    let found = false
+    for s in sessions {
+        if s.id != session { continue }
+        if found { fail ResetFailure { reason: "Duplicate peer ID" } }
+        match check {
+            .Handle(handle) => {
+                let reason = peer_removal_block(s, room, handle)
+                if !reason.is_empty() { fail ResetFailure { reason } }
+            },
+            .Stopped => {
+                if !s.stopped_peer(room) { fail ResetFailure { reason: "Stopped peer changed" } }
+            },
+        }
+        found = true
+    }
+    if !found { fail ResetFailure { reason: "Peer no longer available" } }
+    let reply = client.reset_exchange(.SessionRemove { session_id: session.clone() })?
+    if !(reply is .Ok) { fail ResetFailure { uncertain: true, reason: "Outcome unknown · unexpected removal receipt" } }
+}
+
 fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { Cant } fails { ResetFailure } {
     if client.session != session_id(client.handle) { fail ResetFailure { reason: "Reset requires the local human session" } }
     if !request.room.starts_with("ch-") || request.room.len() <= 3 { fail ResetFailure { reason: "Invalid room ID" } }
@@ -37,22 +75,30 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
             .SessionReset { session_id: session.clone() }
         },
         .Remove { session, handle } => {
-            if session.trim().is_empty() || session == client.session || handle.trim().is_empty() {
-                fail ResetFailure { reason: "Invalid peer target" }
+            if handle.trim().is_empty() { fail ResetFailure { reason: "Invalid peer target" } }
+            client.remove_peer(request.room, session, .Handle(handle.clone()))?
+            return .Removed
+        },
+        .PruneStopped { sessions } => {
+            // Validate the sorted snapshot before sending any mutations.
+            if sessions.is_empty() { fail ResetFailure { reason: "No stopped peers to prune" } }
+            for i in 1..sessions.len() {
+                if !(std.text.cmp(sessions[i - 1], sessions[i]) is .Less) { fail ResetFailure { reason: "Invalid peer list" } }
             }
-            // Cant accepts only a session ID. Recheck the exact card at the
-            // last possible moment, before the single destructive exchange.
-            let sessions = client.sessions() ?? fail ResetFailure { reason: "Could not verify peer with Cant" }
-            let found = false
-            for s in sessions {
-                if s.id != session { continue }
-                if found { fail ResetFailure { reason: "Duplicate peer ID" } }
-                let reason = peer_removal_block(s, request.room, handle)
-                if !reason.is_empty() { fail ResetFailure { reason } }
-                found = true
+            let removed = Vec.new<str>()
+            let failure: Option<ResetFailure> = .None
+            for id in sessions {
+                let result = try client.remove_peer(request.room, id, .Stopped)
+                match move result {
+                    .Ok(_) => removed.push(id.clone()),
+                    .Err(problem) => {
+                        let uncertain = problem.uncertain
+                        if failure.is_none() || uncertain { failure = .Some(move problem) }
+                        if uncertain { break }
+                    },
+                }
             }
-            if !found { fail ResetFailure { reason: "Peer no longer available" } }
-            .SessionRemove { session_id: session.clone() }
+            return .Pruned { removed: move removed, failure: move failure }
         },
         .Room { keep_notes } => if keep_notes {
             .ChannelResetKeeping { session_id: client.session.clone(), channel_id: request.room.clone(), keep_key: "room/notes" }
@@ -60,15 +106,9 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
             .ChannelReset { session_id: client.session.clone(), channel_id: request.room.clone() }
         },
     }
-    // The reset may already have committed. Never retry, including on EOF.
-    let bytes = Cant.exchange(client.socket, std.json.encode(rpc), SLOW_RPC_NS) ?? {
-        fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant unavailable" }
-    }
-    if bytes.is_empty() { fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant disconnected" } }
-    let reply = std.json.decode_bytes<ResetReply>(bytes.view_of()) ?? fail ResetFailure { uncertain: true, reason: "Outcome unknown · invalid Cant response" }
+    let reply = client.reset_exchange(rpc)?
     match move reply {
-        .Ok => { if request.target is .Remove { .. } { return .Removed } },
-        .Error { message } => fail ResetFailure { reason: "Cant: ${make_preview(message, 160)}" },
+        .Ok | .Error { .. } => {},
         .ChannelReset { channel } => {
             if request.target is .Room { .. } && channel.id == request.room { return .Room }
         },
@@ -78,6 +118,5 @@ fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { C
                 && session.status == "hibernated" { return .Agent(move session) }
         },
     }
-    if request.target is .Remove { .. } { fail ResetFailure { uncertain: true, reason: "Outcome unknown · unexpected removal receipt" } }
     fail ResetFailure { uncertain: true, reason: "Outcome unknown · unexpected reset receipt" }
 }

@@ -104,3 +104,44 @@ test "Reset room: reject busy rooms, cancel on Escape and never follow a room ch
         assert d.plan_reset().is_none() && d.reset.is_none()
     }
 }
+
+test "Prune: confirm exactly the folded room peers, never a steward, sleeper or replacement" {
+    provide { std.sys.Clock.Fixed } {
+        let d = reset_desk()
+        d.live.seed([
+            Session { id: "lead", role: "steward", status: "stopped", channel: .Some("ch-7") },
+            Session { id: "fern", role: "peer", status: "hibernated", channel: .Some("ch-7") },
+            Session { id: "oak", role: "peer", status: "stopped", channel: .Some("ch-7") },
+            Session { id: "ash", role: "peer", status: "stopped", channel: .Some("ch-7") },
+            Session { id: "away", role: "peer", status: "stopped", channel: .Some("ch-8") },
+        ], 1)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let prune = tui.KeyEvent { code: 'P' }
+        let yes = tui.KeyEvent { code: 'y' }
+        let _ = d.key(tui.KeyEvent { code: 'p', mods: terminal.MOD_SHIFT })
+        assert d.reset.is_some() && d.key(yes) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.reset.is_none() && d.live.agents.len() == 5
+        let app = tui.TestApp.new<Intent>(48, 18)
+        let _ = d.key(prune)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Remove 2 stopped peers permanently?") && app.contains("y prune")
+        assert d.key(yes) == .ConfirmReset
+        d.live.agents[2].session.status = "idle"
+        d.live.agents[1].session.status = "stopped"
+        assert d.plan_reset().is_none() && d.ctx.notice.contains("changed")
+        d.live.agents[2].session.status = "stopped"
+        d.live.agents[1].session.status = "hibernated"
+        let _ = d.key(prune)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert d.key(yes) == .ConfirmReset
+        let .Some(.Reset(request)) = d.plan_reset() else { assert false; return }
+        assert request.target is .PruneStopped { sessions } && sessions == ["ash", "oak"]
+        assert d.apply_session_removal("ash")
+        assert d.finish_reset(request, .Ok(.Pruned { removed: ["ash", "oak"], failure: .None }), 2).is_none()
+        assert d.ctx.notice == "Removed 2 stopped peers" && d.live.agents.len() == 3
+        assert d.ctx.visible_agents(d.live, d.id()) == [1u64, 0]
+        let _ = d.key(prune)
+        assert d.reset.is_none() && d.ctx.notice == "No stopped peers to prune"
+    }
+}

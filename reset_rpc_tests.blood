@@ -62,3 +62,70 @@ test "Reset RPC: target the session ID, confirm the same hibernated agent in the
         }
     }
 }
+
+test "Prune RPC: recheck each ID, skip changed peers and apply only confirmed removals" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        for id in ["a", "b", "c"] {
+            let _ = d.live.upsert_session(Session { id: id.clone(), role: "peer", status: "stopped", channel: .Some("ch-7") }, 1)
+        }
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let _ = d.key(tui.KeyEvent { code: 'P' })
+        let .Some(p) = d.reset else { assert false; return }
+        let request = p.request.clone()
+        d.reset = .Some(ResetPrompt { request: request.clone(), pending: true })
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"a","role":"peer","status":"stopped","channelId":"ch-7"}]}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"ok"}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"b","role":"peer","status":"stopped","channelId":"ch-7"}]}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"error","message":"refused"}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"c","role":"peer","status":"idle","channelId":"ch-7"}]}"#) is .Ok(_)
+        let result = try client.reset(request)
+        assert d.finish_reset(request, move result, 2).is_none()
+        assert d.ctx.notice == "Removed 1/3 · Cant: refused"
+        assert d.live.find_agent("a").is_none() && d.live.agents.len() == 2
+        for id in ["a", "b", "c"] {
+            let .Ok(list) = calls.try_recv() else { assert false; return }
+            assert list.line == "{\"type\":\"list_sessions\"}"
+            if id == "c" { continue }
+            let .Ok(remove) = calls.try_recv() else { assert false; return }
+            assert remove.line == "{\"type\":\"session_remove\",\"session_id\":\"$id\"}"
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Prune RPC: a lost reply stops the batch and shows uncertainty in a narrow dock" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), ActiveTheme.Default, std.sys.Clock.Fixed } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = Desk.new(.Some(fixture(1)))
+        d.online = true
+        d.live.seed([
+            Session { id: "a", role: "peer", status: "stopped", channel: .Some("ch-7") },
+            Session { id: "b", role: "peer", status: "stopped", channel: .Some("ch-7") },
+        ], 1)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let request = ResetRequest { room: "ch-7", target: .PruneStopped { sessions: ["a", "b"] } }
+        d.reset = .Some(ResetPrompt { request: request.clone(), pending: true })
+        // No reply to the first remove: Cant may have committed it before EOF.
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"a","role":"peer","status":"stopped","channelId":"ch-7"}]}"#) is .Ok(_)
+        let result = try client.reset(request)
+        assert d.finish_reset(request, move result, 2).is_none() && d.live.agents.len() == 2
+        let .Ok(list) = calls.try_recv() else { assert false; return }
+        let .Ok(remove) = calls.try_recv() else { assert false; return }
+        assert list.line == "{\"type\":\"list_sessions\"}" && remove.line == "{\"type\":\"session_remove\",\"session_id\":\"a\"}"
+        assert calls.try_recv() is .Err(.Empty)
+        let app = tui.TestApp.new<Intent>(34, 8)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }
+        assert app.contains("Outcome unknown · 0/2 confirmed")
+    }
+}

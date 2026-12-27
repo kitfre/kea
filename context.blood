@@ -13,6 +13,7 @@ struct ActivityReader {
 
 struct Context {
     dock: ContextDock = .Auto,
+    show_stopped: bool = false,
     agent_id: str = "",
     cursor: u64 = 0, // Agent row, or distance from the newest call in history.
     reader: ActivityReader = ActivityReader {},
@@ -84,6 +85,27 @@ fn Context.room_agents(ctx: Context, live: Live, channel: str) -> Vec<u64> {
     move out
 }
 
+// Only stopped peers belong to the fold and the prune confirmation. A
+// stopped steward still needs attention and must remain visible.
+fn Session.stopped_peer(s: Session, room: str) -> bool {
+    s.role == "peer" && s.status == "stopped" && s.channel is .Some(id) && id == room
+}
+
+fn Live.stopped_peer_ids(live: Live, room: str) -> Vec<str> {
+    let ids = Vec.new<str>()
+    for a in live.agents {
+        if a.session.stopped_peer(room) { ids.push(a.session.id.clone()) }
+    }
+    ids.sort()
+    move ids
+}
+
+fn Context.visible_agents(ctx: Context, live: Live, channel: str) -> Vec<u64> {
+    let agents = ctx.room_agents(live, channel)
+    if !ctx.show_stopped { agents.retain { i => !live.agents[i].session.stopped_peer(channel) } }
+    move agents
+}
+
 fn Context.has_active_steward(ctx: Context, live: Live, channel: str) -> bool {
     for idx in ctx.room_agents(live, channel) {
         let s = live.agents[idx].session
@@ -94,9 +116,10 @@ fn Context.has_active_steward(ctx: Context, live: Live, channel: str) -> bool {
 
 fn Context.selected_agent(ctx: Context, live: Live, channel: str) -> Option<u64> {
     if live.find_agent(ctx.agent_id) is .Some(idx) {
-        if live.agents[idx].session.channel is .Some(cid) && cid == channel { return .Some(idx) }
+        let s = live.agents[idx].session
+        if s.channel is .Some(cid) && cid == channel && (ctx.show_stopped || !s.stopped_peer(channel)) { return .Some(idx) }
     }
-    ctx.room_agents(live, channel).get_cloned(0)
+    ctx.visible_agents(live, channel).get_cloned(0)
 }
 
 // A fresh turn can reuse a call ID before the next paint. Drop its old pin too.
@@ -113,7 +136,7 @@ priv fn Context.select_row(mut ctx: Context, live: Live, agents: Vec<u64>, row: 
 }
 
 fn Context.focus_handle(mut ctx: Context, live: Live, channel: str, handle: str) -> bool {
-    let agents = ctx.room_agents(live, channel)
+    let agents = ctx.visible_agents(live, channel)
     for row in 0..agents.len() {
         if std.text.eq_ignore_ascii_case(agent_handle(live.agents[agents[row]].session), handle) {
             ctx.select_row(live, agents, row)
@@ -124,7 +147,7 @@ fn Context.focus_handle(mut ctx: Context, live: Live, channel: str, handle: str)
 }
 
 fn Context.focus_live(mut ctx: Context, live: Live, channel: str) {
-    let agents = ctx.room_agents(live, channel)
+    let agents = ctx.visible_agents(live, channel)
     let row = for i in 0..agents.len() {
         let s = live.agents[agents[i]].session
         if !busy_status(s.status) { break 0u64 }
@@ -161,7 +184,7 @@ priv fn Context.pause_reader(mut ctx: Context) {
 }
 
 // The session ID owns focus. Status changes only move the row underneath it.
-priv fn Context.reconcile(mut ctx: Context, live: Live, agents: Vec<u64>) -> u64 {
+fn Context.reconcile(mut ctx: Context, live: Live, agents: Vec<u64>) -> u64 {
     for i in 0..agents.len() {
         let a = live.agents[agents[i]]
         if a.session.id != ctx.agent_id { continue }
@@ -174,7 +197,7 @@ priv fn Context.reconcile(mut ctx: Context, live: Live, agents: Vec<u64>) -> u64
 }
 
 fn Context.clamp(mut ctx: Context, live: Live, channel: str) {
-    let agents = ctx.room_agents(live, channel)
+    let agents = ctx.visible_agents(live, channel)
     let _ = ctx.reconcile(live, agents)
 }
 
@@ -218,7 +241,23 @@ fn Desk.context_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if remove { return d.prompt_reset(.Remove { session: s.id.clone(), handle: agent_handle(s) }) }
         return d.prompt_reset(.Agent { session: s.id.clone(), handle: agent_handle(s) })
     }
-    let agents = d.ctx.room_agents(d.live, rid)
+    if d.mode is .Context && !reading && key.kind == terminal.KEY_PRESS {
+        let toggle = c == 's' && key.mods == 0
+        let prune = (c == 'P' && key.mods == 0) || (key.mods == terminal.MOD_SHIFT && (c == 'p' || c == 'P'))
+        if toggle || prune {
+            let sessions = d.live.stopped_peer_ids(rid)
+            if sessions.is_empty() {
+                d.ctx.notice = if prune { "No stopped peers to prune" } else { "No stopped peers" }
+                return .Stay
+            }
+            if prune { return d.prompt_reset(.PruneStopped { sessions: move sessions }) }
+            d.ctx.show_stopped = !d.ctx.show_stopped
+            d.ctx.notice = ""
+            d.ctx.clamp(d.live, rid)
+            return .Stay
+        }
+    }
+    let agents = d.ctx.visible_agents(d.live, rid)
     let row = d.ctx.reconcile(d.live, agents)
     if d.mode is .Context {
         // A removal between paint and Enter must not open a replacement agent.

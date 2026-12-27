@@ -5,10 +5,10 @@ priv fn agent_tint(a: AgentState) -> tui.Color needs { ActiveTheme } {
 }
 
 priv struct ActivityFace {
-    icon: str, label: str, color: tui.Color, elapsed: str = "",
+    icon: str, label: str, color: tui.Color, elapsed: str = "", age: str = "",
 }
 
-priv fn activity_face(a: AgentState, now: u64) -> ActivityFace needs { ActiveTheme } {
+priv fn activity_face(a: AgentState, now: u64, now_ms: u64) -> ActivityFace needs { ActiveTheme } {
     let status = a.session.status
     if status == "waiting_permission" {
         return ActivityFace { icon: "⚠", label: "Waiting for permission", color: amber() }
@@ -25,8 +25,22 @@ priv fn activity_face(a: AgentState, now: u64) -> ActivityFace needs { ActiveThe
         return ActivityFace { icon: "✗", label: "Error", color: rose() }
     }
     if status == "idle" && now < a.finished_until { return ActivityFace { icon: "✓", label: "Finished", color: mint() } }
-    let label = match status { "idle" => "Idle", "hibernated" => "Hibernated", "stopped" => "Stopped", _ => "Unknown" }
-    ActivityFace { icon: "○", label, color: soft() }
+    let label = match status {
+        "idle" => "Idle", "hibernated" => "Hibernated", "stopped" => "Stopped",
+        _ => return ActivityFace { icon: "○", label: "Unknown", color: soft() },
+    }
+    // Context usage dates the last reported sample, not the status transition.
+    let age = if a.session.context_usage is .Some(u) { age_label(now_ms, u.updated_ms ?? 0) } else { "" }
+    ActivityFace { icon: "○", label, color: soft(), age: if age.is_empty() { "" } else { " · $age" } }
+}
+
+fn age_label(now_ms: u64, updated_ms: u64) -> str {
+    if updated_ms == 0 { return "" }
+    let minutes = now_ms.saturating_sub(updated_ms) / 60_000
+    if minutes == 0 { return "" }
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 1440 { return "${minutes / 60}h" }
+    "${minutes / 1440}d"
 }
 
 priv fn activity_more(more: u64, width: u64) -> str {
@@ -99,10 +113,10 @@ priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge
 
 // A four-row unit in both the room strip and the agent list. Only summaries
 // cross this boundary; the inspector owns code and output.
-fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0) needs { ActiveTheme } {
+fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0, now_ms: u64 = 0) needs { ActiveTheme } {
     let tint = agent_tint(a)
     let edge = if selected { tint } else { tint.tint(base(), 110) }
-    let face = activity_face(a, v.now())
+    let face = activity_face(a, v.now(), now_ms)
     let lead = if selected { "╭› " } else { "╭─ " }
     let busy = busy_status(a.session.status)
     let tag = if busy { face.elapsed.clone() } else { " · ${face.label}" }
@@ -113,6 +127,7 @@ fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: b
     let space = width.saturating_sub(lead.str_width() + face.icon.str_width() + badge.str_width() + 4)
     if space < tag.str_width() + 3 { tag = "" }
     let name = make_preview("@${agent_handle(a.session)}", space.saturating_sub(tag.str_width()))
+    if !tag.is_empty() && name.str_width() + tag.str_width() + face.age.str_width() <= space { tag.push(face.age) }
     let rule = std.text.repeat("─", space.saturating_sub(name.str_width() + tag.str_width()))
     v.col(tui.Box {
         width: .Fixed(width.to_u16()), height: .Fixed(PANE_ROWS.to_u16()), clip: true,
@@ -153,8 +168,8 @@ fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: b
     }
 }
 
-fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64) needs { ActiveTheme } {
-    let face = activity_face(a, v.now())
+fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u64, now_ms: u64 = 0) needs { ActiveTheme } {
+    let face = activity_face(a, v.now(), now_ms)
     let prefix = if width >= 30 { "  ${face.icon} " } else { "${face.icon} " }
     let available = width.saturating_sub(prefix.str_width())
     let badge = activity_more(more, available)
@@ -168,6 +183,7 @@ fn activity_compact(mut v: tui.View<Intent>, a: AgentState, width: u64, more: u6
                 else { " · ${face.label}" }
     let name = make_preview("@${agent_handle(a.session)}", space * 2 / 5)
     let body = "$name$label"
+    if body.str_width() + face.age.str_width() <= space { body.push(face.age) }
     let dur = if space >= name.str_width() + face.elapsed.str_width() + 10 { face.elapsed.clone() } else { "" }
     let line = make_preview(body, space.saturating_sub(dur.str_width()))
     v.rich(tui.TextOptions { width: .Fixed(width.to_u16()), height: .Fixed(1) }) { mut v =>

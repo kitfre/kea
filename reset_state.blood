@@ -8,7 +8,7 @@ fn Desk.observe_reset(mut d: Desk, room: str, agent: str = "") {
     if !agent.is_empty() && !(p.request.target is .Agent { session, .. } && session == agent) { return }
     // A room reset can cancel an open warning but doesn't prove a pending
     // removal happened. Only session_removed for that exact ID does.
-    if p.pending && p.request.target is .Remove { .. } { return }
+    if p.pending && p.request.target.removing() { return }
     d.mark_reset_observed()
 }
 
@@ -108,7 +108,7 @@ fn Desk.finish_reset(mut d: Desk, request: ResetRequest, move result: Result<Res
     let active = request.room == d.id()
     match move result {
         .Err(problem) => {
-            if request.target is .Remove { .. } {
+            if request.target.removing() {
                 if !active { return .None }
                 if problem.uncertain {
                     d.reset_notice(if observed { "Peer gone · no receipt" } else { "Removal unknown · reconnect" })
@@ -121,6 +121,24 @@ fn Desk.finish_reset(mut d: Desk, request: ResetRequest, move result: Result<Res
             if !observed && request.target is .Room { .. } && problem.uncertain {
                 d.apply_room_reset(request.room, now_ns)
                 if active { return .Some(.Sync { active_room: d.id() }) }
+            }
+        },
+        .Ok(.Pruned { removed, failure }) => {
+            let .PruneStopped { sessions } = request.target else { return .None }
+            // A session_removed event may already have applied any subset.
+            for id in removed {
+                if d.live.find_agent(id).is_some() { let _ = d.apply_session_removal(id) }
+            }
+            if active {
+                if failure is .Some(problem) {
+                    let count = "${removed.len()}/${sessions.len()}"
+                    if problem.uncertain { d.reset_notice("Outcome unknown · $count confirmed") }
+                    else { d.reset_notice("Removed $count · ${clean_one_line(problem.reason)}") }
+                } else {
+                    d.ctx.show_stopped = false
+                    d.reset_notice("Removed ${stopped_peers_label(removed.len())}")
+                }
+                d.ctx.clamp(d.live, request.room)
             }
         },
         .Ok(.Removed) => {

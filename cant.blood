@@ -247,6 +247,7 @@ struct ModelOption {
 @derive(std.Json)
 struct ContextUsage {
     source: str = "",
+    @std.Json(rename: "updatedAtMs") updated_ms: Option<u64> = .None,
     @std.Json(rename: "usedTokens") used_tokens: u64 = 0,
     @std.Json(rename: "contextWindow") context_window: u64 = 0,
     @std.Json(rename: "compactionCeiling") compaction_ceiling: Option<u64> = .None,

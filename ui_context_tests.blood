@@ -151,3 +151,41 @@ test "model search paints the exact selection and gates a harness change on a vi
         assert app.contains("No matching models") && !d.ctx.models.shown
     }
 }
+
+test "Agents: fold stopped peers, reconcile focus and keep the summary on narrow screens" {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
+        let d = Desk.new(.Some(fixture(1)))
+        d.live.seed([
+            Session { id: "steward", role: "steward", status: "idle", channel: .Some("ch-7") },
+            Session { id: "ash", role: "peer", status: "stopped", channel: .Some("ch-7") },
+            Session { id: "oak", role: "peer", status: "stopped", channel: .Some("ch-7") },
+        ], 1)
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        let toggle = tui.KeyEvent { code: 's' }
+        let app = tui.TestApp.new<Intent>(34, 16)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert app.contains("@steward") && !app.contains("@ash") && !app.contains("@oak")
+        assert app.contains("▸ 2 stopped · s show  P prune")
+        let _ = d.key(toggle)
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+        assert app.contains("@steward") && app.contains("@ash") && app.contains("@oak")
+        assert app.contains("▾ 2 stopped · s hide") && d.ctx.agent_id == "ash"
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        let _ = d.key(toggle)
+        let _ = d.key(tui.KeyEvent { code: 'P' })
+        assert d.reset.is_none() && d.ctx.show_stopped && d.ctx.in_history
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        let _ = d.key(toggle)
+        assert d.ctx.agent_id == "steward" && d.ctx.cursor == 0
+        app.resize(24, 8)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 24, false) }
+        assert app.contains("@steward") && app.contains("▸ 2 stopped · s/P")
+        for i in 0..8 { assert app.row(i).str_width() <= 24 }
+        assert d.live.remove_session("steward")
+        let _ = d.key(toggle)
+        let _ = d.key(toggle)
+        let _ = app.draw { mut v => context_panel(mut v, mut d, 24, false) }
+        assert d.ctx.agent_id.is_empty() && app.contains("▸ 2 stopped") && !app.contains("No agents yet")
+    }
+}

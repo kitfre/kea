@@ -179,7 +179,7 @@ fn Desk.known_refs(d: Desk) -> KnownRefs {
     let active = d.id()
     let handles = Vec.new<str>()
     for a in d.live.agents {
-        if a.session.handle is .Some(h) && !h.trim().is_empty() { handles.push(h.clone()) }
+        if a.session.status != "stopped" && a.session.handle is .Some(h) && !h.trim().is_empty() { handles.push(h.clone()) }
     }
     let channels = Vec.new<str>()
     for ch in d.nav.channels {
@@ -297,6 +297,7 @@ fn Desk.switch_place(mut d: Desk, target: str) {
 
 fn Desk.reset_room_panels(mut d: Desk) {
     d.ctx.agent_id = ""
+    d.ctx.show_stopped = false
     d.ctx.models = ModelPicker {}
     d.ctx.reset_activity()
     d.ctx.next_history = .None

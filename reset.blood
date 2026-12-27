@@ -4,6 +4,7 @@ namespace kea
 enum ResetTarget {
     Agent { session: str, handle: str },
     Remove { session: str, handle: str },
+    PruneStopped { sessions: Vec<str> },
     Room { keep_notes: bool },
 }
 @derive(Eq)
@@ -22,6 +23,14 @@ struct ResetPrompt {
 fn reset_shortcut(key: tui.KeyEvent) -> bool {
     key.kind == terminal.KEY_PRESS && ((key.code == 'R' && key.mods == 0) ||
         (key.mods == terminal.MOD_SHIFT && (key.code == 'r' || key.code == 'R')))
+}
+
+fn ResetTarget.removing(target: ResetTarget) -> bool {
+    target is .Remove { .. } | .PruneStopped { .. }
+}
+
+fn stopped_peers_label(count: u64) -> str {
+    if count == 1 { "1 stopped peer" } else { "$count stopped peers" }
 }
 
 fn Desk.reset_notice(mut d: Desk, move text: str) {
@@ -49,13 +58,18 @@ fn Desk.can_remove_peer(d: Desk, s: Session) -> bool {
 // Validate both when opening and just before dispatch. Never resolve a missing
 // selection through selected_agent: its first-row fallback is for navigation.
 priv fn Desk.reset_block(d: Desk, request: ResetRequest) -> str {
-    let removing = request.target is .Remove { .. }
+    let removing = request.target.removing()
     let action = if removing { "removal" } else { "reset" }
     if !d.online { return "Offline · $action unavailable" }
     let .Some(room) = d.room else { return if removing { "No room selected" } else { "No room to reset" } }
     if room.id.is_empty() || room.id != request.room || room.ephemeral || d.ask.active() { return "Room changed · $action cancelled" }
     if d.sending { return if removing { "Sending · wait before removing" } else { "Sending · wait before resetting" } }
     match request.target {
+        .PruneStopped { sessions } => {
+            if !(d.mode is .Context) || d.ctx.in_history || sessions.is_empty() || sessions != d.live.stopped_peer_ids(room.id) {
+                return "Stopped peers changed · removal cancelled"
+            }
+        },
         .Remove { session, handle } => {
             let changed = "Peer changed · removal cancelled"
             if !(d.mode is .Context) || d.ctx.in_history || d.ctx.agent_id != session { return changed }

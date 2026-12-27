@@ -146,3 +146,16 @@ test "composer highlights only known @handle and #channel while typing and skips
     assert terminal.cell_style(app.rt.grid, hash_bad, row).fg == c.ink.to_term()
     assert terminal.cell_style(app.rt.grid, tick_at, row).fg == c.ink.to_term()
 }
+
+test "known references ignore stopped sessions unless another session or member keeps the handle" {
+    let d = reference_desk("@old-worker")
+    d.live.seed([
+        Session { id: "old", handle: .Some("old-worker"), status: "stopped", role: "peer", channel: .Some("ch-7") },
+        Session { id: "lead", handle: .Some("lead"), status: "stopped", role: "steward", channel: .Some("ch-7") },
+    ], 1)
+    let known = d.known_refs()
+    assert find_reference_spans("@old-worker @lead", known).is_empty()
+    let _ = d.live.upsert_session(Session { id: "new", handle: .Some("old-worker"), status: "idle", channel: .Some("ch-7") }, 2)
+    for i in 0..d.nav.channels.len() { if d.nav.channels[i].id == "ch-7" { d.nav.channels[i].member_handles = ["lead"] } }
+    assert find_reference_spans("@old-worker @lead", d.known_refs()).len() == 2
+}
