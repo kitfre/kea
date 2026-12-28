@@ -206,9 +206,12 @@ priv fn test_result(code: i32, stdout: str, stderr: str) -> ProjectReport {
     if t.cached > 0 { report.message.push(" · ${t.cached} cached") }
     if t.skipped > 0 { report.message.push(" · ${t.skipped} skipped") }
     if t.refused > 0 { report.message.push(" · ${t.refused} refused") }
+    let superseded = false
     for refusal in t.refusals {
-        if report.diagnostics.len() + report.failures.len() >= 8 { break }
+        if std.text.lower(refusal.why).contains("superseded") { superseded = true }
+        if report.diagnostics.len() + report.failures.len() >= 8 { continue }
         report.diagnostics.push(check_diagnostic(refusal.why))
     }
+    if superseded { report.message.push(" · superseded by concurrent Blood run (retry or use a pooled slot)") }
     move report
 }

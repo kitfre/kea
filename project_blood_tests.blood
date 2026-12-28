@@ -142,3 +142,13 @@ test "Blood check/build: preserve early-stage diagnostics, stage name and error 
     let refused = parse_check(.Exited { code: 1, stdout: r#"{"route":"query-v2","ok":false,"error":"workspace_refused","message":"package.blood: 2:7: expected newline"}"#, stderr: "" })
     assert refused.status == "error" && refused.message == "workspace_refused: package.blood: 2:7: expected newline"
 }
+
+test "Blood test: superseded concurrent K2 refusals surface retry and pooled-slot guidance" {
+    let sup = r#"{"ok":false,"exit_code":2,"picked":2,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":2,
+        "choices":[{"name":"demo.a","observation":null},{"name":"demo.b","observation":null}],
+        "refusals":[{"name":"demo.a","why":"superseded K2 test run"},{"name":"demo.b","why":"superseded K2 test run"}]}"#
+    let report = parse_test(.Exited { code: 2, stdout: sup, stderr: "" })
+    assert report.status == "error" && report.exit_code == .Some(2)
+    assert report.message.contains("2 refused") && report.message.contains("superseded by concurrent Blood run")
+    assert report.message.contains("pooled slot") && report.diagnostics.len() == 2
+}
