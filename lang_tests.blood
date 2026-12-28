@@ -78,7 +78,7 @@ test "lang: invalid scope, unknown routes and stale settings cannot arm either k
         let client = lang_client()
         let home = ColonTarget { room: "" }
         let mixed = ColonTarget { room: "ch-7", epoch: .Some("mixed:v1:psychoscript:base:A") }
-        for args in ["channel", "channel janet", "default inherit", "janet", "monty", "default monty", "default janet extra"] {
+        for args in ["channel", "channel janet", "default inherit", "janet", "monty", "default python", "default janet extra"] {
             let .Err(_) = try client.lang_page(home, args) else { assert false; return }
         }
         for epoch in ["", "opaque", "mixed:v2:janet:base:A", "mixed:v1:janet::A", "mixed:v1:psychoscript:base:A"] {

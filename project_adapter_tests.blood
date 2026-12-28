@@ -374,7 +374,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         for id in ["invalid", "unavailable", "abstain"] {
             server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"ID","role":"steward","driver":"pi","available":["psychoscript"]}"#.replace("ID", id))
         }
-        server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"choose","channel_id":"ch-7","role":"peer","driver":"pi","available":["janet","psychoscript"]}"#)
+        server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"choose","channel_id":"ch-7","role":"peer","driver":"pi","available":["janet","psychoscript","monty"]}"#)
         server_text(mut wire, r#"{"kind":"invoke_capability","call_id":"poll","tool_name":"project/result","caller_session_id":"agent","args":"run"}"#)
         server_text(mut wire, r#"{"kind":"rotation_policy_v1","call_id":"rot","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)
         wire.push_bytes(b"\x88\x00")
@@ -399,7 +399,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         for id in ["invalid", "unavailable", "abstain", "choose"] {
             let .Ok(.GuestPolicy(req)) = sink.try_recv() else { assert false; return }
             assert req.call_id == id && req.peer == (id == "choose")
-            if req.peer { assert req.available == ["janet", "psychoscript"] }
+            if req.peer { assert req.available == ["janet", "psychoscript", "monty"] }
             else { assert req.available == ["psychoscript"] }
         }
         let pending = std.bytes.Bytes.new()

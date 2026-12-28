@@ -2,7 +2,7 @@ namespace kea
 
 // Mixed policy and the daemon primary are separate commands on Cant's wire.
 priv fn backend_label(b: cant_client.Backend) -> str {
-    match b { .Janet => "Janet", .Psychoscript => "PsychoScript" }
+    match b { .Janet => "Janet", .Psychoscript => "PsychoScript", .Monty => "Monty" }
 }
 
 @derive(std.Json)
@@ -40,7 +40,7 @@ priv fn BackendSettings.valid(s: BackendSettings) -> bool {
     if s.channel_id.is_none() { return s.route.is_none() && s.channel_override.is_none() && s.pins.is_empty() }
     let .Some(epoch) = s.route else { return false }
     let .Some(guest) = mixed_guest(epoch) else { return false }
-    match s.effective() { .Janet => guest == "janet", .Psychoscript => guest == "psychoscript" }
+    match s.effective() { .Janet => guest == "janet", .Psychoscript => guest == "psychoscript", .Monty => guest == "monty" }
 }
 
 priv fn BackendSettings.matches(s: BackendSettings, target: ColonTarget) -> bool {
@@ -91,9 +91,11 @@ priv fn lang_pick(args: str, home: bool) -> LangPick fails { Problem } {
         "default" => .Default,
         "default janet" => .Confirm(.Default { guest: .Janet }),
         "default psychoscript" => .Confirm(.Default { guest: .Psychoscript }),
+        "default monty" => .Confirm(.Default { guest: .Monty }),
         "channel" if !home => .Channel,
         "channel janet" if !home => .Confirm(.Channel { guest: .Some(.Janet) }),
         "channel psychoscript" if !home => .Confirm(.Channel { guest: .Some(.Psychoscript) }),
+        "channel monty" if !home => .Confirm(.Channel { guest: .Some(.Monty) }),
         "channel inherit" if !home => .Confirm(.Channel { guest: .None }),
         _ => fail Problem { reason: if home { "Use :lang default" } else { "Use :lang channel or :lang default" } },
     }
@@ -118,6 +120,7 @@ priv fn mixed_page(move settings: BackendSettings, pick: LangPick) -> ColonPage 
             page.title = "REPL language · $scope"
             if settings.available.contains(.Janet) { page.choices.push(LangChoice { key: '1', label: "Janet", args: "$scope janet" }) }
             if settings.available.contains(.Psychoscript) { page.choices.push(LangChoice { key: '2', label: "PsychoScript", args: "$scope psychoscript" }) }
+            if settings.available.contains(.Monty) { page.choices.push(LangChoice { key: '3', label: "Monty", args: "$scope monty" }) }
             if pick is .Channel { page.choices.push(LangChoice { key: '0', label: "Inherit", args: "channel inherit" }) }
         },
         .Confirm(change) => {

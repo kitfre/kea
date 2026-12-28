@@ -135,8 +135,9 @@ test "room REPL: a mixed switch freezes the old editor, not chat or the next run
 }
 
 test "room REPL: reject malformed mixed routes and separate single-guest workspaces" {
+    assert mixed_guest("mixed:v1:monty:a:b") == .Some("monty")
     for epoch in [
-        "mixed:v2:janet:a:b", "mixed:v1:monty:a:b", "mixed:v1:janet:a", "mixed:v1:janet::b",
+        "mixed:v2:janet:a:b", "mixed:v1:python:a:b", "mixed:v1:janet:a", "mixed:v1:janet::b",
         "mixed:v1:janet:a:", "mixed:v1:janet:a:b:", "mixed:v1:psychoscript:a:b c", "mixed:v1:janet:a:\x7f",
     ] {
         let room = eval_room_fixture()
