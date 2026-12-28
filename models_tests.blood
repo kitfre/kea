@@ -20,7 +20,7 @@ test "Models: live label wins, catalog aliases remain searchable and canonical c
     let d = picker_desk()
     d.live.agents[0].session.model = .Some("alias")
     d.live.agents[0].session.available_models = [
-        ModelOption { id: "first", label: "First" }, ModelOption { id: "opus", label: "Live" },
+        cant_client.ModelOption { id: "first", label: "First" }, cant_client.ModelOption { id: "opus", label: "Live" },
     ]
     let ticket = load_picker(mut d)
     d.finish_models(ticket, .Ok([

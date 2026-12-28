@@ -19,29 +19,7 @@ struct RoomPrompts {
     peer: Option<str> = .None,
 }
 
-enum SkillScope {
-    Room(str),
-    Workspace(str),
-}
-
-@derive(std.Json)
-struct ScopeRoom { room: str }
-
-@derive(std.Json)
-struct ScopeWorkspace { workspace: str }
-
-@derive(std.Json)
-@std.Json(tag: "kind", rename_all: "snake_case")
-enum SkillOrigin {
-    Room,
-    Workspace,
-    Workbench,
-    SharedGlobal,
-    SharedRepo,
-    HarnessLocal { driver: str },
-}
-
-fn SkillOrigin.label(o: SkillOrigin) -> str {
+fn skill_origin_label(o: cant_client.SkillOrigin) -> str {
     match o {
         .Room => "room",
         .Workspace => "project",
@@ -52,36 +30,18 @@ fn SkillOrigin.label(o: SkillOrigin) -> str {
     }
 }
 
-fn SkillOrigin.is_harness(o: SkillOrigin) -> bool {
+fn harness_skill(o: cant_client.SkillOrigin) -> bool {
     o is .HarnessLocal { .. }
 }
 
-@derive(std.Json)
-@std.Json(tag: "action", rename_all: "snake_case")
-enum SkillReq<S: std.Json> {
-    List { scope: S, cwd: str },
-    Read { scope: S, name: str, cwd: Option<str>, digest: Option<str> },
-    SetEnabled { scope: S, name: str, enabled: Option<bool> },
-}
-
-@derive(std.Json)
-struct SkillsWire<S: std.Json> {
-    @std.Json(rename: "type") kind: str = "skills",
-    session_id: str,
-    request: SkillReq<S>,
-}
-
+// Older catalogs omit sources, delivery and enablement details.
 @derive(std.Json)
 struct SkillEntry {
     name: str,
     description: Option<str> = .None,
     digest: str = "",
-    origin: SkillOrigin,
-    path: Option<str> = .None,
+    origin: cant_client.SkillOrigin,
     conflict: bool = false,
-    default_enabled: bool = true,
-    room_override: Option<bool> = .None,
-    workspace_override: Option<bool> = .None,
     effective_enabled: bool = true,
 }
 
@@ -123,12 +83,6 @@ struct DaemonStatus {
 
 @derive(std.Json)
 @std.Json(tag: "op", rename_all: "snake_case")
-enum ConversationReq {
-    HistoryPage { channel_id: str, before_seq: Option<u64>, limit: u64 },
-}
-
-@derive(std.Json)
-@std.Json(tag: "op", rename_all: "snake_case")
 enum ConversationResp {
     HistoryPage {
         messages: Vec<Message>,
@@ -139,70 +93,6 @@ enum ConversationResp {
 struct HistoryPage {
     messages: Vec<Message>,
     next_before: Option<u64> = .None,
-}
-
-// Model only the part of Cant's wire protocol this screen consumes. The tags
-// and request keys are snake_case; embedded channel messages are camelCase.
-@derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-enum Request {
-    Status,
-    ListSessions,
-    ListChannels { session_id: str, include_closed: bool },
-    ChannelRead { session_id: str, channel: str, limit: u64 },
-    ChannelSend { session_id: str, target: str, handle: str, body: str },
-    ChannelOpen {
-        name: Option<str>,
-        workspaces: Vec<ChannelWorkspace>,
-        session_id: str,
-        handle: str,
-        cwd: str,
-    },
-    ChannelUpdate {
-        channel: str,
-        session_id: str,
-        topic: Option<str> = .None,
-        visibility: Option<str> = .None,
-    },
-    ChannelSetPrompts {
-        channel: str,
-        prompts: Option<RoomPrompts>,
-        session_id: str,
-    },
-    ChannelAddWorkspace {
-        channel: str,
-        path: str,
-        session_id: str,
-    },
-    ChannelRemoveWorkspace {
-        channel: str,
-        path: str,
-        session_id: str,
-    },
-    SessionStart {
-        driver: str,
-        cwd: str,
-        channel: Option<str>,
-        handle: Option<str>,
-        role: str,
-        system_prompt: Option<str> = .None,
-    },
-    SessionStartPooled {
-        driver: str, cwd: str, channel: Option<str>, handle: Option<str>, role: str,
-        system_prompt: Option<str>, workspace: WorkspaceOptions,
-    },
-    SessionPermissionRespond { session_id: str, request_id: str, option_id: str },
-    SessionCancel { session_id: str },
-    SessionResume { session_id: str, retry_interrupted: bool },
-    SessionActivities { session_id: str, limit: Option<u64> },
-    Conversation { session_id: str, handle: str, request: ConversationReq },
-    SearchMessages { query: str, limit: Option<u64> },
-}
-
-@derive(std.Json, Copy, Eq)
-struct ReplyPosition {
-    @std.Json(rename: "afterSeq") after_seq: u64,
-    ordinal: u64,
 }
 
 // Stamped by Cant at send time; a handle alone is not unique across rooms.
@@ -220,7 +110,7 @@ struct Message {
     @std.Json(rename: "fromHandle") author: str,
     body: str,
     @std.Json(rename: "timestampMs") ms: u64,
-    @std.Json(rename: "replyPosition") reply_position: Option<ReplyPosition> = .None,
+    @std.Json(rename: "replyPosition") reply_position: Option<cant_client.ReplyPosition> = .None,
     origin: Option<MessageOrigin> = .None,
 }
 
@@ -240,12 +130,6 @@ struct Channel {
     workspaces: Vec<ChannelWorkspace> = [],
     @std.Json(rename: "workspacesRev") workspaces_rev: u64 = 0,
     prompts: Option<RoomPrompts> = .None,
-}
-
-@derive(std.Json)
-struct ModelOption {
-    id: str,
-    label: str,
 }
 
 @derive(std.Json)
@@ -278,7 +162,7 @@ struct Session {
     driver: str = "",
     cwd: str = "",
     model: Option<str> = .None,
-    @std.Json(rename: "availableModels") available_models: Vec<ModelOption> = [],
+    @std.Json(rename: "availableModels") available_models: Vec<cant_client.ModelOption> = [],
     @std.Json(rename: "channelId") channel: Option<str> = .None,
     handle: Option<str> = .None,
     role: str = "",
@@ -326,6 +210,8 @@ struct Sent {
     deliveries: Vec<DeliveryReport> = [],
 }
 
+// Sparse read projection: sessions may lack driver/cwd, channels may lack
+// counts or members, and delivery receipts need not include a message.
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
 enum Reply {
@@ -348,11 +234,9 @@ enum Reply {
     SkillCatalog { entries: Vec<SkillEntry> },
     SkillDocument {
         name: str,
-        origin: SkillOrigin,
-        digest: str = "",
+        origin: cant_client.SkillOrigin,
         path: Option<str> = .None,
         markdown: str,
-        editable: bool = false,
     },
     SessionStarted { session: Session },
     SessionActivities { session_id: str, activities: Vec<ActivityRecord> },
@@ -408,13 +292,8 @@ fn local_client() -> Client needs { std.sys.Env } {
 const FAST_RPC_NS: u64 = 5_000_000_000
 const SLOW_RPC_NS: u64 = 30_000_000_000
 
-priv fn cant_endpoint(address: str) -> CantEndpoint fails { std.sys.IoError } {
-    if address.contains("://") { return CantEndpoint.parse_url(address)? }
-    .Unix(address.clone())
-}
-
-fn Client.endpoint(client: Client) -> CantEndpoint fails { std.sys.IoError } {
-    cant_endpoint(client.socket)?
+fn Client.endpoint(client: Client) -> cant_client.CantEndpoint fails { std.sys.IoError } {
+    cant_client.cant_endpoint(client.socket)?
 }
 
 // One JSON document per RPC. Subscriptions and callbacks own separate WebSockets.
@@ -422,13 +301,13 @@ shareable service Cant {
     fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError };
 }
 
-layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } {
+layer Cant.Live: Cant needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random } {
     fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes fails { std.sys.IoError } {
-        let endpoint = cant_endpoint(socket)?
-        let fd = endpoint.connect(timeout_ns)?
+        let endpoint = cant_client.cant_endpoint(socket)?
+        let fd = dial_cant(endpoint, timeout_ns)?
         defer std.sys.Net.close_quiet(move fd)
-        let key = v2_idempotency_key()?
-        let reply = v2_http_post_json(fd, endpoint.host_header(), endpoint.path("/v2/rpc"), body, .Some(key), timeout_ns)?
+        let key = cant_client.v2_idempotency_key()?
+        let reply = cant_client.v2_http_post_json(fd, endpoint.host_header(), endpoint.path(cant_client.ENDPOINT_RPC), body, .Some(key), timeout_ns)?
         // Domain and protocol errors have the same typed DaemonResponse.
         match reply.status {
             200 | 400 | 409 | 413 => move reply.body,
@@ -437,7 +316,7 @@ layer Cant.Live: Cant needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.R
     }
 }
 
-fn Client.exchange_typed<Q: std.Json, R: std.Json>(client: Client, move request: Q, timeout_ns: u64) -> R
+fn Client.exchange_typed<R: std.Json>(client: Client, move request: cant_client.DaemonRequest, timeout_ns: u64) -> R
     needs { Cant } fails { Problem } {
     try {
         let bytes = Cant.exchange(client.socket, std.json.encode(request), timeout_ns)?
@@ -450,16 +329,11 @@ fn Client.exchange_typed<Q: std.Json, R: std.Json>(client: Client, move request:
     }
 }
 
-fn Client.exchange_json<T: std.Json>(client: Client, move payload: T, timeout_ns: u64 = FAST_RPC_NS) -> Reply
+fn Client.exchange(client: Client, move payload: cant_client.DaemonRequest, timeout_ns: u64 = FAST_RPC_NS) -> Reply
     needs { Cant } fails { Problem } {
     let reply: Reply = client.exchange_typed(move payload, timeout_ns)?
     if reply is .Error { message } { fail Problem { reason: message.clone() } }
     move reply
-}
-
-fn Client.exchange(client: Client, move request: Request, timeout_ns: u64 = FAST_RPC_NS) -> Reply
-    needs { Cant } fails { Problem } {
-    client.exchange_json(move request, timeout_ns)?
 }
 
 fn Client.status(client: Client) -> DaemonStatus
@@ -478,7 +352,7 @@ fn Client.sessions(client: Client) -> Vec<Session>
 
 fn Client.channels(client: Client) -> Vec<Channel>
     needs { Cant } fails { Problem } {
-    let reply = client.exchange(.ListChannels { session_id: client.session.clone(), include_closed: false })?
+    let reply = client.exchange(.ListChannels { session_id: .Some(client.session.clone()), include_closed: false })?
     let .Channels { channels } = move reply else { fail Problem { reason: "Expected channel list" } }
     move channels
 }
@@ -487,7 +361,7 @@ const READ_LIMIT: u64 = 80
 
 fn Client.read(client: Client, target: str) -> Room
     needs { Cant } fails { Problem } {
-    let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: target.clone(), limit: READ_LIMIT })?
+    let reply = client.exchange(.ChannelRead { session_id: .Some(client.session.clone()), channel: target.clone(), limit: READ_LIMIT })?
     let .ChannelMessages { channel, messages } = move reply else { fail Problem { reason: "Expected room history" } }
     let name = channel.name ?? channel.id.clone()
     let topic = channel.topic ?? ""
@@ -502,10 +376,10 @@ fn Client.read(client: Client, target: str) -> Room
     }
 }
 
-fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, move visibility: Option<str>) -> Channel
+fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, visibility: Option<cant_client.ChannelVisibility>) -> Channel
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelUpdate {
-        channel: channel.clone(), session_id: client.session.clone(), topic, visibility,
+        channel: channel.clone(), session_id: .Some(client.session.clone()), topic, visibility, group: .Keep,
     })?
     let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
     move ch
@@ -513,8 +387,12 @@ fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, 
 
 fn Client.set_prompts(client: Client, channel: str, move prompts: Option<RoomPrompts>) -> Channel
     needs { Cant } fails { Problem } {
+    let wire: Option<cant_client.RoomPrompts> = match move prompts {
+        .None => .None,
+        .Some(p) => .Some(cant_client.RoomPrompts { common: p.common, peer: p.peer, steward: p.steward }),
+    }
     let reply = client.exchange(.ChannelSetPrompts {
-        channel: channel.clone(), prompts, session_id: client.session.clone(),
+        channel: channel.clone(), prompts: move wire, session_id: .Some(client.session.clone()),
     })?
     let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
     move ch
@@ -523,7 +401,7 @@ fn Client.set_prompts(client: Client, channel: str, move prompts: Option<RoomPro
 fn Client.add_workspace(client: Client, channel: str, path: str) -> Channel
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelAddWorkspace {
-        channel: channel.clone(), path: path.clone(), session_id: client.session.clone(),
+        channel: channel.clone(), path: path.clone(), session_id: .Some(client.session.clone()),
     })?
     let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
     move ch
@@ -532,43 +410,40 @@ fn Client.add_workspace(client: Client, channel: str, path: str) -> Channel
 fn Client.remove_workspace(client: Client, channel: str, path: str) -> Channel
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelRemoveWorkspace {
-        channel: channel.clone(), path: path.clone(), session_id: client.session.clone(),
+        channel: channel.clone(), path: path.clone(), session_id: .Some(client.session.clone()),
     })?
     let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
     move ch
 }
 
-fn Client.list_skills(client: Client, move scope: SkillScope, cwd: str) -> Vec<SkillEntry>
+fn Client.list_skills(client: Client, move scope: cant_client.SkillScope, cwd: str) -> Vec<SkillEntry>
     needs { Cant } fails { Problem } {
     let dir = if cwd.trim().is_empty() { client.cwd.clone() } else { cwd.clone() }
-    let reply = match scope {
-        .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.List { scope: ScopeRoom { room: id }, cwd: dir } })?,
-        .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.List { scope: ScopeWorkspace { workspace: path }, cwd: dir } })?,
-    }
+    let reply = client.exchange(.Skills {
+        session_id: client.session.clone(), request: .List { scope, cwd: dir },
+    })?
     let .SkillCatalog { entries } = move reply else { fail Problem { reason: "Expected skill catalog" } }
     move entries
 }
 
-fn Client.read_skill(client: Client, move scope: SkillScope, name: str, cwd: str, digest: str) -> SkillDoc
+fn Client.read_skill(client: Client, move scope: cant_client.SkillScope, name: str, cwd: str, digest: str) -> SkillDoc
     needs { Cant } fails { Problem } {
     let dir: Option<str> = if cwd.trim().is_empty() { .Some(client.cwd.clone()) } else { .Some(cwd.clone()) }
     let dig: Option<str> = if digest.is_empty() { .None } else { .Some(digest.clone()) }
-    let reply = match scope {
-        .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.Read { scope: ScopeRoom { room: id }, name: name.clone(), cwd: dir, digest: dig } })?,
-        .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.Read { scope: ScopeWorkspace { workspace: path }, name: name.clone(), cwd: dir, digest: dig } })?,
-    }
+    let reply = client.exchange(.Skills {
+        session_id: client.session.clone(), request: .Read { scope, name: name.clone(), cwd: dir, digest: dig },
+    })?
     let .SkillDocument { name: n, origin, path, markdown, .. } = move reply else {
         fail Problem { reason: "Expected skill document" }
     }
-    SkillDoc { name: n, origin_label: origin.label(), path: path ?? "", markdown }
+    SkillDoc { name: n, origin_label: skill_origin_label(origin), path: path ?? "", markdown }
 }
 
-fn Client.set_skill_enabled(client: Client, move scope: SkillScope, name: str, enabled: Option<bool>)
+fn Client.set_skill_enabled(client: Client, move scope: cant_client.SkillScope, name: str, enabled: Option<bool>)
     needs { Cant } fails { Problem } {
-    let reply = match scope {
-        .Room(id) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.SetEnabled { scope: ScopeRoom { room: id }, name: name.clone(), enabled } })?,
-        .Workspace(path) => client.exchange_json(SkillsWire { session_id: client.session.clone(), request: SkillReq.SetEnabled { scope: ScopeWorkspace { workspace: path }, name: name.clone(), enabled } })?,
-    }
+    let reply = client.exchange(.Skills {
+        session_id: client.session.clone(), request: .SetEnabled { scope, name: name.clone(), enabled },
+    })?
     if reply is .Ok { return }
     fail Problem { reason: "Unexpected skill toggle response" }
 }
@@ -592,19 +467,21 @@ fn Client.search(client: Client, query: str, limit: u64 = 40) -> Vec<SearchHit>
     move hits
 }
 
+fn channel_mounts(path: str) -> Vec<cant_client.ChannelWorkspace> {
+    if path.is_empty() { [] } else { [cant_client.ChannelWorkspace { path: path.clone() }] }
+}
+
 fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
     needs { Cant } fails { Problem } {
-    let ws = Vec.new<ChannelWorkspace>()
     let trimmed_ws = workspace.trim()
-    if !trimmed_ws.is_empty() { ws.push(ChannelWorkspace { path: trimmed_ws.clone() }) }
     let trimmed_name = name.trim()
     let name_opt: Option<str> = if trimmed_name.is_empty() { .None } else { .Some(trimmed_name) }
     let reply = client.exchange(.ChannelOpen {
         name: move name_opt,
-        workspaces: move ws,
-        session_id: client.session.clone(),
-        handle: client.handle.clone(),
-        cwd: if !trimmed_ws.is_empty() { trimmed_ws } else { client.cwd.clone() },
+        workspaces: channel_mounts(trimmed_ws),
+        session_id: .Some(client.session.clone()),
+        handle: .Some(client.handle.clone()),
+        cwd: .Some(if !trimmed_ws.is_empty() { trimmed_ws } else { client.cwd.clone() }),
     }, SLOW_RPC_NS)?
     let .ChannelOpened { channel, .. } = move reply else { fail Problem { reason: "Expected opened channel" } }
     move channel
@@ -633,17 +510,21 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
     let trimmed_h = spec.handle.trim()
     let handle_opt: Option<str> = if trimmed_h.is_empty() { .None } else { .Some(trimmed_h) }
     let cwd = if spec.cwd.trim().is_empty() { client.cwd.clone() } else { spec.cwd.clone() }
+    let role: cant_client.AgentRole = match spec.role {
+        "steward" => .Steward, "peer" => .Peer,
+        _ => fail Problem { reason: "Invalid session role" },
+    }
     // Plain session_start can silently ignore workspace. Never downgrade.
-    let request: Request = if spec.workspace_task.is_some() || spec.workspace_base_ref.is_some() {
+    let request: cant_client.DaemonRequest = if spec.workspace_task.is_some() || spec.workspace_base_ref.is_some() {
         .SessionStartPooled {
             driver: spec.driver.clone(), cwd, channel: .Some(spec.channel.clone()), handle: move handle_opt,
-            role: spec.role.clone(), system_prompt: spec.system_prompt.clone(),
-            workspace: WorkspaceOptions { task: spec.workspace_task.clone(), base_ref: spec.workspace_base_ref.clone() },
+            role, system_prompt: spec.system_prompt.clone(),
+            workspace: cant_client.WorkspaceOptions { task: spec.workspace_task.clone(), base_ref: spec.workspace_base_ref.clone() },
         }
     } else {
         .SessionStart {
             driver: spec.driver.clone(), cwd, channel: .Some(spec.channel.clone()), handle: move handle_opt,
-            role: spec.role.clone(), system_prompt: spec.system_prompt.clone(),
+            role, system_prompt: spec.system_prompt.clone(),
         }
     }
     let reply = client.exchange(move request, SLOW_RPC_NS)?
@@ -654,7 +535,7 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
 fn Client.send(client: Client, id: str, move body: str) -> Sent
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelSend {
-        session_id: client.session.clone(), target: id.clone(), handle: client.handle.clone(), body,
+        session_id: .Some(client.session.clone()), target: id.clone(), handle: .Some(client.handle.clone()), body,
     })?
     if reply is .ChannelSent { channel_id, message, deliveries } && channel_id == id {
         return Sent { message, deliveries }
@@ -685,14 +566,14 @@ fn Client.activities(client: Client, session_id: str, limit: u64 = 20) -> Vec<Ac
 
 // Preserve any frames received in the same read as the upgrade response.
 fn Client.subscribe(client: Client, epoch: Option<str>, since: Option<u64>) -> (std.os.Fd, std.bytes.Bytes)
-    needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let endpoint = client.endpoint()?
-    let fd = endpoint.connect(FAST_RPC_NS)?
+    let fd = dial_cant(endpoint, FAST_RPC_NS)?
     errdefer std.sys.Net.close_quiet(move fd)
     let pending = std.bytes.Bytes.new()
-    v2_ws_handshake(fd, endpoint.host_header(), endpoint.path("/v2/ws"), mut pending, FAST_RPC_NS)?
-    let sync = WsSync.workbench(epoch, since)
-    v2_ws_send_text(fd, std.json.encode(sync))?
+    cant_client.v2_ws_handshake(fd, endpoint.host_header(), endpoint.path(cant_client.ENDPOINT_WS), mut pending, FAST_RPC_NS)?
+    let sync = workbench_sync(epoch, since)
+    cant_client.v2_ws_send_text(fd, std.json.encode(sync))?
     (move fd, move pending)
 }
 
@@ -745,11 +626,13 @@ fn Changes.frame(mut changes: Changes, frame: [u8], mut d: Desk, self_session: s
 
 priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, self_session: str, now_ns: u64)
     fails { std.json.Bad } {
+    // The feed also carries sparse updates and future event kinds. Only
+    // decode a complete generated event when we require its full payload.
     let event = json.field("event")?.as_str()?
     if event == "workspace_pool_updated" {
         // An incompatible optional pool must not tear down the chat feed.
-        let snapshot = try { json.field("snapshot")?.decode<PoolSnapshot>()? }
-        if move snapshot is .Ok(value) { d.pool.observe(move value) }
+        let update = try json.decode<cant_client.DaemonEvent>()
+        if move update is .Ok(.WorkspacePoolUpdated { snapshot }) { d.pool.observe(move snapshot) }
         else { d.pool.disarm(); d.pool.notice = "Unsupported workspace snapshot" }
         changes.rail = true
         return
@@ -892,8 +775,8 @@ priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, 
     } else if event == "session_delta" {
         let sid = json.field("session_id")?.as_str()?
         let text = json.field("text")?.as_str()?
-        let pos: Option<ReplyPosition> = if json.get_field("reply_position")? is .Some(rp) {
-            .Some(rp.decode<ReplyPosition>()?)
+        let pos: Option<cant_client.ReplyPosition> = if json.get_field("reply_position")? is .Some(rp) {
+            .Some(rp.decode<cant_client.ReplyPosition>()?)
         } else { .None }
         if d.live.push_delta(sid, text, pos, d.room, now_ns) { changes.live = true }
     } else if event == "session_activity" {

@@ -11,40 +11,13 @@ fn ReplGuest.id(guest: ReplGuest) -> str {
 struct ReplTarget { room: str, epoch: str, cwd: str, guest: ReplGuest = .Janet }
 struct ReplReply { text: str, is_error: bool, lost: bool = false, completion_names: Vec<str> = [] }
 
-@derive(std.Json)
-@std.Json(tag: "op", rename_all: "snake_case")
-enum ReplOp { Eval { code: str }, Reset }
-
-@derive(std.Json)
-priv struct ReplKey {
-    @std.Json(rename: "sessionId") session_id: str,
-    cwd: str, language: str,
-    @std.Json(rename: "workerDriver") worker_driver: str,
-}
-
-@derive(std.Json)
-priv struct ReplRoute { @std.Json(rename: "channelId") channel_id: str, epoch: str }
-
-// A distinct tag is essential: an old daemon must reject this, never run it unbound.
-@derive(std.Json)
-priv struct ReplRpc {
-    @std.Json(rename: "type") kind: str = "repl_room_v1",
-    key: ReplKey, request: ReplOp, route: ReplRoute,
-}
-
-@derive(std.Json)
-priv struct ScratchRpc {
-    @std.Json(rename: "type") kind: str = "repl",
-    key: ReplKey, request: ReplOp,
-}
-
 // Never attach the reader to a room, even when it opened over one. Cant
 // keys these workspaces by the launch directory and a per-language session.
-fn Client.repl_scratch(client: Client, guest: ReplGuest, cwd: str, move request: ReplOp) -> ReplReply needs { Cant } {
+fn Client.repl_scratch(client: Client, guest: ReplGuest, cwd: str, move request: cant_client.ReplRequest) -> ReplReply needs { Cant } {
     let action = if request is .Reset { "Reset" } else { "Eval" }
     let dir = if cwd.starts_with("/") { cwd.clone() } else if client.cwd.starts_with("/") { client.cwd.clone() } else { "/" }
-    let rpc = ScratchRpc {
-        key: ReplKey {
+    let rpc = cant_client.DaemonRequest.Repl {
+        key: cant_client.WorkspaceKey {
             session_id: "${client.session}-book-${guest.id()}", cwd: move dir, language: guest.id(),
             worker_driver: if guest is .PsychoScript { "pi" } else { "agy" },
         },
@@ -53,7 +26,7 @@ fn Client.repl_scratch(client: Client, guest: ReplGuest, cwd: str, move request:
     client.send_repl(move rpc, action)
 }
 
-fn Client.repl_room(client: Client, move target: ReplTarget, move request: ReplOp) -> ReplReply needs { Cant } {
+fn Client.repl_room(client: Client, move target: ReplTarget, move request: cant_client.ReplRequest) -> ReplReply needs { Cant } {
     let action = if request is .Reset { "Reset" } else { "Eval" }
     if client.session != session_id(client.handle) {
         return ReplReply { text: "$action requires the local human session", is_error: true }
@@ -61,20 +34,20 @@ fn Client.repl_room(client: Client, move target: ReplTarget, move request: ReplO
     if target.room.trim().is_empty() || !target.valid_guest() || !target.cwd.starts_with("/") {
         return ReplReply { text: "$action unavailable · missing room route", is_error: true }
     }
-    let rpc = ReplRpc {
-        key: ReplKey {
+    let rpc = cant_client.DaemonRequest.ReplRoomV1 {
+        key: cant_client.WorkspaceKey {
             session_id: client.session.clone(), cwd: target.cwd, language: target.guest.id(),
             worker_driver: if target.guest is .PsychoScript { "pi" } else { "agy" },
         },
         request,
-        route: ReplRoute { channel_id: target.room, epoch: target.epoch },
+        route: cant_client.ReplRoomRoute { channel_id: target.room, epoch: cant_client.ReplRouteEpoch { value: target.epoch } },
     }
     client.send_repl(move rpc, action)
 }
 
-priv fn Client.send_repl<T: std.Json>(client: Client, move rpc: T, action: str) -> ReplReply needs { Cant } {
+priv fn Client.send_repl(client: Client, move rpc: cant_client.DaemonRequest, action: str) -> ReplReply needs { Cant } {
     // Either operation may already have taken effect. Never retry.
-    let reply = try { client.exchange_json(move rpc, SLOW_RPC_NS)? } catch {
+    let reply = try { client.exchange(move rpc, SLOW_RPC_NS)? } catch {
         Problem { reason } => return ReplReply { text: "$action unconfirmed · ${clean_one_line(reason)}", is_error: true },
     }
     let .Repl { text, status, is_error, completion_names } = move reply else {

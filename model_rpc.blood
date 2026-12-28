@@ -5,29 +5,7 @@ struct ModelChoice { driver: str, id: str, label: str, canonical: str = "", prov
 
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "snake_case")
-priv enum ModelRpc {
-    ModelsList,
-    SessionSetModel { session_id: str, driver: str, model: str },
-}
-
-@derive(std.Json)
-priv struct ModelSupport {
-    driver: str,
-    @std.Json(rename: "rawId") raw_id: str,
-    provider: str = "",
-}
-
-@derive(std.Json)
-priv struct CatalogModel {
-    @std.Json(rename: "canonicalId") canonical: str,
-    label: str,
-    harnesses: Vec<ModelSupport> = [],
-}
-
-@derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
 priv enum ModelReply {
-    ModelsList { models: Vec<CatalogModel> },
     SessionModelSet { session: Session },
     Error { message: str },
 }
@@ -38,17 +16,18 @@ fn valid_model_id(text: str) -> bool {
 }
 
 fn Client.model_catalog(client: Client) -> Vec<ModelChoice> needs { Cant } fails { Problem } {
-    let reply: ModelReply = client.exchange_typed(ModelRpc.ModelsList, SLOW_RPC_NS)?
+    let reply: cant_client.DaemonResponse = client.exchange_typed(.ModelsList {}, SLOW_RPC_NS)?
     if reply is .Error { message } { fail Problem { reason: clean_one_line(message) } }
     let .ModelsList { models } = move reply else { fail Problem { reason: "Expected model catalog" } }
     let choices = Vec.new<ModelChoice>()
     for m in models {
-        if !valid_model_id(m.canonical) || m.label.trim().is_empty() || terminal.has_term_hazard(m.label) { continue }
+        if !valid_model_id(m.canonical_id) || m.label.trim().is_empty() || terminal.has_term_hazard(m.label) { continue }
         for h in m.harnesses {
-            if !valid_model_id(h.driver) || !valid_model_id(h.raw_id) || terminal.has_term_hazard(h.provider) { continue }
+            let provider = h.provider.clone() ?? ""
+            if !valid_model_id(h.driver) || !valid_model_id(h.raw_id) || terminal.has_term_hazard(provider) { continue }
             choices.push(ModelChoice {
                 driver: h.driver.clone(), id: h.raw_id.clone(), label: m.label.clone(),
-                canonical: m.canonical.clone(), provider: h.provider.clone(),
+                canonical: m.canonical_id.clone(), provider,
             })
         }
     }
@@ -59,7 +38,7 @@ fn Client.set_model(client: Client, session_id: str, driver: str, model: str) ->
     if !valid_model_id(session_id) || !valid_model_id(driver) || !valid_model_id(model) {
         fail Problem { reason: "Invalid model switch target" }
     }
-    let request = ModelRpc.SessionSetModel { session_id: session_id.clone(), driver: driver.clone(), model: model.clone() }
+    let request = cant_client.DaemonRequest.SessionSetModel { session_id: session_id.clone(), driver: .Some(driver.clone()), model: model.clone() }
     // A missing or mismatched receipt may follow a successful switch. Never retry.
     let reply: ModelReply = client.exchange_typed(move request, SLOW_RPC_NS) ?? fail Problem { reason: "Model switch unconfirmed" }
     if reply is .Error { message } { fail Problem { reason: clean_one_line(message) } }

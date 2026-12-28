@@ -19,46 +19,56 @@ fn slot_desk() -> Desk fails { std.json.Bad } {
     room.workspaces = [ChannelWorkspace { path: "/workspace/new" }, ChannelWorkspace { path: "/workspace/demo" }, ChannelWorkspace { path: "/workspace/away" }]
     let d = Desk.new(.Some(move room))
     d.online = true
-    d.pool.observe(std.json.decode<PoolSnapshot>(SLOT_FIXTURE)?)
+    d.pool.observe(std.json.decode<cant_client.PoolSnapshot>(SLOT_FIXTURE)?)
     move d
 }
 
 test "Slots wire: workbench sync, nested states, owners and unavailable repos" {
-    assert std.json.encode(WsSync.workbench(.None, .None)).contains(r#""include_workspace_pool":true"#)
+    assert std.json.encode(workbench_sync(.None, .None)).contains(r#""include_workspace_pool":true"#)
     let d = Desk.new(.Some(fixture(1)))
     let changes = Changes {}
     changes.frame("{\"kind\":\"event\",\"seq\":9,\"event\":{\"event\":\"workspace_pool_updated\",\"snapshot\":$SLOT_FIXTURE}}", mut d, "local", 1)?
     assert changes.feed_seq == .Some(9) && changes.rail
-    let snap = std.json.decode<PoolSnapshot>(std.json.encode(d.pool.snapshot))?
-    assert snap.epoch == "run-a" && snap.rev == 7 && snap.unavailable[0].reason == "missing folder"
+    let snap = std.json.decode<cant_client.PoolSnapshot>(std.json.encode(d.pool.snapshot))?
+    assert snap.epoch == "run-a" && snap.rev == 7 && snap.unavailable_repos[0].reason == "missing folder"
     let repo = snap.repos[0]
     assert repo.base_ref == .Some("main") && repo.run_cmd is .Some(cmd) && cmd[0] == "blood"
     let slots = repo.slots
     assert slots[0].state is .Leased { owner: .Session { session_id: "s1", channel_id: .Some("ch-7"), .. }, base_rev: "r1", .. }
     assert slots[0].ahead == .Some(2) && slots[0].head_subject == .Some("First draft") && slots[0].observed_at_ms == .Some(5)
     assert slots[1].state is .ReadyToLand { last_owner: .External { run_id: "run1", expires_at_ms: 100, .. }, commit_count: 1, .. }
-    assert slots[2].state is .Dirty { reason: "edits", .. } && slots[3].state is .Idle
+    assert slots[2].state is .Dirty { reason: .Edits, .. } && slots[3].state is .Idle
 }
 
-test "Slots wire: exact operation tags, fields and omitted admin credentials" {
-    let ops: Vec<PoolRequest> = [
-        .List {}, .Acquire { repo: "/workspace/demo", task: .Some("Check"), base_ref: .Some("main") },
+test "Slots wire: future feed events and unsupported pool snapshots do not interrupt chat" {
+    let d = slot_desk()?
+    let changes = Changes {}
+    changes.frame(r#"{"kind":"event","seq":8,"event":{"event":"future_event"}}"#, mut d, "local", 1)?
+    assert changes.feed_seq == .Some(8) && !changes.disconnected
+    changes.frame(r#"{"kind":"event","seq":9,"event":{"event":"workspace_pool_updated","snapshot":{}}}"#, mut d, "local", 2)?
+    assert d.pool.snapshot.rev == 7 && d.pool.notice == "Unsupported workspace snapshot"
+    assert changes.feed_seq == .Some(9) && !changes.disconnected
+}
+
+test "Slots wire: exact operation tags, fields and no admin credentials" {
+    let ops: Vec<cant_client.PoolRequest> = [
+        .List {}, .Acquire { repo: "/workspace/demo", task: .Some("Check"), base_ref: .Some("main"), client: .Some("kea"), ttl_ms: .Some(86_400_000) },
         .Release { slot_id: "a" }, .Land { slot_id: "a", session_id: .Some("s1"), expected_version: 17, target_ref: .Some("stable") },
         .Land { slot_id: "b", session_id: .None, expected_version: 18 },
-        .Discard { slot_id: "b", expected_version: 18, session_id: .None }, .Reset { slot_id: "c", expected_version: 19 },
-        .Refresh { slot_id: "a" }, .UpsertRepo { repo: "/workspace/demo", slots: .Some(3), base_ref: .Some("main"), sccache: .Some("off"),
-            overlay: .Some([PoolOverlay { path: "cfg", mode: "copy" }]), run_cmd: .Some(["blood", "test"]) },
+        .Discard { slot_id: "b", expected_version: 18, session_id: .None, confirm: true }, .Reset { slot_id: "c", expected_version: 19, confirmed: true },
+        .Refresh { slot_id: "a" }, .UpsertRepo { repo: "/workspace/demo", slots: .Some(3), base_ref: .Some("main"), sccache: .Some(.Off),
+            overlay: .Some([cant_client.OverlayEntry { path: "cfg", mode: .Copy }]), run_cmd: .Some(["blood", "test"]) },
         .RemoveRepo { repo: "/workspace/demo", prune_disk: false }, .EditSlot { slot_id: "a", expected_version: 17, task: .Some("Docs"), base_ref: .None },
-        .RemoveSlot { slot_id: "d", expected_version: 20 }, .Diff { slot_id: "a" },
+        .RemoveSlot { slot_id: "d", expected_version: 20, confirm: true }, .Diff { slot_id: "a", max_bytes: .Some(131_072) },
     ]
     let expected = [
-        r#"{"op":"list"}"#,
-        r#"{"op":"acquire","repo":"/workspace/demo","task":"Check","baseRef":"main","client":"kea","ttlMs":86400000}"#,
+        r#"{"op":"list","repo":null}"#,
+        r#"{"op":"acquire","repo":"/workspace/demo","task":"Check","baseRef":"main","client":"kea","ttlMs":86400000,"runId":null}"#,
         r#"{"op":"release","slotId":"a"}"#,
-        r#"{"op":"land","slotId":"a","sessionId":"s1","expectedVersion":17,"targetRef":"stable"}"#,
-        r#"{"op":"land","slotId":"b","expectedVersion":18}"#,
-        r#"{"op":"discard","slotId":"b","expectedVersion":18,"confirm":true}"#,
-        r#"{"op":"reset","slotId":"c","expectedVersion":19,"confirm":true}"#,
+        r#"{"op":"land","leaseId":null,"slotId":"a","sessionId":"s1","expectedVersion":17,"targetRef":"stable"}"#,
+        r#"{"op":"land","leaseId":null,"sessionId":null,"slotId":"b","expectedVersion":18}"#,
+        r#"{"op":"discard","leaseId":null,"sessionId":null,"slotId":"b","expectedVersion":18,"confirm":true}"#,
+        r#"{"op":"reset","slotId":"c","expectedVersion":19,"confirmed":true}"#,
         r#"{"op":"refresh","slotId":"a"}"#,
         r#"{"op":"upsert_repo","repo":"/workspace/demo","slots":3,"baseRef":"main","sccache":"off","overlay":[{"path":"cfg","mode":"copy"}],"runCmd":["blood","test"]}"#,
         r#"{"op":"remove_repo","repo":"/workspace/demo","pruneDisk":false}"#,
@@ -67,8 +77,9 @@ test "Slots wire: exact operation tags, fields and omitted admin credentials" {
         r#"{"op":"diff","slotId":"a","maxBytes":131072}"#,
     ]
     for i in 0..ops.len() {
-        assert std.json.encode(ops[i]) == expected[i]
-        assert std.json.encode(std.json.decode<PoolRequest>(expected[i])?) == expected[i]
+        let actual = std.json.encode(ops[i])
+        assert same_wire(actual, expected[i])?
+        assert std.json.encode(std.json.decode<cant_client.PoolRequest>(expected[i])?) == actual
     }
 }
 
@@ -79,9 +90,11 @@ test "Slots wire: scripted RPC responses and pooled session start never downgrad
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies) } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let blocked = try client.pool_rpc(.Release { slot_id: "a", lease_id: .Some("fixture") })
+        assert blocked is .Err(Problem { reason: "Unexpected lease credentials" }) && calls.try_recv() is .Err(.Empty)
         let bodies = [
             "{\"kind\":\"snapshot\",\"snapshot\":$SLOT_FIXTURE}",
-            r#"{"kind":"granted","grant":{"slotId":"a","path":"/workspace/a","baseRev":"r1","env":{}}}"#,
+            r#"{"kind":"granted","grant":{"slotId":"a","path":"/workspace/a","baseRev":"r1","leaseId":"fixture","env":{"DEMO":"discard"}}}"#,
             r#"{"kind":"updated","slot":{"id":"a","path":"/workspace/a","version":23,"state":{"kind":"idle"},"busy":false,"sccache":"off"}}"#,
             r#"{"kind":"diff","slotId":"a","baseRef":"main","baseRev":"r1","headRev":"r2","stat":"file","diff":"+line","truncated":true}"#,
             r#"{"kind":"failed","code":"unsupported","message":"No pool"}"#,
@@ -90,13 +103,12 @@ test "Slots wire: scripted RPC responses and pooled session start never downgrad
             assert replies.try_send("{\"type\":\"workspace_pool\",\"reply\":${bodies[i]}}") is .Ok(_)
             let reply = client.pool_rpc(.List {})?
             let .Ok(call) = calls.try_recv() else { assert false; return }
-            assert call.line == r#"{"type":"workspace_pool","request":{"op":"list"}}"#
+            assert call.line == r#"{"type":"workspace_pool","request":{"op":"list","repo":null}}"#
             match reply {
                 .Snapshot { snapshot } => assert i == 0 && snapshot.rev == 7,
-                .Granted { grant } => assert i == 1 && grant.slot_id == "a",
-                .Updated { slot } => assert i == 2 && slot.version == 23,
-                .Diff { slot_id, base_ref, head_rev, truncated, .. } => assert i == 3 && slot_id == "a" && base_ref == "main" && head_rev == .Some("r2") && truncated,
-                .Failed { code, .. } => assert i == 4 && code == "unsupported",
+                .Changed => assert i == 1 || i == 2,
+                .Diff { slot_id, base_ref, truncated, .. } => assert i == 3 && slot_id == "a" && base_ref == "main" && truncated,
+                .Failed { code, .. } => assert i == 4 && code is .Unsupported,
             }
         }
         assert replies.try_send(r#"{"type":"error","message":"No slot available"}"#) is .Ok(_)
@@ -105,7 +117,7 @@ test "Slots wire: scripted RPC responses and pooled session start never downgrad
         let result = try client.start_session(spec)
         assert result is .Err(Problem { reason: "No slot available" })
         let .Ok(call) = calls.try_recv() else { assert false; return }
-        assert call.line.contains(r#""type":"session_start_pooled""#) && call.line.contains(r#""workspace":{"task":"Check","baseRef":"main"}"#)
+        assert call.line.contains(r#""type":"session_start_pooled""#) && call.line.contains(r#""workspace":{"baseRef":"main","task":"Check"}"#)
         assert calls.try_recv() is .Err(.Empty)
     }
 }
@@ -167,7 +179,7 @@ test "Slots: admin release attests all writers stopped on the same painted exter
         d.pool.observe(move fresh)
         let intent = d.key(tui.KeyEvent { code: 'y' })
         if change == "none" {
-            assert intent == .Pool && d.plan(intent) is .Some(.Pool { request: .Release { slot_id: "a" }, .. })
+            assert intent == .Pool && d.plan(intent) is .Some(.Pool { request: .Release { slot_id: "a", lease_id: .None }, .. })
         } else { assert intent == .Stay && d.pool.panel is .List && d.plan(.Pool).is_none() }
     }
 }

@@ -37,7 +37,7 @@ fn Client.run_friction(client: Client, room: str, move task: FrictionTask) -> Bo
             let id = card.id.clone()
             let value = FrictionSource.patch(move source, move card, action, client.handle)?
             let bytes = client.room_env_bytes(.RoomEnvCompareAndSet {
-                channel: room.clone(), session_id: client.session.clone(), name: "frictions", shared: true,
+                channel: room.clone(), session_id: .Some(client.session.clone()), name: "frictions", shared: true,
                 expected_rev: if expected == 0 { .None } else { .Some(expected) }, doc: doc.clone(), value: value.clone(),
             })?
             let book = try { read_board_reply(bytes.view_of(), room)? } catch {

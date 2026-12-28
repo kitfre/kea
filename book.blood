@@ -263,11 +263,11 @@ fn Desk.plan_book_repl(mut d: Desk, intent: Intent) -> Option<Command> {
     let request = match intent {
         .Eval => {
             let .Some(code) = d.book.repl.submit(.Some(guest)) else { return .None }
-            ReplOp.Eval { code: move code }
+            cant_client.ReplRequest.Eval { code: move code }
         },
         .ResetRepl => {
             if !d.book.repl.start_reset(.Some(guest)) { return .None }
-            ReplOp.Reset
+            cant_client.ReplRequest.Reset
         },
         _ => return .None,
     }

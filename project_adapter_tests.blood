@@ -79,8 +79,8 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
         let adapter = ProjectAdapter { client, sink, waker, answers }
         let mount = ProjectMount.Offline
-        let ack = std.json.decode<ProjectFrame>(r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}}"#)?
-        let unrelated = std.json.decode<ProjectFrame>(r#"{"kind":"response","id":"other","response":{"type":"adapter_attached","adapter_id":"fixture"}}"#)?
+        let ack = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}}"#)?
+        let unrelated = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"response","id":"other","response":{"type":"adapter_attached","adapter_id":"fixture"}}"#)?
         assert adapter.attached(mut mount, "fixture", unrelated) is .None
         assert adapter.attached(mut mount, "other", ack) is .None && sink.try_recv() is .Err(.Empty)
         let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
@@ -91,7 +91,7 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
         assert answers.try_send(.Project { call_id: "p", reply: .Err(Problem { reason: "unrelated" }) }) is .Ok(_)
         for expected in [Option.Some(false), .Some(true), .None] {
             assert answers.try_send(.Rotation { call_id: "p", rotate: expected }) is .Ok(_)
-            let frame = std.json.decode<ProjectFrame>(r#"{"kind":"rotation_policy_v1","call_id":"p","session_id":"agent",
+            let frame = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"rotation_policy_v1","call_id":"p","session_id":"agent",
                 "channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)?
             let response = adapter.response(move frame, ready)?
             let reply = std.json.Cursor.new(response)
@@ -351,7 +351,7 @@ test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negot
     defer std.sync.Channel.release(move sink)
     let answers = std.sync.Channel.unbounded<ProjectAnswer>()
     defer std.sync.Channel.release(move answers)
-    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.MemFs, V2ExampleKeys,
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.MemFs, V2ExampleKeys,
               std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)

@@ -7,7 +7,7 @@ struct LiveReply {
     channel: str,
     author: str,
     text: str,
-    position: Option<ReplyPosition> = .None,
+    position: Option<cant_client.ReplyPosition> = .None,
 }
 
 struct ActivityItem {
@@ -324,7 +324,7 @@ fn Live.remove_session(mut live: Live, session_id: str) -> bool {
     removed
 }
 
-fn Live.push_delta(mut live: Live, session_id: str, text: str, pos: Option<ReplyPosition>,
+fn Live.push_delta(mut live: Live, session_id: str, text: str, pos: Option<cant_client.ReplyPosition>,
                    active_room: Option<Room>, now_ns: u64) -> bool {
     let .Some(idx) = live.find_agent(session_id) else { return false }
     let .Some(cid) = live.agents[idx].session.channel else { return false }

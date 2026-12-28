@@ -83,14 +83,14 @@ fn Desk.plan_repl(mut d: Desk, intent: Intent) -> Option<Command> {
     if !(d.mode is .Repl) { return .None }
     d.sync_repl()
     let .Some(target) = d.repl.target else { return .None }
-    let request: ReplOp = match intent {
+    let request: cant_client.ReplRequest = match intent {
         .Eval => {
             let .Some(code) = d.repl.submit() else { return .None }
-            ReplOp.Eval { code: move code }
+            cant_client.ReplRequest.Eval { code: move code }
         },
         .ResetRepl => {
             if !d.repl.start_reset() { return .None }
-            ReplOp.Reset
+            cant_client.ReplRequest.Reset
         },
         _ => return .None,
     }

@@ -13,11 +13,11 @@ test "Reset RPC: keep Notes uses a distinct request and never downgrades or retr
         assert replies.try_send(ok.clone()) is .Ok(_)
         assert client.reset(clear)? is .Room
         let .Ok(full) = calls.try_recv() else { assert false; return }
-        assert full.line == "{\"type\":\"channel_reset\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\"}"
+        assert same_wire(full.line, "{\"type\":\"channel_reset\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\"}")?
         assert replies.try_send(move ok) is .Ok(_)
         assert client.reset(keep)? is .Room
         let .Ok(saved) = calls.try_recv() else { assert false; return }
-        assert saved.line == "{\"type\":\"channel_reset_keeping\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\",\"keep_key\":\"room/notes\"}"
+        assert same_wire(saved.line, "{\"type\":\"channel_reset_keeping\",\"session_id\":\"kea-fern-field\",\"channel_id\":\"ch-7\",\"keep_key\":\"room/notes\"}")?
         assert calls.try_recv() is .Err(.Empty)
 
         assert replies.try_send(r#"{"type":"error","message":"unknown variant channel_reset_keeping"}"#) is .Ok(_)

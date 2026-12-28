@@ -73,7 +73,7 @@ fn Client.run_approval(client: Client, move task: ApprovalTask) -> ApprovalReply
             // A lost reply may follow a successful decision. Never retry.
             let reply = try {
                 client.exchange(.SessionPermissionRespond {
-                    session_id: target.session, request_id: request.request_id, option_id,
+                    session_id: target.session, request_id: request.request_id, option_id: .Some(option_id),
                 })?
             } catch {
                 Problem { reason } => fail Problem { reason: "Answer unconfirmed · ${make_preview(reason, 140)}" },

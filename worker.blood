@@ -61,8 +61,8 @@ fn external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.C
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
     LoadPeek { ticket: u64, target: FileTarget, pinned_rev: Option<str> },
-    Repl { ticket: u64, target: ReplTarget, request: ReplOp },
-    BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: ReplOp },
+    Repl { ticket: u64, target: ReplTarget, request: cant_client.ReplRequest },
+    BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: cant_client.ReplRequest },
     Hook { ticket: u64, job: HookJob },
     PreviewHooks { ticket: u64, path: str, config: str },
     InspectProject { ticket: u64, path: str },
@@ -72,7 +72,7 @@ enum Command {
     Notes { room: str, ticket: u64, task: NoteTask },
     LoadBoard { room: str, ticket: u64 },
     Friction { room: str, ticket: u64, task: FrictionTask },
-    Pool { ticket: u64, request: PoolRequest },
+    Pool { ticket: u64, request: cant_client.PoolRequest },
     Approval { ticket: u64, task: ApprovalTask },
     Colon { ticket: u64, target: ColonTarget, task: ColonTask },
     Reset(ResetRequest),
@@ -95,13 +95,13 @@ enum Command {
     Backup(BackupRequest),
     RefreshUsage(u64),
     Probe(u64, ProbeKind),
-    UpdateRoom { room_id: str, topic: Option<str>, visibility: Option<str> },
+    UpdateRoom { room_id: str, topic: Option<str>, visibility: Option<cant_client.ChannelVisibility> },
     AddWorkspace { room_id: str, path: str },
     RemoveWorkspace { room_id: str, path: str },
     SavePrompts { room_id: str, prompts: Option<RoomPrompts> },
-    LoadSkills { revision: u64, scope: SkillScope, cwd: str },
-    ToggleSkill { revision: u64, scope: SkillScope, cwd: str, name: str, enabled: Option<bool> },
-    ReadSkill { revision: u64, scope: SkillScope, cwd: str, name: str, digest: str },
+    LoadSkills { revision: u64, scope: cant_client.SkillScope, cwd: str },
+    ToggleSkill { revision: u64, scope: cant_client.SkillScope, cwd: str, name: str, enabled: Option<bool> },
+    ReadSkill { revision: u64, scope: cant_client.SkillScope, cwd: str, name: str, digest: str },
 }
 
 // Every part of a Usage refresh belongs to the same loaded instance.
@@ -124,7 +124,7 @@ enum Outcome {
     Ask { ticket: u64, reply: AskReply },
     Notes { room: str, ticket: u64, reply: NoteReply },
     Board { room: str, ticket: u64, reply: BoardReply },
-    Pool { ticket: u64, reply: Result<PoolReply, Problem> },
+    Pool { ticket: u64, reply: Result<PoolOutcome, Problem> },
     Approval { ticket: u64, reply: Result<ApprovalReply, Problem> },
     Colon { ticket: u64, reply: Result<ColonPage, Problem> },
     Reset { request: ResetRequest, result: Result<ResetReceipt, ResetFailure> },
@@ -461,7 +461,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         },
         .UpdateRoom { room_id, topic, visibility } => {
             try {
-                let ch = client.update_channel(room_id, move topic, move visibility)?
+                let ch = client.update_channel(room_id, move topic, visibility)?
                 emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Room updated" })
             } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
         },

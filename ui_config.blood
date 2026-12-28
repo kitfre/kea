@@ -195,10 +195,10 @@ priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut foc
     let shown_harness_hdr = false
     for pos in 0..order.len() {
         let entry = d.cfg.skills[order[pos]]
-        if pos == 0 && !entry.origin.is_harness() {
+        if pos == 0 && !harness_skill(entry.origin) {
             v.text("  SHARED & ROOM", tui.TextOptions { height: .Fixed(1), foreground: sky(), bold: true })
         }
-        if entry.origin.is_harness() && !shown_harness_hdr {
+        if harness_skill(entry.origin) && !shown_harness_hdr {
             shown_harness_hdr = true
             v.text("  HARNESS LIBRARIES", tui.TextOptions { height: .Fixed(1), foreground: lavender(), bold: true })
         }
@@ -207,7 +207,7 @@ priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut foc
         let bg = if sel { highlight() } else { base() }
         let check = if entry.conflict { "⚠" } else if entry.effective_enabled { "✓" } else { "·" }
         let check_col = if entry.conflict { amber() } else if entry.effective_enabled { mint() } else { soft() }
-        let orig = entry.origin.label()
+        let orig = skill_origin_label(entry.origin)
         let desc = entry.description ?? ""
         let budget = width.saturating_sub(entry.name.str_width() + orig.str_width() + 18)
         let desc_bit = if budget >= 10 && !desc.is_empty() { " — ${make_preview(desc, budget)}" } else { "" }

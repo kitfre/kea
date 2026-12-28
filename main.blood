@@ -72,7 +72,7 @@ fn attach_args(mut client: Client, args: Vec<str>, env_url: str) -> Option<str> 
         i += 1
     }
     if !url.is_empty() {
-        let _ = CantEndpoint.parse_url(url) ?? return .None
+        let _ = cant_client.CantEndpoint.parse_url(url) ?? return .None
         client.socket = move url
     }
     .Some(move target)
@@ -96,7 +96,7 @@ fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
 }
 
 fn run(client: Client, mut desk: Desk)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
             std.tasks.Tasks, Cant, UsageSources, ProjectRunner, HookRunner, PeekVcs, kea_host.Wasm, Voice } fails { Problem } {
     let config = tui.RunConfig { title: "Kea" }
@@ -153,11 +153,11 @@ fn run(client: Client, mut desk: Desk)
 // cursor before reconnecting, even when the next receive fails.
 fn Changes.drain(mut changes: Changes, fd: std.os.Fd, mut pending: std.bytes.Bytes,
                  mut desk: Desk, session: str)
-    needs { std.sys.Random, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while !changes.disconnected {
-        let frame = try { v2_ws_recv(fd, mut pending, 0, V2_MAX_BYTES)? } catch {
+        let frame = try { cant_client.v2_ws_recv(fd, mut pending, 0, cant_client.V2_MAX_BYTES)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => return,
-            std.sys.IoError { .. } => WsFrame.Closed,
+            std.sys.IoError { .. } => cant_client.WsFrame.Closed,
         }
         match move frame {
             .Closed => changes.disconnected = true,
@@ -177,7 +177,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                  mut desk: Desk, client: Client,
                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
                  answers: std.sync.Channel<ProjectAnswer>, loader: ExternalLoader)
-    needs { std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Clock, terminal.HostSys,
+    needs { std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Fs, std.sys.Env, kea_host.Wasm, Voice } {
     let runtime = ExtensionRuntime { plugin: .None }
     defer ExtensionRuntime.close(move runtime)
@@ -515,8 +515,8 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .ToggleVisibility => {
             let .Some(room) = d.room else { return .None }
             if room.ephemeral { d.cfg.notice = "Keep this chat with P before changing visibility"; return .None }
-            let next = if room.visibility == "private" { "public" } else { "private" }
-            d.cfg.notice = "Setting visibility → $next…"
+            let next: cant_client.ChannelVisibility = if room.visibility == "private" { .Public } else { .Private }
+            d.cfg.notice = if next is .Public { "Setting visibility → public…" } else { "Setting visibility → private…" }
             .Some(.UpdateRoom { room_id: room.id.clone(), topic: .None, visibility: .Some(next) })
         },
         .SaveTopic => {

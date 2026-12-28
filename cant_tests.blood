@@ -2,6 +2,12 @@ namespace kea
 
 struct CantCall { socket: str, line: str, timeout_ns: u64 }
 
+// Generated encoders can reorder fields. Compare the full wire value,
+// including null vs missing fields, without depending on key order.
+fn same_wire(actual: str, expected: str) -> bool fails { std.json.Bad } {
+    same_board_value(std.json.Value.parse(actual)?, std.json.Value.parse(expected)?)
+}
+
 // Queue replies before calling the real client. No script left means disconnect.
 layer Cant.Scripted(calls: std.sync.Channel<CantCall>, replies: std.sync.Channel<str>): Cant {
     fn exchange(socket: str, line: str, timeout_ns: u64) -> std.bytes.Bytes {
@@ -261,7 +267,7 @@ test "Cant v2: subscribe sends a masked cold or warm sync and keeps pipelined fr
                     provide { V2ExampleKeys } {
                         let (fd, pending) = client.subscribe(epoch, since)?
                         defer std.sys.Net.close_quiet(move fd)
-                        let frame = v2_ws_recv(fd, mut pending, V2_TEST_NS, V2_MAX_BYTES)?
+                        let frame = cant_client.v2_ws_recv(fd, mut pending, V2_TEST_NS, cant_client.V2_MAX_BYTES)?
                         assert frame is .Text(text) && std.bytes.cmp(text, "after upgrade") is .Equal
                     }
                 }
@@ -274,9 +280,12 @@ test "Cant v2: subscribe sends a masked cold or warm sync and keeps pipelined fr
                 server_text(mut response, "after upgrade")
                 std.sys.Net.send(peer, response)?
                 let text = client_frame(peer, mut pending, 0x81)?
-                let sync = std.json.decode<WsSync>(text)?
-                assert sync.kind == "sync" && sync.epoch == epoch && sync.since == since
-                assert sync.include_channel_updates && !sync.include_channels && !sync.include_output
+                let .Sync { epoch: received, since: cursor, include_channel_updates, include_channels,
+                    include_output, include_workspace_pool, .. } = std.json.decode<cant_client.WsClientFrame>(text)? else {
+                    assert false; return
+                }
+                assert received == epoch && cursor == since
+                assert include_channel_updates && include_workspace_pool && !include_channels && !include_output
                 assert std.tasks.Task.join(move task) is .Ok(_)
             }
         }

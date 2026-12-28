@@ -43,32 +43,6 @@ priv const PROJECT_CAPABILITIES: str = r#"[{
 
 priv const ATTACH_ID: str = "attach-1"
 
-@derive(std.Json)
-priv struct AttachAdapter {
-    @std.Json(rename: "type") kind: str = "attach_adapter",
-    adapter_id: str, session_id: str, scope: str = "global",
-    capabilities: Vec<std.json.Value>, rotation_policy_v1: bool = true,
-}
-
-@derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-enum ProjectAck {
-    AdapterAttached { adapter_id: str, rejected_capabilities: Vec<std.json.Value> = [], rotation_policy_v1: bool = false },
-    Error,
-}
-
-@derive(std.Json)
-@std.Json(tag: "kind", rename_all: "snake_case")
-enum ProjectFrame {
-    Response { id: str, response: ProjectAck },
-    RotationPolicyV1 {
-        call_id: str, session_id: str, channel_id: str, driver: str,
-        used_tokens: u64, effective_window: u64, threshold: u64,
-    },
-    InvokeCapability { call_id: str, tool_name: str, caller_session_id: Option<str> = .None, args: std.json.Value },
-    Error,
-}
-
 // The adapter task borrows the UI endpoints for its lifetime. Closing answers
 // interrupts a retry or receipt wait and stops even an idle socket on the next poll.
 @derive(Copy)
@@ -79,7 +53,7 @@ struct ProjectAdapter {
 
 fn project_loop(client: Client, sink: std.sync.Channel<Outcome>, waker: terminal.Waker,
                 answers: std.sync.Channel<ProjectAnswer>)
-    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
     // Never advertise this machine's projects to a remote daemon or take a lock for a URL.
     let endpoint = client.endpoint() ?? return
     if endpoint is .Http { .. } { return }
@@ -101,17 +75,18 @@ priv fn ProjectAdapter.publish(a: ProjectAdapter, mut mount: ProjectMount, next:
 }
 
 fn project_attach(id: str) -> Option<str> {
-    let capabilities = std.json.decode<Vec<std.json.Value>>(PROJECT_CAPABILITIES) ?? return .None
-    let board = std.json.decode<Vec<std.json.Value>>(BOARD_CAPABILITIES) ?? return .None
+    let capabilities = std.json.decode<Vec<cant_client.ExternalCapabilitySpec>>(PROJECT_CAPABILITIES) ?? return .None
+    let board = std.json.decode<Vec<cant_client.ExternalCapabilitySpec>>(BOARD_CAPABILITIES) ?? return .None
     for tool in move board { capabilities.push(move tool) }
-    let request = AttachAdapter {
+    let request = cant_client.DaemonRequest.AttachAdapter {
+        scope: .Global, rotation_policy_v1: true,
         adapter_id: id.clone(), session_id: id.clone(), capabilities: move capabilities,
     }
-    .Some(std.json.encode(WsRequest { id: ATTACH_ID, request: move request }))
+    .Some(std.json.encode(cant_client.WsClientFrame.Request { id: ATTACH_ID, request: move request }))
 }
 
 // A policy callback is negotiated per connection, never mounted as a guest tool.
-fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, ack: ProjectFrame) -> Option<bool>
+fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, ack: cant_client.WsServerFrame) -> Option<bool>
     needs { terminal.TermWakeSys } {
     let .Response { id: request_id, response } = ack else { return .None }
     if request_id != ATTACH_ID { return .None }
@@ -124,15 +99,15 @@ fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, 
 
 // One live connection. Cant replaces equal IDs and queues duplicate global names;
 // hold the resolved socket's lock until close and never unlink the lock inode.
-priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoint: CantEndpoint) -> ProjectMount
-    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
+priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoint: cant_client.CantEndpoint) -> ProjectMount
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
     fails { Problem, std.sys.IoError } {
     let socket = std.sys.Fs.resolve(a.client.socket)?
     let lock = try { std.os.lock_file("$socket.kea-projects.lock")? } catch {
         std.os.Errno { code } => return if code == std.os.EAGAIN { .Standby } else { .Offline },
     }
     defer std.os.close_quiet(move lock)
-    let fd = endpoint.connect(FAST_RPC_NS)?
+    let fd = dial_cant(endpoint, FAST_RPC_NS)?
     defer std.sys.Net.close_quiet(move fd)
     // Do not let a stalled writer block shutdown.
     std.sys.Net.set_nonblocking(fd, true)?
@@ -142,34 +117,34 @@ priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoin
 }
 
 // A dedicated socket binds the adapter with a request, never a feed sync.
-fn ProjectAdapter.listen(a: ProjectAdapter, mut mount: ProjectMount, fd: std.os.Fd, endpoint: CantEndpoint, id: str)
-    needs { Cant, std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
+fn ProjectAdapter.listen(a: ProjectAdapter, mut mount: ProjectMount, fd: std.os.Fd, endpoint: cant_client.CantEndpoint, id: str)
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
     fails { Problem, std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
-    v2_ws_handshake(fd, endpoint.host_header(), endpoint.path("/v2/ws"), mut pending, FAST_RPC_NS)?
+    cant_client.v2_ws_handshake(fd, endpoint.host_header(), endpoint.path(cant_client.ENDPOINT_WS), mut pending, FAST_RPC_NS)?
     let attach = project_attach(id) ?? return
-    v2_ws_send_text(fd, attach)?
+    cant_client.v2_ws_send_text(fd, attach)?
     let ack = a.frame(fd, mut pending, true)?
     let rotation_ready = a.attached(mut mount, id, ack) ?? return
     while !a.answers.is_closed() {
         let frame = a.frame(fd, mut pending, false)?
-        v2_ws_send_text(fd, a.response(move frame, rotation_ready)?)?
+        cant_client.v2_ws_send_text(fd, a.response(move frame, rotation_ready)?)?
     }
 }
 
 fn ProjectAdapter.frame(a: ProjectAdapter, fd: std.os.Fd, mut pending: std.bytes.Bytes, registering: bool)
-    -> ProjectFrame needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
+    -> cant_client.WsServerFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem, std.sys.IoError } {
     // Unlimited idle time, bounded registration and partial frames. Poll for shutdown.
     let start = std.sys.Clock.now()
     while !a.answers.is_closed() {
         if !registering && pending.is_empty() { start = std.sys.Clock.now() }
         if std.sys.Clock.now() - start >= FAST_RPC_NS { break }
-        let frame = try { v2_ws_recv(fd, mut pending, 150_000_000, V2_MAX_BYTES)? } catch {
+        let frame = try { cant_client.v2_ws_recv(fd, mut pending, 150_000_000, cant_client.V2_MAX_BYTES)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => continue,
             _ => ?,
         }
         let .Text(bytes) = move frame else { break }
-        return std.json.decode_bytes<ProjectFrame>(bytes) ?? fail Problem { reason: "Malformed Cant project frame" }
+        return std.json.decode_bytes<cant_client.WsServerFrame>(bytes) ?? fail Problem { reason: "Malformed Cant project frame" }
     }
     fail Problem { reason: "Cant project adapter disconnected" }
 }
@@ -223,7 +198,7 @@ priv struct WireProjectActions { project: str, cwd: str, evidence: Vec<str>, act
 
 priv fn project_value<T: std.Json>(id: str, move value: T) -> str {
     let json = std.json.Value.parse(std.json.encode(value)) ?? return adapter_error(id.clone(), "Invalid adapter result")
-    std.json.encode(WsAdapterResult { call_id: id.clone(), ok: true, value: .Some(move json) })
+    std.json.encode(cant_client.WsClientFrame.AdapterResult { call_id: id.clone(), ok: true, value: .Some(move json) })
 }
 
 priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option<str>, args: std.json.Value)
@@ -271,10 +246,10 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
 }
 
 priv fn adapter_error(move id: str, move reason: str) -> str {
-    std.json.encode(WsAdapterResult { call_id: move id, ok: false, error: .Some(move reason) })
+    std.json.encode(cant_client.WsClientFrame.AdapterResult { call_id: move id, ok: false, error: .Some(move reason) })
 }
 
-fn ProjectAdapter.response(a: ProjectAdapter, move frame: ProjectFrame, rotation_ready: bool = false) -> str
+fn ProjectAdapter.response(a: ProjectAdapter, move frame: cant_client.WsServerFrame, rotation_ready: bool = false) -> str
     needs { Cant, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
     match move frame {
         .InvokeCapability { call_id, tool_name, caller_session_id, args } => {
@@ -286,7 +261,7 @@ fn ProjectAdapter.response(a: ProjectAdapter, move frame: ProjectFrame, rotation
         .RotationPolicyV1 { call_id, session_id, channel_id, driver, used_tokens, effective_window, threshold } => {
             if call_id.is_empty() { fail Problem { reason: "Missing Cant rotation call ID" } }
             if rotation_ready {
-                let request = RotationRequest { session_id, channel_id, driver, used_tokens, effective_window, threshold }
+                let request = RotationRequest { session_id, channel_id, driver, used_tokens, effective_window, threshold: threshold.to_u64() }
                 if a.rotation(call_id, move request) is .Some(rotate) { return project_value(call_id, WireRotation { rotate }) }
             }
             adapter_error(move call_id, "Rotation policy declined")

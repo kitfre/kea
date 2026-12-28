@@ -62,17 +62,17 @@ test "project actions: fresh Pi room membership, exact project, one set of recip
 
 priv const PROJECT_SLOT: str = "/slots/kea/slot-2"
 
-priv fn project_lease(id: str = "agent", room: Option<str> = .Some("ch-7")) -> SlotState {
+priv fn project_lease(id: str = "agent", room: Option<str> = .Some("ch-7")) -> cant_client.SlotState {
     .Leased { owner: .Session { session_id: id.clone(), channel_id: room.clone() },
         task: "Check", base_ref: "main", base_rev: "r1", leased_at_ms: 1 }
 }
 
-priv fn project_pool(move state: SlotState, repo: str = "/code/kea", path: str = PROJECT_SLOT) -> str {
-    let slot = SlotSummary { id: "slot", path: path.clone(), version: 1, state, busy: false, sccache: "off" }
-    let snapshot = PoolSnapshot { epoch: "a", rev: 1, repos: [RepoSummary {
-        id: "repo", repo: repo.clone(), vcs: "jj", limit: 2, overlay: [], slots: [move slot],
+priv fn project_pool(move state: cant_client.SlotState, repo: str = "/code/kea", path: str = PROJECT_SLOT) -> str {
+    let slot = cant_client.SlotSummary { id: "slot", path: path.clone(), version: 1, state, busy: false, sccache: .Off }
+    let snapshot = cant_client.PoolSnapshot { epoch: "a", rev: 1, repos: [cant_client.RepoSummary {
+        id: "repo", repo: repo.clone(), vcs: .Jj, limit: 2, overlay: [], slots: [move slot],
     }] }
-    std.json.encode(PoolResponse.WorkspacePool { reply: .Snapshot { snapshot } })
+    std.json.encode(cant_client.DaemonResponse.WorkspacePool { reply: .Snapshot { snapshot } })
 }
 
 test "project slots: only the exact repo, cwd, session and room redirect discovery" {
@@ -112,7 +112,7 @@ test "project slots: only the exact repo, cwd, session and room redirect discove
             assert offer.cwd == "/code/kea" && offer.slot_of.is_none() && offer.evidence == ["package.blood"]
             assert calls.try_recv() is .Ok(_)
             let .Ok(call) = calls.try_recv() else { assert false; return }
-            assert call.line == std.json.encode(PoolRpc.WorkspacePool { request: .List { repo: .Some("/code/kea") } })
+            assert call.line == std.json.encode(cant_client.DaemonRequest.WorkspacePool { request: .List { repo: .Some("/code/kea") } })
         }
     }
 }
@@ -141,18 +141,18 @@ test "project slots: an unverifiable pool blocks discovery and queued mounted Fo
         assert replies.try_send(room.clone()) is .Ok(_)
         let caller = client.project_caller("agent")?
         // An unrelated unavailable repo doesn't prevent a valid mounted offer.
-        let snapshot = PoolSnapshot { epoch: "a", rev: 1, repos: [],
-            unavailable: [UnavailableRepo { repo: "/code/cant", reason: "offline" }] }
+        let snapshot = cant_client.PoolSnapshot { epoch: "a", rev: 1, repos: [],
+            unavailable_repos: [cant_client.UnavailableRepo { repo: "/code/cant", reason: "offline" }] }
         assert replies.try_send(room.clone()) is .Ok(_)
-        assert replies.try_send(std.json.encode(PoolResponse.WorkspacePool { reply: .Snapshot { snapshot: snapshot.clone() } })) is .Ok(_)
+        assert replies.try_send(std.json.encode(cant_client.DaemonResponse.WorkspacePool { reply: .Snapshot { snapshot: snapshot.clone() } })) is .Ok(_)
         let offer = client.project_actions(caller, "kea")?
         assert offer.cwd == "/code/kea"
-        snapshot.unavailable[0].repo = "/code/kea"
+        snapshot.unavailable_repos[0].repo = "/code/kea"
         for bad in [
             r#"{"type":"error","message":"offline"}"#,
             r#"{"type":"workspace_pool","reply":{"kind":"failed","code":"offline","message":"offline"}}"#,
             r#"{"type":"workspace_pool","reply":{"kind":"granted","grant":{"slotId":"a","path":"/slots/a"}}}"#,
-            std.json.encode(PoolResponse.WorkspacePool { reply: .Snapshot { snapshot } }),
+            std.json.encode(cant_client.DaemonResponse.WorkspacePool { reply: .Snapshot { snapshot } }),
         ] {
             assert replies.try_send(room.clone()) is .Ok(_)
             assert replies.try_send(bad.clone()) is .Ok(_)
@@ -192,7 +192,7 @@ test "project slots: stale lease, cwd or base attachment cannot change a queued 
         assert replies.try_send(project_pool(project_lease())) is .Ok(_)
         let offer = client.project_actions(caller, "kea")?
         assert offer.cwd == PROJECT_SLOT && offer.slot_of == .Some("/code/kea")
-        for state in [SlotState.Idle, project_lease("other"), project_lease("agent", .Some("ch-8"))] {
+        for state in [cant_client.SlotState.Idle, project_lease("other"), project_lease("agent", .Some("ch-8"))] {
             assert replies.try_send(session.clone()) is .Ok(_)
             assert replies.try_send(project_metadata(room)) is .Ok(_)
             assert replies.try_send(project_pool(state.clone())) is .Ok(_)

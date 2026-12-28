@@ -47,7 +47,7 @@ priv fn board_binding(bytes: [u8], room: str, key: str) -> BoardBinding fails { 
     move book
 }
 
-priv fn Client.board_rpc(client: Client, caller: ProjectCaller, key: str, move request: RoomEnvRpc)
+priv fn Client.board_rpc(client: Client, caller: ProjectCaller, key: str, move request: cant_client.DaemonRequest)
     -> BoardBinding needs { Cant } fails { Problem } {
     let bytes = client.room_env_bytes(move request)?
     try { board_binding(bytes.view_of(), caller.room, key)? } catch {
@@ -199,7 +199,7 @@ fn Client.board_tool(client: Client, caller: ProjectCaller, tool: str, args: std
         (args.get("expected_rev") ?? .Null).as_u64() ?? fail Problem { reason: "Expected binding revision (0 for absent)" }
     } else { 0 }
     let key = "room/$name"
-    let book = client.board_rpc(caller, key, .RoomEnvSnapshot { channel: caller.room.clone(), session_id: caller.id.clone() })?
+    let book = client.board_rpc(caller, key, .RoomEnvSnapshot { channel: caller.room.clone(), session_id: .Some(caller.id.clone()) })?
     if guarded && expected != book.rev { fail Problem { reason: "Board changed · re-read $key" } }
     let value = if name == "digest" {
         if book.rev == 0 { fields.clone() } else { board_merge(fields, book.value, name)? }
@@ -212,7 +212,7 @@ fn Client.board_tool(client: Client, caller: ProjectCaller, tool: str, args: std
         fail Problem { reason: "Board caller changed" }
     }
     let saved = client.board_rpc(caller, key, .RoomEnvCompareAndSet {
-        channel: caller.room.clone(), session_id: caller.id.clone(), name, shared: true,
+        channel: caller.room.clone(), session_id: .Some(caller.id.clone()), name, shared: true,
         expected_rev: if book.rev == 0 { .None } else { .Some(book.rev) }, doc: book.doc.clone(), value: value.clone(),
     })?
     if saved.rev <= book.room_rev || saved.rev != saved.room_rev || saved.owner != caller.id || saved.doc != book.doc

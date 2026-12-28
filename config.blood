@@ -201,10 +201,10 @@ fn ConfigState.invalidate_skills(mut cfg: ConfigState) {
 fn ConfigState.skill_order(cfg: ConfigState) -> Vec<u64> {
     let out = Vec.new<u64>()
     for i in 0..cfg.skills.len() {
-        if !cfg.skills[i].origin.is_harness() { out.push(i) }
+        if !harness_skill(cfg.skills[i].origin) { out.push(i) }
     }
     for i in 0..cfg.skills.len() {
-        if cfg.skills[i].origin.is_harness() { out.push(i) }
+        if harness_skill(cfg.skills[i].origin) { out.push(i) }
     }
     move out
 }
@@ -216,7 +216,7 @@ fn ConfigState.selected_skill(cfg: ConfigState) -> Option<u64> {
     .Some(order[idx])
 }
 
-fn ConfigState.active_scope(cfg: ConfigState, d: Desk) -> Option<SkillScope> {
+fn ConfigState.active_scope(cfg: ConfigState, d: Desk) -> Option<cant_client.SkillScope> {
     if cfg.skill_workspace_scope {
         let dir = d.project_dir()
         if dir.is_empty() { return .None }

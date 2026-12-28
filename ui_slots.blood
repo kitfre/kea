@@ -8,19 +8,19 @@ priv fn slot_line(mut v: tui.View<Intent>, text: str, tone: tui.Color, selected:
     })
 }
 
-priv fn SlotSummary.caption(s: SlotSummary) -> str {
-    let owner = match s.state.owner() {
+priv fn slot_caption(s: cant_client.SlotSummary) -> str {
+    let owner = match slot_owner(s.state) {
         .Some(.Session { session_id, handle, .. }) => "@${handle ?? session_id}",
         .Some(.External { client, .. }) => client.clone(),
         .None => "",
     }
     let state = match s.state {
-        .Idle => "idle", .Dirty { reason, .. } => "dirty · $reason",
+        .Idle => "idle", .Dirty { reason, .. } => "dirty · ${pool_label(reason)}",
         .Leased { .. } => "leased", .ReadyToLand { .. } => "ready",
     }
     let delta = if s.ahead is .Some(n) && n > 0 { " +$n" } else { "" }
     let busy = if s.busy { "busy · " } else { "" }
-    "$busy$state$delta  $owner  ${s.state.task()}"
+    "$busy$state$delta  $owner  ${slot_task(s.state)}"
 }
 
 priv fn pool_row(mut v: tui.View<Intent>, d: Desk, row: PoolRow, selected: bool, width: u64) needs { ActiveTheme } {
@@ -29,7 +29,7 @@ priv fn pool_row(mut v: tui.View<Intent>, d: Desk, row: PoolRow, selected: bool,
         .Repo(i) => {
             let r = snap.repos[i]
             let path = ui.tokens.fit(clean_one_line(r.repo), width.saturating_sub(20), .Middle)
-            slot_line(mut v, "◆ $path  ${r.vcs} · ${r.slots.len()}/${r.limit}", mint(), selected)
+            slot_line(mut v, "◆ $path  ${pool_label(r.vcs)} · ${r.slots.len()}/${r.limit}", mint(), selected)
         },
         .Folder(i) => {
             if d.room is .Some(room) {
@@ -38,7 +38,7 @@ priv fn pool_row(mut v: tui.View<Intent>, d: Desk, row: PoolRow, selected: bool,
             }
         },
         .Warning(i) => {
-            let r = snap.unavailable[i]
+            let r = snap.unavailable_repos[i]
             let path = ui.tokens.fit(clean_one_line(r.repo), width / 3, .Middle)
             slot_line(mut v, "! $path · ${r.reason}", amber(), selected)
         },
@@ -47,7 +47,7 @@ priv fn pool_row(mut v: tui.View<Intent>, d: Desk, row: PoolRow, selected: bool,
             let tone = match s.state { .Idle => soft(), .Dirty { .. } => rose(), .ReadyToLand { .. } => sky(), _ => ink() }
             let id = ui.tokens.fit(clean_one_line(s.id), if width >= 100 { 23 } else { 10 }, .Middle)
             let head = if width >= 90 { "  ${s.head_label ?? ""} ${s.head_subject ?? ""}" } else { "" }
-            slot_line(mut v, "  $id  ${s.caption()}$head", tone, selected)
+            slot_line(mut v, "  $id  ${slot_caption(s)}$head", tone, selected)
         },
     }
 }
@@ -58,7 +58,7 @@ priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow) needs { Acti
         .Slot { repo, slot } => {
             let s = snap.repos[repo].slots[slot]
             slot_line(mut v, "v${s.version}  ${s.path}", ink())
-            slot_line(mut v, "${s.state.base_ref()}  ${s.head_label ?? ""} ${s.head_subject ?? ""}", soft())
+            slot_line(mut v, "${slot_base_ref(s.state)}  ${s.head_label ?? ""} ${s.head_subject ?? ""}", soft())
             let keys = match s.state {
                 .Leased { owner: .External { .. }, .. } => "u release before landing",
                 .Leased { .. } => "l land  L target",
@@ -71,11 +71,11 @@ priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow) needs { Acti
         },
         .Repo(i) => {
             let r = snap.repos[i]
-            slot_line(mut v, "Base ${r.base_ref ?? "default"}  ·  sccache ${r.sccache ?? "auto"}", soft())
+            slot_line(mut v, "Base ${r.base_ref ?? "default"}  ·  sccache ${pool_label(r.sccache ?? .Auto)}", soft())
             slot_line(mut v, "n standalone slot  N spawn agent in slot", sky())
             slot_line(mut v, "+ enroll  e edit repo  X remove repo", sky())
         },
-        .Warning(i) => slot_line(mut v, "Unavailable · ${snap.unavailable[i].reason}", amber()),
+        .Warning(i) => slot_line(mut v, "Unavailable · ${snap.unavailable_repos[i].reason}", amber()),
         .Folder(_) => slot_line(mut v, "+ enroll this folder", mint()),
     }
 }

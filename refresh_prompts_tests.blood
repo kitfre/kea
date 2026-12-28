@@ -41,8 +41,9 @@ test "refresh prompts: review all three layers without writing, re-list on confi
         let .Ok(fresh) = calls.try_recv() else { assert false; return }
         assert fresh.line == review.line
         let .Ok(write) = calls.try_recv() else { assert false; return }
-        let .ChannelSetPrompts { channel, session_id, prompts } = std.json.decode<Request>(write.line)? else { assert false; return }
-        assert channel == target.room && session_id == client.session && prompts == .Some(move defaults)
+        let .ChannelSetPrompts { channel, session_id, prompts } = std.json.decode<cant_client.DaemonRequest>(write.line)? else { assert false; return }
+        assert channel == target.room && session_id == .Some(client.session.clone())
+        assert prompts is .Some(p) && p.common == defaults.common && p.peer == defaults.peer && p.steward == defaults.steward
         assert calls.try_recv() is .Err(.Empty)
     }
 }

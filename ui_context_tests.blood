@@ -70,7 +70,7 @@ test "sidebar cards keep their height and focused session through completion and
         assert app.row(1).contains("@fern") && app.row(5).contains("@ash") && !app.contains("ACTIVITY")
         let _ = d.key(tui.KeyEvent { code: 'a' })
         fern.status = "idle"
-        for i in 10u64..22u64 { fern.available_models.push(ModelOption { id: "m$i", label: "Model $i" }) }
+        for i in 10u64..22u64 { fern.available_models.push(cant_client.ModelOption { id: "m$i", label: "Model $i" }) }
         let _ = d.live.upsert_session(move fern, 2)
         d.ctx.next_history = .None
         let _ = app.draw { mut v => context_panel(mut v, mut d, 34, true) }

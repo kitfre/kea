@@ -1,46 +1,9 @@
 namespace kea
 
-@derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-priv enum BounceRpc {
-    ChannelBouncePreview { channel_id: str },
-    ChannelBounce { channel_id: str, revision: str, documents: Vec<str> },
-}
-
-@derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-priv enum BounceReply {
-    ChannelBouncePlan { channel_id: str, revision: str, agents: Vec<BounceAgent> },
-    ChannelBounced { channel_id: str, agents: Vec<BounceAgent> },
-    Error { message: str },
-}
-
-@derive(Copy, Eq, std.Json)
-@std.Json(rename_all: "snake_case")
-enum BounceRole { Peer, Steward }
-
-@derive(std.Json)
-@std.Json(tag: "kind", rename_all: "snake_case")
-enum BounceAction {
-    Restart,
-    OnWake,
-    Skip { reason: str },
-    Restarting,
-    Failed { reason: str },
-}
-
-@derive(std.Json)
-struct BounceAgent {
-    session_id: str,
-    handle: Option<str> = .None,
-    role: BounceRole,
-    action: BounceAction,
-}
-
-struct BouncePlan { revision: str, agents: Vec<BounceAgent> }
+struct BouncePlan { revision: str, agents: Vec<cant_client.BounceAgent> }
 
 // Cant owns eligibility, including skipped sessions no longer in the room.
-priv fn valid_bounce_plan(agents: Vec<BounceAgent>, room: Channel) -> bool {
+priv fn valid_bounce_plan(agents: Vec<cant_client.BounceAgent>, room: Channel) -> bool {
     let seen = Set.new<str>()
     for a in agents {
         if a.session_id.trim().is_empty() || !seen.insert(a.session_id.clone()) { return false }
@@ -55,7 +18,7 @@ priv fn valid_bounce_plan(agents: Vec<BounceAgent>, room: Channel) -> bool {
 
 // Compare by session, not position. A restart can still fail or be skipped
 // after the skill snapshot has been registered.
-priv fn valid_bounce_result(plan: Vec<BounceAgent>, agents: Vec<BounceAgent>) -> bool {
+priv fn valid_bounce_result(plan: Vec<cant_client.BounceAgent>, agents: Vec<cant_client.BounceAgent>) -> bool {
     if plan.len() != agents.len() { return false }
     let expected = Map.new<str, u64>()
     for i in 0..plan.len() { expected.insert(plan[i].session_id.clone(), i) }
@@ -72,7 +35,7 @@ priv fn valid_bounce_result(plan: Vec<BounceAgent>, agents: Vec<BounceAgent>) ->
     true
 }
 
-priv fn bounce_body(agents: Vec<BounceAgent>, review: bool) -> str {
+priv fn bounce_body(agents: Vec<cant_client.BounceAgent>, review: bool) -> str {
     let restarts = 0u64
     let failures = 0u64
     let rows = ""
@@ -100,8 +63,8 @@ priv fn bounce_body(agents: Vec<BounceAgent>, review: bool) -> str {
 }
 
 fn Client.bounce_page(client: Client, room: Channel) -> ColonPage needs { Cant } fails { Problem } {
-    let request: BounceRpc = .ChannelBouncePreview { channel_id: room.id.clone() }
-    let reply: BounceReply = client.exchange_typed(move request, SLOW_RPC_NS)?
+    let request: cant_client.DaemonRequest = .ChannelBouncePreview { channel_id: room.id.clone() }
+    let reply: cant_client.DaemonResponse = client.exchange_typed(move request, SLOW_RPC_NS)?
     match move reply {
         .Error { message } => fail Problem { reason: "Cant rejected bounce preview: ${make_preview(message, 240)}" },
         .ChannelBouncePlan { channel_id, revision, agents } => {
@@ -112,17 +75,17 @@ fn Client.bounce_page(client: Client, room: Channel) -> ColonPage needs { Cant }
             let plan = BouncePlan { revision, agents }
             ColonPage { title: "Bounce review", body, apply: .Some(.Bounce(move plan)) }
         },
-        .ChannelBounced { .. } => fail Problem { reason: "Unexpected bounce preview · check agents" },
+        _ => fail Problem { reason: "Unexpected bounce preview · check agents" },
     }
 }
 
 fn Client.apply_bounce(client: Client, target: ColonTarget, plan: BouncePlan) -> ColonPage needs { Cant } fails { Problem } {
     // Cant compares the opaque revision (including room, prompts, membership
     // and writer state) before registering skills. Never retry a stale plan.
-    let request: BounceRpc = .ChannelBounce {
+    let request: cant_client.DaemonRequest = .ChannelBounce {
         channel_id: target.room.clone(), revision: plan.revision.clone(), documents: workbench_skills(),
     }
-    let reply: BounceReply = client.exchange_typed(move request, SLOW_RPC_NS)?
+    let reply: cant_client.DaemonResponse = client.exchange_typed(move request, SLOW_RPC_NS)?
     match reply {
         .Error { message } => return ColonPage {
             title: "Bounce rejected", body: "Cant: ${make_preview(message, 240)}",
@@ -132,7 +95,7 @@ fn Client.apply_bounce(client: Client, target: ColonTarget, plan: BouncePlan) ->
                 return ColonPage { title: "Bounce results", body: bounce_body(agents, false) }
             }
         },
-        .ChannelBouncePlan { .. } => {},
+        _ => {},
     }
     fail Problem { reason: "Unexpected bounce result · check agents" }
 }

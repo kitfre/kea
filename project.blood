@@ -72,7 +72,7 @@ priv fn Client.project_session(client: Client, sid: str) -> ProjectCaller needs 
 // Keep memberIds from the reply instead of projecting them away via Client.read.
 priv fn Client.project_room(client: Client, id: str, member: str) -> Channel needs { Cant } fails { Problem } {
     if id.trim().is_empty() { fail Problem { reason: "Missing project room" } }
-    let reply = client.exchange(.ChannelRead { session_id: client.session.clone(), channel: id.clone(), limit: 1 })
+    let reply = client.exchange(.ChannelRead { session_id: .Some(client.session.clone()), channel: id.clone(), limit: 1 })
         ?? fail Problem { reason: "Cannot verify project room" }
     let .ChannelMessages { channel, .. } = move reply else { fail Problem { reason: "Expected project room" } }
     if channel.id != id || channel.kind != "room" || channel.closed || channel.archived_at.is_some() || channel.ephemeral
@@ -111,7 +111,7 @@ priv fn Client.resolve_caller_root(client: Client, caller: ProjectCaller, root: 
     let .Ok(.Snapshot { snapshot }) = try client.pool_rpc(.List { repo: .Some(root.clone()) }) else {
         fail Problem { reason: "Cannot verify workspace slot" }
     }
-    for unavailable in snapshot.unavailable {
+    for unavailable in snapshot.unavailable_repos {
         if unavailable.repo == root { fail Problem { reason: "Cannot verify workspace slot" } }
     }
     for repo in snapshot.repos {

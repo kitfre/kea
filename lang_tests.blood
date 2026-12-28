@@ -32,7 +32,7 @@ test "lang: channel inheritance keeps room revision and pins, sends explicit nul
         let receipt = client.apply_lang(target, change.clone())?
         assert receipt.body.contains("Janet (inherited)") && receipt.apply.is_none() && receipt.choices.is_empty()
         let .Ok(write) = calls.try_recv() else { assert false; return }
-        assert write.line.trim() == r#"{"type":"set_backend","channel_id":"ch-7","revision":"r1","change":{"kind":"channel","guest":null}}"#
+        assert same_wire(write.line, r#"{"type":"set_backend","channel_id":"ch-7","revision":"r1","change":{"kind":"channel","guest":null}}"#)?
         assert calls.try_recv() is .Err(.Empty)
         // Even a valid-looking new guest can't confirm a different room incarnation.
         assert replies.try_send(saved.replace(":base:", ":other:")) is .Ok(_)
@@ -59,7 +59,7 @@ test "lang: Home default needs no channel, scopes the write to the reviewed revi
         let .Ok(read) = calls.try_recv() else { assert false; return }
         let .Ok(set) = calls.try_recv() else { assert false; return }
         assert read.line.trim() == r#"{"type":"backend_settings","channel_id":null}"#
-        assert set.line.trim() == r#"{"type":"set_backend","channel_id":null,"revision":"r0","change":{"kind":"default","guest":"psychoscript"}}"#
+        assert same_wire(set.line, r#"{"type":"set_backend","channel_id":null,"revision":"r0","change":{"kind":"default","guest":"psychoscript"}}"#)?
         for bad in [r#"{"type":"error","message":"Backend settings require a mixed host."}"#, LANG_ROOM, "{bad"] {
             assert replies.try_send(bad.clone()) is .Ok(_)
             let .Err(_) = try client.lang_page(home, "default janet") else { assert false; return }
@@ -129,6 +129,6 @@ test "lang: explicit primary switch checks open room and daemon again before req
         let .Ok(ping) = calls.try_recv() else { assert false; return }
         let .Ok(set) = calls.try_recv() else { assert false; return }
         assert channels.line.contains("list_channels") && ping.line.trim() == r#"{"type":"ping"}"#
-        assert set.line.trim() == r#"{"type":"set_guest_language","session_id":"kea-you","language":"monty","restart":true}"# && calls.try_recv() is .Err(.Empty)
+        assert same_wire(set.line, r#"{"type":"set_guest_language","session_id":"kea-you","language":"monty","restart":true}"#)? && calls.try_recv() is .Err(.Empty)
     }
 }

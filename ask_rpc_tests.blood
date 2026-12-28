@@ -107,7 +107,7 @@ test "Ask RPC: promote only a current private chat and confirm the in-place upda
         let req = std.json.Cursor.new(update.line)
         assert req.field("type")?.as_str()? == "channel_update" && req.field("channel")?.as_str()? == "ch-7"
         assert req.field("visibility")?.as_str()? == "private" && !req.field("ephemeral")?.as_bool()?
-        assert req.field("name")?.as_str()? == "keep-this"
+        assert req.field("name")?.as_str()? == "keep-this" && req.get_field("group")?.is_none()
         for bad in ["ephemeral", "expiry", "name", "id", "private"] {
             let other = saved.clone()
             if bad == "ephemeral" { other.ephemeral = true }

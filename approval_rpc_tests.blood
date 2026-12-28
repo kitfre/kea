@@ -33,7 +33,7 @@ test "Approval wire: load just the selected session, recheck, send the offered I
         }
         let .Ok(call) = calls.try_recv() else { assert false; return }
         let expected = r#"{"type":"session_permission_respond","session_id":"s1","request_id":"p1","option_id":"accept_session"}"#
-        assert call.line == expected && calls.try_recv() is .Err(.Empty)
+        assert same_wire(call.line, expected)? && calls.try_recv() is .Err(.Empty)
     }
 }
 

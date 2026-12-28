@@ -202,7 +202,7 @@ priv fn Desk.room_slot_summary(d: Desk) -> str {
             }
         }
     }
-    for repo in d.pool.snapshot.unavailable {
+    for repo in d.pool.snapshot.unavailable_repos {
         if room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { unavailable += 1 }
     }
     let counts = Vec.new<str>()

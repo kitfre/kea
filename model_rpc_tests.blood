@@ -22,7 +22,7 @@ test "Model RPC: expand every safe harness and switch by exact driver + rawId, n
         ]}"#) is .Ok(_)
         let options = client.model_catalog()?
         let .Ok(list) = calls.try_recv() else { assert false; return }
-        assert list.line == "{\"type\":\"models_list\"}"
+        assert list.line == "{\"type\":\"models_list\",\"refresh\":false}"
         assert options.len() == 3
         assert options[0].driver == "pi" && options[0].id == "labs/spark" && options[0].provider == "labs"
         assert options[2].driver == "pi" && options[2].id == "beta/spark" && options[2].provider == "beta"
@@ -35,7 +35,7 @@ test "Model RPC: expand every safe harness and switch by exact driver + rawId, n
         let session = client.set_model("s1", pick.driver, pick.id)?
         assert session.driver == "agy" && session.model is .Some("spark-high")
         let .Ok(set) = calls.try_recv() else { assert false; return }
-        assert set.line == "{\"type\":\"session_set_model\",\"session_id\":\"s1\",\"driver\":\"agy\",\"model\":\"spark-high\"}"
+        assert same_wire(set.line, "{\"type\":\"session_set_model\",\"session_id\":\"s1\",\"driver\":\"agy\",\"model\":\"spark-high\",\"force\":false}")?
         assert calls.try_recv() is .Err(.Empty)
     }
 }

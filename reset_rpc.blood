@@ -3,17 +3,6 @@ namespace kea
 enum ResetReceipt { Agent(Session), Removed, Pruned { removed: Vec<str>, failure: Option<ResetFailure> }, Room }
 struct ResetFailure { reason: str, uncertain: bool = false }
 
-// A separate tag is the retention guarantee: an older daemon must reject
-// the request, not ignore an unknown field and discard Notes.
-@derive(std.Json)
-@std.Json(tag: "type", rename_all: "snake_case")
-priv enum ResetRpc {
-    SessionReset { session_id: str },
-    SessionRemove { session_id: str },
-    ChannelReset { session_id: str, channel_id: str },
-    ChannelResetKeeping { session_id: str, channel_id: str, keep_key: str },
-}
-
 @derive(std.Json)
 priv struct ResetChannel { id: str }
 
@@ -26,7 +15,7 @@ priv enum ResetReply {
     Error { message: str },
 }
 
-priv fn Client.reset_exchange(client: Client, rpc: ResetRpc) -> ResetReply needs { Cant } fails { ResetFailure } {
+priv fn Client.reset_exchange(client: Client, rpc: cant_client.DaemonRequest) -> ResetReply needs { Cant } fails { ResetFailure } {
     // The reset may already have committed. Never retry, including on EOF.
     let bytes = Cant.exchange(client.socket, std.json.encode(rpc), SLOW_RPC_NS) ?? {
         fail ResetFailure { uncertain: true, reason: "Outcome unknown · Cant unavailable" }
@@ -67,7 +56,7 @@ priv fn Client.remove_peer(client: Client, room: str, session: str, check: PeerC
 fn Client.reset(client: Client, request: ResetRequest) -> ResetReceipt needs { Cant } fails { ResetFailure } {
     if client.session != session_id(client.handle) { fail ResetFailure { reason: "Reset requires the local human session" } }
     if !request.room.starts_with("ch-") || request.room.len() <= 3 { fail ResetFailure { reason: "Invalid room ID" } }
-    let rpc: ResetRpc = match request.target {
+    let rpc: cant_client.DaemonRequest = match request.target {
         .Agent { session, handle } => {
             if session.trim().is_empty() || session == client.session || handle.trim().is_empty() {
                 fail ResetFailure { reason: "Invalid agent target" }

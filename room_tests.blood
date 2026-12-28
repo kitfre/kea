@@ -189,7 +189,7 @@ test "acknowledging an earlier-positioned reply leaves its offscreen follow-up n
     let room = fixture(1)
     room.messages.push(Message { seq: 6, sender: "oak", author: "oak", ms: 0, body: "Follow-up" })
     room.messages.push(Message { seq: 7, sender: "fern", author: "fern", ms: 0, body: "Reply",
-        reply_position: .Some(ReplyPosition { after_seq: 5, ordinal: 1 }) })
+        reply_position: .Some(cant_client.ReplyPosition { after_seq: 5, ordinal: 1 }) })
     d.refresh(move room)
     d.layout(30, 4)
     assert d.stream.row(d.stream.top() + 2).at.seq == 7
@@ -230,7 +230,7 @@ test "grouped messages remain individual jump targets across a live insertion an
     d.stream.jump(false)
     assert d.stream.row(d.stream.top()).at.seq == 2
     d.live.replies.push(LiveReply { session: "oak", author: "oak", channel: "ch-7", text: "Hi",
-        position: .Some(ReplyPosition { after_seq: 1, ordinal: 1 }) })
+        position: .Some(cant_client.ReplyPosition { after_seq: 1, ordinal: 1 }) })
     d.stream.live_dirty = true
     d.layout(30, 2)
     assert d.stream.lead(0) is .Some(first) && first.tail
@@ -256,8 +256,8 @@ test "activity requires a working member and never moves the selection" {
 }
 
 test "a Cant send keeps the local human identity and encodes literal text as one frame" {
-    let request = Request.ChannelSend {
-        session_id: session_id("Fern.Field"), handle: "Fern.Field", target: "ch-7", body: "a\n\"b\"",
+    let request = cant_client.DaemonRequest.ChannelSend {
+        session_id: .Some(session_id("Fern.Field")), handle: .Some("Fern.Field"), target: "ch-7", body: "a\n\"b\"",
     }
     let wire = std.json.encode(request)
     assert !wire.contains("\n")
@@ -354,7 +354,7 @@ test "streaming replies render markdown inline, keep a paused reader anchored, a
         committed.messages.push(Message { seq: 15, author: "you", sender: "kea-you", body: "follow up", ms: 0 })
         committed.messages.push(Message {
             seq: 16, author: "steward", sender: "sess-1", body: "Hello **world**", ms: 0,
-            reply_position: .Some(ReplyPosition { after_seq: 14, ordinal: 1 }),
+            reply_position: .Some(cant_client.ReplyPosition { after_seq: 14, ordinal: 1 }),
         })
         d.refresh(move committed)
         assert d.live.replies.is_empty()
@@ -439,7 +439,7 @@ test "unscoped channel_updated counts distinct foreign messages once and ignores
 }
 
 test "SessionCancel encodes cleanly on the wire" {
-    let wire = std.json.encode(Request.SessionCancel { session_id: "sess-1" })
+    let wire = std.json.encode(cant_client.DaemonRequest.SessionCancel { session_id: "sess-1" })
     let json = std.json.Cursor.new(wire)
     assert json.field("type")?.as_str()? == "session_cancel"
     assert json.field("session_id")?.as_str()? == "sess-1"
@@ -556,8 +556,8 @@ test "context panel guards model switch when busy, picks models when idle, and r
         id: "s-1", status: "running", driver: "agy", model: .Some("gemini-4-neon"),
         channel: .Some("ch-7"), handle: .Some("steward"), role: "steward",
         available_models: [
-            ModelOption { id: "gemini-4-neon", label: "Gemini Neon" },
-            ModelOption { id: "claude-opus-5-5", label: "Claude Opus" },
+            cant_client.ModelOption { id: "gemini-4-neon", label: "Gemini Neon" },
+            cant_client.ModelOption { id: "claude-opus-5-5", label: "Claude Opus" },
         ],
     }
     let _ = d.live.upsert_session(move s1, 1)
@@ -627,16 +627,16 @@ test "new rooms start without a project; agent defaults and Cant RPCs stay intac
     assert spawn_role_name(d.ctx.spawn_role) == "peer"
 
     // Wire encoding parity for ChannelOpen, SessionStart, Conversation.HistoryPage, SearchMessages.
-    let w_open = std.json.encode(Request.ChannelOpen {
-        name: .Some("feature-x"), workspaces: [ChannelWorkspace { path: "/repo/demo" }],
-        session_id: "kea-you", handle: "you", cwd: "/repo/demo",
+    let w_open = std.json.encode(cant_client.DaemonRequest.ChannelOpen {
+        name: .Some("feature-x"), workspaces: [cant_client.ChannelWorkspace { path: "/repo/demo" }],
+        session_id: .Some("kea-you"), handle: .Some("you"), cwd: .Some("/repo/demo"),
     })
     assert std.json.Cursor.new(w_open).field("type")?.as_str()? == "channel_open"
-    let w_start = std.json.encode(Request.SessionStart {
-        driver: "agy", cwd: "/repo/demo", channel: .Some("ch-7"), handle: .None, role: "steward",
+    let w_start = std.json.encode(cant_client.DaemonRequest.SessionStart {
+        driver: "agy", cwd: "/repo/demo", channel: .Some("ch-7"), handle: .None, role: .Steward,
     })
     assert std.json.Cursor.new(w_start).field("type")?.as_str()? == "session_start"
-    let w_hist = std.json.encode(Request.Conversation {
+    let w_hist = std.json.encode(cant_client.DaemonRequest.Conversation {
         session_id: "kea-you", handle: "you",
         request: .HistoryPage { channel_id: "ch-7", before_seq: .Some(10), limit: 80 },
     })
@@ -856,7 +856,7 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         assert d.key(tui.KeyEvent { code: ',' }) == .LoadStatus
         assert d.mode is .Config && d.cfg.tab is .Room
         assert d.key(tui.KeyEvent { code: 'v' }) == .ToggleVisibility
-        assert d.plan(.ToggleVisibility) is .Some(.UpdateRoom { visibility: .Some("public"), .. })
+        assert d.plan(.ToggleVisibility) is .Some(.UpdateRoom { visibility: .Some(.Public), .. })
 
         // Switch to Prompts tab ('2'), edit Steward prompt, insert newline, save with Ctrl+S.
         let _ = d.key(tui.KeyEvent { code: '2' })
@@ -892,9 +892,9 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         assert frame.contains("SKILL · kea-extensions") && frame.contains("Hello ")
 
         // Wire check for Cant SkillRequest::List scope JSON shape: {"room":"ch-7"}.
-        let wire = std.json.encode(SkillsWire {
+        let wire = std.json.encode(cant_client.DaemonRequest.Skills {
             session_id: "kea-you",
-            request: SkillReq.List { scope: ScopeRoom { room: "ch-7" }, cwd: "/repo" },
+            request: .List { scope: .Room("ch-7"), cwd: "/repo" },
         })
         let j = std.json.Cursor.new(wire)
         assert j.field("type")?.as_str()? == "skills"

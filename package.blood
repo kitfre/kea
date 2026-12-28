@@ -5,6 +5,15 @@ Package {
     ffi: Ffi { symbols: ["getpid", "kea_voice_start", "kea_voice_poll", "kea_voice_signal"] }
     entry: "kea.main"
     deps: [
+        Dep {
+            name: "cant_client"
+            source: .Git {
+                url: "https://github.com/kitfre/cant.git"
+                rev: "492344c7892b39fbdf795d90ecfcfd90bc1bc3c2"
+                path: "clients/blood"
+            }
+            caps: [.Net, .Clock, .Random, .Env]
+        }
         Dep { name: "kea_ext", caps: [] }
         Dep { name: "kea_host", caps: [], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
