@@ -24,6 +24,12 @@ test "bundled Usage updates its chart query, reflows without another read and fe
         d.resize_usage(runtime, small)
         assert !d.usage.dashboard.split && d.usage.dashboard.window is .Quarter
         assert d.usage.dashboard.metric is .Turns && d.usage.dashboard.grouping is .Model
+        let groups: Vec<kea_ext.Grouping> = [.Language, .Channel, .Harness]
+        for group in groups {
+            let event = d.key(tui.KeyEvent { code: 'g' })
+            assert d.resolve_usage(mut runtime, event, small) == .Stay
+            assert d.usage.dashboard.grouping == group
+        }
         assert d.usage.revision == revision
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
         assert d.resolve_usage(mut runtime, .ToggleUsage, small) == .Stay

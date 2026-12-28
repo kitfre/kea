@@ -19,6 +19,12 @@ impl Guest for Counter {
                 count = 0;
                 effect = Effect::Notice("Counter reset".into());
             }
+            Hook::Update(Event::GuestPolicy(sample)) => {
+                count = count.wrapping_add(1);
+                effect = Effect::GuestPolicy(GuestPolicyVote {
+                    guest: sample.available.into_iter().next(),
+                });
+            }
             _ => {}
         }
         let text = if req.viewport.columns < 12 {

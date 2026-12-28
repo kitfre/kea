@@ -373,13 +373,16 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
             let lead = if active { "  › " } else { "    " }
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if active { highlight() } else { base() } }) { mut v =>
                 v.text_untrusted("$lead${e.external[i]}", tui.TextOptions { width: .Fill, foreground: if active { ink() } else { soft() }, bold: active })
-                if active && width >= 26 { v.text("Enter run ", tui.TextOptions { foreground: mint() }) }
+                if e.policy_for(e.external[i]) { v.text("[guest policy] ", tui.TextOptions { foreground: mint() }) }
+                else if active && width >= 26 { v.text("Enter run ", tui.TextOptions { foreground: mint() }) }
             }
             if active { focus = v.last_node_index() }
         }
     }
     if selected is .External(i) {
-        extension_text(mut v, width, ":ext ${e.external[i]} · notices only", sky())
+        let grants = if e.policy_for(e.external[i]) { "notices + guest policy" } else { "notices only" }
+        extension_text(mut v, width, ":ext ${e.external[i]} · $grants", sky())
+        extension_text(mut v, width, "g toggles one guest policy across rooms. It can choose from offered REPL languages.", soft())
         return
     }
     if selected is .Voice { draw_voice_config(mut v, d.voice, width, compact); return }
@@ -417,7 +420,7 @@ priv fn config_footer(d: Desk, cols: u64) -> str {
         .Theme => if cols < 50 { "j/k  Enter save  r reload  c new" }
             else { "j/k preview   Enter save   r reload   c create" },
         .Extensions => if d.cfg.scroll.selection_hidden { "Enter return  PgUp/PgDn" }
-            else if d.cfg.extension is .External(_) { "Enter run  r reload  j/k select" }
+            else if d.cfg.extension is .External(_) { "Enter run  g guest policy  r reload  j/k select" }
             else if d.cfg.extension is .Voice { voice_config_help(d.voice, cols, d.cfg.scroll.limit > 0) }
             else if cols < 35 { "Space toggle  r reload" }
             else if cols < 53 || d.cfg.scroll.limit == 0 { "j/k select  Space toggle  r reload" }

@@ -62,13 +62,25 @@ fn usage_gauge(mut v: tui.View<Intent>, value: u64, peak: u64, w: u64, color: tu
 }
 
 priv fn draw_rankings(mut v: tui.View<Intent>, chart: UsageChart, dash: kea_ext.Dashboard, width: u64, count: u64) needs { ActiveTheme } {
-    usage_text(mut v, if dash.page is .Overview { "Top models" } else { "Models · ${chart.ranked.len()}" }, ink(), true)
-    usage_gap(mut v)
-    if count == 0 { usage_text(mut v, "No model data", soft()); return }
-    let peak = chart.ranked[0].value
+    let title = match dash.grouping {
+        .Language => "Top languages", .Channel => "Top channels",
+        _ => if dash.page is .Overview { "Top models" } else { "Models · ${chart.ranked.len()}" },
+    }
+    let compare = count > 0 && width >= 38 && dash.metric is .Tokens && dash.grouping is .Language | .Channel
+    let peak = if count > 0 { chart.ranked[0].value } else { 0u64 }
     let amount_w = std.num.min(width / 3, std.num.max(7u64, usage_value(peak, dash.metric).str_width() + 1))
-    let gauge_w = std.num.min(42u64, (width - amount_w) * 2 / 5)
+    let gauge_w = if compare { 16u64 } else { std.num.min(42u64, (width - amount_w) * 2 / 5) }
     let name_w = width - gauge_w - amount_w
+    if compare {
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text(title, tui.TextOptions { width: .Fixed(name_w.to_u16()), foreground: ink(), bold: true })
+            v.text("Turns", tui.TextOptions { width: .Fixed(7), align: .End, foreground: soft() })
+            v.text("Avg/turn", tui.TextOptions { width: .Fixed(9), align: .End, foreground: soft() })
+            v.text("Tokens", tui.TextOptions { width: .Fill, align: .End, foreground: soft() })
+        }
+    } else { usage_text(mut v, title, ink(), true) }
+    usage_gap(mut v)
+    if count == 0 { usage_text(mut v, "No ranking data", soft()); return }
     for i in 0..count {
         let item = chart.ranked[i]
         let color = if i < 5 { usage_tint(item.name, i, .Model) } else { soft() }
@@ -76,7 +88,11 @@ priv fn draw_rankings(mut v: tui.View<Intent>, chart: UsageChart, dash: kea_ext.
             v.text_untrusted(ui.tokens.fit(clean_one_line(item.name), name_w.saturating_sub(1), .Middle), tui.TextOptions {
                 width: .Fixed(name_w.to_u16()), foreground: if i == 0 { ink() } else { soft() }, bold: i == 0,
             })
-            usage_gauge(mut v, item.value, peak, gauge_w, color)
+            if compare {
+                let avg = token_label(item.value / std.num.max(item.turns, 1u64))
+                v.text("${item.turns}", tui.TextOptions { width: .Fixed(7), align: .End, foreground: soft() })
+                v.text(avg, tui.TextOptions { width: .Fixed(9), align: .End, foreground: color })
+            } else { usage_gauge(mut v, item.value, peak, gauge_w, color) }
             v.text(usage_value(item.value, dash.metric), tui.TextOptions { width: .Fill, align: .End, foreground: ink() })
         }
     }

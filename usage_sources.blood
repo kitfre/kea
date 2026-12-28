@@ -7,8 +7,8 @@ shareable service UsageSources {
     fn history(home: str) -> UsageHistory;
 }
 
-layer UsageSources.Live: UsageSources needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+layer UsageSources.Live(cant: str): UsageSources needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     fn probe(kind: ProbeKind) -> ProbeResult { run_probe(kind) }
     fn claude(home: str, now: u64) -> Quota { read_claude_quota(home, now) }
-    fn history(home: str) -> UsageHistory { read_usage_history(home) }
+    fn history(home: str) -> UsageHistory { read_usage_history(home, cant) }
 }

@@ -103,7 +103,9 @@ priv fn usage_ticks(p: UsagePlot, labels: Vec<str>) -> str {
 fn draw_activity(mut v: tui.View<Intent>, p: UsagePlot, chart: UsageChart, dash: kea_ext.Dashboard) needs { ActiveTheme } {
     let window = match dash.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
     let metric = match dash.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
-    let group = if dash.grouping is .Harness { "harness" } else { "model" }
+    let group = match dash.grouping {
+        .Harness => "harness", .Model => "model", .Language => "language", .Channel => "channel",
+    }
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.span("$metric by $group", tui.Style { foreground: ink(), bold: true })
         v.span("  $window  ", tui.Style { foreground: sky() })

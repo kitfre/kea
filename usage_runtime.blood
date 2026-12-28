@@ -1,15 +1,31 @@
 namespace kea
 
+// Only UI actions belong in copyable Intents, never a policy sample.
+@derive(Copy, Eq)
+enum UsageAction { Opened, Select(kea_ext.Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate }
+
+priv fn UsageAction.event(action: UsageAction) -> kea_ext.Event {
+    match action {
+        .Opened => .Opened, .Select(page) => .Select(page), .CycleWindow => .CycleWindow,
+        .CycleMetric => .CycleMetric, .CycleGrouping => .CycleGrouping,
+        .Refresh => .Refresh, .Activate => .Activate,
+    }
+}
+
 // Owned by the event loop, not the copyable UI model. Survives reconnects.
 linear struct ExtensionRuntime {
     plugin: Option<kea_host.Plugin>,
     voice: Option<kea_host.Plugin> = .None,
     compaction: Option<kea_host.Plugin> = .None,
     external: Option<kea_host.Plugin> = .None,
+    policy: Option<kea_host.Plugin> = .None,
+    policy_ticket: u64 = 0,
+    policy_name: str = "",
 }
 
 fn ExtensionRuntime.close(move runtime: ExtensionRuntime) needs { kea_host.Wasm } {
-    let ExtensionRuntime { plugin, voice, compaction, external } = move runtime
+    let ExtensionRuntime { plugin, voice, compaction, external, policy, .. } = move runtime
+    if move policy is .Some(p) { kea_host.Plugin.close(move p) }
     if move external is .Some(p) { kea_host.Plugin.close(move p) }
     if move compaction is .Some(p) { kea_host.Plugin.close(move p) }
     if move voice is .Some(p) { kea_host.Plugin.close(move p) }
@@ -95,9 +111,9 @@ fn Desk.resolve_usage(mut d: Desk, mut runtime: ExtensionRuntime, input: Intent,
         if before != d.extensions.enabled { d.reset_usage(mut runtime) }
         return .Stay
     }
-    let .UsageEvent(event) = input else { return input }
+    let .UsageEvent(action) = input else { return input }
     let .Some(p) = std.mem.replace(mut runtime.plugin, .None) else { return .Stay }
-    let frame = try { p.dispatch(event, size)? } catch {
+    let frame = try { p.dispatch(action.event(), size)? } catch {
         err => { kea_host.Plugin.close(move p); d.usage_fault(err); return .Stay },
     }
     runtime.install(.Some(move p))

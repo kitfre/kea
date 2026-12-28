@@ -23,7 +23,13 @@ fn fault(code: i64) -> Fault {
 }
 
 @derive(Copy)
-pub struct Grants { notices: bool = false, usage: bool = false, voice: bool = false, compaction: bool = false }
+pub struct Grants {
+    notices: bool = false,
+    usage: bool = false,
+    voice: bool = false,
+    compaction: bool = false,
+    guest_policy: bool = false,
+}
 
 pub linear struct Plugin {
     priv handle: i64,
@@ -102,11 +108,17 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
     if grants.compaction && hook is .Update(.Compaction(_)) {
         if !(reply.effect is .Compaction(_)) || reply.view.text != "" { fail .BadReply }
     }
+    if hook is .Update(.GuestPolicy(_)) && !(reply.effect is .GuestPolicy(_)) { fail .BadReply }
     match reply.effect {
         .None => (),
         .Notice(text) => {
             if !grants.notices || grants.voice || hook is .Render { fail .Denied }
             check_label(text)?
+        },
+        .GuestPolicy(vote) => {
+            let .Update(.GuestPolicy(sample)) = hook else { fail .Denied }
+            if !grants.guest_policy { fail .Denied }
+            if vote.guest is .Some(id) && !sample.available.contains(id) { fail .Denied }
         },
         .Compaction(plan) => {
             let .Update(.Compaction(sample)) = hook else { fail .Denied }
@@ -129,7 +141,8 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
 priv fn Plugin.invoke(plugin: Plugin, hook: kea_ext.Hook, viewport: kea_ext.Viewport)
     -> kea_ext.Reply needs { Wasm } fails { Fault } {
     if hook is .Update(.Compaction(_)) && !plugin.grants.compaction { fail .Denied }
-    let request = kea_ext.Request { state: plugin.state.clone(), hook, viewport }.encode()
+    if hook is .Update(.GuestPolicy(_)) && !plugin.grants.guest_policy { fail .Denied }
+    let request = kea_ext.Request { state: plugin.state.clone(), hook: hook.clone(), viewport }.encode()
     let output = std.bytes.Bytes.zeroed(4096)
     let n = Wasm.call(plugin.handle, request, mut output.slice_mut(0, 4096))
     if n < 0 { fail fault(n.to_i64()) }
@@ -145,7 +158,7 @@ pub fn Plugin.render(plugin: Plugin, viewport: kea_ext.Viewport) -> kea_ext.View
 
 pub fn Plugin.dispatch(mut plugin: Plugin, event: kea_ext.Event, viewport: kea_ext.Viewport)
     -> Frame needs { Wasm } fails { Fault } {
-    let reply = plugin.invoke(.Update(event), viewport)?
+    let reply = plugin.invoke(.Update(event.clone()), viewport)?
     // Commit only once the entire response, including the effect, is authorized.
     plugin.state = .Some(move reply.state)
     Frame { view: move reply.view, effect: move reply.effect }

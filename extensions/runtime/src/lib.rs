@@ -23,6 +23,9 @@ use exports::kea::extension::reducer::{Reply, Request};
 
 const MODULE_BYTES: usize = 64 * 1024 * 1024;
 const IO_BYTES: usize = 4096;
+// Leave room for a full base64 state and the rest of the 4 KiB request.
+const MAX_GUESTS: usize = 16;
+const GUEST_ID_BYTES: usize = 48;
 const FUEL: u64 = 100_000_000;
 
 #[derive(Debug)]

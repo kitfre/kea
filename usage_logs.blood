@@ -1,7 +1,7 @@
 namespace kea
 
 @derive(Copy)
-enum UsageLog { Pi, Antigravity, Claude, Codex, CantLlm }
+enum UsageLog { Pi, Antigravity, Claude, Codex, CantLlm, CantSession }
 
 fn log_timestamp(value: std.json.Cursor) -> u64 {
     let n = value.as_u64() ?? 0
@@ -59,7 +59,25 @@ priv fn cant_llm_model(raw: str, fallback: str) -> str {
     log_model(part.after, fallback)
 }
 
-priv fn cant_llm_log_line(row: std.json.Cursor, now: u64) -> Option<UsageSample> {
+priv fn cant_language(raw: str) -> str {
+    let id = std.text.ascii_lower_str(log_model(raw, ""))
+    if id.is_empty() { return "" }
+    if id == "psychoscript" { return "PsychoScript" }
+    let label = std.text.ascii_upper_str(id[0..1].clone())
+    label.push(id[1..id.len()])
+    move label
+}
+
+priv fn cant_channel(row: std.json.Cursor, tagged: bool) -> str {
+    let name = log_model(row.str_or("channel_name", "") ?? "", "")
+    if !name.is_empty() { return "#$name" }
+    let id = log_model(row.str_or("channel_id", "") ?? "", "")
+    if !id.is_empty() { return move id }
+    // Old llm-usage rows predate attribution. Don't label them as unbound.
+    if tagged || !(row.str_or("session_id", "") ?? "").is_empty() { "Unbound" } else { "" }
+}
+
+priv fn cant_log_line(row: std.json.Cursor, log: UsageLog, now: u64) -> Option<UsageSample> {
     let at = log_timestamp(row.field("timestamp") ?? return .None)
     if !log_recent(at, now) { return .None }
     let driver = std.text.ascii_lower_str(row.str_or("driver", "") ?? "")
@@ -71,12 +89,15 @@ priv fn cant_llm_log_line(row: std.json.Cursor, now: u64) -> Option<UsageSample>
     let thinking = std.num.max(log_count(usage, "thinking_tokens"), log_count(usage, "thinkingTokens"))
     let read = std.num.max(log_count(usage, "cache_read_tokens"), log_count(usage, "cacheReadTokens"))
     let tokens = std.num.max(log_count(usage, "total_tokens"), log_count(usage, "totalTokens"))
+    let write = std.num.max(log_count(usage, "cache_write_tokens"), log_count(usage, "cacheWriteTokens"))
     let cost = log_cost(usage)
     if cost is .None { cost = log_cost(row) }
-    if tokens == 0 { tokens = input + output + thinking + read }
+    if tokens == 0 { tokens = input + output + thinking + read + write }
     if tokens == 0 && (cost ?? 0) == 0 { return .None }
+    let language = cant_language(row.str_or("language", "") ?? "")
+    let channel = cant_channel(row, !language.is_empty())
     .Some(UsageSample {
-        at, harness, turns: 1,
+        at, harness, turns: 1, language, channel, session_only: log is .CantSession,
         model: cant_llm_model(row.str_or("model", "") ?? "", fallback),
         tokens, cache_read: std.num.min(read, tokens), cost_micros: cost,
     })
@@ -84,12 +105,12 @@ priv fn cant_llm_log_line(row: std.json.Cursor, now: u64) -> Option<UsageSample>
 
 // Cursor validates the complete row but never builds a JSON tree for message content.
 fn usage_log_line(line: [u8], log: UsageLog, now: u64) -> Option<UsageSample> {
-    let marker = if log is .Pi | .CantLlm { "\"usage\"" } else { "_tokens\"" }
+    let marker = if log is .Pi | .CantLlm | .CantSession { "\"usage\"" } else { "_tokens\"" }
     if std.bytes.find(line, 0, line.len(), marker) == line.len() { return .None }
     let cursor = std.json.Cursor.new(line)
     let .Some(row) = cursor.next_doc() ?? .None else { return .None }
     if (row.raw() ?? return .None).len() != std.bytes.trim_ascii(line).len() { return .None }
-    if log is .CantLlm { return cant_llm_log_line(row, now) }
+    if log is .CantLlm | .CantSession { return cant_log_line(row, log, now) }
     let pi = log is .Pi
     let primary = if pi { "timestamp" } else { "created_at" }
     let at = if (row.get_field(primary) ?? .None) is .Some(t) { log_timestamp(t) }

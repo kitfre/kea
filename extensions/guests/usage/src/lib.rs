@@ -45,7 +45,9 @@ impl Guest for Usage {
                 Event::CycleGrouping => {
                     s.grouping = match s.grouping {
                         Grouping::Harness => Grouping::Model,
-                        Grouping::Model => Grouping::Harness,
+                        Grouping::Model => Grouping::Language,
+                        Grouping::Language => Grouping::Channel,
+                        Grouping::Channel => Grouping::Harness,
                     }
                 }
                 Event::Activate if s.page == Page::Sessions => effect = Effect::OpenSelected,

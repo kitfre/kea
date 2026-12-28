@@ -68,7 +68,7 @@ test "worker transfers a real counter to the modal, which follows its viewport a
             std.sync.Channel.close(loads)
             std.tasks.Task.join_ok(move task)
             let .Ok(result) = move loaded else { assert false; return }
-            d.runner.loaded(mut runtime, move result, wide)
+            d.loaded_external(mut runtime, move result, wide)
         }
         d.test_frame(mut app)
         assert app.contains("Count: 0") && d.runner.viewport.columns == 62 && d.runner.viewport.rows == 5
@@ -98,13 +98,13 @@ test "late loads are discarded after escape or replacement; an external Usage ca
         let job = LoadExternalExt { ticket: 1, name: "counter", path: "extensions/counter.wasm" }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
-        d.runner.loaded(mut runtime, job.load(), size)
+        d.loaded_external(mut runtime, job.load(), size)
         assert d.runner.phase is .Closed && runtime.external.is_none()
         d.runner = ExtRunner { ticket: 2, phase: .Loading }
-        d.runner.loaded(mut runtime, job.load(), size)
+        d.loaded_external(mut runtime, job.load(), size)
         assert d.runner.phase is .Loading && runtime.external.is_none()
         let denied = LoadExternalExt { ticket: 2, name: "usage", path: "extensions/usage.wasm" }
-        d.runner.loaded(mut runtime, denied.load(), size)
+        d.loaded_external(mut runtime, denied.load(), size)
         assert d.runner.phase is .Failed && d.runner.text == "Permission denied"
         assert runtime.external.is_none() && !d.usage.loading
     }
@@ -117,7 +117,7 @@ test "a room switch releases the installed handle and shutdown drains any undeli
         let d = Desk.new(.Some(fixture(1)))
         let job = LoadExternalExt { ticket: 1, name: "counter", path: "extensions/counter.wasm" }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
-        d.runner.loaded(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
+        d.loaded_external(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
         assert runtime.external.is_some()
         let commands = std.sync.Channel.unbounded<Command>()
         defer std.sync.Channel.release(move commands)
@@ -160,10 +160,63 @@ test "runner reports missing, symlink, invalid and oversized components without 
         for (name, reason) in [("missing", "missing"), ("link", "no symlinks"), ("bad", "Invalid Wasm"), ("large", "64 MiB")] {
             let job = LoadExternalExt { ticket: 1, name: name.clone(), path: "$dir/$name.wasm" }
             d.runner = ExtRunner { ticket: 1, phase: .Loading }
-            d.runner.loaded(mut runtime, job.load(), size)
+            d.loaded_external(mut runtime, job.load(), size)
             assert d.runner.phase is .Failed && d.runner.text.contains(reason) && runtime.external.is_none()
             let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
             assert d.runner.phase is .Closed && d.mode is .Config && d.cfg.tab is .Extensions
         }
+    }
+}
+
+test "guest policy is opt-in, shares authorized state with the runner and fences stale loads" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-policy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea/extensions")?
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["counter", "second"] {
+            let _ = std.sys.Fs.copy_file("extensions/counter.wasm", "$dir/$name.wasm")?
+        }
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions = Extensions.load()
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let loader = ExternalLoader.new()
+        defer ExternalLoader.close(move loader)
+        let size = RunnerLayout.new(80, 24).viewport
+        assert d.extensions.guest_policy.is_none()
+        assert d.extensions.vote_guest_policy(mut runtime, 1, false, ["janet"]) is .None
+        d.mode = .Config
+        d.cfg.tab = .Extensions
+        d.cfg.extension = .External(0)
+        assert d.key(tui.KeyEvent { code: 'g', kind: terminal.KEY_REPEAT }) == .Stay
+        let toggle = d.key(tui.KeyEvent { code: 'g' })
+        assert toggle == .ToggleGuestPolicy(0)
+        d.resolve_external(mut runtime, loader, toggle, size)
+        assert Extensions.load().policy_for("counter")
+        let app = tui.TestApp.new<Intent>(80, 24)
+        d.test_frame(mut app)
+        assert app.contains("[guest policy]")
+        let .Ok(job) = loader.loads.try_recv() else { assert false; return }
+        d.loaded_external(mut runtime, job.load(), size)
+        assert d.extensions.vote_guest_policy(mut runtime, std.u64.MAX, true, ["monty", "janet"]) == .Some("monty")
+        assert d.extensions.vote_guest_policy(mut runtime, 2, false, ["bad id"]) is .None
+        assert d.extensions.vote_guest_policy(mut runtime, 3, false, ["future"]) == .Some("future")
+        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), size)
+        assert d.runner.text == "Count: 2" && runtime.external.is_none()
+        let close = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        d.resolve_external(mut runtime, loader, close, size)
+        assert d.extensions.vote_guest_policy(mut runtime, 4, true, []) is .None
+        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), size)
+        assert d.runner.text == "Count: 3"
+        d.runner.close()
+        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(1), size)
+        assert Extensions.load().policy_for("second") && runtime.policy.is_none()
+        let .Ok(late) = loader.loads.try_recv() else { assert false; return }
+        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(1), size)
+        d.loaded_external(mut runtime, late.load(), size)
+        assert runtime.policy.is_none() && Extensions.load().guest_policy.is_none()
+        assert d.extensions.vote_guest_policy(mut runtime, 5, true, ["janet"]) is .None
     }
 }

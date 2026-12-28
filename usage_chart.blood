@@ -10,7 +10,7 @@ struct UsageChart {
 }
 
 struct UsageSeries { name: str, values: Vec<u64> }
-struct UsageRank { name: str, value: u64 }
+struct UsageRank { name: str, value: u64, turns: u64 = 0 }
 
 fn usage_value(value: u64, metric: kea_ext.Metric) -> str {
     match metric {
@@ -46,17 +46,16 @@ priv fn tick(window: kea_ext.Window, current: u64, ago: u64) -> str {
     "W${two(week.to_u8())}"
 }
 
-priv struct UsageRow { series: UsageSeries, total: u64 }
+priv struct UsageRow { series: UsageSeries, total: u64, turns: u64 = 0 }
 
-// Always count by model for the rankings. Only allocate bucket vectors for
-// the selected grouping, and only look up each sample's row once per group.
+// Harness keeps separate model rankings. Other views rank the chart series.
 priv struct UsageRows {
     index: Map<str, u64> = Map.new<str, u64>(),
     rows: Vec<UsageRow> = [],
     count: u64 = 0,
 }
 
-priv fn UsageRows.add(mut r: UsageRows, name: str, bucket: u64, value: u64) {
+priv fn UsageRows.add(mut r: UsageRows, name: str, bucket: u64, value: u64, turns: u64) {
     let i = r.index.lookup(name) ?? r.rows.len()
     if i == r.rows.len() {
         r.index.insert(name.clone(), i)
@@ -66,19 +65,20 @@ priv fn UsageRows.add(mut r: UsageRows, name: str, bucket: u64, value: u64) {
         r.rows.push(UsageRow { series, total: 0 })
     }
     r.rows[i].total = r.rows[i].total.saturating_add(value)
+    r.rows[i].turns = r.rows[i].turns.saturating_add(turns)
     if r.count > 0 {
         let prev = r.rows[i].series.values[bucket]
         r.rows[i].series.values[bucket] = prev.saturating_add(value)
     }
 }
 
-priv fn UsageRows.finish(move r: UsageRows, mut out: UsageChart, by_model: bool) {
+priv fn UsageRows.finish(move r: UsageRows, mut out: UsageChart, rank: bool) {
     r.rows.sort_by { a, b =>
         if a.total != b.total { return if a.total > b.total { .Less } else { .Greater } }
         std.text.cmp(a.series.name, b.series.name)
     }
     for row in move r.rows {
-        if by_model { out.ranked.push(UsageRank { name: row.series.name.clone(), value: row.total }) }
+        if rank { out.ranked.push(UsageRank { name: row.series.name.clone(), value: row.total, turns: row.turns }) }
         if r.count == 0 { continue }
         if out.series.len() < 5 {
             out.series.push(move row.series)
@@ -100,7 +100,7 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
     let out = UsageChart { note: history.note.clone() }
     for i in 0..count { out.labels.push(tick(window, current, count - 1 - i)) }
 
-    let models = UsageRows { count: if grouping is .Model { count } else { 0 } }
+    let ranked = UsageRows { count: if grouping is .Harness { 0 } else { count } }
     let harnesses = UsageRows { count }
     let tokens = 0u64
     let turns = 0u64
@@ -113,6 +113,12 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
         if e.at > history.now.saturating_add(300) { continue }
         let age = current.saturating_sub(ordinal(e.at, window))
         if age >= count { continue }
+        // Filter once, before totals, cost coverage, rankings or buckets.
+        let name = match grouping {
+            .Harness | .Model => if e.session_only { continue } else { e.model },
+            .Language => if e.language.is_empty() { continue } else { e.language },
+            .Channel => if e.channel.is_empty() { continue } else { e.channel },
+        }
         let bucket = count - 1 - age
         tokens = tokens.saturating_add(e.tokens)
         turns = turns.saturating_add(e.turns)
@@ -125,10 +131,10 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
             if metric is .Cost { continue }
         }
         let value = match metric { .Tokens => e.tokens, .Turns => e.turns, .Cost => e.cost_micros ?? 0 }
-        models.add(e.model, bucket, value)
-        if grouping is .Harness { harnesses.add(e.harness, bucket, value) }
+        ranked.add(name, bucket, value, e.turns)
+        if grouping is .Harness { harnesses.add(e.harness, bucket, value, e.turns) }
     }
-    models.finish(mut out, true)
+    ranked.finish(mut out, true)
     if grouping is .Harness { harnesses.finish(mut out, false) }
     out.total = match metric { .Tokens => tokens, .Turns => turns, .Cost => cost }
     let share = std.num.min(cache, tokens).to_f64() / std.num.max(tokens, 1u64).to_f64()
@@ -136,10 +142,18 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
     let amount = if priced { usage_value(cost, .Cost) } else { "cost —" }
     let activity = if turns == 1 { "1 turn" } else { "$turns turns" }
     out.summary = "${token_label(tokens)} tokens · $activity · $amount · $pct% cache"
-    let note = if !priced && !missing { "No activity in this window" }
-               else if !priced { "Cost unavailable" }
-               else if missing { "Partial cost" }
-               else { "" }
+    if turns > 0 && grouping is .Language | .Channel {
+        out.summary.push(" · ${token_label(tokens / turns)} tokens/turn")
+    }
+    let note = if !priced && !missing {
+        match grouping {
+            .Language => "No Cant language usage logged in this window",
+            .Channel => "No Cant channel usage logged in this window",
+            _ => "No activity in this window",
+        }
+    } else if !priced { "Cost unavailable" }
+    else if missing { "Partial cost" }
+    else { "" }
     if !note.is_empty() {
         if !out.note.is_empty() { out.note.push(" · ") }
         out.note.push(note)

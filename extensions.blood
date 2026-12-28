@@ -10,15 +10,21 @@ struct Extensions {
     notice: str = "",
     dir: str = "",
     external: Vec<str> = [],
+    guest_policy: Option<str> = .None,
 }
 
 // Legacy files default Voice off and Compaction on. Reject unknown settings.
-@derive(Copy, Eq, std.Json)
+@derive(Eq, std.Json)
 @std.Json(deny_unknown_fields)
-struct ExtensionPrefs { usage: bool, voice: bool = false, compaction: bool = true }
+struct ExtensionPrefs {
+    usage: bool,
+    voice: bool = false,
+    compaction: bool = true,
+    @std.Json(omit_empty) guest_policy: Option<str> = .None,
+}
 
 priv fn Extensions.prefs(e: Extensions) -> ExtensionPrefs {
-    ExtensionPrefs { usage: e.enabled, voice: e.voice, compaction: e.compaction }
+    ExtensionPrefs { usage: e.enabled, voice: e.voice, compaction: e.compaction, guest_policy: e.guest_policy.clone() }
 }
 
 priv fn extension_dir() -> str needs { std.sys.Env } {
@@ -70,6 +76,7 @@ fn Extensions.load() -> Extensions needs { std.sys.Fs, std.sys.Env } {
         e.enabled = prefs.usage
         e.voice = prefs.voice
         e.compaction = prefs.compaction
+        e.guest_policy = move prefs.guest_policy
     } catch {
         std.json.Bad { .. } => e.notice = "Invalid extensions.json · r reload",
         std.sys.IoError { .. } => e.notice = "Cannot read extensions.json · r reload",
@@ -99,6 +106,7 @@ priv fn Extensions.apply_prefs(mut e: Extensions, next: ExtensionPrefs) needs { 
         e.enabled = next.usage
         e.voice = next.voice
         e.compaction = next.compaction
+        e.guest_policy = next.guest_policy.clone()
         e.notice = ""
     } catch {
         Problem { reason } => e.notice = reason.clone(),
@@ -123,4 +131,45 @@ fn Extensions.toggle_compaction(mut e: Extensions) needs { std.sys.Fs } {
     let next = e.prefs()
     next.compaction = !next.compaction
     e.apply_prefs(next)
+}
+
+fn Extensions.policy_for(e: Extensions, name: str) -> bool {
+    e.guest_policy is .Some(id) && id == name
+}
+
+fn Extensions.toggle_policy(mut e: Extensions, index: u64) needs { std.sys.Fs } {
+    if index >= e.external.len() { return }
+    let name = e.external[index]
+    let next = e.prefs()
+    next.guest_policy = if e.policy_for(name) { .None } else { .Some(name.clone()) }
+    e.apply_prefs(next)
+}
+
+// Compile off the UI thread when armed, never during a policy callback. A
+// reload or change of selection fences even a late load of the same name.
+fn Desk.prepare_guest_policy(mut d: Desk, mut runtime: ExtensionRuntime, loader: ExternalLoader) needs { kea_host.Wasm } {
+    runtime.policy_ticket += 1
+    runtime.policy_name = ""
+    if std.mem.replace(mut runtime.policy, .None) is .Some(p) { kea_host.Plugin.close(move p) }
+    let .Some(name) = d.extensions.guest_policy else { return }
+    if !d.extensions.external.contains(name) { d.extensions.notice = "Guest policy missing · r reload"; return }
+    runtime.policy_name = name.clone()
+    let job = LoadExternalExt {
+        ticket: runtime.policy_ticket, name: name.clone(), policy: true,
+        path: "${d.extensions.dir}/extensions/$name.wasm",
+    }
+    if loader.loads.try_send(move job) is .Err(_) { d.extensions.notice = "Guest policy loader busy · r reload" }
+}
+
+fn Extensions.vote_guest_policy(e: Extensions, mut runtime: ExtensionRuntime, seed: u64, peer: bool, available: Vec<str>)
+    -> Option<str> needs { kea_host.Wasm } {
+    if !e.policy_for(runtime.policy_name) || runtime.policy.is_none() { return .None }
+    // Bound the copy before encoding. The bridge also checks each ASCII ID.
+    if available.len() > 16 { return .None }
+    for id in available { if id.len() > 48 { return .None } }
+    let sample = kea_ext.GuestPolicySample { seed, peer, available: available.clone() }
+    let size = kea_ext.Viewport { columns: 0, rows: 0 }
+    let frame = dispatch_plugin(mut runtime.policy, .GuestPolicy(move sample), size) ?? return .None
+    let .GuestPolicy(vote) = move frame.effect else { return .None }
+    move vote.guest
 }

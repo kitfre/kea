@@ -1,7 +1,16 @@
 namespace kea_ext
 
-@derive(std.Json, Copy, Eq)
-pub enum Event { Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping, Refresh, Activate, Lifecycle(LifecycleEvent), Compaction(CompactionSample) }
+@derive(std.Json, Eq)
+pub struct GuestPolicySample { seed: u64, peer: bool, available: Vec<str> }
+
+@derive(std.Json)
+pub struct GuestPolicyVote { guest: Option<str> }
+
+@derive(std.Json, Eq)
+pub enum Event {
+    Opened, Next, Reset, Select(Page), CycleWindow, CycleMetric, CycleGrouping,
+    Refresh, Activate, Lifecycle(LifecycleEvent), Compaction(CompactionSample), GuestPolicy(GuestPolicySample),
+}
 
 @derive(std.Json, Copy)
 pub struct Viewport { columns: u64, rows: u64 }
@@ -14,9 +23,12 @@ pub struct View {
 }
 
 @derive(std.Json)
-pub enum Effect { None, Notice(str), Refresh, OpenSelected, Lifecycle(LifecycleAction), Compaction(CompactionPlan) }
+pub enum Effect {
+    None, Notice(str), Refresh, OpenSelected,
+    Lifecycle(LifecycleAction), Compaction(CompactionPlan), GuestPolicy(GuestPolicyVote),
+}
 
-@derive(std.Json, Copy)
+@derive(std.Json)
 pub enum Hook { Update(Event), Render }
 
 pub struct Request {
@@ -40,7 +52,7 @@ pub fn Request.encode(req: Request) -> str {
         .Some(bytes) => .Some(std.enc.base64_str(bytes.view_of(), .Standard)),
         .None => .None,
     }
-    std.json.encode(WireRequest { state: move state, hook: req.hook, viewport: req.viewport })
+    std.json.encode(WireRequest { state: move state, hook: req.hook.clone(), viewport: req.viewport })
 }
 
 pub fn Reply.encode(reply: Reply) -> str {

@@ -48,6 +48,12 @@ match req.hook {
         count = 0;
         effect = Effect::Notice("Counter reset".into());
     }
+    Hook::Update(Event::GuestPolicy(sample)) => {
+        count = count.wrapping_add(1);
+        effect = Effect::GuestPolicy(GuestPolicyVote {
+            guest: sample.available.into_iter().next(),
+        });
+    }
     _ => {}
 }
 ```
@@ -257,8 +263,8 @@ rescan, select `counter` with `j` or `k` and press `Enter`. You can
 also type `:ext counter` in Read mode. The name comes from the file
 without `.wasm`. Press `n` for the next number, `r` to reset and
 `Esc` to close. Try copying `counter-py.wasm` into the same directory
-and opening it with `:ext counter-py`. Each time you open a counter
-it starts at zero.
+and opening it with `:ext counter-py`. By default each time you open a
+counter it starts at zero.
 
 ## Who can show a notice?
 
@@ -266,6 +272,18 @@ Kea checks the whole reply against the permissions it gave the
 component, called `Grants`. A component from disk can ask for a
 notice on an update. If it asks Kea to refresh usage instead, Kea
 rejects the whole reply, including the change to the count.
+
+You can give one disk component the **guest policy** grant. In
+Extensions, press `g` on its name. Press `g` again to turn it off,
+or on a different name to switch. Kea saves this choice by name
+across rooms. Only choose a file you trust. The component stays
+loaded so `:ext` can show its state until you reload, change the
+policy or quit.
+
+On a guest policy update, a component can vote for one of the offered
+REPL languages or abstain. The Rust counter counts these updates and
+chooses the first offer. Kea rejects votes on other events or on
+render. Cant does not send these updates to Kea yet.
 
 Kea runs components up to 64 MiB in Wasmtime. It gives each start
 and each call 100 million units of fuel to spend on Wasm instructions.
@@ -284,7 +302,17 @@ and the bundled components and clears the temporary room cap.
 
 Usage and Compaction start on. Press `u` in Read mode for Usage.
 Opening it or pressing `r` can contact providers through their
-command-line tools. Voice starts off. Press `v` in Extensions to
+command-line tools. In Overview, press `g` to cycle through Harness,
+Model, Language and Channel. `t` changes the window and `m` switches
+between tokens, turns and cost.
+
+Harness and Model count local harness logs and Cant's logged LLM
+calls. Language and Channel count only attributed Cant sessions and
+LLM calls. Kea never adds session records to the matching harness
+logs. With Tokens selected, compare turns and average tokens per
+turn in the rankings when space permits.
+
+Voice starts off. Press `v` in Extensions to
 review setup. If you record with `v` in Read mode, `Tab` stops for
 draft review, `n` saves a new room note without changing your draft,
 and `Esc` cancels. **Space or Enter stops and sends**

@@ -292,6 +292,7 @@ priv fn Desk.extension_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
     if c == 'r' { return .ReloadUsage }
+    if c == 'g' && key.mods == 0 && current is .External(i) { return .ToggleGuestPolicy(i) }
     if c == terminal.KEY_ENTER && current is .External(i) { return .LoadExternalExt(i) }
     if c == ' ' {
         return match current { .Usage => .ToggleUsage, .Voice => .ToggleVoice, .Compaction => .ToggleCompaction, .External(_) => .Stay }

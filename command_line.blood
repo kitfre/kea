@@ -58,7 +58,9 @@ fn Desk.command_choices(d: Desk, query: str) -> Vec<LineChoice> {
         items.push(LineChoice { name: "ext", hint: "Extensions · :ext <name> to run", action: .Extensions })
         if query.starts_with("ext") {
             for i in 0..d.extensions.external.len() {
-                items.push(LineChoice { name: "ext ${d.extensions.external[i]}", hint: "Run · notices only", action: .RunExternal(i) })
+                let name = d.extensions.external[i]
+                let hint = if d.extensions.policy_for(name) { "Run · guest policy" } else { "Run · notices only" }
+                items.push(LineChoice { name: "ext $name", hint, action: .RunExternal(i) })
             }
         }
         items.push(LineChoice { name: "usage", hint: "u  Usage", action: .Shortcut('u') })

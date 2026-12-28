@@ -2,8 +2,8 @@ namespace kea
 
 // One compiler at a time, with at most one queued request. A separate return
 // channel transfers ownership of live handles without making every Outcome linear.
-struct LoadExternalExt { ticket: u64, name: str, path: str }
-linear struct ExternalExtLoaded { ticket: u64, reply: Result<kea_host.Plugin, Problem> }
+struct LoadExternalExt { ticket: u64, name: str, path: str, policy: bool = false }
+linear struct ExternalExtLoaded { ticket: u64, policy: bool, reply: Result<kea_host.Plugin, Problem> }
 linear struct ExternalLoader {
     loads: std.sync.Channel<LoadExternalExt>,
     results: std.sync.Channel<ExternalExtLoaded>,
@@ -28,21 +28,21 @@ fn ExternalLoader.close(move loader: ExternalLoader) needs { kea_host.Wasm } {
     std.sync.Channel.close_drain(move results) { move result => ExternalExtLoaded.discard(move result) }
 }
 
-priv fn load_external(path: str) -> kea_host.Plugin needs { std.sys.Fs, kea_host.Wasm } fails { Problem } {
+priv fn load_external(path: str, policy: bool) -> kea_host.Plugin needs { std.sys.Fs, kea_host.Wasm } fails { Problem } {
     let limit = 64u64 * 1024 * 1024
     let meta = std.sys.Fs.lstat(path) ?? fail Problem { reason: "File missing or inaccessible" }
     if !(meta.kind is .File) { fail Problem { reason: "Expected regular file · no symlinks" } }
     if meta.len > limit { fail Problem { reason: "File exceeds 64 MiB" } }
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? fail Problem { reason: "Cannot read component" }
-    try { kea_host.load(bytes.view_of(), kea_host.Grants { notices: true })? } catch {
+    try { kea_host.load(bytes.view_of(), kea_host.Grants { notices: true, guest_policy: policy })? } catch {
         kea_host.Fault.InvalidModule => fail Problem { reason: "Invalid Wasm component" },
         fault => fail Problem { reason: guest_fault(fault) },
     }
 }
 
 fn LoadExternalExt.load(job: LoadExternalExt) -> ExternalExtLoaded needs { std.sys.Fs, kea_host.Wasm } {
-    let reply = try load_external(job.path)
-    ExternalExtLoaded { ticket: job.ticket, reply: move reply }
+    let reply = try load_external(job.path, job.policy)
+    ExternalExtLoaded { ticket: job.ticket, policy: job.policy, reply: move reply }
 }
 
 fn external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.Channel<ExternalExtLoaded>, waker: terminal.Waker)

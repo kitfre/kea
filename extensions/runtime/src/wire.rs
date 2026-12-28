@@ -20,11 +20,26 @@ fn unwrap_case(value: &mut Value) -> Result<(), Error> {
     Ok(())
 }
 
+fn valid_guest_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= super::GUEST_ID_BYTES
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Request, Error> {
     let mut req: Input = serde_json::from_slice(bytes).map_err(|_| Error::Reply)?;
     unwrap_case(&mut req.hook)?;
     if let Some(event) = req.hook.get_mut("Update") {
         unwrap_case(event)?;
+    }
+    let hook = serde_json::from_value(req.hook).map_err(|_| Error::Reply)?;
+    if let Hook::Update(Event::GuestPolicy(sample)) = &hook
+        && (sample.available.len() > super::MAX_GUESTS
+            || !sample.available.iter().all(|id| valid_guest_id(id)))
+    {
+        return Err(Error::Reply);
     }
     Ok(Request {
         state: req
@@ -32,7 +47,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, Error> {
             .map(|s| STANDARD.decode(s))
             .transpose()
             .map_err(|_| Error::Reply)?,
-        hook: serde_json::from_value(req.hook).map_err(|_| Error::Reply)?,
+        hook,
         viewport: req.viewport,
     })
 }
@@ -47,6 +62,7 @@ struct Output {
 pub fn encode(reply: Reply, cap: usize) -> Result<Vec<u8>, Error> {
     if reply.state.len() > IO_BYTES
         || matches!(&reply.effect, Effect::Notice(s) if s.len() > IO_BYTES)
+        || matches!(&reply.effect, Effect::GuestPolicy(GuestPolicyVote { guest: Some(id) }) if id.len() > super::GUEST_ID_BYTES)
     {
         return Err(Error::Limit);
     }

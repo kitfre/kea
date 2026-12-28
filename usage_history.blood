@@ -9,6 +9,10 @@ struct UsageHistory {
 
 struct UsageSample {
     at: u64,
+    // Only Cant records get attribution. Session rows overlap the harness logs.
+    language: str = "",
+    channel: str = "",
+    session_only: bool = false,
     harness: str,
     model: str,
     tokens: u64,
@@ -55,6 +59,7 @@ priv fn LogScan.collect(mut scan: LogScan, dir: std.os.DirFd, path: str, depth: 
         let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? continue
         let meta = std.sys.stat_meta(st)
         if meta.kind is .Dir {
+            if scan.log is .CantLlm | .CantSession { continue }
             if std.text.contains(name, "--tmp-") { continue }
             let descend = if scan.log is .Antigravity {
                 depth == 0 || (depth == 1 && name == ".system_generated") || (depth == 2 && name == "logs")
@@ -91,6 +96,9 @@ priv fn LogScan.read_tail(mut scan: LogScan, file: LogCandidate, mut history: Us
     defer std.os.close_quiet(move fd)
     let meta = std.sys.Fs.stat_fd(fd) ?? return
     if !(meta.kind is .File) { return }
+    if scan.log is .CantLlm | .CantSession {
+        if meta.mode & 0o777 != 0o600 { return }
+    }
     let take = std.num.min(meta.len, std.num.min(scan.bytes, 4 * 1024 * 1024))
     scan.bytes -= take
     let buf = std.bytes.Bytes.new()
@@ -139,13 +147,23 @@ priv fn scan_usage_root(path: str, log: UsageLog, mut history: UsageHistory) nee
     }
 }
 
-fn read_usage_history(home: str) -> UsageHistory needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+fn cant_data_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("CANT_DATA_DIR") is .Some(dir) && dir.starts_with("/") { return dir.clone() }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(dir) && dir.starts_with("/") { return "$dir/cant" }
+    if home.starts_with("/") { "$home/.local/share/cant" } else { "" }
+}
+
+fn read_usage_history(home: str, cant: str) -> UsageHistory needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let now = quota_now()
     let history = UsageHistory { now, note: "Partial · recent local logs only" }
-    if !std.text.starts_with(home, "/") || home.len() > 1024 { return move history }
-    scan_usage_root("$home/.pi/agent/sessions", .Pi, mut history)
-    scan_usage_root("$home/.local/share/cant/driver-sessions/pi", .Pi, mut history)
-    scan_usage_root("$home/.local/share/cant/llm-usage", .CantLlm, mut history)
+    let local = home.starts_with("/") && home.len() <= 1024
+    if local { scan_usage_root("$home/.pi/agent/sessions", .Pi, mut history) }
+    if cant.starts_with("/") && cant.len() <= 1024 {
+        scan_usage_root("$cant/driver-sessions/pi", .Pi, mut history)
+        scan_usage_root("$cant/llm-usage", .CantLlm, mut history)
+        scan_usage_root("$cant/session-usage", .CantSession, mut history)
+    }
+    if !local { return move history }
     scan_usage_root("$home/.gemini/antigravity-cli/brain", .Antigravity, mut history)
     scan_usage_root("$home/.claude/projects", .Claude, mut history)
     scan_usage_root("$home/.codex/sessions", .Codex, mut history)

@@ -7,7 +7,6 @@ fn main() -> u8 {
         ProjectRunner.Live,
         HookRunner.Live,
         PeekVcs.Live,
-        UsageSources.Live,
         kea_host.Wasm,
         VoiceIO,
         Voice.Live,
@@ -39,7 +38,8 @@ fn main() -> u8 {
             let prefs = WorkbenchPrefs.load() ?? WorkbenchPrefs {}
             desk.ask.profile = move prefs.steward
             desk.nav.quick = move prefs.quick
-            run(client, mut desk)?
+            let cant = cant_data_dir(client.home)
+            provide { UsageSources.Live(cant) } { run(client, mut desk)? }
             0u8
         } catch {
             Problem { reason } => { std.sys.Stdio.eprintln(terminal.sanitize(reason)); 1u8 },
@@ -183,6 +183,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
     defer ExtensionRuntime.close(move runtime)
     defer Voice.shutdown()
     desk.reload_usage(mut runtime)
+    desk.prepare_guest_policy(mut runtime, loader)
     let feed_epoch: Option<str> = .None
     let feed_seq: Option<u64> = .None
     loop {
@@ -501,7 +502,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             d.cfg.backup = .Saving
             .Some(.Backup(.Save { target, expected, next }))
         },
-        .LoadExternalExt(_) | .ExternalEvent(_) => .None,
+        .LoadExternalExt(_) | .ExternalEvent(_) | .ToggleGuestPolicy(_) => .None,
         .ToggleVoice | .Lifecycle(_) | .ToggleUsage | .ToggleCompaction | .ReloadUsage | .UsageEvent(_) => .None, // handled with the runtime in pump
         .RefreshUsage => {
             if !d.extensions.enabled || d.usage.loading ||
@@ -819,7 +820,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         while loader.results.try_recv() is .Ok(result) {
             let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport
-            d.runner.loaded(mut runtime, move result, size)
+            d.loaded_external(mut runtime, move result, size)
             screen.rt.mark_dirty()
         }
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
@@ -900,7 +901,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let input = d.input(event, screen.rt.rx.view_of())
             d.cfg.resolve_theme()
             d.resolve_default()
-            if input is .LoadExternalExt(_) | .ExternalEvent(_) || runtime.external.is_some() {
+            if input is .LoadExternalExt(_) | .ExternalEvent(_) | .ToggleGuestPolicy(_) || runtime.external.is_some() {
                 d.resolve_external(mut runtime, loader, input, RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport)
             }
             if input is .EditPeek { edit = true; break }
@@ -916,6 +917,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let size = kea_ext.Viewport { columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64() }
             let resolved = d.resolve_voice(mut runtime, input, size)
             let intent = d.resolve_usage(mut runtime, resolved, size)
+            if input is .ReloadUsage { d.prepare_guest_policy(mut runtime, loader) }
             if intent is .Quit { return false }
             // Recheck at dispatch: a phone keyboard may shrink the PTY between size polls.
             if intent is .SetModel && screen.sync_size(host.size(), false) { d.invalidate_review() }

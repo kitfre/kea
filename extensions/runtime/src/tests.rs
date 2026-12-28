@@ -212,3 +212,29 @@ class Probe:
     let reply: Value = serde_json::from_slice(&out[..n as usize]).unwrap();
     assert_eq!(reply["view"]["text"], "isolated");
 }
+
+#[test]
+fn policy_wire_bounds_identifiers_and_fits_full_state() {
+    let request = |available: Vec<String>| {
+        serde_json::to_vec(&json!({
+            "state": "A".repeat(2731) + "=",
+            "hook": {"Update":{"0":{"GuestPolicy":{"0":{
+                "seed": u64::MAX, "peer": true, "available": available
+            }}}}},
+            "viewport": {"columns": u64::MAX, "rows": u64::MAX}
+        }))
+        .unwrap()
+    };
+    let full = request(vec!["x".repeat(GUEST_ID_BYTES); MAX_GUESTS]);
+    assert!(full.len() <= IO_BYTES);
+    assert_eq!(wire::decode(&full).unwrap().state.unwrap().len(), 2048);
+    for invalid in [
+        vec!["x".into(); MAX_GUESTS + 1],
+        vec!["x".repeat(GUEST_ID_BYTES + 1)],
+        vec![String::new()],
+        vec!["bad id".into()],
+        vec!["bad/path".into()],
+    ] {
+        assert!(wire::decode(&request(invalid)).is_err());
+    }
+}

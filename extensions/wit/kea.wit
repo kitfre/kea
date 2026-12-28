@@ -4,7 +4,7 @@ interface reducer {
     enum page { overview, models, sessions }
     enum window { day, fortnight, quarter }
     enum metric { tokens, turns, cost }
-    enum grouping { harness, model }
+    enum grouping { harness, model, language, channel }
     enum panel { activity, rankings, context, summary, quotas }
 
     /// Symbolic bindings only; usage data stays in the host.
@@ -33,15 +33,20 @@ interface reducer {
     enum pressure { normal, warning, due }
     record compaction-plan { pressure: pressure, limit: option<u64>, rotate: bool }
 
+    record guest-policy-sample { seed: u64, peer: bool, available: list<string> }
+    record guest-policy-vote { guest: option<string> }
+
     record viewport { columns: u64, rows: u64 }
     variant event {
         opened, next, reset, select(page), cycle-window, cycle-metric, cycle-grouping,
         refresh, activate, lifecycle(lifecycle-event), compaction(compaction-sample),
+        guest-policy(guest-policy-sample),
     }
     record view { text: string, dashboard: option<dashboard>, setup: option<setup> }
     variant effect {
         none, notice(string), refresh, open-selected,
         lifecycle(lifecycle-action), compaction(compaction-plan),
+        guest-policy(guest-policy-vote),
     }
     variant hook { update(event), render }
 

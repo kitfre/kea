@@ -136,3 +136,26 @@ test "only the compaction hook and grant permit a plan, within the supplied auth
     reply.effect = .None
     assert refused(reply, grants, hook)?
 }
+
+test "guest policy requires an explicit grant, a matching update and an exact offered identifier" {
+    let hook = kea_ext.Hook.Update(.GuestPolicy(kea_ext.GuestPolicySample {
+        seed: 7, peer: true, available: ["janet", "monty"],
+    }))
+    let grants = Grants { guest_policy: true, notices: true }
+    let reply = kea_ext.Reply {
+        state: std.buf.filled(8, 1u8), view: kea_ext.View {},
+        effect: .GuestPolicy(kea_ext.GuestPolicyVote { guest: .Some("monty") }),
+    }
+    let _ = accept(reply.encode(), grants, hook)?
+    assert refused(reply, Grants { notices: true }, hook)?
+    assert refused(reply, grants, .Render)?
+    assert refused(reply, grants, .Update(.Opened))?
+    for invalid in ["Monty", "", "future"] {
+        reply.effect = .GuestPolicy(kea_ext.GuestPolicyVote { guest: .Some(invalid.clone()) })
+        assert refused(reply, grants, hook)?
+    }
+    reply.effect = .GuestPolicy(kea_ext.GuestPolicyVote { guest: .None })
+    let _ = accept(reply.encode(), grants, hook)?
+    reply.effect = .None
+    assert refused(reply, grants, hook)?
+}

@@ -51,7 +51,15 @@ handle: func(req: request) -> result<reply, string>;
 - **Update** receives an event. The runner sends `opened`, `next` or `reset`. Return the new state, a view and one effect (`none` if there's nothing to request).
 - **Render** receives the current state and viewport. Return the view with effect `none`. Kea ignores any returned state and refuses effects on render.
 
-The [Blood bridge](bridge/host.blood) checks the complete reply against the hook and the host's `Grants` before saving the next state. The external runner and demo grant only `notices`: use plain `view.text`, leave `dashboard` and `setup` absent, and request at most a notice on update. If Kea denies the effect, it also discards the state change and the runner shows an error.
+The [Blood bridge](bridge/host.blood) checks the complete reply against the hook and the host's `Grants` before saving the next state. The demo and ordinary disk extensions have only `notices`: use plain `view.text`, leave `dashboard` and `setup` absent, and request at most a notice on update. If Kea denies the effect, it also discards the state change and the runner shows an error.
+
+## Guest policy (opt-in)
+
+In Extensions, select a trusted disk component and press `g`. The `[guest policy]` marker moves to that component. Press `g` on it again to switch off. The selection defaults to off and is saved by file stem in `extensions.json` across rooms and restarts. Replacing the file under that name also replaces the policy on reload. Rebuild older components against the current WIT before loading them.
+
+The host hook receives a `guest-policy` update with a seed, a peer flag and at most 16 offered guest IDs (1–48 ASCII letters, digits, `-` or `_`). Reply with a `guest-policy` vote naming one ID exactly, or `none` in the vote's `guest` field to abstain. A vote on render or any other event, an unavailable ID or a missing grant invalidates the entire update. A fault or unavailable handler means no vote. **The Cant adapter does not send policy requests yet.**
+
+The disk Rust counter shows a minimal handler: it counts calls and votes for the first offered guest. The armed component stays loaded, so `:ext counter` shows the same state. Reloading, switching policy, disarming or quitting drops that state. No policy is bundled.
 
 ## Sandbox
 
@@ -68,6 +76,8 @@ Only run components you trust. Wasmtime runs in Kea's process. Fuel limits Wasm 
 Usage and Compaction start enabled. Voice is opt-in. In Extensions, `Space` toggles a built-in across rooms. The native settings panel remains available if a component fails.
 
 [Usage](guests/usage/src/lib.rs) owns page selection, time window, metric, grouping and panel layout. It returns a bounded [dashboard](sdk/dashboard.blood) with symbolic panel requests. The host resolves those requests locally; no quota readings, logs, model names, room IDs or history aggregates cross into Wasm. Refresh is permitted only on open or explicit refresh, and navigation only on activation of the selected session. A resize cannot issue an effect. The native host runs fixed [quota checks](../README.md#usage-and-extensions) in parallel with the history scan and drops late results after disable or reload. The guest cannot select an executable, provider, command argument or network address.
+
+In Usage Overview, `g` cycles Harness, Model, Language and Channel. `m` cycles tokens, turns and cost; `t` changes the window. Harness and Model use harness logs plus Cant's `llm-usage` only. Language and Channel use attributed records from `session-usage` and `llm-usage` only, so a session and its Pi log never contribute to the same total. Cant roots resolve under `$CANT_DATA_DIR`, `$XDG_DATA_HOME/cant` or `~/.local/share/cant`, in that order. Monthly JSONL files must be private (`0600`).
 
 [Compaction](guests/compaction/src/lib.rs) receives only a typed numeric `CompactionSample` and an exact/estimated flag, never a session ID or transcript. Its `CompactionPlan` classifies pressure and can vote for earlier rotation. The bridge accepts that effect only from the bundled guest for a matching update, never from a render. It checks the proposed limit, exact reading and threshold crossing. Cards cache plans; painting never sends a rotation request.
 

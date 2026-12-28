@@ -25,7 +25,7 @@ test "usage history: reject stale, broken and unsafe fields; cap counts" {
 }
 
 test "usage history: local roots only, skip symlinks and duplicate full transcript" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("usage-fixture")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = temp.path()
@@ -55,7 +55,7 @@ test "usage history: local roots only, skip symlinks and duplicate full transcri
         std.sys.write_text("$agy/transcript_full.jsonl", plan)?
         std.sys.Fs.symlink("$pi/main.jsonl", "$cant/link.jsonl")?
         std.sys.Fs.symlink(pi, "$cant/project")?
-        let history = read_usage_history(home)
+        let history = read_usage_history(home, cant_data_dir(home))
         assert history.events.len() == 6 && !history.note.is_empty()
         assert history.events[0].tokens == 2 && history.events[1].tokens == 2
         assert history.events[2].harness == "Pi" && history.events[2].model == "pi" && history.events[2].tokens == 9
@@ -63,7 +63,7 @@ test "usage history: local roots only, skip symlinks and duplicate full transcri
         assert history.events[4].harness == "Pi" && history.events[4].model == "gpt-6-luna" && history.events[4].tokens == 50 && history.events[4].cache_read == 12 && history.events[4].cost_micros == .Some(2000)
         assert history.events[5].harness == "Antigravity" && history.events[5].tokens == 7
         std.sys.Fs.symlink(home, "$home/alias")?
-        assert read_usage_history("$home/alias").events.is_empty()
+        assert read_usage_history("$home/alias", cant_data_dir("$home/alias")).events.is_empty()
     }
 }
 
@@ -123,7 +123,7 @@ test "usage history: newest Codex events under cap, newest valid quota independe
 }
 
 test "usage history: clipped Codex baseline and Claude assistant stream repeats in local roots" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
         let temp = std.r#test.TempDir.with_prefix("usage-providers")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let home = temp.path()
@@ -144,7 +144,7 @@ test "usage history: clipped Codex baseline and Claude assistant stream repeats 
         let to = "{\"timestamp\":$now,\"message\":$output}"
         let skip = "{\"timestamp\":$now,\"message\":$user}"
         std.sys.write_text("$claude/session.jsonl", "$from\n$to\n$to\n$skip")?
-        let history = read_usage_history(home)
+        let history = read_usage_history(home, cant_data_dir(home))
         assert history.events.len() == 2
         assert history.events[0].tokens == 42 && history.events[0].turns == 1 && history.events[0].at == now
         assert history.events[0].model == "opus" && history.events[0].cache_read == 20
@@ -152,4 +152,72 @@ test "usage history: clipped Codex baseline and Claude assistant stream repeats 
         assert history.events[1].tokens == 33 && history.events[1].harness == "Codex"
         assert history.codex.windows.len() == 1 && history.codex.windows[0].remaining == 23
     }
+}
+
+
+test "usage history: only tagged Cant streams feed language and channel, never duplicate session totals" {
+    provide { std.sys.Env.Test, std.sys.Clock.Test, std.sys.SystemFs, std.os.Libc } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000_000 })
+        let tmp = std.r#test.TempDir.with_prefix("usage-cant")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        assert cant_data_dir(home) == "$home/.local/share/cant"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "$home/data")
+        assert cant_data_dir(home) == "$home/data/cant"
+        let dir = "$home/custom"
+        std.sys.Env.Test.set("CANT_DATA_DIR", dir)
+        for root in ["driver-sessions/pi", "llm-usage", "session-usage"] { std.sys.Fs.make_dir_all("$dir/$root")? }
+        let pi = r#"{"timestamp":1000,"language":"ignore","channel_name":"ignore","usage":{"total_tokens":40}}"#
+        let old = r#"{"timestamp":1000,"usage":{"total_tokens":3}}"#
+        let sub = r#"{"timestamp":1000,"language":"JANET","channel_name":"cant","usage":{"total_tokens":10},"cost":{"total":0.01}}"#
+        let a = r#"{"timestamp":1000,"language":"janet","channel_name":"kea","channel_id":"ch-1","usage":{"total_tokens":40},"cost":{"total":0.04}}"#
+        let b = r#"{"timestamp":1000,"language":"psychoscript","channel_name":"cant","usage":{"total_tokens":20}}"#
+        let c = r#"{"timestamp":1000,"language":"future-v2","channel_name":"kea","usage":{"input_tokens":2,"cache_write_tokens":3}}"#
+        std.sys.write_text("$dir/driver-sessions/pi/log.jsonl", pi)?
+        std.sys.write_text("$dir/llm-usage/2024-01.jsonl", "$old\n$sub\n")?
+        std.sys.write_text("$dir/session-usage/2024-01.jsonl", "$a\n$b\n$c\n")?
+        std.sys.Fs.symlink("$dir/session-usage/2024-01.jsonl", "$dir/session-usage/2024-02.jsonl")?
+        let h = read_usage_history(home, cant_data_dir(home))
+        assert h.events.len() == 6
+        let normal: Vec<kea_ext.Grouping> = [.Harness, .Model]
+        for group in normal {
+            let chart = usage_chart(h, .Day, .Tokens, group)
+            assert chart.total == 53 && chart.summary.contains("3 turns")
+            assert usage_chart(h, .Day, .Cost, group).total == 10_000
+        }
+        let lang = usage_chart(h, .Day, .Tokens, .Language)
+        assert lang.total == 75 && lang.ranked.len() == 3 && lang.summary.contains("4 turns")
+        assert lang.series[0].name == "Janet" && lang.series[0].values[23] == 50 && lang.ranked[0].turns == 2
+        assert lang.ranked[1].name == "PsychoScript" && lang.ranked[1].value == 20
+        assert lang.ranked[2].name == "Future-v2" && lang.ranked[2].value == 5
+        let channels = usage_chart(h, .Day, .Tokens, .Channel)
+        assert channels.total == 75 && channels.series.len() == 2
+        assert channels.series[0].name == "#kea" && channels.series[0].values[23] == 45
+        assert channels.ranked[1].name == "#cant" && channels.ranked[1].value == 30
+        assert usage_chart(h, .Day, .Turns, .Channel).total == 4
+        assert usage_chart(h, .Day, .Cost, .Language).total == 50_000
+        let d = Desk.new(.None)
+        d.mode = .Usage
+        d.usage.dashboard = kea_ext.Dashboard { grouping: .Language, split: true, panels: [.Activity, .Rankings, .Summary] }
+        d.usage.chart = move lang
+        let app = tui.TestApp.new<Intent>(120, 26)
+        d.test_frame(mut app)
+        assert app.contains("Tokens by language") && app.contains("Top languages") && app.contains("■ Janet")
+        assert app.contains("Avg/turn") && app.contains("25") && app.contains("18 tokens/turn")
+    }
+}
+
+test "usage history: absent tags, unbound sessions and unsafe names never become arbitrary labels" {
+    let old = r#"{"timestamp":10,"usage":{"total_tokens":1}}"#
+    let event = usage_log_line(old, .CantLlm, 10) ?? { assert false; return }
+    let session = usage_log_line(old, .CantSession, 10) ?? { assert false; return }
+    let h = UsageHistory { now: 10, events: [event, session] }
+    assert usage_chart(h, .Day, .Tokens, .Channel).note.contains("No Cant channel usage")
+    assert usage_chart(h, .Day, .Tokens, .Language).note.contains("No Cant language usage")
+    let unbound = r#"{"timestamp":10,"language":"monty","usage":{"total_tokens":1}}"#
+    let sample = usage_log_line(unbound, .CantSession, 10) ?? { assert false; return }
+    assert sample.language == "Monty" && sample.channel == "Unbound"
+    let bad = r#"{"timestamp":10,"language":"bad/path","channel_name":"bad\nname","channel_id":"ch-7","usage":{"total_tokens":1}}"#
+    let fallback = usage_log_line(bad, .CantLlm, 10) ?? { assert false; return }
+    assert fallback.language.is_empty() && fallback.channel == "ch-7"
 }
