@@ -23,7 +23,7 @@ test "Config 5 discovers only safe regular stems, sorted, and reload keeps the s
         for _ in 0..4 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
         let app = tui.TestApp.new<Intent>(60, 18)
         d.test_frame(mut app)
-        assert app.contains("EXTERNAL (.wasm)") && app.contains(":ext x · notices only")
+        assert app.contains("EXTERNAL (.wasm)") && app.contains(":ext x · Sandboxed (status notices only)")
         assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .LoadExternalExt(1)
         assert d.key(tui.KeyEvent { code: ' ' }) == .Stay
         std.sys.write_text("$dir/b.wasm", "")?
@@ -71,7 +71,7 @@ test "worker transfers a real counter to the modal, which follows its viewport a
             d.loaded_external(mut runtime, move result, wide)
         }
         d.test_frame(mut app)
-        assert app.contains("Count: 0") && d.runner.viewport.columns == 62 && d.runner.viewport.rows == 5
+        assert app.contains("Count: 0") && d.runner.viewport.columns == 74 && d.runner.viewport.rows == 5
         let next = d.key(tui.KeyEvent { code: 'n' })
         d.resolve_external(mut runtime, loader, next, wide)
         assert d.runner.text == "Count: 1" && !(d.mode is .Notes)
@@ -198,7 +198,7 @@ test "guest policy is opt-in, shares authorized state with the runner and fences
         assert Extensions.load().policy_for("counter")
         let app = tui.TestApp.new<Intent>(80, 24)
         d.test_frame(mut app)
-        assert app.contains("[guest policy]")
+        assert app.contains("[language picker]")
         let .Ok(job) = loader.loads.try_recv() else { assert false; return }
         d.loaded_external(mut runtime, job.load(), size)
         assert d.extensions.vote_guest_policy(mut runtime, std.u64.MAX, true, ["monty", "janet"]) == .Some("monty")
