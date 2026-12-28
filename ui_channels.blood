@@ -126,9 +126,10 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, branch: Branc
             .Plain => v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected }),
             .Hub { children, folded } => {
                 let arrow = if children.is_empty() { " " } else if folded { "▸" } else { "▾" }
+                let hub_color = if active { mint() } else { lavender() }
                 v.text("$lead$arrow", tui.TextOptions { foreground: if selected { ink() } else { soft() } })
-                v.text("◈ ", tui.TextOptions { foreground: if active { mint() } else { lavender() } })
-                v.text_untrusted(ch.label(), tui.TextOptions { width: .Fill, foreground: color, bold: active || selected || !children.is_empty() })
+                v.text("◈ ", tui.TextOptions { foreground: hub_color })
+                v.text_untrusted(ch.label(), tui.TextOptions { width: .Fill, foreground: hub_color, bold: true })
                 if folded {
                     let count = " ·${children.len()} "
                     let used = 4 + ch.label().str_width() + count.str_width() + total.len() + (if total.is_empty() { 0u64 } else { 2u64 })
@@ -143,7 +144,7 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, branch: Branc
             .Child { parent, last } => {
                 let edge = if last { "└" } else { "├" }
                 let display = child_label(ch.label().to_owned(), d.nav.channels[parent].label().to_owned())
-                v.text("$lead $edge", tui.TextOptions { foreground: soft() })
+                v.text("$lead $edge ", tui.TextOptions { foreground: soft() })
                 v.text_untrusted("$marker $display", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
             },
         }

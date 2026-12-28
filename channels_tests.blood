@@ -47,7 +47,7 @@ test "Channels rail renders hub and branches, hits child rows and rolls up live 
     let _ = d.key(tui.KeyEvent { code: 'c' })
     let app = tui.TestApp.new<Intent>(140, 18)
     d.test_frame(mut app)
-    assert app.row(5).contains("›▾◈ garden") && app.row(6).contains("├# fern") && app.row(7).contains("└# Plots")
+    assert app.row(5).contains("›▾◈ garden") && app.row(6).contains("  ├ # fern") && app.row(7).contains("  └ # Plots")
     assert d.rail_click(3, 6) is .Some(.Open(1))
     let _ = d.key(tui.KeyEvent { code: 'h' })
     let _ = d.key(tui.KeyEvent { code: 'h' })
