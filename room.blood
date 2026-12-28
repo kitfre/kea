@@ -41,6 +41,7 @@ enum Intent {
     ReloadUsage,
     LoadExternalExt(u64),
     ExternalEvent(ExternalAction),
+    ExternalKey(tui.KeyEvent),
     UsageEvent(UsageAction),
     RefreshUsage,
     Notes(NoteAction),
@@ -390,6 +391,7 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.approval.is_some() && !ctrl_c { return d.approval_key(key) }
     if d.reset is .Some(prompt) && !(prompt.pending && ctrl_c) { return d.reset_key(key) }
     if d.voice.recording() { return d.voice_key(key) }
+    if !(d.runner.phase is .Closed) { return d.runner.key(key) }
     if (d.mode is .Read | .Write) && d.stream.pick.selected() {
         if ctrl_c || (d.mode is .Read && key.mods == 0 && c == 'y') {
             return if key.kind == terminal.KEY_PRESS { .CopySelection } else { .Stay }
@@ -397,7 +399,6 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == terminal.KEY_ESCAPE { d.stream.deselect(); return .Stay }
     }
     let intent = if ctrl_c { Intent.Quit }
-        else if !(d.runner.phase is .Closed) { d.runner.key(key) }
         else if d.compaction.inspector.is_some() { d.checkpoint_key(key) }
         else if d.colon.is_some() { d.colon_key(key) }
         else if d.line.is_some() { d.command_key(key) }

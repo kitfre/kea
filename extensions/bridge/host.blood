@@ -1,5 +1,7 @@
 namespace kea_host
 
+const IO_BYTES: u64 = 262_144
+
 pub shareable extern service Wasm {
     fn bundled_voice() -> i64 = "kea_voice_load";
     fn bundled_usage() -> i64 = "kea_usage_load";
@@ -29,6 +31,7 @@ pub struct Grants {
     voice: bool = false,
     compaction: bool = false,
     guest_policy: bool = false,
+    local_rpc: bool = false,
 }
 
 pub linear struct Plugin {
@@ -71,11 +74,16 @@ pub fn Plugin.close(move plugin: Plugin) needs { Wasm } {
 }
 
 // Plain single-line labels, never terminal commands.
-fn check_label(text: str) fails { Fault } {
-    if text.len() > 256 { fail .Limit }
+fn check_label(text: str, limit: u64 = 256) fails { Fault } {
+    if text.len() > limit { fail .Limit }
     for c in text.chars() {
         if c < 32 || (c >= 127 && c <= 159) { fail .BadReply }
     }
+}
+
+priv fn check_ascii(text: str, limit: u64) fails { Fault } {
+    if text.is_empty() || text.len() > limit { fail .Limit }
+    for c in text.chars() { if c < 33 || c > 126 { fail .BadReply } }
 }
 
 // Install/remove only ask for review. The app additionally checks which
@@ -94,8 +102,15 @@ priv fn allows_lifecycle(hook: kea_ext.Hook, action: kea_ext.LifecycleAction, st
 fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.Reply fails { Fault } {
     let reply = kea_ext.decode_reply(bytes) ?? fail .BadReply
     // Leave space for the event and viewport in the next request.
-    if reply.state.len() > 2048 { fail .Limit }
+    if reply.state.len() > 65_536 { fail .Limit }
     check_label(reply.view.text)?
+    if reply.view.panel is .Some(panel) {
+        check_label(panel.title)?
+        check_label(panel.subtitle)?
+        check_label(panel.footer)?
+        if panel.lines.len() > 256 { fail .Limit }
+        for line in panel.lines { check_label(line, 512)? }
+    }
     if reply.view.setup is .Some(setup) {
         if !grants.voice || reply.view.dashboard.is_some() { fail .Denied }
         let recipe: Vec<kea_ext.Dependency> = [.Recorder, .LocalSpeech, .SherpaMic, .Nemotron]
@@ -114,6 +129,16 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
         .Notice(text) => {
             if !grants.notices || grants.voice || hook is .Render { fail .Denied }
             check_label(text)?
+        },
+        .LocalRpc(calls) => {
+            if !grants.local_rpc || hook is .Render { fail .Denied }
+            if calls.is_empty() || calls.len() > 4 { fail .Limit }
+            for call in calls {
+                check_ascii(call.path, 256)?
+                if !call.path.starts_with("/") { fail .BadReply }
+                if call.body is .Some(body) && body.len() > 65_536 { fail .Limit }
+                if call.idempotency_key is .Some(key) { check_ascii(key, 128)? }
+            }
         },
         .GuestPolicy(vote) => {
             let .Update(.GuestPolicy(sample)) = hook else { fail .Denied }
@@ -142,9 +167,10 @@ priv fn Plugin.invoke(plugin: Plugin, hook: kea_ext.Hook, viewport: kea_ext.View
     -> kea_ext.Reply needs { Wasm } fails { Fault } {
     if hook is .Update(.Compaction(_)) && !plugin.grants.compaction { fail .Denied }
     if hook is .Update(.GuestPolicy(_)) && !plugin.grants.guest_policy { fail .Denied }
+    if hook is .Update(.LocalRpc(_)) && !plugin.grants.local_rpc { fail .Denied }
     let request = kea_ext.Request { state: plugin.state.clone(), hook: hook.clone(), viewport }.encode()
-    let output = std.bytes.Bytes.zeroed(4096)
-    let n = Wasm.call(plugin.handle, request, mut output.slice_mut(0, 4096))
+    let output = std.bytes.Bytes.zeroed(IO_BYTES)
+    let n = Wasm.call(plugin.handle, request, mut output.slice_mut(0, IO_BYTES))
     if n < 0 { fail fault(n.to_i64()) }
     if n.to_u64() > output.len() { fail .BadReply }
     accept(output.view_range(0, n.to_u64()), plugin.grants, hook)?

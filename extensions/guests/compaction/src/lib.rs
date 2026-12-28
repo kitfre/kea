@@ -39,6 +39,7 @@ impl Guest for Compaction {
             view: View {
                 text: String::new(),
                 dashboard: None,
+                panel: None,
                 setup: None,
             },
             effect,

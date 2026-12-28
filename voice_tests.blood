@@ -222,7 +222,7 @@ test "voice: n saves through Notes CAS, not chat, and keeps unconfirmed dictatio
     let script = UsageScript {}
     provide {
         Voice.Scripted(calls, reports), Cant.Scripted(requests, replies), kea_host.Wasm, std.sys.MemFs,
-        PeekVcs.Scripted(parent), ProjectRunner.Scripted(capture), HookRunner.Unexpected, UsageSources.Scripted(script),
+        PeekVcs.Scripted(parent), ProjectRunner.Scripted(capture), HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script),
         std.sys.Clock.Test, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let runtime = ExtensionRuntime { plugin: .None }

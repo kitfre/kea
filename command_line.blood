@@ -61,7 +61,8 @@ fn Desk.command_choices(d: Desk, query: str) -> Vec<LineChoice> {
         if query.starts_with("ext") {
             for i in 0..d.extensions.external.len() {
                 let name = d.extensions.external[i]
-                let hint = if d.extensions.policy_for(name) { "Open · language picker" } else { "Open · sandboxed" }
+                let hint = if d.extensions.socket_for(name).is_some() { "Open · local-rpc" }
+                    else if d.extensions.policy_for(name) { "Open · language picker" } else { "Open · sandboxed" }
                 items.push(LineChoice { name: "ext $name", hint, action: .RunExternal(i) })
             }
         }

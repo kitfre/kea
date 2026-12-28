@@ -36,17 +36,36 @@ interface reducer {
     record guest-policy-sample { seed: u64, peer: bool, available: list<string> }
     record guest-policy-vote { guest: option<string> }
 
+    record panel-view {
+        title: string,
+        subtitle: string,
+        lines: list<string>,
+        footer: string,
+        can-back: bool,
+    }
+    record room-context { channel-id: option<string>, workspaces: list<string> }
+    record key-input { key: string, shift: bool }
+    enum http-method { get, post }
+    record local-rpc-call {
+        id: u64,
+        method: http-method,
+        path: string,
+        body: option<string>,
+        idempotency-key: option<string>,
+    }
+    record local-rpc-reply { id: u64, ok: bool, status: u16, body: string }
+
     record viewport { columns: u64, rows: u64 }
     variant event {
         opened, next, reset, select(page), cycle-window, cycle-metric, cycle-grouping,
         refresh, activate, lifecycle(lifecycle-event), compaction(compaction-sample),
-        guest-policy(guest-policy-sample),
+        guest-policy(guest-policy-sample), context(room-context), key(key-input), local-rpc(local-rpc-reply),
     }
-    record view { text: string, dashboard: option<dashboard>, setup: option<setup> }
+    record view { text: string, dashboard: option<dashboard>, setup: option<setup>, panel: option<panel-view> }
     variant effect {
         none, notice(string), refresh, open-selected,
         lifecycle(lifecycle-action), compaction(compaction-plan),
-        guest-policy(guest-policy-vote),
+        guest-policy(guest-policy-vote), local-rpc(list<local-rpc-call>),
     }
     variant hook { update(event), render }
 

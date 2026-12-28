@@ -17,4 +17,4 @@ class Counter:
                 effect = r.Effect_Notice("Counter reset")
 
         text = str(count) if req.viewport.columns < 12 else f"Count: {count}"
-        return r.Reply(count.to_bytes(8, "little"), r.View(text, None, None), effect)
+        return r.Reply(count.to_bytes(8, "little"), r.View(text, None, None, None), effect)

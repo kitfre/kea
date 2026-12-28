@@ -373,6 +373,7 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
             let lead = if active { "  › " } else { "    " }
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if active { highlight() } else { base() } }) { mut v =>
                 v.text_untrusted("$lead${e.external[i]}", tui.TextOptions { width: .Fill, foreground: if active { ink() } else { soft() }, bold: active })
+                if e.socket_for(e.external[i]).is_some() { v.text("[local-rpc] ", tui.TextOptions { foreground: mint() }) }
                 if e.policy_for(e.external[i]) { v.text("[language picker] ", tui.TextOptions { foreground: mint() }) }
                 else if active && width >= 34 { v.text("g enable · Enter open ", tui.TextOptions { foreground: soft() }) }
                 else if active && width >= 24 { v.text("Enter open ", tui.TextOptions { foreground: soft() }) }
@@ -382,7 +383,9 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
     }
     if selected is .External(i) {
         let enabled = e.policy_for(e.external[i])
-        let status = if enabled { "Active REPL language picker" } else { "Sandboxed (status notices only)" }
+        let status = if enabled { "Active REPL language picker" }
+            else if e.socket_for(e.external[i]).is_some() { "Local socket allowed" }
+            else { "Sandboxed (status notices only)" }
         extension_text(mut v, width, ":ext ${e.external[i]} · $status", if enabled { mint() } else { sky() })
         let detail = if enabled {
             "Can choose a REPL language for new agents across rooms. Press g to disable, Enter to open."

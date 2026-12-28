@@ -116,8 +116,10 @@ in `~/.config/kea/extensions.json`.
 
 To try your own component, copy it to `~/.config/kea/extensions/` and
 press `r` in Extensions to reload. Open `counter.wasm` with `:ext counter`.
-Components from disk can display text and request notices. See the
-[extension guide](extensions/README.md) for Rust and Python counters.
+Disk components can show interactive panels and receive room context.
+Only an explicit `local_sockets` grant lets a component request HTTP calls
+to a local Unix socket. See the [extension guide](extensions/README.md)
+for configuration and Rust and Python examples.
 
 Usage and Compaction start enabled. Compaction can suggest an earlier
 checkpoint when you set a room cap. Press `u` to view local usage history

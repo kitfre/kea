@@ -37,6 +37,7 @@ impl Guest for Counter {
             view: View {
                 text,
                 dashboard: None,
+                panel: None,
                 setup: None,
             },
             effect,

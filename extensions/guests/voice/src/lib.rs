@@ -48,6 +48,7 @@ impl Guest for Voice {
             view: View {
                 text: text.into(),
                 dashboard: None,
+                panel: None,
                 setup: Some(setup),
             },
             effect,

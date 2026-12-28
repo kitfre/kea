@@ -2,7 +2,7 @@ namespace kea
 
 // One compiler at a time, with at most one queued request. A separate return
 // channel transfers ownership of live handles without making every Outcome linear.
-struct LoadExternalExt { ticket: u64, name: str, config: str, policy: bool = false }
+struct LoadExternalExt { ticket: u64, name: str, config: str, policy: bool = false, local_rpc: bool = false }
 linear struct ExternalExtLoaded { ticket: u64, policy: bool, reply: Result<kea_host.Plugin, Problem> }
 linear struct ExternalLoader {
     loads: std.sync.Channel<LoadExternalExt>,
@@ -56,7 +56,7 @@ priv fn LoadExternalExt.read_component(job: LoadExternalExt) -> std.bytes.Bytes
 
 priv fn load_external(job: LoadExternalExt) -> kea_host.Plugin needs { std.sys.Fs, std.os.Libc, kea_host.Wasm } fails { Problem } {
     let bytes = job.read_component()?
-    try { kea_host.load(bytes.view_of(), kea_host.Grants { notices: true, guest_policy: job.policy })? } catch {
+    try { kea_host.load(bytes.view_of(), kea_host.Grants { notices: true, guest_policy: job.policy, local_rpc: job.local_rpc })? } catch {
         kea_host.Fault.InvalidModule => fail Problem { reason: "Invalid Wasm component" },
         fault => fail Problem { reason: guest_fault(fault) },
     }
@@ -80,8 +80,42 @@ fn external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.C
     }
 }
 
+// The guest never supplies a destination. Only the worker can open the
+// socket selected from local preferences when its reducer was loaded.
+shareable service LocalRpc {
+    fn request(socket: str, call: kea_ext.LocalRpcCall) -> kea_ext.LocalRpcReply;
+}
+
+layer LocalRpc.Live: LocalRpc needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    fn request(socket: str, call: kea_ext.LocalRpcCall) -> kea_ext.LocalRpcReply {
+        let failure = kea_ext.LocalRpcReply { id: call.id, ok: false, status: 0, body: "offline" }
+        let meta = std.sys.Fs.lstat(socket) ?? return move failure
+        // FileKind.Other also includes devices and FIFOs. Require POSIX S_IFSOCK.
+        if (meta.mode & 0o170000) != 0o140000 { return move failure }
+        let endpoint = cant_client.CantEndpoint.Unix(socket.clone())
+        // Unlike blocking Unix.connect, this also refuses a full listen backlog.
+        let fd = dial_cant(endpoint, FAST_RPC_NS) ?? return move failure
+        defer std.sys.Net.close_quiet(move fd)
+        let response = try {
+            match call.method {
+                .Get => cant_client.v2_http_get(fd, "localhost", call.path, FAST_RPC_NS)?,
+                .Post => cant_client.v2_http_post_json(fd, "localhost", call.path, call.body ?? "{}", call.idempotency_key, FAST_RPC_NS)?,
+            }
+        } catch {
+            std.sys.IoError { .. } => { failure.body = "request failed"; return move failure },
+        }
+        let body = std.text.from_utf8_slice(response.body.view_of()) ?? { failure.body = "invalid UTF-8"; return move failure }
+        let status = response.status
+        kea_ext.LocalRpcReply {
+            id: call.id, ok: status >= 200 && status < 300, status,
+            body: if body.len() > 131_072 { body[0..body.floor_char_boundary(131_072)].clone() } else { move body },
+        }
+    }
+}
+
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
+    ExtLocalRpc { ticket: u64, socket: str, call: kea_ext.LocalRpcCall },
     LoadPeek { ticket: u64, target: FileTarget, pinned_rev: Option<str> },
     Repl { ticket: u64, target: ReplTarget, request: cant_client.ReplRequest },
     BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: cant_client.ReplRequest },
@@ -131,6 +165,7 @@ enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), 
 
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
+    ExtLocalRpc { ticket: u64, reply: kea_ext.LocalRpcReply },
     PeekLoaded { ticket: u64, data: FilePeekData },
     Evaluated { ticket: u64, reply: ReplReply },
     BookRepl { ticket: u64, guest: ReplGuest, reply: ReplReply },
@@ -245,11 +280,15 @@ priv fn Client.load_room(client: Client, id: str, open: bool, started_ns: u64) -
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
 fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     // A room reset can overtake reads on the other workers. A reply that
     // started before the reset must not repopulate chat or search results.
     let started_ns = std.sys.Clock.now()
     match cmd {
+        .ExtLocalRpc { ticket, socket, call } => {
+            let reply = LocalRpc.request(socket, call)
+            emit_outcome(sink, waker, .ExtLocalRpc { ticket, reply: move reply })
+        },
         .LoadPeek { ticket, target, pinned_rev } => {
             let data = read_file_peek(target, pinned_rev)
             emit_outcome(sink, waker, .PeekLoaded { ticket, data: move data })
@@ -586,7 +625,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             }
         },
         .RotationReady(accepted) => d.rotation_ready = accepted,
-        .ProjectCall { .. } | .RotationCall { .. } | .GuestPolicy(_) => (), // handled with its reply channel in drain_outcomes
+        .ExtLocalRpc { .. } | .ProjectCall { .. } | .RotationCall { .. } | .GuestPolicy(_) => (), // handled with its reply channel in drain_outcomes
         .HooksPreviewed { ticket, preview } => {
             if d.cfg.hook_panel.is_some() && d.projects.ticket == ticket { d.cfg.hook_preview = move preview }
         },

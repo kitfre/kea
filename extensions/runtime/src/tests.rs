@@ -180,7 +180,7 @@ class Probe:
                 f.read()
         except OSError:
             if os.getenv('PATH') is None:
-                return r.Reply(b'', r.View('isolated', None, None), r.Effect_None_())
+                return r.Reply(b'', r.View('isolated', None, None, None), r.Effect_None_())
         raise RuntimeError('unexpected file or environment access')
 "#
     );
@@ -215,9 +215,10 @@ class Probe:
 
 #[test]
 fn policy_wire_bounds_identifiers_and_fits_full_state() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let request = |available: Vec<String>| {
         serde_json::to_vec(&json!({
-            "state": "A".repeat(2731) + "=",
+            "state": STANDARD.encode(vec![0; 65_536]),
             "hook": {"Update":{"0":{"GuestPolicy":{"0":{
                 "seed": u64::MAX, "peer": true, "available": available
             }}}}},
@@ -227,7 +228,7 @@ fn policy_wire_bounds_identifiers_and_fits_full_state() {
     };
     let full = request(vec!["x".repeat(GUEST_ID_BYTES); MAX_GUESTS]);
     assert!(full.len() <= IO_BYTES);
-    assert_eq!(wire::decode(&full).unwrap().state.unwrap().len(), 2048);
+    assert_eq!(wire::decode(&full).unwrap().state.unwrap().len(), 65_536);
     for invalid in [
         vec!["x".into(); MAX_GUESTS + 1],
         vec!["x".repeat(GUEST_ID_BYTES + 1)],
@@ -237,4 +238,60 @@ fn policy_wire_bounds_identifiers_and_fits_full_state() {
     ] {
         assert!(wire::decode(&request(invalid)).is_err());
     }
+}
+
+#[test]
+fn panel_wire_keeps_one_blood_wrapper_per_variant() {
+    let request = |event: Value| {
+        let input = json!({
+            "state": null,
+            "hook": {"Update": {"0": event}},
+            "viewport": {"columns": 90, "rows": 20},
+        });
+        wire::decode(&serde_json::to_vec(&input).unwrap())
+    };
+    for (name, payload) in [
+        (
+            "Context",
+            json!({"channel_id":"ch-2","workspaces":["/workspace/demo"]}),
+        ),
+        ("Key", json!({"key":"A","shift":true})),
+        (
+            "LocalRpc",
+            json!({"id":u64::MAX,"ok":true,"status":201,"body":"{}"}),
+        ),
+    ] {
+        let req = request(json!({name:{"0":payload}})).unwrap();
+        assert_eq!(
+            serde_json::to_value(req.hook).unwrap(),
+            json!({"Update":{name:payload}})
+        );
+    }
+    assert!(matches!(
+        request(
+            json!({"LocalRpc":{"0":{"id":1,"ok":true,"status":200,"body":"x".repeat(131_073)}}})
+        ),
+        Err(Error::Limit)
+    ));
+
+    let panel = json!({"title":"Demo","subtitle":"Ready","lines":["first","second"],"footer":"Esc","can_back":false});
+    let call = json!({"id":42,"method":"Post","path":"/items","body":"{}","idempotency_key":"one"});
+    let encode = |panel: Value, calls: Vec<Value>| {
+        let reply: Reply = serde_json::from_value(
+            json!({"state":[],"view":{"text":"","panel":panel},"effect":{"LocalRpc":calls}}),
+        )
+        .unwrap();
+        wire::encode(reply, IO_BYTES)
+    };
+    let bytes = encode(panel.clone(), vec![call.clone()]).unwrap();
+    let output: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(output["view"]["panel"], panel);
+    assert_eq!(output["effect"], json!({"LocalRpc":{"0":[call]}}));
+    assert!(matches!(
+        encode(panel.clone(), vec![call.clone(); 5]),
+        Err(Error::Limit)
+    ));
+    let mut big = panel;
+    big["lines"] = json!(["x".repeat(513)]);
+    assert!(matches!(encode(big, vec![call]), Err(Error::Limit)));
 }

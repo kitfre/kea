@@ -48,10 +48,33 @@ handle: func(req: request) -> result<reply, string>;
 ```
 
 - **State** starts absent. Both counters return eight little-endian bytes. Keep the state you need between calls in the reply rather than a guest global.
-- **Update** receives an event. The runner sends `opened`, `next` or `reset`. Return the new state, a view and one effect (`none` if there's nothing to request).
+- **Update** receives an event. The compact runner uses `n` for `next` and `r` for `reset`. Return the new state, a view and one effect (`none` if there's nothing to request).
 - **Render** receives the current state and viewport. Return the view with effect `none`. Kea ignores any returned state and refuses effects on render.
 
-The [Blood bridge](bridge/host.blood) checks the complete reply against the hook and the host's `Grants` before saving the next state. The demo and ordinary disk extensions have only `notices`: use plain `view.text`, leave `dashboard` and `setup` absent, and request at most a notice on update. If Kea denies the effect, it also discards the state change and the runner shows an error.
+The [Blood bridge](bridge/host.blood) checks the complete reply against the hook and the host's `Grants` before saving the next state. Disk extensions can display `view.text` or `view.panel` and request notices by default. Leave `dashboard` and `setup` absent. If Kea denies the effect, it also discards the state change and the runner shows an error.
+
+## Interactive panels
+
+Rebuild disk components against the current WIT. Kea sends `opened`, then `context` with the active channel ID and attached workspace paths in order (no ID or paths at Home). A disk component receives this context even without a socket grant. The standalone demo only exercises the compact text view.
+
+Return `view.panel` with a title, subtitle, up to 256 single-line rows, a footer and `can-back`. The viewport describes the body, excluding the frame and labels. Kea clips to that many rows; keep your scroll offset in state. A notice temporarily replaces the footer. Return no panel to use the compact text view again.
+
+Panel updates receive `key` with a printable ASCII character or `enter`, `tab`, `backspace`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup` or `pagedown`. The `shift` flag is also true for uppercase letters. `Esc` sends `escape` only when `can-back` is true; otherwise it closes the panel. `Ctrl+C` always closes it.
+
+## Local HTTP (opt-in)
+
+To grant `demo-panel.wasm` access to one socket, add `local_sockets` to `extensions.json` beside the `extensions/` directory. Keep your existing preferences. For example:
+
+```json
+{
+  "usage": true,
+  "local_sockets": { "demo-panel": "/run/demo/demo.sock" }
+}
+```
+
+Use an absolute path with no `..` segments. Kea rejects symlinks at the socket and marks the extension `[local-rpc]` in Config. Press `r` there after editing. Remove the entry and reload to revoke access. Only grant trusted components and sockets in trusted directories: the grant follows the file stem across replacements and allows **any GET or POST path** on that socket, including on open. Requests already sent can still take effect after closing the panel.
+
+On update, return `local-rpc` with one to four calls. Each has an integer `id`, a method, a path starting with `/` (1–256 visible ASCII bytes), an optional JSON body (up to 64 KiB, default `{}` for POST) and an optional POST idempotency key (1–128 visible ASCII bytes). Kea allows eight outstanding calls. Replies can arrive out of order; match them by `id`. Each `local-rpc` event reports `ok` (2xx), HTTP status and a UTF-8 body clipped to 128 KiB. Status zero means no usable response; `offline` indicates an unavailable socket. Use HTTP/1.1 with `Content-Length`. The response timeout is five seconds.
 
 ## Guest policy (opt-in)
 
@@ -69,7 +92,7 @@ The [Wasmtime host](runtime/src/lib.rs) keeps an instance warm between calls. Af
 
 - Component file: up to 64 MiB. Instantiation and each call get separate budgets of 100 million units of fuel.
 - One linear memory: up to 8 MiB for import-free components, including all three built-ins. Runtimes such as Python and JavaScript can import WASI Preview 2 and get up to 128 MiB. Kea provides an empty WASI context with no host files, network access or inherited environment variables. Other imports fail to link.
-- [Bridge messages](runtime/src/wire.rs): 4 KiB per direction after encoding. State: up to 2 KiB before encoding. Text and notices: at most 256 UTF-8 bytes each, with C0/C1 controls and DEL rejected.
+- [Bridge messages](runtime/src/wire.rs): 256 KiB per direction after encoding, including state and JSON escaping. State: up to 64 KiB before encoding. Text, panel labels and notices: at most 256 UTF-8 bytes each. Panel rows: at most 512 bytes each. C0/C1 controls and DEL are rejected in display strings.
 
 Only run components you trust. Wasmtime runs in Kea's process. Fuel limits Wasm execution, not compilation time, blocking host calls or total host resources.
 

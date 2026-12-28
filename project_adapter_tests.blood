@@ -232,7 +232,7 @@ test "project slots: adapter, worker and receipt keep the mounted name and run C
     let script = UsageScript {}
     let parent: Option<PeekParent> = .None
     provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys,
-        Cant.Scripted(calls, replies), ProjectRunner.SlotCheck, HookRunner.Unexpected, UsageSources.Scripted(script), PeekVcs.Scripted(parent) } {
+        Cant.Scripted(calls, replies), ProjectRunner.SlotCheck, HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), PeekVcs.Scripted(parent) } {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()

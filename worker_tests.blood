@@ -1,5 +1,12 @@
 namespace kea
 
+layer LocalRpc.Unexpected: LocalRpc {
+    fn request(socket: str, call: kea_ext.LocalRpcCall) -> kea_ext.LocalRpcReply {
+        assert false
+        kea_ext.LocalRpcReply { id: call.id, status: 0, ok: false, body: "unexpected local RPC" }
+    }
+}
+
 layer HookRunner.Unexpected: HookRunner {
     fn compute(input: str) -> str fails { Problem } { fail Problem { reason: "Unexpected hook invocation" } }
 }
@@ -29,7 +36,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
     let parent: Option<PeekParent> = .None
     provide {
         PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
-        HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.Random.Live,
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.Random.Live,
         std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
     } {
         let wake = terminal.WakeChannel.open()
@@ -230,7 +237,7 @@ test "Cant v2: failed snapshot retries only the baseline; failed history retries
     let parent: Option<PeekParent> = .None
     provide {
         PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
-        HookRunner.Unexpected, UsageSources.Scripted(script),
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script),
         std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()
@@ -353,7 +360,7 @@ test "file peek: LoadPeek worker lexes both sides before trimming hunk context" 
     let log = "abcdef01 earlier\n"
     provide {
         PeekVcs.Revisions(PeekRepo.Jj, log, blobs), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
-        HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.MemFs,
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.MemFs,
         std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()
@@ -372,5 +379,62 @@ test "file peek: LoadPeek worker lexes both sides before trimming hunk context" 
         let .Some(side) = pinned.changes.snapshot else { assert false; return }
         assert side.lines[21] == "earlier" && side.spans[21][0].tone is .Comment
         assert pinned.changes.old_lines[21] == "original" && pinned.changes.old_spans[21][0].tone is .Comment
+    }
+}
+
+
+test "local RPC worker uses the configured Unix socket, bounds UTF-8 and fences stale replies" {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
+        LocalRpc.Live, Cant.Live, ProjectRunner.Live, PeekVcs.Live, HookRunner.Unexpected, UsageSources.Live(""),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let socket = tmp.join("demo.sock")?
+        let call = kea_ext.LocalRpcCall { id: 42, method: .Post, path: "/items", idempotency_key: .Some("demo-1") }
+        let offline = kea_ext.LocalRpcReply { id: 42, status: 0, ok: false, body: "offline" }
+        assert LocalRpc.request(socket, call) == offline
+        let listener = std.sys.Unix.listen(socket, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let link = tmp.join("link.sock")?
+        std.sys.Fs.symlink(socket, link)?
+        assert LocalRpc.request(link, call) == offline
+        let commands = std.sync.Channel.unbounded<Command>()
+        defer std.sync.Channel.release(move commands)
+        let outcomes = std.sync.Channel.unbounded<Outcome>()
+        defer std.sync.Channel.release(move outcomes)
+        let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+        defer std.sync.Channel.release(move answers)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = Desk.new(.None)
+        d.runner = ExtRunner { phase: .Ready, ticket: 9, socket: .Some(socket.clone()), queued: [move call] }
+        d.runner.flush_rpcs(commands)
+        assert d.runner.pending_rpcs == 1
+        std.sync.Channel.close(commands)
+        scope {
+            let task = fork { worker_loop(client, commands, outcomes, waker) }
+            errdefer std.tasks.Task.cancel(move task)
+            let peer = std.sys.Unix.accept(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            v2_expect(peer, "POST /items HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nIdempotency-Key: demo-1\r\nConnection: close\r\n\r\n{}")?
+            let body = "${std.text.repeat("x", 131_071)}λ"
+            std.sys.Net.send(peer, "HTTP/1.1 201 Created\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+            std.tasks.Task.join_ok(move task)
+        }
+        let .Ok(.ExtLocalRpc { ticket, reply }) = outcomes.try_recv() else { assert false; return }
+        assert ticket == 9 && reply.id == 42 && reply.status == 201 && reply.ok && reply.body.len() == 131_071
+        d.runner.close()
+        d.runner.ticket += 1
+        d.runner.phase = .Ready
+        assert outcomes.try_send(.ExtLocalRpc { ticket, reply: move reply }) is .Ok(_)
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(80, 24, caps, tui.RunConfig {})
+        drain_outcomes(mut screen, mut d, mut runtime, commands, outcomes, answers)
+        assert d.runner.phase is .Ready && d.runner.pending_rpcs == 0
     }
 }

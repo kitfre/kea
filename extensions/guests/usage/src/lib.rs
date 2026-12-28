@@ -77,6 +77,7 @@ impl Guest for Usage {
             view: View {
                 text: String::new(),
                 dashboard: Some(dashboard),
+                panel: None,
                 setup: None,
             },
             effect,

@@ -13,11 +13,16 @@ struct ExtRunner {
     name: str = "",
     text: str = "",
     notice: str = "",
+    panel: Option<kea_ext.PanelView> = .None,
+    socket: Option<str> = .None,
+    queued: Vec<kea_ext.LocalRpcCall> = [],
+    pending_rpcs: u64 = 0,
     viewport: kea_ext.Viewport = kea_ext.Viewport { columns: 0, rows: 0 },
 }
 
 fn ExtRunner.close(mut r: ExtRunner) {
-    r = ExtRunner { ticket: r.ticket }
+    // In-flight calls still occupy capacity until their (now stale) replies arrive.
+    r = ExtRunner { ticket: r.ticket, pending_rpcs: r.pending_rpcs }
 }
 
 fn ExtensionRuntime.set_external(mut runtime: ExtensionRuntime, move next: Option<kea_host.Plugin>) needs { kea_host.Wasm } {
@@ -25,10 +30,38 @@ fn ExtensionRuntime.set_external(mut runtime: ExtensionRuntime, move next: Optio
     if move previous is .Some(p) { kea_host.Plugin.close(move p) }
 }
 
+// Intents are Copy; translate to the owned SDK string at dispatch.
+fn panel_key(key: tui.KeyEvent) -> Option<kea_ext.KeyInput> {
+    let c = key.code
+    let name = if c == terminal.KEY_ESCAPE { "escape" }
+        else if c == terminal.KEY_ENTER { "enter" }
+        else if c == terminal.KEY_TAB { "tab" }
+        else if c == terminal.KEY_BACKSPACE { "backspace" }
+        else if c == terminal.KEY_UP { "up" }
+        else if c == terminal.KEY_DOWN { "down" }
+        else if c == terminal.KEY_LEFT { "left" }
+        else if c == terminal.KEY_RIGHT { "right" }
+        else if c == terminal.KEY_HOME { "home" }
+        else if c == terminal.KEY_END { "end" }
+        else if c == terminal.KEY_PAGE_UP { "pageup" }
+        else if c == terminal.KEY_PAGE_DOWN { "pagedown" }
+        else if c >= 32 && c <= 126 { let text = ""; std.text.push_scalar(mut text, c); move text }
+        else { return .None }
+    .Some(kea_ext.KeyInput { key: move name, shift: key.mods & terminal.MOD_SHIFT != 0 || (c >= 'A' && c <= 'Z') })
+}
+
 fn ExtRunner.key(mut r: ExtRunner, key: tui.KeyEvent) -> Intent {
-    if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
-    if key.code == terminal.KEY_ESCAPE { r.close(); return .Stay }
-    if r.phase is .Ready {
+    if key.kind != terminal.KEY_PRESS { return .Stay }
+    if key.mods == terminal.MOD_CTRL && key.code == 'c' { r.close(); return .Stay }
+    if key.mods == 0 && key.code == terminal.KEY_ESCAPE {
+        if r.phase is .Ready && r.panel is .Some(panel) && panel.can_back { return .ExternalKey(key) }
+        r.close()
+        return .Stay
+    }
+    if !(r.phase is .Ready) { return .Stay }
+    if r.panel.is_some() {
+        if (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && key.code != terminal.KEY_ESCAPE { return .ExternalKey(key) }
+    } else if key.mods == 0 {
         if key.code == 'n' { return .ExternalEvent(.Next) }
         if key.code == 'r' { return .ExternalEvent(.Reset) }
     }
@@ -37,6 +70,8 @@ fn ExtRunner.key(mut r: ExtRunner, key: tui.KeyEvent) -> Intent {
 
 priv fn ExtRunner.error(mut r: ExtRunner, reason: str) {
     r.phase = .Failed
+    r.panel = .None
+    r.queued.clear()
     r.text = reason.clone()
     r.notice = ""
 }
@@ -50,6 +85,10 @@ fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: Ext
         return
     }
     if d.runner.phase is .Closed { runtime.set_external(.None) }
+    if input is .ExternalKey(key) {
+        if panel_key(key) is .Some(k) { d.runner.dispatch(mut runtime, .Key(move k), size) }
+        return
+    }
     if input is .ExternalEvent(action) {
         d.runner.dispatch(mut runtime, match action { .Next => .Next, .Reset => .Reset }, size)
         return
@@ -57,15 +96,36 @@ fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: Ext
     let .LoadExternalExt(index) = input else { return }
     if index >= d.extensions.external.len() { return }
     let name = d.extensions.external[index]
-    d.runner = ExtRunner { ticket: d.runner.ticket + 1, name: name.clone(), phase: .Loading }
+    d.runner = ExtRunner {
+        ticket: d.runner.ticket + 1, name: name.clone(), phase: .Loading,
+        socket: d.extensions.socket_for(name), pending_rpcs: d.runner.pending_rpcs,
+    }
     if d.extensions.policy_for(name) {
         d.runner.policy = true
         if name != runtime.policy_name || runtime.policy.is_none() { d.runner.error("Guest policy not ready · try again or reload"); return }
-        d.runner.dispatch(mut runtime, .Opened, size)
+        d.open_external(mut runtime, size)
         return
     }
-    let job = LoadExternalExt { ticket: d.runner.ticket, name: name.clone(), config: d.extensions.dir.clone() }
+    let job = LoadExternalExt { ticket: d.runner.ticket, name: name.clone(), config: d.extensions.dir.clone(),
+        local_rpc: d.runner.socket.is_some() }
     if loader.loads.try_send(move job) is .Err(_) { d.runner.error("Loader busy · try again") }
+}
+
+fn Desk.external_context(d: Desk) -> kea_ext.RoomContext {
+    let ctx = kea_ext.RoomContext { channel_id: .None, workspaces: [] }
+    if !d.browsing() && d.room is .Some(room) {
+        ctx.channel_id = .Some(room.id.clone())
+        for workspace in room.workspaces { ctx.workspaces.push(workspace.path.clone()) }
+    }
+    move ctx
+}
+
+priv fn Desk.open_external(mut d: Desk, mut runtime: ExtensionRuntime, size: kea_ext.Viewport) needs { kea_host.Wasm } {
+    d.runner.dispatch(mut runtime, .Opened, size)
+    if d.runner.phase is .Ready {
+        let ctx = d.external_context()
+        d.runner.dispatch(mut runtime, .Context(move ctx), size)
+    }
 }
 
 // Restore even on failure: the bridge preserves the last authorized state.
@@ -88,7 +148,22 @@ fn ExtRunner.dispatch(mut r: ExtRunner, mut runtime: ExtensionRuntime, event: ke
     r.phase = .Ready
     r.viewport = size
     r.text = move frame.view.text
+    r.panel = move frame.view.panel
     r.notice = if frame.effect is .Notice(msg) { msg.clone() } else { "" }
+    if move frame.effect is .LocalRpc(calls) {
+        // Allow a full batch each from Opened and Context. Never submit a partial batch.
+        if r.pending_rpcs + r.queued.len() + calls.len() > 8 { r.error("Too many pending local requests"); return }
+        for call in move calls { r.queued.push(move call) }
+    }
+}
+
+fn ExtRunner.flush_rpcs(mut r: ExtRunner, commands: std.sync.Channel<Command>) {
+    if r.queued.is_empty() { return }
+    let .Some(socket) = r.socket else { r.error("Local socket not granted"); return }
+    for call in move std.mem.replace(mut r.queued, []) {
+        dispatch(commands, .ExtLocalRpc { ticket: r.ticket, socket: socket.clone(), call: move call })
+        r.pending_rpcs += 1
+    }
 }
 
 fn Desk.loaded_external(mut d: Desk, mut runtime: ExtensionRuntime, move result: ExternalExtLoaded, size: kea_ext.Viewport)
@@ -116,7 +191,7 @@ fn Desk.loaded_external(mut d: Desk, mut runtime: ExtensionRuntime, move result:
         .Err(problem) => d.runner.error(problem.reason),
         .Ok(p) => {
             runtime.set_external(.Some(move p))
-            d.runner.dispatch(mut runtime, .Opened, size)
+            d.open_external(mut runtime, size)
         },
     }
 }
@@ -132,4 +207,5 @@ fn ExtRunner.resize(mut r: ExtRunner, mut runtime: ExtensionRuntime, size: kea_e
     }
     r.viewport = size
     r.text = move view.text
+    r.panel = move view.panel
 }

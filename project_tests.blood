@@ -129,7 +129,7 @@ test "project slots: an unverifiable pool blocks discovery and queued mounted Fo
     let capture = ProjectCapture.Error("Unexpected project run")
     provide { Cant.Scripted(calls, replies), std.sys.MemFs, std.sys.Clock.Test, std.os.Libc,
         terminal.TermWakeCtlSys, terminal.TermWakeSys, ProjectRunner.Scripted(capture),
-        HookRunner.Unexpected, UsageSources.Scripted(script), PeekVcs.Scripted(parent) } {
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), PeekVcs.Scripted(parent) } {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }

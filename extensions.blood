@@ -11,6 +11,7 @@ struct Extensions {
     dir: str = "",
     external: Vec<str> = [],
     guest_policy: Option<str> = .None,
+    local_sockets: Map<str, str> = Map.new<str, str>(),
 }
 
 // Legacy files default Voice off and Compaction on. Reject unknown settings.
@@ -21,10 +22,12 @@ struct ExtensionPrefs {
     voice: bool = false,
     compaction: bool = true,
     @std.Json(omit_empty) guest_policy: Option<str> = .None,
+    @std.Json(omit_empty) local_sockets: Map<str, str> = Map.new<str, str>(),
 }
 
 priv fn Extensions.prefs(e: Extensions) -> ExtensionPrefs {
-    ExtensionPrefs { usage: e.enabled, voice: e.voice, compaction: e.compaction, guest_policy: e.guest_policy.clone() }
+    ExtensionPrefs { usage: e.enabled, voice: e.voice, compaction: e.compaction,
+        guest_policy: e.guest_policy.clone(), local_sockets: e.local_sockets.clone() }
 }
 
 priv fn extension_dir() -> str needs { std.sys.Env } {
@@ -38,7 +41,14 @@ priv fn read_extension_prefs(dir: str) -> ExtensionPrefs needs { std.sys.Fs } fa
         std.sys.IoError { kind: .NotFound, .. } => return ExtensionPrefs { usage: true },
         _ => ?,
     }
-    std.json.decode_bytes<ExtensionPrefs>(bytes.view_of())?
+    let prefs = std.json.decode_bytes<ExtensionPrefs>(bytes.view_of())?
+    for name in prefs.local_sockets.keys_view() {
+        let path = prefs.local_sockets.lookup(name) ?? ""
+        if !valid_extension_name(name) || !path.starts_with("/") || path.contains("\x00") || path.split("/").contains("..") {
+            fail std.json.Bad { at: 0, field: .Some("local_sockets"), expected: "extension name and absolute socket path", found: .Str }
+        }
+    }
+    move prefs
 }
 
 fn valid_extension_name(name: str) -> bool {
@@ -83,6 +93,7 @@ fn Extensions.load() -> Extensions needs { std.sys.Fs, std.sys.Env } {
         e.voice = prefs.voice
         e.compaction = prefs.compaction
         e.guest_policy = move prefs.guest_policy
+        e.local_sockets = move prefs.local_sockets
     } catch {
         std.json.Bad { .. } => e.notice = "Invalid extensions.json · r reload",
         std.sys.IoError { .. } => e.notice = "Cannot read extensions.json · r reload",
@@ -139,6 +150,10 @@ fn Extensions.toggle_compaction(mut e: Extensions) needs { std.sys.Fs } {
     e.apply_prefs(next)
 }
 
+fn Extensions.socket_for(e: Extensions, name: str) -> Option<str> {
+    e.local_sockets.lookup(name)
+}
+
 fn Extensions.policy_for(e: Extensions, name: str) -> bool {
     e.guest_policy is .Some(id) && id == name
 }
@@ -165,7 +180,7 @@ fn Desk.prepare_guest_policy(mut d: Desk, mut runtime: ExtensionRuntime, loader:
     runtime.policy_name = name.clone()
     let job = LoadExternalExt {
         ticket: runtime.policy_ticket, name: name.clone(), policy: true,
-        config: d.extensions.dir.clone(),
+        config: d.extensions.dir.clone(), local_rpc: d.extensions.socket_for(name).is_some(),
     }
     if loader.loads.try_send(move job) is .Err(_) { d.extensions.notice = "Guest policy loader busy · r reload" }
 }

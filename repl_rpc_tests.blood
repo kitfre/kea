@@ -12,7 +12,7 @@ test "room REPL worker sends only the observed Janet route and returns the submi
     let parent: Option<PeekParent> = .None
     provide {
         PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
-        HookRunner.Unexpected, UsageSources.Scripted(script),
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script),
         std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let wake = terminal.WakeChannel.open()

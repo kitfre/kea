@@ -24,11 +24,11 @@ test "the host checks both labels, state size and exact framing" {
     reply.effect = .Notice("\x1b[2J")
     assert rejected(reply.encode())?
     reply.effect = .None
-    reply.state = std.buf.filled(2048, 255u8)
-    assert reply.encode().len() <= 4096
+    reply.state = std.buf.filled(65_536, 255u8)
+    assert reply.encode().len() <= IO_BYTES
     let accepted = accept(reply.encode(), Grants {})?
-    assert accepted.state.len() == 2048 && accepted.state[2047] == 255
-    reply.state = std.buf.filled(2049, 0u8)
+    assert accepted.state.len() == 65_536 && accepted.state[65_535] == 255
+    reply.state = std.buf.filled(65_537, 0u8)
     assert rejected(reply.encode())?
 }
 test "dashboard effects need both a grant and the corresponding user gesture" {
@@ -158,4 +158,69 @@ test "guest policy requires an explicit grant, a matching update and an exact of
     let _ = accept(reply.encode(), grants, hook)?
     reply.effect = .None
     assert refused(reply, grants, hook)?
+}
+
+
+test "panel labels and rows are bounded single lines" {
+    let panel = kea_ext.PanelView {
+        title: "Demo", subtitle: "Overview", lines: [std.text.repeat("λ", 256)], footer: "Esc", can_back: false,
+    }
+    let reply = kea_ext.Reply { state: std.buf.new<u8>(), view: kea_ext.View { panel: .Some(panel.clone()) }, effect: .None }
+    let _ = accept(reply.encode(), Grants {})?
+    for bad in ["split\nrow", "\x1b[2J", "\x7f", std.text.repeat("a", 513)] {
+        panel.lines = [bad.clone()]
+        reply.view.panel = .Some(panel.clone())
+        assert rejected(reply.encode())?
+    }
+    panel.lines = []
+    for _ in 0..257 { panel.lines.push("row") }
+    reply.view.panel = .Some(panel.clone())
+    assert rejected(reply.encode())?
+    panel.lines = []
+    panel.subtitle = std.text.repeat("a", 257)
+    reply.view.panel = .Some(move panel)
+    assert rejected(reply.encode())?
+}
+
+test "local RPC is update-only, explicitly granted and bounded before committing state" {
+    let grant = Grants { local_rpc: true }
+    let hook = kea_ext.Hook.Update(.Opened)
+    let call = kea_ext.LocalRpcCall { id: 7, method: .Post, path: "/items", body: .Some("{}"), idempotency_key: .Some("once") }
+    let reply = kea_ext.Reply { state: std.buf.new<u8>(), view: kea_ext.View {}, effect: .LocalRpc([call.clone()]) }
+    let _ = accept(reply.encode(), grant, hook)?
+    for (grants, event) in [(Grants {}, hook.clone()), (grant, kea_ext.Hook.Render)] {
+        let denied = try { let _ = accept(reply.encode(), grants, event)?; false } catch { Fault.Denied => true, _ => ? }
+        assert denied
+    }
+    for path in ["items", "/space here", "/test\r\n", "/λ"] {
+        let bad = call.clone()
+        bad.path = path.clone()
+        reply.effect = .LocalRpc([move bad])
+        assert refused(reply, grant, hook)?
+    }
+    let bad = call.clone()
+    bad.idempotency_key = .Some("key\r\n")
+    reply.effect = .LocalRpc([move bad])
+    assert refused(reply, grant, hook)?
+    let large = call.clone()
+    large.body = .Some(std.text.repeat("x", 65_537))
+    let batches: Vec<Vec<kea_ext.LocalRpcCall>> = [[], [call.clone(), call.clone(), call.clone(), call.clone(), call], [move large]]
+    for calls in batches {
+        reply.effect = .LocalRpc(calls.clone())
+        let limited = try { let _ = accept(reply.encode(), grant, hook)?; false } catch { Fault.Limit => true, _ => ? }
+        assert limited
+    }
+}
+
+test "local RPC replies cannot enter an ungranted guest" {
+    provide { Wasm } {
+        let plugin = bundled_usage()?
+        defer Plugin.close(move plugin)
+        let reply = kea_ext.LocalRpcReply { id: 1, status: 200, ok: true, body: "{}" }
+        let denied = try {
+            let _ = plugin.dispatch(.LocalRpc(move reply), kea_ext.Viewport { columns: 80, rows: 24 })?
+            false
+        } catch { Fault.Denied => true, _ => ? }
+        assert denied
+    }
 }

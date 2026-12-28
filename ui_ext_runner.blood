@@ -6,19 +6,41 @@ struct RunnerLayout {
     width: u16, height: u16, framed: bool, viewport: kea_ext.Viewport,
 }
 
-fn RunnerLayout.new(cols: u16, rows: u16) -> RunnerLayout {
-    let width = std.num.min(cols, 76u16)
-    let height = std.num.min(rows, 9u16)
+fn RunnerLayout.new(cols: u16, rows: u16, expanded: bool = false) -> RunnerLayout {
+    let width = if expanded { std.num.min(cols.to_u64().saturating_sub(2).to_u16(), 108u16) } else { std.num.min(cols, 76u16) }
+    let height = if expanded { std.num.min(rows.to_u64().saturating_sub(2).to_u16(), 34u16) } else { std.num.min(rows, 9u16) }
     let framed = width >= 18 && height >= 6
     let frame = if framed { 2u64 } else { 0u64 }
-    let labels = std.num.min(2u64, height.to_u64().saturating_sub(1))
+    let labels = std.num.min(if expanded { 3u64 } else { 2u64 }, height.to_u64().saturating_sub(frame + 1))
     RunnerLayout { width, height, framed, viewport: kea_ext.Viewport {
         columns: width.to_u64() - frame, rows: height.to_u64() - frame - labels,
     } }
 }
 
+priv fn draw_ext_panel(mut v: tui.View<Intent>, box: RunnerLayout, content: kea_ext.PanelView, notice: str)
+    needs { ActiveTheme } {
+    let height = if box.framed { box.height - 2 } else { box.height }
+    if height >= 3 {
+        v.text_untrusted(content.title, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: sky(), bold: true })
+    }
+    if height >= 4 {
+        v.text_untrusted(content.subtitle, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
+    }
+    // The reducer owns navigation; expose precisely the rows it can paint.
+    v.scroll("ext-panel-body", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
+        for i in 0..std.num.min(box.viewport.rows, content.lines.len()) {
+            v.text_untrusted(content.lines[i], tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: ink() })
+        }
+    }
+    if height >= 2 {
+        let style = tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if notice.is_empty() { soft() } else { mint() } }
+        if notice.is_empty() { v.text_untrusted(content.footer, style) } else { v.text_untrusted(notice, style) }
+    }
+}
+
 fn draw_ext_runner(mut v: tui.View<Intent>, r: ExtRunner) needs { ActiveTheme } {
-    let box = RunnerLayout.new(v.cols, v.rows)
+    let box = RunnerLayout.new(v.cols, v.rows, r.panel.is_some())
+    if box.width == 0 || box.height == 0 { return }
     let text = if r.phase is .Loading { "Loading ${r.name}…" } else { r.text.clone() }
     let keys = if !(r.phase is .Ready) { "Esc close" }
         else if box.width >= 34 { "n next   r reset   Esc close" } else { "n  r  Esc" }
@@ -26,6 +48,10 @@ fn draw_ext_runner(mut v: tui.View<Intent>, r: ExtRunner) needs { ActiveTheme } 
         width: .Fixed(box.width), height: .Fixed(box.height), background: panel(), backdrop_alpha: 112,
         border: if box.framed { .Rounded } else { .None }, border_color: sky(),
     }) { mut v =>
+        if r.panel is .Some(content) {
+            draw_ext_panel(mut v, box, content, r.notice)
+            return
+        }
         if box.height >= 3 {
             v.text_untrusted(r.name, tui.TextOptions { width: .Fill, height: .Fixed(1), align: .Center, foreground: sky(), bold: true })
         }

@@ -251,3 +251,75 @@ test "guest policy rejects a linked extensions directory during discovery and af
         assert loader.loads.try_recv() is .Err(.Empty) && runtime.policy.is_none()
     }
 }
+
+
+test "external panel shows the visible rows, routes navigation and never traps Ctrl+C" {
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/workspace/demo" }]
+    let d = Desk.new(.Some(move room))
+    assert d.external_context() == kea_ext.RoomContext { channel_id: .Some("ch-7"), workspaces: ["/workspace/demo"] }
+    let panel = kea_ext.PanelView { title: "Demo panel", subtitle: "Choose a row", lines: [], footer: "Esc back", can_back: true }
+    for i in 0..30 { panel.lines.push("Item $i") }
+    d.runner = ExtRunner { phase: .Ready, panel: .Some(panel.clone()) }
+    let app = tui.TestApp.new<Intent>(120, 40)
+    d.test_frame(mut app)
+    let box = RunnerLayout.new(120, 40, true)
+    assert box.viewport.columns == 106 && box.viewport.rows == 29
+    assert app.contains("Demo panel") && app.contains("Choose a row") && app.contains("Esc back")
+    assert app.contains("Item 0") && app.contains("Item 28") && !app.contains("Item 29")
+    d.runner.notice = "Saved"
+    d.test_frame(mut app)
+    assert app.contains("Saved") && !app.contains("Esc back")
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    assert d.key(esc) == .ExternalKey(esc)
+    assert panel_key(esc) is .Some(input) && input.key == "escape" && !input.shift
+    for (code, name) in [(terminal.KEY_UP, "up"), (terminal.KEY_PAGE_DOWN, "pagedown"), ('n', "n"), ('A', "A")] {
+        let key = tui.KeyEvent { code }
+        assert d.key(key) == .ExternalKey(key)
+        assert panel_key(key) is .Some(input) && input.key == name && input.shift == (code == 'A')
+    }
+    assert d.key(tui.KeyEvent { code: 'r', mods: terminal.MOD_ALT }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'r', kind: terminal.KEY_REPEAT }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }) == .Stay && d.runner.phase is .Closed
+    panel.can_back = false
+    d.runner = ExtRunner { phase: .Ready, panel: .Some(move panel) }
+    assert d.key(esc) == .Stay && d.runner.phase is .Closed
+    d.mode = .Channels
+    assert d.external_context() == kea_ext.RoomContext { channel_id: .None, workspaces: [] }
+}
+
+test "local RPC grants require exact names and absolute paths and survive preference writes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-grant")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea")?
+        std.sys.Fs.make_dir_all("$dir/extensions")?
+        std.sys.write_text("$dir/extensions/demo-panel.wasm", "fixture")?
+        for (name, path) in [("demo-panel", "relative"), ("bad.name", "/tmp/demo.sock"), ("demo-panel", "/tmp/../demo.sock")] {
+            std.sys.write_text("$dir/extensions.json", "{\"usage\":true,\"local_sockets\":{\"$name\":\"$path\"}}")?
+            let invalid = Extensions.load()
+            assert invalid.local_sockets.is_empty() && invalid.notice.contains("Invalid")
+        }
+        std.sys.write_text("$dir/extensions.json", r#"{"usage":true,"local_sockets":{"demo-panel":"/tmp/demo.sock"}}"#)?
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions = Extensions.load()
+        assert d.extensions.socket_for("demo-panel") == .Some("/tmp/demo.sock")
+        assert d.extensions.socket_for("demo").is_none()
+        d.extensions.toggle()
+        let saved = Extensions.load()
+        assert !saved.enabled && saved.socket_for("demo-panel") == .Some("/tmp/demo.sock")
+        d.mode = .Config
+        d.cfg.tab = .Extensions
+        d.cfg.extension = .External(0)
+        let app = tui.TestApp.new<Intent>(84, 22)
+        d.test_frame(mut app)
+        assert app.contains("[local-rpc]")
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let loader = ExternalLoader.new()
+        defer ExternalLoader.close(move loader)
+        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), RunnerLayout.new(84, 22, true).viewport)
+        assert loader.loads.try_recv() is .Ok(job) && job.local_rpc && d.runner.socket == .Some("/tmp/demo.sock")
+    }
+}

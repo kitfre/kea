@@ -4,6 +4,7 @@ fn main() -> u8 {
     provide {
         std.sys.Host,
         Cant.Live,
+        LocalRpc.Live,
         ProjectRunner.Live,
         HookRunner.Live,
         PeekVcs.Live,
@@ -79,7 +80,7 @@ fn attach_args(mut client: Client, args: Vec<str>, env_url: str) -> Option<str> 
 }
 
 fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
     loop {
         let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed => break }
         execute_command(client, move cmd, out_ch, waker)
@@ -98,7 +99,7 @@ fn dispatch(cmd_ch: std.sync.Channel<Command>, move cmd: Command) {
 fn run(client: Client, mut desk: Desk)
     needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.HostSys,
             terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
-            std.tasks.Tasks, Cant, UsageSources, ProjectRunner, HookRunner, PeekVcs, kea_host.Wasm, Voice } fails { Problem } {
+            std.tasks.Tasks, Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, kea_host.Wasm, Voice } fails { Problem } {
     let config = tui.RunConfig { title: "Kea" }
     let host = tui.open_host(config)
     if !host.is_tty() {
@@ -502,7 +503,7 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             d.cfg.backup = .Saving
             .Some(.Backup(.Save { target, expected, next }))
         },
-        .LoadExternalExt(_) | .ExternalEvent(_) | .ToggleGuestPolicy(_) => .None,
+        .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_) => .None,
         .ToggleVoice | .Lifecycle(_) | .ToggleUsage | .ToggleCompaction | .ReloadUsage | .UsageEvent(_) => .None, // handled with the runtime in pump
         .RefreshUsage => {
             if !d.extensions.enabled || d.usage.loading ||
@@ -692,6 +693,14 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
                   answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock, std.sys.Random, kea_host.Wasm } {
     loop {
         match out_ch.try_recv() {
+            .Ok(.ExtLocalRpc { ticket, reply }) => {
+                d.runner.pending_rpcs = d.runner.pending_rpcs.saturating_sub(1)
+                if d.runner.phase is .Ready && d.runner.ticket == ticket {
+                    let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows, d.runner.panel.is_some()).viewport
+                    d.runner.dispatch(mut runtime, .LocalRpc(move reply), size)
+                    screen.rt.mark_dirty()
+                }
+            },
             .Ok(.GuestPolicy(req)) => {
                 if std.sys.Clock.now() >= req.deadline || answers.is_closed() { continue }
                 let guest = d.guest_decision(mut runtime, req)
@@ -726,6 +735,8 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
             .Err(_) => break,
         }
     }
+    // Do not let a fast reply chain keep this drain loop alive indefinitely.
+    d.runner.flush_rpcs(cmd_ch)
     if d.runner.phase is .Closed { runtime.set_external(.None) }
     d.check_approval()
     d.check_colon()
@@ -824,8 +835,9 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     while host.is_tty() {
         drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         while loader.results.try_recv() is .Ok(result) {
-            let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport
+            let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows, true).viewport
             d.loaded_external(mut runtime, move result, size)
+            d.runner.flush_rpcs(cmd_ch)
             screen.rt.mark_dirty()
         }
         let wake_at = if until is .Feed(_) { screen.pulse(d) } else { deadline }
@@ -859,7 +871,8 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         }
         if screen.rt.is_dirty() {
             if d.runner.phase is .Ready {
-                d.runner.resize(mut runtime, RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport)
+                let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows, d.runner.panel.is_some()).viewport
+                d.runner.resize(mut runtime, size)
             }
             d.observe_compaction(mut runtime)
             if d.mode is .Usage {
@@ -905,8 +918,10 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let input = d.input(event, screen.rt.rx.view_of())
             d.cfg.resolve_theme()
             d.resolve_default()
-            if input is .LoadExternalExt(_) | .ExternalEvent(_) | .ToggleGuestPolicy(_) || runtime.external.is_some() {
-                d.resolve_external(mut runtime, loader, input, RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport)
+            if input is .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_) || runtime.external.is_some() {
+                let panel = d.runner.panel.is_some() || input is .LoadExternalExt(_)
+                d.resolve_external(mut runtime, loader, input, RunnerLayout.new(screen.rt.cols, screen.rt.rows, panel).viewport)
+                d.runner.flush_rpcs(cmd_ch)
             }
             if input is .EditPeek { break true }
             if input is .CopySelection {
