@@ -1,7 +1,7 @@
 namespace kea
 
 @derive(Copy, Eq)
-enum NoteMode { Cards, Queue, Add, Edit, Draft }
+enum NoteMode { Cards, Queue, Add, Edit, Draft, Spinoff }
 @derive(Copy)
 enum NoteWork { Idle, Loading, Saving, Sending, Labeling }
 struct Notes {
@@ -24,8 +24,18 @@ struct Notes {
 @derive(Copy, Eq)
 enum NoteAction { Load, Save, Move(u64), Toggle, Color, Send, Label, FillLabels }
 
+struct NoteSeed { rev: u64, message: str }
+
+fn Notes.seed(n: Notes, parent: SubchannelParent) -> NoteSeed {
+    let card = n.book.items[n.cursor]
+    let title = if card.title.is_empty() || card.title == card.text { "" } else { " · ${card.title}" }
+    let source = if parent.source == parent.id { "" } else { " (from ${parent.source})" }
+    let message = "Please take on ${card.id}$title for #${parent.label}$source and report back to the hub.\n${card.text}"
+    NoteSeed { rev: n.book.rev, message }
+}
+
 fn Notes.new() -> Notes { Notes { editor: tui.TextInputState.multiline() } }
-fn Notes.editing(n: Notes) -> bool { n.mode is .Add | .Edit | .Draft }
+fn Notes.editing(n: Notes) -> bool { n.mode is .Add | .Edit | .Draft | .Spinoff }
 fn Notes.can_switch_tabs(n: Notes) -> bool { n.mode is .Cards && (n.work is .Idle | .Loading) }
 fn note_columns(cols: u16) -> u64 { if cols < 76 { 1 } else { 2 } }
 
@@ -121,6 +131,7 @@ priv fn Notes.navigate(mut n: Notes, code: u32, cols: u16, reorder: bool) -> Int
 fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     let fresh = key.kind == terminal.KEY_PRESS
+    if d.notes.mode is .Spinoff && d.nav.creating { return .Stay }
     if d.notes.work is .Saving | .Sending || (d.notes.work is .Loading && d.notes.editing()) { return .Stay }
     if d.notes.work is .Labeling {
         if c == terminal.KEY_ESCAPE && key.mods == 0 && fresh {
@@ -136,6 +147,7 @@ fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.mode = .Read
         } else {
             if d.notes.mode is .Queue { d.notes.marked.clear() }
+            if d.notes.mode is .Spinoff { d.nav.new_parent = .None; d.notes.editor = tui.TextInputState.multiline() }
             d.notes.mode = if d.notes.mode is .Draft { NoteMode.Queue } else { .Cards }
             d.notes.editor.clear()
             d.notes.target = .None
@@ -152,6 +164,14 @@ fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         } else if key.mods == terminal.MOD_SHIFT && c == terminal.KEY_TAB { return d.open_board(.Overview) }
     }
     if d.notes.work is .Loading { return .Stay }
+    if d.notes.mode is .Spinoff {
+        if c == terminal.KEY_ENTER && fresh && key.mods == 0 {
+            if d.notes.editor.text().trim().is_empty() { d.notes.notice = "Enter a subchannel name"; return .Stay }
+            return .CreateRoom
+        }
+        if d.notes.editor.handle_key(key) is .Changed { d.notes.notice = "" }
+        return .Stay
+    }
     if d.notes.editing() { return d.notes.edit_key(key) }
     if key.mods != 0 && key.mods != terminal.MOD_SHIFT { return .Stay }
     let shifted = key.mods == terminal.MOD_SHIFT || (c >= 'A' && c <= 'Z')
@@ -168,7 +188,7 @@ fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.notes.clamp()
         return .Stay
     }
-    if d.notes.stale && (c == 'a' || c == 'e') { d.notes.notice = "Notes changed · r reload"; return .Stay }
+    if d.notes.stale && (c == 'a' || c == 'e' || c == 's') { d.notes.notice = "Notes changed · r reload"; return .Stay }
     if d.notes.mode is .Cards && c == 'a' && fresh {
         d.notes.mode = .Add
         d.notes.editor.clear()
@@ -179,6 +199,22 @@ fn Desk.notes_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let i = d.notes.cursor
     if !d.notes.visible_at(i) { return .Stay }
     if fresh && d.notes.mode is .Cards {
+        if c == 's' && !shifted && !d.nav.creating {
+            if !(d.room is .Some(room) && !room.ephemeral && room.visibility == "public") {
+                d.notes.notice = "Subchannels need a public room"
+                return .Stay
+            }
+            d.nav.new_parent = try { .Some(subchannel_parent(d.nav.channels, d.id())?) } catch {
+                Problem { reason } => { d.notes.notice = reason; return .Stay },
+            }
+            let card = d.notes.book.items[i]
+            let title = if card.title.is_empty() { card.text } else { card.title }
+            d.notes.editor = tui.TextInputState.single_line()
+            d.notes.editor.set_text(ask_slug(make_preview("${card.id} $title", 40)))
+            d.notes.mode = .Spinoff
+            d.notes.notice = ""
+            return .Stay
+        }
         if c == 'e' {
             d.notes.editor.set_text(d.notes.book.items[i].text.clone())
             d.notes.tone = d.notes.book.items[i].tone

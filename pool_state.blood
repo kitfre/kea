@@ -61,12 +61,12 @@ fn Desk.pool_rows(d: Desk) -> Vec<PoolRow> {
     let snap = d.pool.snapshot
     for i in 0..snap.repos.len() {
         let repo = snap.repos[i]
-        if !d.pool.all && !room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { continue }
+        if !d.pool.all && !room.has_workspace(repo.repo) { continue }
         rows.push(.Repo(i))
         for j in 0..repo.slots.len() { rows.push(.Slot { repo: i, slot: j }) }
     }
     for i in 0..snap.unavailable_repos.len() {
-        if d.pool.all || room.workspaces.contains(ChannelWorkspace { path: snap.unavailable_repos[i].repo.clone() }) {
+        if d.pool.all || room.has_workspace(snap.unavailable_repos[i].repo) {
             rows.push(.Warning(i))
         }
     }

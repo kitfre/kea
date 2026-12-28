@@ -1,0 +1,275 @@
+namespace kea
+
+priv fn garden_tree() -> Vec<Channel> {
+    [
+        Channel { id: "ch-4", name: .Some("Garden/Plots"), visibility: "public", group: .Some("Beds"), unread: 2 },
+        Channel { id: "ch-7", name: .Some("garden"), visibility: "public", group: .Some(" Beds "), hub: true },
+        Channel { id: "ch-2", name: .Some("fern"), visibility: "public", group: .Some("Beds"), unread: 3 },
+        Channel { id: "ch-8", name: .Some("woods"), visibility: "public", group: .Some("beds") },
+        Channel { id: "ch-1", name: .Some("a-fern"), visibility: "public" },
+    ]
+}
+
+test "Channels tree preserves exact group case, filters through folds and cycles visible rooms" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.update(garden_tree(), d.id())
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    assert d.nav.cursor == 2 && d.nav.selected() == "ch-7"
+    assert d.nav.adjacent(d.id(), true) == .Open(1)
+    assert d.nav.adjacent("ch-4", true) == .Open(4)
+    assert d.nav.adjacent("ch-1", false) == .Open(4)
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    assert d.nav.selected() == "ch-2"
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    assert d.nav.selected() == "ch-7"
+    let _ = d.key(tui.KeyEvent { code: 'h' })
+    assert d.nav.visible.len() == 4 && d.nav.adjacent(d.id(), true) == .Open(4)
+    assert d.nav.adjacent("ch-2", false) == .Open(0)
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_RIGHT })
+    assert d.nav.visible.len() == 6
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    for c in "/FERN".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
+    assert d.nav.visible.len() == 3 && d.nav.selected() == "ch-2" && d.nav.folded.contains("ch-7")
+    assert d.nav.visible[1] is .Room(2, .Hub { folded: false, .. })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.nav.visible.len() == 4
+    d.nav.previous = .Some("ch-2")
+    assert d.nav.back() == .Open(1)
+    d.open(Room { id: "ch-2", name: "fern", visibility: "public", group: .Some("Beds"), messages: [] })
+    assert !d.nav.folded.contains("ch-7") && d.nav.selected() == "ch-2"
+    assert d.key(tui.KeyEvent { code: ']' }) == .Open(3)
+    assert d.key(tui.KeyEvent { code: '[' }) == .Open(2)
+}
+
+test "Channels rail renders hub and branches, hits child rows and rolls up live badges only when folded" {
+    let d = Desk.new(.Some(fixture(1)))
+    d.nav.update(garden_tree(), d.id())
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    let app = tui.TestApp.new<Intent>(140, 18)
+    d.test_frame(mut app)
+    assert app.row(5).contains("›▾◈ garden") && app.row(6).contains("├# fern") && app.row(7).contains("└# Plots")
+    assert d.rail_click(3, 6) is .Some(.Open(1))
+    let _ = d.key(tui.KeyEvent { code: 'h' })
+    let _ = d.key(tui.KeyEvent { code: 'h' })
+    d.test_frame(mut app)
+    assert app.row(5).contains("▸◈ garden") && app.row(5).contains("·2") && app.row(5).contains("+5")
+    assert app.row(6).contains("# woods") && d.rail_click(2, 6) is .Some(.Open(4))
+    let _ = d.nav.observe("ch-7", 1)
+    let _ = d.nav.sync_working(["ch-4"])
+    let draft = tui.TextInputState.multiline()
+    draft.set_text("sprouts")
+    d.saved.insert("ch-2", Place { draft })
+    d.test_frame(mut app)
+    assert app.row(5).contains("✎") && app.row(5).contains("◌") && app.row(5).contains("1+5")
+    d.projects.current = .Some(ProjectRun { room: "ch-2", path: "/workspace/demo", attachment: "/workspace/demo",
+        origin: .Local, receipt: ProjectReceipt { run_id: "run", status: "running", action: "check" }, kind: .Check, title: "Check" })
+    d.test_frame(mut app)
+    assert app.row(5).contains("▸◈ ga…") && app.row(5).contains("Running ✎ ◌ 1+5")
+    app.resize(56, 18)
+    d.test_frame(mut app)
+    assert app.row(5).contains("Running") && app.row(5).contains("hub ")
+    let _ = d.key(tui.KeyEvent { code: 'k' })
+    let _ = d.key(tui.KeyEvent { code: 'l' })
+    d.test_frame(mut app)
+    assert !app.row(5).contains("Running") && app.row(6).contains("Running")
+    assert !app.row(5).contains("✎") && app.row(6).contains("✎")
+}
+
+test "Channels s anchors to public hub, skips project field and refuses unsafe parents" {
+    let d = Desk.new()
+    d.nav.update(garden_tree(), "ch-2")
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.mode is .NewRoom && d.nav.new_parent is .Some(parent) && parent.id == "ch-7"
+    let app = tui.TestApp.new<Intent>(56, 14)
+    d.test_frame(mut app)
+    assert app.contains("NEW SUBCHANNEL · #garden") && !app.contains("project")
+    let _ = d.apply(.RoomOpened { room: fixture(1) }, 1)
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.mode is .NewRoom && d.nav.new_name.text() == "s" && d.room.is_none()
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert d.nav.new_field == 0
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.mode is .Channels && d.nav.new_parent.is_none()
+    d.nav.filter("ch-8")
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.mode is .Channels && d.nav.notice.contains("hub")
+    d.nav.update([choice("ch-2", "private")], "ch-2")
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.mode is .Channels && d.nav.notice.contains("public")
+    let rows = garden_tree()
+    rows.push(Channel { id: "ch-9", name: .Some("Beds"), visibility: "public" })
+    assert (try subchannel_parent(rows, "ch-9")) is .Err(_)
+}
+
+test "New Room worker starts configured steward, refreshes roster, skips duplicates and still opens on failure" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let parent: Option<PeekParent> = .None
+    let capture = ProjectCapture.Error("No project run expected")
+    let script = UsageScript {}
+    provide {
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Fixed,
+        std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you", cwd: "/workspace/demo" }
+        let garden = choice("ch-7", "garden")
+        garden.visibility = "public"
+        let lead = Session { id: "s1", status: "idle", channel: .Some("ch-7"), role: "steward", handle: .Some("fern") }
+        for scenario in ["new", "join", "fail"] {
+            let d = Desk.new()
+            d.ask.profile = AskProfile { driver: "pi", handle: "fern", model: .Some("demo") }
+            let _ = d.key(tui.KeyEvent { code: 'n' })
+            d.nav.new_name.set_text("garden")
+            let .Some(command) = d.plan(.CreateRoom) else { assert false; return }
+            assert d.plan(.CreateRoom).is_none()
+            let existing: Vec<Session> = if scenario == "join" { [lead.clone()] } else { [] }
+            let roster: Vec<Session> = if scenario == "fail" { [] } else { [lead.clone()] }
+            assert replies.try_send(std.json.encode(Reply.ChannelOpened { channel: garden.clone() })) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: garden.clone(), messages: [] })) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.Sessions { sessions: existing })) is .Ok(_)
+            if scenario == "new" { assert replies.try_send(std.json.encode(Reply.SessionStarted { session: lead.clone() })) is .Ok(_) }
+            if scenario == "fail" { assert replies.try_send(std.json.encode(Reply.Error { message: "driver offline" })) is .Ok(_) }
+            assert replies.try_send(std.json.encode(Reply.Channels { channels: [garden.clone()] })) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.Sessions { sessions: roster })) is .Ok(_)
+            execute_command(client, move command, outcomes, wake.waker())
+            for _ in 0..3u64 {
+                let .Ok(outcome) = outcomes.try_recv() else { assert false; return }
+                let _ = d.apply(move outcome, 1)
+            }
+            assert d.id() == "ch-7" && d.nav.selected() == "ch-7" && !d.nav.creating
+            assert d.live.find_agent("s1").is_some() == (scenario != "fail")
+            assert d.status.contains("Steward failed: driver offline") == (scenario == "fail")
+            let starts = 0u64
+            while calls.try_recv() is .Ok(call) {
+                let wire = std.json.Cursor.new(call.line)
+                if wire.field("type")?.as_str()? != "session_start" { continue }
+                starts += 1
+                assert wire.field("channel")?.as_str()? == "ch-7" && wire.field("cwd")?.as_str()? == "/workspace/demo"
+                assert wire.field("model")?.as_str()? == "demo" && wire.field("driver")?.as_str()? == "pi"
+                assert wire.field("role")?.as_str()? == "steward" && wire.field("handle")?.as_str()? == "fern"
+                assert wire.field("system_prompt")?.as_str()?.contains("channels/archive")
+            }
+            assert starts == (if scenario == "join" { 0u64 } else { 1u64 })
+        }
+    }
+}
+
+test "Notes s promotes public parent with Cant auto-election, inherits every folder and posts one quoted kickoff" {
+    let d = Desk.new(.Some(Room { id: "ch-7", name: "garden", visibility: "public", messages: [] }))
+    let mounts: Vec<ChannelWorkspace> = [ChannelWorkspace { path: "/workspace/demo", label: .Some("demo") }, ChannelWorkspace { path: "/workspace/woods" }]
+    let garden = Channel { id: "ch-7", name: .Some("garden"), visibility: "public", workspaces: mounts.clone() }
+    d.nav.update([garden.clone()], d.id())
+    let _ = d.open_notes(false)
+    let raw = r#"[{"id":"N3","title":"Plant Seeds","text":"Ask @oak about shade"}]"#
+    d.finish_notes("ch-7", 0, .Loaded(NoteBook.parse(raw.clone(), 8, .None)?))
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.notes.mode is .Spinoff && d.notes.editor.text() == "n3-plant-seeds"
+    let app = tui.TestApp.new<Intent>(60, 14)
+    d.test_frame(mut app)
+    assert app.contains("#garden / n3-plant-seeds") && app.contains("Enter create + post note")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.notes.mode is .Cards && d.nav.new_parent.is_none()
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .CreateRoom
+    let .Some(.CreateRoom { name, workspace, options }) = d.plan(.CreateRoom) else { assert false; return }
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let child = Channel { id: "ch-9", name: .Some(name.clone()), visibility: "public", group: .Some("garden"), workspaces: mounts.clone() }
+        let lead = Session { id: "s2", status: "starting", channel: .Some("ch-9"), role: "steward", handle: .Some("steward") }
+        assert replies.try_send(std.json.encode(Reply.Channels { channels: [garden.clone()] })) is .Ok(_)
+        assert replies.try_send("{\"type\":\"room_env\",\"snapshot\":{\"channelId\":\"ch-7\",\"rev\":8,\"bindings\":[{\"key\":\"room/notes\",\"kind\":\"value\",\"rev\":8,\"value\":$raw}]}}") is .Ok(_)
+        garden.group = .Some("garden")
+        garden.hub = true
+        assert replies.try_send(std.json.encode(Reply.ChannelUpdatedResp { channel: move garden })) is .Ok(_)
+        assert replies.try_send(std.json.encode(Reply.ChannelOpened { channel: child.clone() })) is .Ok(_)
+        assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move child, messages: [] })) is .Ok(_)
+        assert replies.try_send(std.json.encode(Reply.Sessions { sessions: [] })) is .Ok(_)
+        assert replies.try_send(std.json.encode(Reply.SessionStarted { session: lead })) is .Ok(_)
+        let body = "@steward Please take on N3 · Plant Seeds for #garden and report back to the hub.\nAsk ＠oak about shade"
+        let msg = Message { seq: 1, sender: "kea-you", author: "you", body: body.clone(), ms: 1 }
+        let accepted = DeliveryReport { peer: "s2", status: "enqueued" }
+        assert replies.try_send(std.json.encode(Reply.ChannelSent { channel_id: "ch-9", message: .Some(move msg), deliveries: [accepted] })) is .Ok(_)
+        let outcome = client.create_room(name, workspace, options)?
+        let _ = d.apply(move outcome, 1)
+        assert d.mode is .Read && d.status == "Opened #n3-plant-seeds"
+        assert d.room is .Some(room) && room.group == .Some("garden") && !room.hub && room.messages[0].body == body
+        for kind in ["list_channels", "room_env_snapshot", "channel_update", "channel_open", "channel_read", "list_sessions", "session_start", "channel_send"] {
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            let wire = std.json.Cursor.new(call.line)
+            assert wire.field("type")?.as_str()? == kind
+            if kind == "channel_update" {
+                assert wire.field("group")?.as_str()? == "garden" && wire.field("channel")?.as_str()? == "ch-7" && wire.get_field("hub")?.is_none()
+            }
+            if kind == "channel_open" {
+                assert wire.field("group")?.as_str()? == "garden" && wire.field("workspaces")?.decode<Vec<ChannelWorkspace>>()? == mounts
+            }
+            if kind == "session_start" { assert wire.field("cwd")?.as_str()? == "/workspace/demo" }
+            if kind == "channel_send" { assert wire.field("target")?.as_str()? == "ch-9" && wire.field("body")?.as_str()? == body }
+        }
+        assert calls.try_recv() is .Err(.Empty)
+    }
+}
+
+test "Subchannel kickoff guards stale parents, checks steward delivery and never retries a post" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies) } {
+        let client = Client { socket: "fixture", session: "kea-you", handle: "you" }
+        let rows = garden_tree()
+        let options = RoomOptions { steward: AskProfile {}, compaction_ready: false,
+            parent: .Some(subchannel_parent(rows, "ch-2")?), seed: .Some(NoteSeed { rev: 5, message: "Try shade" }) }
+        let child = Channel { id: "ch-9", name: .Some("shade"), visibility: "public", group: .Some("Beds") }
+        for stage in ["private", "start", "send", "failed", "missing"] {
+            rows[2].visibility = if stage == "private" { "private" } else { "public" }
+            assert replies.try_send(std.json.encode(Reply.Channels { channels: rows.clone() })) is .Ok(_)
+            if stage == "private" {
+                assert (try client.create_room("shade", "", options)) is .Err(_)
+                assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+                continue
+            }
+            assert replies.try_send(r#"{"type":"room_env","snapshot":{"channelId":"ch-2","rev":5,"bindings":[{"key":"room/notes","kind":"value","rev":5,"value":["Try shade"]}]}}"#) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.ChannelOpened { channel: child.clone() })) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: child.clone(), messages: [] })) is .Ok(_)
+            assert replies.try_send(std.json.encode(Reply.Sessions { sessions: [] })) is .Ok(_)
+            if stage != "start" {
+                let lead = Session { id: "s2", status: "idle", channel: .Some("ch-9"), role: "steward", handle: .Some("fern") }
+                assert replies.try_send(std.json.encode(Reply.SessionStarted { session: lead })) is .Ok(_)
+            }
+            // Even an accepted turn for a different peer cannot confirm the steward's delivery.
+            if stage == "failed" || stage == "missing" {
+                let msg = Message { seq: 1, sender: "kea-you", author: "you", body: "@fern Try shade", ms: 1 }
+                let deliveries: Vec<DeliveryReport> = [DeliveryReport { peer: "other", status: "persisted" }]
+                if stage == "failed" { deliveries.push(DeliveryReport { peer: "s2", status: "failed" }) }
+                assert replies.try_send(std.json.encode(Reply.ChannelSent { channel_id: "ch-9", message: .Some(move msg), deliveries })) is .Ok(_)
+            }
+            let .RoomCreated { room, warning, .. } = client.create_room("shade", "", options)? else { assert false; return }
+            assert room.id == "ch-9"
+            if stage == "start" { assert warning.contains("Steward failed") }
+            else if stage == "send" { assert warning.contains("Kickoff unconfirmed") }
+            else {
+                assert warning.contains("steward delivery unconfirmed")
+                assert room.messages.len() == 1 && room.messages[0].body == "@fern Try shade"
+            }
+            let sends = 0u64
+            while calls.try_recv() is .Ok(call) {
+                let kind = std.json.Cursor.new(call.line).field("type")?.as_str()?
+                assert kind != "channel_update"
+                if kind == "channel_send" { sends += 1 }
+            }
+            assert sends == (if stage == "start" { 0u64 } else { 1u64 })
+        }
+    }
+}

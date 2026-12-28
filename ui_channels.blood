@@ -67,6 +67,7 @@ fn channel_help(d: Desk, narrow: bool) -> str {
     if d.editing_folder() && d.folders.menu_help() is .Some(help) { return help.clone() }
     if !d.nav.notice.is_empty() { return d.nav.notice.clone() }
     if d.mode is .NewRoom {
+        if d.nav.new_parent.is_some() { return "Enter create  Esc cancel" }
         if d.nav.new_field == 0 {
             return if narrow { "Tab project  Enter create/join" } else { "Tab project   Enter create/join   Esc cancel" }
         }
@@ -76,30 +77,83 @@ fn channel_help(d: Desk, narrow: bool) -> str {
     if d.mode is .Filter { return "↑↓ select   Enter open   Esc clear" }
     if d.nav.on_quick() && !d.ask.failed_questions.is_empty() { return "Enter recover draft   j/k select" }
     let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
-    if narrow { "↑↓  Enter  / filter  n new  $leave" }
-    else { "j/k select   Enter open   / filter   n new   r refresh   $leave" }
+    let sub = d.sub_hint()
+    if narrow { "↑↓ ↵ / ←→ fold ${sub}n new $leave" }
+    else { "j/k select   Enter open   / filter   ←→ fold   ${sub}n new   r refresh   $leave" }
 }
 
-priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: bool, wide: bool) needs { ActiveTheme } {
+priv fn Desk.sub_hint(d: Desk) -> str {
+    if !d.nav.visible.is_empty() && d.nav.visible[d.nav.cursor] is .Room(i, _) && d.nav.channels[i].visibility == "public" { return "s sub  " }
+    ""
+}
+
+// Badges change between channel-list refreshes (draft edits, feed events and project runs).
+@derive(Copy)
+struct ChannelBadges { draft: bool = false, working: bool = false, running: bool = false, unread: u64 = 0 }
+
+priv fn ChannelBadges.include(mut b: ChannelBadges, d: Desk, ch: Channel) {
+    b.unread += d.nav.unread(ch.id, ch.unread)
+    b.draft = b.draft || (if d.id() == ch.id { !d.draft.is_empty() }
+        else { d.saved.get_view(ch.id) is .Some(place) && !place.draft.is_empty() })
+    b.working = b.working || d.nav.working.contains(ch.id)
+    b.running = b.running || d.projects.visible_run(ch.id, ch.workspaces_rev).is_some()
+}
+
+priv fn child_label(label: str, parent: str) -> str {
+    let pair = label.split_once("/") ?? return label.clone()
+    if std.text.lower(pair.before) == std.text.lower(parent) { pair.after.clone() } else { label.clone() }
+}
+
+priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, branch: Branch, width: u64, selected: bool, wide: bool) needs { ActiveTheme } {
     let active = !(d.ask.surface is .Channel { .. }) && d.room is .Some(room) && room.id == ch.id
-    let draft = if d.id() == ch.id { !d.draft.is_empty() }
-                else { d.saved.get_view(ch.id) is .Some(place) && !place.draft.is_empty() }
-    let unread = d.nav.unread(ch.id, ch.unread)
+    let badges = ChannelBadges {}
+    if branch is .Hub { children, folded } && folded {
+        for i in children { badges.include(d, d.nav.channels[i]) }
+    }
+    let rolled = badges.unread
+    badges.include(d, ch)
+    let unread = badges.unread - rolled
+    let total = if unread > 0 { "$unread" } else { "" }
+    if rolled > 0 { total.push("+$rolled") }
+    let folded_hub = branch is .Hub { folded: true, .. }
+    let pad = if folded_hub && !wide { "" } else { " " }
     let marker = if active { "●" } else { "#" }
     let lead = if selected { "›" } else { " " }
     let color = if active { mint() } else if selected { ink() } else { soft() }
     let bg = if selected { highlight() } else { panel() }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
-        v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
-        if d.projects.visible_run(ch.id, ch.workspaces_rev).is_some() {
-            v.text(" Running ", tui.TextOptions { foreground: sky(), bold: true })
+        match branch {
+            .Plain => v.text_untrusted("$lead $marker ${ch.label()}", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected }),
+            .Hub { children, folded } => {
+                let arrow = if children.is_empty() { " " } else if folded { "▸" } else { "▾" }
+                v.text("$lead$arrow", tui.TextOptions { foreground: if selected { ink() } else { soft() } })
+                v.text("◈ ", tui.TextOptions { foreground: if active { mint() } else { lavender() } })
+                v.text_untrusted(ch.label(), tui.TextOptions { width: .Fill, foreground: color, bold: active || selected || !children.is_empty() })
+                if folded {
+                    let count = " ·${children.len()} "
+                    let used = 4 + ch.label().str_width() + count.str_width() + total.len() + (if total.is_empty() { 0u64 } else { 2u64 })
+                    if badges.running { used += 8 + pad.len() }
+                    if badges.draft { used += 2 + pad.len() }
+                    if badges.working { used += 2 + pad.len() }
+                    if wide { used += 16 + ch.id.len() }
+                    if used <= width { v.text(count, tui.TextOptions { foreground: soft() }) }
+                }
+                if wide { v.text("hub ", tui.TextOptions { foreground: lavender() }) }
+            },
+            .Child { parent, last } => {
+                let edge = if last { "└" } else { "├" }
+                let display = child_label(ch.label().to_owned(), d.nav.channels[parent].label().to_owned())
+                v.text("$lead $edge", tui.TextOptions { foreground: soft() })
+                v.text_untrusted("$marker $display", tui.TextOptions { width: .Fill, foreground: color, bold: active || selected })
+            },
         }
-        if draft { v.text(" ✎ ", tui.TextOptions { foreground: amber() }) }
-        if d.nav.working.contains(ch.id) {
-            let pulse = pulse_glyph(v.now())
-            v.text(" $pulse ", tui.TextOptions { foreground: lavender() })
+        if badges.running { v.text(" Running$pad", tui.TextOptions { foreground: sky(), bold: true }) }
+        if badges.draft { v.text(" ✎$pad", tui.TextOptions { foreground: amber() }) }
+        if badges.working {
+            let pulse = if folded_hub { "◌" } else { pulse_glyph(v.now()) }
+            v.text(" $pulse$pad", tui.TextOptions { foreground: lavender() })
         }
-        if unread > 0 { v.text(" $unread ", tui.TextOptions { foreground: sky(), bold: true }) }
+        if !total.is_empty() { v.text(" $total ", tui.TextOptions { foreground: sky(), bold: true }) }
         if wide {
             v.text_untrusted(" ${ch.id}  ", tui.TextOptions { foreground: soft() })
             v.text_untrusted(ch.visibility, tui.TextOptions { width: .Fixed(9), foreground: soft() })
@@ -110,9 +164,10 @@ priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, selected: boo
 fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) needs { ActiveTheme } {
     let focused = d.browsing()
     let count = d.nav.visible.len()
-    let compact = d.mode is .NewRoom && width < 36
+    let sub = d.mode is .NewRoom && d.nav.new_parent.is_some()
+    let compact = d.mode is .NewRoom && !sub && width < 36
     let menu = if d.mode is .NewRoom && d.nav.new_field == 1 { d.folders.menu_rows(v.rows.to_u64().saturating_sub(7)) } else { 0u64 }
-    let form_h = if d.mode is .NewRoom { (if compact { 4u64 } else { 3u64 }) + menu } else { 0u64 }
+    let form_h = if sub { 1u64 } else if d.mode is .NewRoom { (if compact { 4u64 } else { 3u64 }) + menu } else { 0u64 }
     let pinned = d.nav.pinned()
     let height = v.rows.to_u64().saturating_sub(3 + form_h + (if pinned { 2u64 } else { 0u64 }))
     let start = d.nav.window_start(height)
@@ -126,7 +181,10 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) need
             d.nav.new_name.sync_scroll(iw, 1)
             let fw = width.to_u64().saturating_sub(10)
             d.nav.new_ws.sync_scroll(fw.to_u16(), 1)
-            v.text(if width >= 18 { " NEW ROOM · public" } else { " NEW ROOM" }, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
+            let title = if d.nav.new_parent is .Some(parent) {
+                if width < 30 { " NEW SUB · #${parent.label}" } else { " NEW SUBCHANNEL · #${parent.label}" }
+            } else if width >= 18 { " NEW ROOM · public" } else { " NEW ROOM" }
+            v.text_untrusted(title, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true })
             let n_act = d.nav.new_field == 0
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if n_act { highlight() } else { panel() } }) { mut v =>
                 v.text(if n_act { "› name " } else { "  name " }, tui.TextOptions { foreground: if n_act { mint() } else { soft() } })
@@ -138,24 +196,26 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) need
                     v.text_untrusted(d.nav.new_name.text(), tui.TextOptions { width: .Fill, foreground: soft() })
                 }
             }
-            let w_act = d.nav.new_field == 1
-            v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if w_act { highlight() } else { panel() } }) { mut v =>
-                v.text(if w_act { "› project " } else { "  project " }, tui.TextOptions { foreground: if w_act { mint() } else { soft() } })
-                let hint = if fw >= 15 { "optional folder" } else { "optional" }
-                if w_act {
-                    tui.text_input(mut v, "new-ws", mut d.nav.new_ws, hint, tui.TextInputOptions {
-                        height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
-                    })
-                } else {
-                    let folder = if d.nav.new_ws.is_empty() { move hint } else { make_preview(d.nav.new_ws.text(), fw) }
-                    v.text_untrusted(folder, tui.TextOptions { width: .Fill, foreground: soft() })
+            if !sub {
+                let w_act = d.nav.new_field == 1
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if w_act { highlight() } else { panel() } }) { mut v =>
+                    v.text(if w_act { "› project " } else { "  project " }, tui.TextOptions { foreground: if w_act { mint() } else { soft() } })
+                    let hint = if fw >= 15 { "optional folder" } else { "optional" }
+                    if w_act {
+                        tui.text_input(mut v, "new-ws", mut d.nav.new_ws, hint, tui.TextInputOptions {
+                            height: .Fixed(1), foreground: ink(), placeholder_color: soft(),
+                        })
+                    } else {
+                        let folder = if d.nav.new_ws.is_empty() { move hint } else { make_preview(d.nav.new_ws.text(), fw) }
+                        v.text_untrusted(folder, tui.TextOptions { width: .Fill, foreground: soft() })
+                    }
                 }
-            }
-            folder_menu(mut v, d.folders, width.to_u64(), menu)
-            if compact {
-                let action = if n_act { "Tab project" } else if d.folders.pending { "↑↓ name" }
-                    else if d.folders.paths.is_empty() { "Tab complete  ↑↓ name" } else { "↑↓ pick  Esc dismiss" }
-                v.text(" $action", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+                folder_menu(mut v, d.folders, width.to_u64(), menu)
+                if compact {
+                    let action = if n_act { "Tab project" } else if d.folders.pending { "↑↓ name" }
+                        else if d.folders.paths.is_empty() { "Tab complete  ↑↓ name" } else { "↑↓ pick  Esc dismiss" }
+                    v.text(" $action", tui.TextOptions { height: .Fixed(1), foreground: soft() })
+                }
             }
         } else if d.mode is .Filter {
             d.nav.query.sync_scroll(width.to_u64().saturating_sub(3).to_u16(), 1)
@@ -176,19 +236,19 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) need
                 v.text(empty, tui.TextOptions { foreground: soft() })
             }
             for i in start..std.num.min(start + height, count) {
-                if d.nav.visible[i] is .Room(index) {
-                    channel_row(mut v, d, d.nav.channels[index], focused && !(d.mode is .NewRoom) && i == d.nav.cursor, !docked && width >= 46)
+                if d.nav.visible[i] is .Room(index, branch) {
+                    channel_row(mut v, d, d.nav.channels[index], branch, width.to_u64(), focused && !(d.mode is .NewRoom) && i == d.nav.cursor, !docked && width >= 46)
                 }
             }
         }
         let help = if compact && !d.folders.paths.is_empty() { "Tab/Enter fill" }
                    else if compact && !d.folders.pending && d.nav.notice.is_empty() { "Enter create/join  Esc" }
-                   else if !docked || d.mode is .NewRoom { channel_help(d, width < 60) }
+                   else if !docked || d.mode is .NewRoom || (focused && !d.nav.notice.is_empty()) { channel_help(d, width < 60) }
                    else if d.ask.surface is .Channel { .. } { "Tab recent  Enter ask" }
                    else if !focused { "[] cycle  Tab last room" }
                    else if d.nav.on_quick() && !d.ask.failed_questions.is_empty() { "Enter · recover draft" }
                    else if d.nav.on_quick() { "Enter · new question" }
-                   else if count == 0 { "n new" } else { "${d.nav.selected()} · n new" }
+                   else if count == 0 { "n new" } else { "←→ fold  ${d.sub_hint()}n new" }
         v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),
             foreground: if !d.nav.notice.is_empty() { amber() } else if d.mode is .NewRoom { mint() } else { soft() },
         })

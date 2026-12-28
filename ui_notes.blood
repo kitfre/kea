@@ -28,13 +28,13 @@ priv fn note_header(mut v: tui.View<Intent>, d: Desk, visible: Vec<u64>) needs {
     let n = d.notes
     let room = if d.room is .Some(r) { "#${r.name}" } else { "" }
     let label = match n.mode {
-        .Cards => "Notes", .Queue => "Queue", .Add => "Add note", .Edit => "Edit note",
+        .Cards => "Notes", .Spinoff => "New public subchannel", .Queue => "Queue", .Add => "Add note", .Edit => "Edit note",
         .Draft => if n.target is .Some(target) { "Draft to @${target.handle}" } else { "Draft" },
     }
     let badge = match n.mode {
         .Cards => cards_badge(n, visible, v.cols.to_u64()),
         .Queue => "${n.marked.len()} marked",
-        .Add | .Edit => n.tone.label(), .Draft => "",
+        .Add | .Edit => n.tone.label(), .Draft | .Spinoff => "",
     }
     v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
         v.text_untrusted("$label  ", tui.TextOptions { foreground: mint(), bold: true })
@@ -151,7 +151,7 @@ priv fn note_editor(mut v: tui.View<Intent>, n: Notes, width: u64, height: u64) 
 }
 
 // Never wrap a key away from its label.
-priv fn note_hints(n: Notes, visible: Vec<u64>, width: u64) -> Vec<str> {
+priv fn note_hints(n: Notes, visible: Vec<u64>, width: u64, public_room: bool) -> Vec<str> {
     let actions = if n.work is .Saving | .Sending { "" }
         else if n.work is .Labeling { "Esc cancel|hjkl move" }
         else if n.work is .Loading { if n.editing() { "" } else { "Esc back" } }
@@ -165,9 +165,11 @@ priv fn note_hints(n: Notes, visible: Vec<u64>, width: u64) -> Vec<str> {
                 else {
                     let toggle = if n.cursor < n.book.items.len() && n.book.items[n.cursor].status is .Done { "d reopen" } else { "d done" }
                     let filter = if n.show_done { "D hide done" } else { "D show done" }
-                    "hjkl move|HJKL reorder|a add|$toggle|$filter|c colour|e edit|t label|T fill missing|N queue|r reload|Esc back"
+                    let sub = if public_room { "s sub|" } else { "" }
+                    "hjkl move|HJKL reorder|a add|$toggle|$filter|c colour|e edit|t label|T fill missing|${sub}N queue|r reload|Esc back"
                 }
             },
+            .Spinoff => "Enter create + post note|Esc cancel",
             .Queue => "j/k move|Space mark|Enter draft|Esc cards",
             .Add | .Edit => "Enter save|Tab tone|Alt+Enter newline|Esc back",
             .Draft => "Ctrl+S send to room|Other @mentions quoted|Enter newline|Esc back",
@@ -197,8 +199,9 @@ fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
         .Idle => if n.stale && n.notice.is_empty() { "Notes may be stale" } else { n.notice.clone() },
     }
     let extra = if status.is_empty() { 0u64 } else if rows >= 8 && status.str_width() > width { 2u64 } else { 1u64 }
-    let visible = if n.editing() { Vec.new<u64>() } else { n.visible() }
-    let hints = note_hints(n, visible, width)
+    let spin = n.mode is .Spinoff
+    let visible = if n.editing() && !spin { Vec.new<u64>() } else { n.visible() }
+    let hints = note_hints(n, visible, width, d.room is .Some(active) && active.visibility == "public" && !active.ephemeral)
     let footer = std.num.min(hints.len(), std.num.max(1u64, rows.saturating_sub(extra + 5)))
     let height = rows.saturating_sub(1 + extra + footer)
     let tabs = n.can_switch_tabs() && height >= 5 && d.room is .Some(room) && !room.ephemeral
@@ -209,8 +212,16 @@ fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
         if tabs { board_tabs(mut v, d) }
         if height > 0 {
             v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets.xy(1, inset.to_u8()), clip: true }) { mut v =>
-                if n.editing() { note_editor(mut v, n, width, height - 2 * inset) }
-                else { note_list(mut v, n, visible, width, height - 2 * inset) }
+                if spin && d.nav.new_parent is .Some(parent) {
+                    let lead = "#${make_preview(parent.label, width / 2)} / "
+                    d.notes.editor.sync_scroll(width.saturating_sub(lead.str_width()).to_u16(), 1)
+                    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
+                        v.text_untrusted(lead, tui.TextOptions { foreground: mint() })
+                        tui.text_input(mut v, "sub-name", mut d.notes.editor, "name", tui.TextInputOptions { height: .Fixed(1), foreground: ink() })
+                    }
+                    note_list(mut v, d.notes, visible, width, height.saturating_sub(2 * inset + 1))
+                } else if d.notes.editing() { note_editor(mut v, d.notes, width, height - 2 * inset) }
+                else { note_list(mut v, d.notes, visible, width, height - 2 * inset) }
             }
         }
         if extra > 0 {
@@ -219,7 +230,7 @@ fn draw_notes(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
             })
         }
         for i in 0..footer {
-            v.text(" ${hints[i]}", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: if n.stale { amber() } else { soft() } })
+            v.text(" ${hints[i]}", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(), foreground: if d.notes.stale { amber() } else { soft() } })
         }
     }
 }

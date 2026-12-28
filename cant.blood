@@ -5,7 +5,7 @@ struct Problem { reason: str }
 
 @derive(std.Json, Eq)
 struct ChannelWorkspace {
-    path: str,
+    path: str, label: Option<str> = .None,
 }
 
 fn ChannelWorkspace.project_name(ws: ChannelWorkspace) -> str {
@@ -118,6 +118,7 @@ struct Message {
 struct Channel {
     id: str, name: Option<str>, visibility: str,
     @std.Json(rename: "replRouteEpoch") repl_epoch: Option<str> = .None,
+    group: Option<str> = .None, hub: bool = false,
     kind: str = "", closed: bool = false,
     @std.Json(rename: "archivedAt") archived_at: Option<u64> = .None,
     ephemeral: bool = false,
@@ -247,6 +248,7 @@ enum Reply {
 
 struct Room {
     id: str,
+    group: Option<str> = .None, hub: bool = false,
     repl_epoch: Option<str> = .None,
     name: str,
     visibility: str,
@@ -370,7 +372,7 @@ fn Client.read(client: Client, target: str) -> Room
         .Some(messages[0].seq)
     } else { .None }
     Room {
-        id: channel.id, name, visibility: channel.visibility, topic, messages, unread: channel.unread,
+        id: channel.id, name, visibility: channel.visibility, group: channel.group, hub: channel.hub, topic, messages, unread: channel.unread,
         repl_epoch: if channel.closed || channel.archived_at.is_some() { .None } else { channel.repl_epoch },
         workspaces: channel.workspaces, workspaces_rev: channel.workspaces_rev, prompts, older_cursor: older, ephemeral: channel.ephemeral,
     }
@@ -380,6 +382,15 @@ fn Client.update_channel(client: Client, channel: str, move topic: Option<str>, 
     needs { Cant } fails { Problem } {
     let reply = client.exchange(.ChannelUpdate {
         channel: channel.clone(), session_id: .Some(client.session.clone()), topic, visibility, group: .Keep,
+    })?
+    let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
+    move ch
+}
+
+fn Client.update_channel_group(client: Client, channel: str, move group: cant_client.StringPatch, hub: Option<bool>) -> Channel
+    needs { Cant } fails { Problem } {
+    let reply = client.exchange(.ChannelUpdate {
+        channel: channel.clone(), session_id: .Some(client.session.clone()), group, hub,
     })?
     let .ChannelUpdatedResp { channel: ch } = move reply else { fail Problem { reason: "Expected updated channel" } }
     move ch
@@ -473,15 +484,21 @@ fn channel_mounts(path: str) -> Vec<cant_client.ChannelWorkspace> {
 
 fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
     needs { Cant } fails { Problem } {
-    let trimmed_ws = workspace.trim()
+    let path = workspace.trim()
+    let mounts: Vec<ChannelWorkspace> = if path.is_empty() { [] } else { [ChannelWorkspace { path }] }
+    client.open_room_in_group(name, mounts)?
+}
+
+fn Client.open_room_in_group(client: Client, name: str, workspaces: Vec<ChannelWorkspace>, group: Option<str> = .None) -> Channel
+    needs { Cant } fails { Problem } {
+    let mounts = Vec.new<cant_client.ChannelWorkspace>()
+    for ws in workspaces { mounts.push(cant_client.ChannelWorkspace { path: ws.path.clone(), label: ws.label.clone() }) }
+    let cwd = if workspaces.is_empty() { client.cwd.clone() } else { workspaces[0].path.clone() }
     let trimmed_name = name.trim()
-    let name_opt: Option<str> = if trimmed_name.is_empty() { .None } else { .Some(trimmed_name) }
     let reply = client.exchange(.ChannelOpen {
-        name: move name_opt,
-        workspaces: channel_mounts(trimmed_ws),
-        session_id: .Some(client.session.clone()),
-        handle: .Some(client.handle.clone()),
-        cwd: .Some(if !trimmed_ws.is_empty() { trimmed_ws } else { client.cwd.clone() }),
+        name: if trimmed_name.is_empty() { .None } else { .Some(trimmed_name) },
+        group: group.clone(), workspaces: move mounts,
+        session_id: .Some(client.session.clone()), handle: .Some(client.handle.clone()), cwd: .Some(cwd),
     }, SLOW_RPC_NS)?
     let .ChannelOpened { channel, .. } = move reply else { fail Problem { reason: "Expected opened channel" } }
     move channel
@@ -489,13 +506,15 @@ fn Client.open_channel(client: Client, name: str, workspace: str) -> Channel
 
 struct SpawnSpec {
     driver: str, cwd: str, channel: str, handle: str, role: str,
-    system_prompt: Option<str> = .None,
+    model: Option<str> = .None, system_prompt: Option<str> = .None,
     workspace_task: Option<str> = .None, workspace_base_ref: Option<str> = .None,
 }
 
 fn kea_agent_hint(room: Room, driver: str, compaction: bool = false) -> Option<str> {
     if room.ephemeral || project_driver(driver).is_none() { return .None }
     let hint = "Kea Board: search live REPL help for board.receipt, board.friction and board.digest. These write shared room data immediately. Re-read on conflict or missing confirmation."
+    hint.push("\nStewards: confirm a public hub (channels/update group, verify hub:true). Use channels/open with its exact group, workspaces and join:false, sessions/start a fresh steward (role:steward), then post a short kickoff.")
+    hint.push("\nTo close a subchannel, use channels/read and room/get room/digest there, post one concise summary in the hub, stop active sessions if needed (sessions/stop), then channels/archive. Require explicit human approval before removing sessions or permanently deleting an archived channel.")
     if !room.workspaces.is_empty() {
         hint.push("\nKea Projects: search for project.actions (read-only), project.check, project.test, project.build, project.format and project.result. Check, Test, Build and Format start immediately and can run repository code; Format rewrites files. Pass a unique attached folder name or name:action_id, not a path or flags. Poll project.result with the returned run_id; don't resubmit a running or unconfirmed action. If the tools are absent, follow repository guidance.")
     }
@@ -518,13 +537,13 @@ fn Client.start_session(client: Client, spec: SpawnSpec) -> Session
     let request: cant_client.DaemonRequest = if spec.workspace_task.is_some() || spec.workspace_base_ref.is_some() {
         .SessionStartPooled {
             driver: spec.driver.clone(), cwd, channel: .Some(spec.channel.clone()), handle: move handle_opt,
-            role, system_prompt: spec.system_prompt.clone(),
+            role, model: spec.model.clone(), system_prompt: spec.system_prompt.clone(),
             workspace: cant_client.WorkspaceOptions { task: spec.workspace_task.clone(), base_ref: spec.workspace_base_ref.clone() },
         }
     } else {
         .SessionStart {
             driver: spec.driver.clone(), cwd, channel: .Some(spec.channel.clone()), handle: move handle_opt,
-            role, system_prompt: spec.system_prompt.clone(),
+            role, model: spec.model.clone(), system_prompt: spec.system_prompt.clone(),
         }
     }
     let reply = client.exchange(move request, SLOW_RPC_NS)?

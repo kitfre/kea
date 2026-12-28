@@ -138,7 +138,7 @@ enum Command {
     Send { room_id: str, body: str },
     InterruptAndSend { room_id: str, body: str, targets: Vec<QueuedTarget> },
     CancelTargets { room_id: str, targets: Vec<QueuedTarget>, for_queued: bool, in_context: bool },
-    CreateRoom { name: str, workspace: str },
+    CreateRoom { name: str, workspace: str, options: RoomOptions },
     SpawnAgent { room_id: str, spec: SpawnSpec },
     ResumeAgent { room_id: str, session_id: str, handle: str, retry_interrupted: bool },
     LoadModels { ticket: u64 },
@@ -203,7 +203,7 @@ enum Outcome {
     RoomRefreshFailed { id: str, started_ns: u64 },
     RoomMetaUpdated { channel: Channel, notice: str },
     RoomMetaFailed { reason: str },
-    RoomCreated { room: Room, label: str },
+    RoomCreated { room: Room, label: str, warning: str = "" },
     RoomCreateFailed { reason: str },
     SentOk { room_id: str, body: str, sent: Sent, interrupted: bool },
     SendFailed { room_id: str, reason: str },
@@ -254,6 +254,89 @@ priv fn cancel_all(client: Client, targets: Vec<QueuedTarget>) -> Option<str>
         }
     }
     .None
+}
+
+struct RoomOptions {
+    steward: AskProfile, compaction_ready: bool, parent: Option<SubchannelParent> = .None,
+    seed: Option<NoteSeed> = .None,
+}
+
+priv fn Client.open_subchannel(client: Client, name: str, parent: SubchannelParent, seed: Option<NoteSeed>) -> Channel
+    needs { Cant } fails { Problem } {
+    // The form can outlive a visibility, hub or mount change. Never publish
+    // notes or paths from an old snapshot into a new public room.
+    let channels = client.channels()?
+    if subchannel_parent(channels, parent.source)? != parent { fail Problem { reason: "Rooms changed · refresh channels" } }
+    let slug = ask_slug(name)
+    if slug.is_empty() { fail Problem { reason: "Name needs a letter or digit" } }
+    for ch in channels {
+        if ch.name is .Some(existing) && existing == slug { fail Problem { reason: "Room name already in use" } }
+    }
+    if seed is .Some(note) && client.read_notes(parent.source)?.rev != note.rev { fail Problem { reason: "Notes changed · reload" } }
+    let group = parent.group.clone() ?? parent.label.clone()
+    if parent.group.is_none() {
+        // Explicit hub:true would demote even an incumbent we can't see.
+        let hub = client.update_channel_group(parent.id, .Set(group.clone()), .None)?
+        if !hub.hub || !hub.active_room() || hub.id != parent.id || hub.group_key() != group
+            || hub.visibility != "public" || hub.workspaces != parent.workspaces {
+            fail Problem { reason: "Hub not confirmed · refresh channels" }
+        }
+    }
+    client.open_room_in_group(name, parent.workspaces, .Some(group))?
+}
+
+priv fn Client.ensure_steward(client: Client, room: Room, options: RoomOptions) -> Session needs { Cant } fails { Problem } {
+    let sessions = client.sessions()?
+    for session in move sessions {
+        if session.channel is .Some(id) && id == room.id && session.role == "steward" { return move session }
+    }
+    let profile = options.steward
+    let cwd = if room.workspaces.is_empty() { client.cwd.clone() } else { room.workspaces[0].path.clone() }
+    client.start_session(SpawnSpec {
+        driver: profile.driver.clone(), model: profile.model.clone(), handle: profile.handle.clone(),
+        channel: room.id.clone(), cwd, role: "steward", system_prompt: kea_agent_hint(room, profile.driver, options.compaction_ready),
+    })?
+}
+
+fn Client.create_room(client: Client, name: str, workspace: str, options: RoomOptions) -> Outcome needs { Cant } fails { Problem } {
+    let ch = if options.parent is .Some(parent) { client.open_subchannel(name, parent, options.seed)? }
+        else { client.open_channel(name, project_path(workspace, client.cwd, client.home))? }
+    let label = ch.label().to_owned()
+    let room = client.read(ch.id)?
+    if room.id != ch.id || room.ephemeral || room.visibility != "public" || ch.visibility != "public" || !ch.active_room() {
+        fail Problem { reason: "Public room not confirmed" }
+    }
+    if options.parent is .Some(parent) {
+        let group = parent.group.clone() ?? parent.label.clone()
+        if room.id == parent.id || ch.group_key() != group || room.hub || room.group != .Some(group) || room.workspaces != parent.workspaces {
+            return .RoomCreated { room, label, warning: "Subchannel not confirmed · no steward or message" }
+        }
+    }
+    let steward = try { client.ensure_steward(room, options)? } catch {
+        Problem { reason } => return .RoomCreated { room, label, warning: "Steward failed: ${clean_one_line(reason)}" },
+    }
+    if !(steward.channel is .Some(id) && id == room.id) || steward.role != "steward"
+        || !(steward.status == "idle" || busy_status(steward.status)) {
+        return .RoomCreated { room, label, warning: "No active steward confirmed · check agents" }
+    }
+    if options.seed is .Some(seed) && options.parent.is_some() {
+        let handle = steward.handle ?? ""
+        if steward.id.is_empty() || steward_handle(handle).is_none() {
+            return .RoomCreated { room, label, warning: "Steward not confirmed · no kickoff sent" }
+        }
+        let body = "@$handle ${seed.message.replace("@", "＠")}"
+        let sent = try { client.send(room.id, body.clone())? } catch {
+            Problem { reason } => return .RoomCreated { room, label, warning: "Kickoff unconfirmed: ${clean_one_line(reason)}" },
+        }
+        if move sent.message is .Some(msg) && msg.sender == client.session && msg.body == body { room.messages.push(move msg) }
+        else { return .RoomCreated { room, label, warning: "Kickoff unconfirmed · check before retrying" } }
+        // The echo confirms storage, not acceptance of a turn by this steward.
+        for report in sent.deliveries {
+            if report.peer != steward.id { continue }
+            if report.status == "persisted" || report.status == "enqueued" || report.status == "deferred" { break }
+        } else { return .RoomCreated { room, label, warning: "Kickoff posted · steward delivery unconfirmed" } }
+    }
+    .RoomCreated { room, label }
 }
 
 // Timestamp the read itself, not a potentially slow create or spawn preceding it.
@@ -408,14 +491,14 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             let notice = if for_queued { "Interrupting $handles to run queued…" } else { "Interrupting $handles…" }
             emit_outcome(sink, waker, .Cancelled { room_id, notice, in_context })
         },
-        .CreateRoom { name, workspace } => {
+        .CreateRoom { name, workspace, options } => {
             try {
-                let path = project_path(workspace, client.cwd, client.home)
-                let ch = client.open_channel(name, path)?
-                let label = ch.label().to_owned()
-                let room = client.read(ch.id)?
-                emit_outcome(sink, waker, .RoomCreated { room: move room, label })
+                emit_outcome(sink, waker, client.create_room(name, workspace, options)?)
                 emit_outcome(sink, waker, client.load_channels())
+                let roster_ns = std.sys.Clock.now()
+                if (try client.sessions()) is .Ok(sessions) {
+                    emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions, started_ns: roster_ns })
+                }
             } catch { Problem { reason } => emit_outcome(sink, waker, .RoomCreateFailed { reason }) }
         },
         .SpawnAgent { room_id, spec } => {
@@ -592,9 +675,9 @@ priv fn Desk.seed_sessions(mut d: Desk, move sessions: Vec<Session>, now_ns: u64
 // Reconcile one background Outcome on the single-owned UI loop.
 // Returns an optional follow-up Command.
 fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command> {
-    // Opening Notes supersedes earlier navigation. A late reply must not
-    // switch rooms beneath an editor or a pending conditional write.
-    if d.mode is .Notes && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
+    if outcome is .RoomCreated { .. } | .RoomCreateFailed { .. } { d.nav.creating = false }
+    // A late navigation reply must not switch rooms beneath an editor or form.
+    if d.mode is .Notes | .NewRoom && outcome is .RoomOpened { .. } | .RoomOpenFailed { .. } | .HitJumped { .. } { return .None }
     // Keep the foreground view bound to its room, including pending REPL and book search pastes.
     if d.approval.is_some() || d.reset.is_some() || d.line.is_some() || d.colon.is_some()
         || d.compaction.inspector.is_some() || d.ask.active() || d.mode is .Promote | .Repl | .Board | .Slots | .Book {
@@ -751,11 +834,17 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             d.cfg.notice = notice
         },
         .RoomMetaFailed { reason } => d.cfg.notice = "Update failed: $reason",
-        .RoomCreated { room, label } => {
-            if !(d.mode is .Notes) { d.open(move room) }
-            d.status = "Opened #$label"
+        .RoomCreated { room, label, warning } => {
+            if !(d.mode is .Notes) || d.notes.mode is .Spinoff {
+                d.nav.new_parent = .None
+                d.open(move room)
+            }
+            d.status = if warning.is_empty() { "Opened #$label" } else { "Opened #$label · $warning" }
         },
-        .RoomCreateFailed { reason } => d.nav.notice = "Open failed: $reason",
+        .RoomCreateFailed { reason } => {
+            if d.mode is .Notes && d.notes.mode is .Spinoff { d.notes.notice = "Open failed: $reason" }
+            else { d.nav.notice = "Open failed: $reason" }
+        },
         .SentOk { room_id, body, sent, interrupted } => {
             let queued = d.live.record_sent(room_id, body, sent)
             // Input continues while sending, even across an Ask detour.

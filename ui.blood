@@ -433,9 +433,10 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) needs
     let writing = d.mode is .Write
     let tint = if writing || d.browsing() || d.mode is .Search { mint() } else { soft() }
     let lead = if d.browsing() {
-        if d.mode is .NewRoom { " ── New Room " }
+        if d.mode is .NewRoom && d.nav.new_parent is .Some(parent) { " ── New Subchannel · #${parent.label} " }
+        else if d.mode is .NewRoom { " ── New Room " }
         else if d.nav.on_quick() { " ── Open ✦ ${d.nav.quick.name} · private " }
-        else if !d.nav.visible.is_empty() && d.nav.visible[d.nav.cursor] is .Room(i) {
+        else if !d.nav.visible.is_empty() && d.nav.visible[d.nav.cursor] is .Room(i, _) {
             let ch = d.nav.channels[i]
             " ── Open #${ch.label()} · ${ch.visibility} "
         } else { " ── Channels " }

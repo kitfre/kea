@@ -137,7 +137,7 @@ fn Desk.new(move room: Option<Room> = .None, default_cwd: str = "") -> Desk {
         query: tui.TextInputState.single_line(),
         new_name: tui.TextInputState.single_line(),
         new_ws: tui.TextInputState.single_line(),
-        seen: Map.new<str, u64>(),
+        folded: Set.new<str>(), seen: Map.new<str, u64>(),
         last_seq: Map.new<str, u64>(),
     }
     let ctx = Context { spawn_handle: tui.TextInputState.single_line() }
@@ -167,6 +167,11 @@ fn Desk.guest_decision(d: Desk, mut runtime: ExtensionRuntime, req: GuestPolicyR
     let reader = std.bytes.Reader.new(bytes)
     let seed = reader.u64_le() ?? return .None
     d.extensions.vote_guest_policy(mut runtime, seed, req.peer, req.available)
+}
+
+fn Room.has_workspace(room: Room, path: str) -> bool {
+    for ws in room.workspaces { if ws.path == path { return true } }
+    false
 }
 
 fn Desk.project_dir(d: Desk) -> str {
@@ -281,7 +286,7 @@ fn Desk.apply_channel_meta(mut d: Desk, move ch: Channel) {
     let next = Room {
         id: room.id,
         name: ch.name ?? room.name,
-        visibility: ch.visibility, ephemeral: ch.ephemeral,
+        visibility: ch.visibility, ephemeral: ch.ephemeral, group: ch.group, hub: ch.hub,
         topic: ch.topic ?? "",
         messages: room.messages,
         unread: room.unread,
@@ -335,6 +340,7 @@ fn Desk.open(mut d: Desk, move room: Room) {
         d.switch_place(room.id)
         d.reset_room_panels()
     }
+    d.nav.reveal(room)
     d.install_room(move room)
     d.mode = .Read
     d.nav.query.clear()
@@ -669,7 +675,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                     else if d.ask.editor.paste(text) { d.ask.resume_edit() }
                 }
             } else if d.mode is .Notes {
-                if d.notes.editing() && d.notes.work is .Idle { let _ = d.notes.editor.paste(text) }
+                if d.notes.editing() && d.notes.work is .Idle && !d.nav.creating { let _ = d.notes.editor.paste(text) }
             } else if d.mode is .Config && !(d.cfg.edit is .None) {
                 if d.cfg.editor.paste(text) && d.cfg.edit is .Backup(_) {
                     d.cfg.notice = ""

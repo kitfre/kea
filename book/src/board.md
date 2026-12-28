@@ -70,6 +70,15 @@ and keeps your text as an unsaved new note.
 `t` sends the selected note to Cant's small model for a new title
 and tags. `T` fills missing labels across unfinished cards.
 
+## Give a note its own subchannel
+
+On a card in a permanent public room, press `s`. Check the hub name
+and edit the suggested room name. **Enter creates a public subchannel
+and posts the note to its steward.** `Esc` cancels. The new room
+inherits the hub's project folders. If you're already in a subchannel,
+the new one appears beside it. The original card stays on the Board.
+Check the new chat before repeating an unconfirmed kickoff.
+
 ## Record what got in the way
 
 A note says what you want to try. A friction says what slowed you

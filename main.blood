@@ -397,10 +397,18 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
             .Some(.ReadRoom { id, open: true })
         },
         .CreateRoom => {
-            let name = d.nav.new_name.text().trim()
-            let ws = d.nav.new_ws.text().trim()
-            d.nav.notice = "Opening #$name…"
-            .Some(.CreateRoom { name, workspace: ws })
+            if d.nav.creating { return .None }
+            let options = RoomOptions { steward: d.ask.profile.clone(), compaction_ready: d.compaction_ready(), parent: d.nav.new_parent.clone() }
+            let from_note = d.mode is .Notes && d.notes.mode is .Spinoff
+            let name = if from_note { d.notes.editor.text().trim() } else { d.nav.new_name.text().trim() }
+            if from_note {
+                let .Some(parent) = options.parent else { return .None }
+                if d.notes.stale { d.notes.notice = "Notes changed · reload"; return .None }
+                options.seed = .Some(d.notes.seed(parent))
+                d.notes.notice = "Opening #$name…"
+            } else { d.nav.notice = "Opening #$name…" }
+            d.nav.creating = true
+            .Some(.CreateRoom { name, workspace: d.nav.new_ws.text().trim(), options })
         },
         .SpawnAgent => {
             let .Some(room) = d.room else { return .None }

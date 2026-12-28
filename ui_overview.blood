@@ -195,7 +195,7 @@ priv fn Desk.room_slot_summary(d: Desk) -> str {
     let dirty = 0u64
     let unavailable = 0u64
     for repo in d.pool.snapshot.repos {
-        if !room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { continue }
+        if !room.has_workspace(repo.repo) { continue }
         for slot in repo.slots {
             match slot.state {
                 .Idle => {}, .Leased { .. } => leased += 1, .ReadyToLand { .. } => ready += 1, .Dirty { .. } => dirty += 1,
@@ -203,7 +203,7 @@ priv fn Desk.room_slot_summary(d: Desk) -> str {
         }
     }
     for repo in d.pool.snapshot.unavailable_repos {
-        if room.workspaces.contains(ChannelWorkspace { path: repo.repo.clone() }) { unavailable += 1 }
+        if room.has_workspace(repo.repo) { unavailable += 1 }
     }
     let counts = Vec.new<str>()
     if leased > 0 { counts.push("$leased leased") }

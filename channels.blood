@@ -1,7 +1,43 @@
 namespace kea
 
-@derive(Copy, Eq)
-enum ChannelRow { Quick, Room(u64) }
+enum ChannelRow { Quick, Room(u64, Branch) }
+enum Branch { Plain, Hub { children: Vec<u64>, folded: bool }, Child { parent: u64, last: bool } }
+
+@derive(Eq)
+struct SubchannelParent {
+    source: str, id: str, label: str, group: Option<str>, workspaces: Vec<ChannelWorkspace>,
+}
+
+fn Channel.active_room(ch: Channel) -> bool { !ch.ephemeral && !ch.closed && ch.archived_at.is_none() }
+
+// Cant trims group keys but preserves case, including for prompt inheritance.
+fn Channel.group_key(ch: Channel) -> str {
+    if ch.group is .Some(group) { return group.trim() }
+    ""
+}
+
+fn subchannel_parent(channels: Vec<Channel>, source: str) -> SubchannelParent fails { Problem } {
+    for ch in channels {
+        if ch.id != source || !ch.active_room() { continue }
+        if ch.visibility != "public" { fail Problem { reason: "Subchannels need a public room" } }
+        let key = ch.group_key()
+        if key.is_empty() {
+            for other in channels {
+                if other.active_room() && other.group_key() == ch.label() { fail Problem { reason: "Group name already in use" } }
+            }
+            return SubchannelParent { source: source.clone(), id: ch.id.clone(), label: ch.label().to_owned(),
+                group: .None, workspaces: ch.workspaces.clone() }
+        }
+        for hub in channels {
+            if hub.hub && hub.active_room() && hub.group_key() == key && hub.visibility == "public" {
+                return SubchannelParent { source: source.clone(), id: hub.id.clone(), label: hub.label().to_owned(),
+                    group: .Some(key), workspaces: hub.workspaces.clone() }
+            }
+        }
+        fail Problem { reason: "No public hub for this group" }
+    }
+    fail Problem { reason: "Room unavailable · refresh channels" }
+}
 
 // The cursor belongs to the filtered list, never to the send destination.
 struct Navigator {
@@ -13,6 +49,9 @@ struct Navigator {
     new_name: tui.TextInputState,
     new_ws: tui.TextInputState,
     new_field: u64 = 0,
+    new_parent: Option<SubchannelParent> = .None,
+    creating: bool = false,
+    folded: Set<str>,
     previous: Option<str> = .None,
     notice: str = "",
     seen: Map<str, u64>,
@@ -80,8 +119,22 @@ fn Navigator.pinned(n: Navigator) -> bool { !n.visible.is_empty() && n.visible[0
 fn Navigator.on_quick(n: Navigator) -> bool { n.cursor == 0 && n.pinned() }
 
 fn Navigator.selected(n: Navigator) -> str {
-    if !n.visible.is_empty() && n.visible[n.cursor] is .Room(i) { return n.channels[i].id.clone() }
+    if !n.visible.is_empty() && n.visible[n.cursor] is .Room(i, _) { return n.channels[i].id.clone() }
     ""
+}
+
+priv fn Channel.matches(ch: Channel, needle: str) -> bool {
+    needle.is_empty() || std.text.lower(ch.label()).contains(needle) || ch.id.contains(needle)
+}
+
+// While folded the hub is also the navigation anchor for its hidden children.
+priv fn Navigator.covers(n: Navigator, row: u64, id: str) -> bool {
+    let .Room(i, branch) = n.visible[row] else { return false }
+    if n.channels[i].id == id { return true }
+    if branch is .Hub { children, folded: true } {
+        for child in children { if n.channels[child].id == id { return true } }
+    }
+    false
 }
 
 fn Navigator.filter(mut n: Navigator, prefer: str) {
@@ -90,31 +143,81 @@ fn Navigator.filter(mut n: Navigator, prefer: str) {
     n.visible.clear()
     n.cursor = 0
     if std.text.lower(n.quick.name).contains(needle) { n.visible.push(.Quick) }
-    // Keep Home's first real room as the default on an unfiltered load.
-    let prefer_room = needle.is_empty()
+    // Bucket matching children in sorted order. Orphans stay at root.
+    let groups = Map.new<str, Vec<u64>>()
+    for ch in n.channels {
+        if ch.hub && !ch.group_key().is_empty() { groups.insert(ch.group_key(), []) }
+    }
+    let roots = Vec.new<u64>()
     for i in 0..n.channels.len() {
         let ch = n.channels[i]
-        let name = std.text.lower(ch.label())
-        if !needle.is_empty() && !name.contains(needle) && !ch.id.contains(needle) { continue }
-        // A typed “kea” should beat “demo-kea”; a list refresh keeps the chosen ID.
-        let exact = !needle.is_empty() && (name == needle || ch.id == needle)
-        if prefer_room || ch.id == prefer || (prefer.is_empty() && exact) { n.cursor = n.visible.len() }
-        prefer_room = false
-        n.visible.push(.Room(i))
+        if ch.hub { roots.push(i); continue }
+        if !ch.matches(needle) { continue }
+        let key = ch.group_key()
+        if groups.remove(key) is .Some(children) {
+            children.push(i)
+            groups.insert(move key, move children)
+        } else { roots.push(i) }
+    }
+    for i in roots {
+        let ch = n.channels[i]
+        if !ch.hub { n.visible.push(.Room(i, .Plain)); continue }
+        let children = groups.remove(ch.group_key()) ?? []
+        if children.is_empty() && !ch.matches(needle) { continue }
+        let folded = needle.is_empty() && !children.is_empty() && n.folded.contains(ch.id)
+        let count = children.len()
+        n.visible.push(.Room(i, .Hub { children: children.clone(), folded }))
+        if !folded {
+            for j in 0..count { n.visible.push(.Room(children[j], .Child { parent: i, last: j + 1 == count })) }
+        }
+    }
+    // A context-only parent isn't the first match. Exact names beat substrings.
+    let found = !needle.is_empty() && n.pinned()
+    for i in 0..n.visible.len() {
+        let .Room(index, _) = n.visible[i] else { continue }
+        let ch = n.channels[index]
+        if !prefer.is_empty() && n.covers(i, prefer) { n.cursor = i; break }
+        if !ch.matches(needle) { continue }
+        if !found || (prefer.is_empty() && (std.text.lower(ch.label()) == needle || ch.id == needle)) { n.cursor = i }
+        found = true
     }
     n.notice = ""
+}
+
+fn Navigator.reveal(mut n: Navigator, room: Room) {
+    if room.hub { return }
+    if room.group is .Some(group) {
+        for ch in n.channels {
+            if ch.hub && ch.group_key() == group.trim() { let _ = n.folded.remove(ch.id) }
+        }
+    }
+}
+
+priv fn Navigator.fold(mut n: Navigator, close: bool) {
+    if n.visible.is_empty() { return }
+    let .Room(i, branch) = n.visible[n.cursor] else { return }
+    if branch is .Child { parent, .. } && close { n.filter(n.channels[parent].id); return }
+    if branch is .Hub { children, folded } && !children.is_empty() && folded != close {
+        let id = n.channels[i].id.clone()
+        if close { let _ = n.folded.insert(id.clone()) } else { let _ = n.folded.remove(id) }
+        n.filter(id)
+    }
 }
 
 fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) {
     let quick = n.on_quick() && !n.channels.is_empty()
     let selected = n.selected()
-    // Adjacent, back and direct opens index channels, not just the visible rows.
-    channels.retain { ch => !ch.ephemeral }
+    // A newly opened room can arrive before its first list entry.
+    let known = for ch in n.channels { if ch.id == active { break true } } else { false }
+    channels.retain { ch => ch.active_room() }
     channels.sort_by { a, b =>
         let order = std.text.cmp(std.text.lower(a.label()), std.text.lower(b.label()))
         if order is .Equal { std.text.cmp(a.id, b.id) } else { order }
     }
-    for ch in channels { n.reconcile(ch.id, ch.unread) }
+    for ch in channels {
+        n.reconcile(ch.id, ch.unread)
+        if !known && ch.id == active { selected = active.clone() }
+    }
     n.channels = move channels
     n.filter(if selected.is_empty() { active } else { selected })
     if quick && n.pinned() { n.cursor = 0 }
@@ -125,6 +228,7 @@ fn Navigator.remove(mut n: Navigator, id: str) {
     let selected = n.selected()
     n.channels.retain { ch => ch.id != id }
     n.working.retain { room => room != id }
+    let _ = n.folded.remove(id)
     let _ = n.seen.remove(id)
     let _ = n.last_seq.remove(id)
     if n.previous is .Some(old) && old == id { n.previous = .None }
@@ -139,14 +243,18 @@ fn Navigator.step(mut n: Navigator, down: bool) {
 }
 
 fn Navigator.adjacent(n: Navigator, active: str, forward: bool) -> Intent {
-    let count = n.channels.len()
+    let first = if n.pinned() { 1u64 } else { 0u64 }
+    let count = n.visible.len() - first
     if count == 0 { return .Stay }
-    for i in 0..count {
-        if n.channels[i].id == active {
-            return .Open(if forward { (i + 1) % count } else { (i + count - 1) % count })
+    let next = first
+    for i in first..n.visible.len() {
+        if n.covers(i, active) {
+            next = first + (i - first + (if forward { 1u64 } else { count - 1 })) % count
+            break
         }
     }
-    .Open(0)
+    if n.visible[next] is .Room(index, _) { return .Open(index) }
+    .Stay
 }
 
 fn Navigator.back(n: Navigator) -> Intent {
@@ -178,7 +286,7 @@ fn Desk.rail_click(mut d: Desk, col: u32, row: u32) -> Option<Intent> {
     if y < first || y >= first + height { return .None }
     let i = d.nav.window_start(height) + y - first
     if i >= d.nav.visible.len() { return .None }
-    let .Room(index) = d.nav.visible[i] else { return .None }
+    let .Room(index, _) = d.nav.visible[i] else { return .None }
     if notebook { let _ = d.leave_ask() }
     d.nav.cursor = i
     .Some(.Open(index))
@@ -200,11 +308,13 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == terminal.KEY_ESCAPE {
             if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
             d.mode = .Channels
+            d.nav.new_parent = .None
             d.nav.notice = ""
             return .Stay
         }
         if c == terminal.KEY_TAB || c == terminal.KEY_UP || c == terminal.KEY_DOWN {
             if key.kind != terminal.KEY_PRESS || (key.mods != 0 && !(c == terminal.KEY_TAB && key.mods == terminal.MOD_SHIFT)) { return .Stay }
+            if d.nav.new_parent.is_some() { return .Stay }
             d.nav.new_field = if d.nav.new_field == 0 { 1 } else { 0 }
             return .Stay
         }
@@ -240,7 +350,7 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if key.kind != terminal.KEY_PRESS || d.nav.visible.is_empty() { return .Stay }
         return match d.nav.visible[d.nav.cursor] {
             .Quick => d.open_quick_channel(),
-            .Room(index) => .Open(index),
+            .Room(index, _) => .Open(index),
         }
     }
     if c == terminal.KEY_UP || c == terminal.KEY_DOWN { d.nav.step(c == terminal.KEY_DOWN); return .Stay }
@@ -251,7 +361,16 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if c == 'r' { return .Reload }
         if c == 'j' || c == 'k' { d.nav.step(c == 'j') }
         if c == '/' { d.mode = .Filter }
-        if c == 'n' {
+        if c == 'h' || c == terminal.KEY_LEFT { d.nav.fold(true) }
+        if c == 'l' || c == terminal.KEY_RIGHT { d.nav.fold(false) }
+        if (c == 'n' || c == 's') && key.kind == terminal.KEY_PRESS && !d.nav.creating {
+            d.nav.new_parent = .None
+            if c == 's' {
+                if d.nav.selected().is_empty() { return .Stay }
+                d.nav.new_parent = try { .Some(subchannel_parent(d.nav.channels, d.nav.selected())?) } catch {
+                    Problem { reason } => { d.nav.notice = reason; return .Stay },
+                }
+            }
             d.folders.dismiss()
             d.nav.new_name.clear()
             d.nav.new_ws.clear()

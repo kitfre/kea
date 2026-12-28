@@ -14,12 +14,28 @@ j / k        Select next / previous channel
 /            Filter by name or ID
 Enter        Open selected channel
 Esc          Clear filter, then back to room
-n            New public room
+n            Create or join a public room
+s            New public subchannel
+h / ←        Fold a hub or move to the parent
+l / →        Expand a hub
 r            Refresh channels
 ?            Quick Ask
 :            Open command line
 q            Quit Kea
 ```
+
+`n` starts the default steward unless the room already has one. To
+join an existing room, leave the project field blank. If the steward
+fails to start, the room stays open. Check the agent cards with `a`.
+
+In Channels, `◈` marks a hub. Press `s` on a permanent public room,
+enter a new name and press `Enter`. The first subchannel makes that
+room a hub. From a child, `s` creates a sibling. Each gets the hub's
+project folders and its own steward.
+
+Fold a hub with `h`. In `2+5`, the hub has two unread messages and
+its children have five. `[` and `]` skip folded rooms. Filtering with
+`/` shows matching children under their hub. Opening one unfolds it.
 
 The pinned `✦ ask` row opens a fresh private question each visit.
 Press `Tab` for Recent (24h), then `j` / `k` and `Enter` to reopen a
