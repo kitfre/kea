@@ -204,3 +204,21 @@ test "previewing a second folder never arms the first or accepts a changed forma
         assert (try run_hook(move job, "")) is .Err(e) && e.reason.contains("Formatter changed")
     }
 }
+
+test "resize disarms the hook rewrite warning before the next frame" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/code/kea")?
+        std.sys.write_text("/code/kea/Cargo.toml", "")?
+        let d = Desk.new(.Some(hook_ui_room()))
+        let f = tui.KeyEvent { code: 'f' }
+        let _ = d.key(f)
+        let open = d.key(tui.KeyEvent { code: 'h' })
+        let .Some(.PreviewHooks { ticket, path, config }) = d.plan(open) else { assert false; return }
+        let _ = d.apply(.HooksPreviewed { ticket, preview: inspect_hooks(path, config, "")? }, 0)
+        let app = tui.TestApp.new<Intent>(80, 20)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert hook_help(d).contains("f format")
+        let _ = d.input(.Resize { cols: 20, rows: 5, width: 0, height: 0, inband: true }, b"")
+        assert d.key(f) == .Stay && !d.hooks.format_on_save && d.cfg.hook_shown.is_none()
+    }
+}

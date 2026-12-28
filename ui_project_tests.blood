@@ -315,3 +315,19 @@ test "a long scoped action list follows the cursor and paging away disarms Enter
         assert app.contains("› Blood Check") && d.key(enter) == .Project(.Run)
     }
 }
+
+test "resize disarms both project run keys before the next frame" {
+    provide { std.sys.Clock.Fixed } {
+        let d = ui_check_desk()
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.plan(.Project(.Inspect))
+        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
+        let app = tui.TestApp.new<Intent>(80, 20)
+        for code in [terminal.KEY_ENTER, 'r'] {
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert d.cfg.project_shown.is_some()
+            let _ = d.input(.Resize { cols: 20, rows: 5, width: 0, height: 0, inband: true }, b"")
+            assert d.key(tui.KeyEvent { code }) == .Stay && d.cfg.project_shown.is_none()
+        }
+    }
+}

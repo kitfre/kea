@@ -209,3 +209,18 @@ test "monorepo: JS inherits nearest lock until a local lock takes priority" {
         }
     }
 }
+
+test "monorepo: filesystem root cannot supply a workspace or lockfile" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/demo/bin")?
+        std.sys.write_text("/MODULE.bazel", "")?
+        std.sys.write_text("/demo/BUILD", "")?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("/demo/bin/bazel"), .CreateNew, 0o700)?
+        std.sys.Fs.close(move fd)?
+        let offer = inspect_project("/demo", "/demo/bin")?
+        assert offer.actions.is_empty() && offer.scope.is_empty()
+        std.sys.write_text("/pnpm-lock.yaml", "")?
+        std.sys.write_text("/demo/package.json", r#"{"scripts":{"test":"example"}}"#)?
+        assert inspect_project("/demo")?.actions[0].id == "npm.test"
+    }
+}

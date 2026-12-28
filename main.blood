@@ -736,8 +736,10 @@ priv fn Screen.sync_size(mut screen: Screen, size: terminal.Winsize, signaled: b
     true
 }
 
-priv fn Desk.invalidate_review(mut d: Desk) {
+fn Desk.invalidate_review(mut d: Desk) {
     d.ctx.models.shown = false
+    d.cfg.project_shown = .None
+    d.cfg.hook_shown = .None
 }
 
 // A lone Esc takes up to 25 ms to decode. Let an already-buffered cancel
@@ -891,6 +893,10 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 continue
             }
             screen.rt.mark_dirty()
+            // A PTY shrink can precede its signal. Check before input, since
+            // the format toggle takes effect while routing the key itself.
+            if event is .Key { .. } && (d.cfg.project_shown.is_some() || d.cfg.hook_shown.is_some())
+                && screen.sync_size(host.size(), false) { d.invalidate_review() }
             let input = d.input(event, screen.rt.rx.view_of())
             d.cfg.resolve_theme()
             d.resolve_default()

@@ -622,6 +622,7 @@ priv fn Desk.follow_link(mut d: Desk, link: str) -> Intent {
 }
 
 fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
+    if event is .Resize { .. } { d.invalidate_review(); return .Stay }
     if !(event is .Key { .. }) {
         if !(d.runner.phase is .Closed) || d.confirm_quit || d.reset.is_some() || d.approval.is_some() || d.colon.is_some()
             || d.compaction.inspector.is_some() { return .Stay }

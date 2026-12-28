@@ -69,8 +69,8 @@ priv fn ProjectActions.ancestor(mut offer: ProjectActions, names: Vec<str>, dept
     needs { std.sys.Fs } fails { Problem } {
     let dir = offer.cwd.clone()
     for _ in 0..depth {
-        if dir == "/" { break }
         dir = std.path.parent(dir) ?? break
+        if dir.is_empty() || dir == "/" { break }
         let name = offer.marker(names, dir)?
         if !name.is_empty() { return (move dir, move name) }
     }
@@ -88,6 +88,10 @@ priv fn bazel_package(pkg: str) -> bool {
     true
 }
 
+priv fn outside_workspace(root: str, file: str) -> bool {
+    root.starts_with("/") && root != "/" && file.starts_with("/") && file != root && !file.starts_with("$root/")
+}
+
 // No shell, version probe, relative PATH, or command from a marker. Follow
 // installed symlinks, but require an executable regular file at the end.
 priv fn detect_bazel_bin(root: str, tool_path: str, prefer_bzl: bool) -> (str, str) needs { std.sys.Fs } {
@@ -97,11 +101,11 @@ priv fn detect_bazel_bin(root: str, tool_path: str, prefer_bzl: bool) -> (str, s
         for dir in dirs {
             if !dir.starts_with("/") { continue }
             let file = std.path.join(dir, name)
-            if std.path.normalize(file).starts_with("$root/") { continue }
+            if !outside_workspace(root, std.path.normalize(file)) { continue }
             let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) ?? continue
             if !(meta.kind is .File) || (meta.mode & 0o111) == 0 { continue }
             let resolved = std.sys.Fs.resolve(file) ?? continue
-            if resolved.starts_with("$root/") { continue }
+            if !outside_workspace(root, resolved) { continue }
             return (name.clone(), move file)
         }
     }
