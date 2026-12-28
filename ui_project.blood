@@ -1,11 +1,8 @@
 namespace kea
 
-// A key acts only on the local plan or completed run that was painted.
+// Capture the exact painted plan. Scrolling or a run between frames disarms it.
 @derive(Eq)
-enum ProjectReview {
-    Run { ticket: u64, path: str, plan: ProjectPlan },
-    Refresh { ticket: u64, path: str, run_id: str, action_id: str },
-}
+struct ProjectReview { ticket: u64, path: str, top: u64, plan: ProjectPlan }
 
 priv fn ProjectDetail.review_plan(detail: ProjectDetail) -> Option<ProjectPlan> {
     let .Some(offer) = detail.offer else { return .None }
@@ -15,81 +12,90 @@ priv fn ProjectDetail.review_plan(detail: ProjectDetail) -> Option<ProjectPlan> 
 
 fn Desk.project_review(d: Desk) -> Option<ProjectReview> {
     let .Some(detail) = d.projects.detail else { return .None }
-    if detail.room != d.id() || d.projects.busy() { return .None }
-    let ticket = d.projects.ticket
-    if d.projects.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
-        if run.receipt.action != detail.action_id { return .None }
-        return .Some(.Refresh { ticket, path: detail.path.clone(), run_id: run.receipt.run_id.clone(), action_id: run.receipt.action.clone() })
-    }
-    if d.cfg.scroll.top != d.cfg.scroll.limit { return .None }
+    if detail.room != d.id() || detail.detached || d.projects.busy() { return .None }
     let .Some(plan) = detail.review_plan() else { return .None }
-    .Some(.Run { ticket, path: detail.path.clone(), plan })
+    .Some(ProjectReview { ticket: d.projects.ticket, path: detail.path.clone(), top: d.cfg.scroll.top, plan })
 }
 
 fn Desk.project_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
-    if key.mods != 0 { return .Stay }
-    if c == terminal.KEY_DOWN || c == 'j' { d.cfg.scroll.by(true, 1) }
-    if c == terminal.KEY_UP || c == 'k' { d.cfg.scroll.by(false, 1) }
-    if key.kind != terminal.KEY_PRESS { return .Stay }
+    if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
     if c == terminal.KEY_ESCAPE {
         d.projects.detail = .None
         d.cfg.project_shown = .None
-        // A second key in the same input batch must not detach an unseen row.
         d.cfg.scroll = ConfigScroll { selection_hidden: true }
         d.cfg.notice = ""
         return .Stay
     }
-    if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT {
-        let .Some(detail) = d.projects.detail else { return .Stay }
-        if d.projects.run_for(detail.room, detail.path, detail.rev).is_some() { return .Stay }
-        let .Some(offer) = detail.offer else { return .Stay }
-        if offer.actions.is_empty() { return .Stay }
-        // Disarm now, before any subsequent key in the same input batch.
+    let .Some(detail) = d.projects.detail else { return .Stay }
+    if detail.detached { return .Stay }
+    if c == 'h' && d.hook_folder() == .Some(detail.path.clone()) { return d.open_hooks(detail.path.clone()) }
+    let prev = c == terminal.KEY_LEFT || c == terminal.KEY_UP || c == 'k'
+    if prev || c == terminal.KEY_RIGHT || c == terminal.KEY_DOWN || c == 'j' {
+        if d.projects.busy() || !(detail.offer is .Some(o) && !o.actions.is_empty()) { return .Stay }
         d.cfg.project_shown = .None
-        return .Project(if c == terminal.KEY_LEFT { .Previous } else { .Next })
+        return .Project(if prev { .Previous } else { .Next })
     }
-    if c != 'r' { return .Stay }
-    let .Some(shown) = d.cfg.project_shown else { return .Stay }
-    if d.cfg.project_shown != d.project_review() { return .Stay }
-    let intent = if shown is .Refresh { .. } { ProjectIntent.Refresh } else { ProjectIntent.Run }
+    if c != 'r' && c != terminal.KEY_ENTER { return .Stay }
+    if d.cfg.project_shown.is_none() || d.cfg.project_shown != d.project_review() {
+        d.cfg.scroll.follow = true
+        return .Stay
+    }
     d.cfg.project_shown = .None
-    d.cfg.scroll = ConfigScroll {}
-    .Project(intent)
+    .Project(.Run)
 }
 
 fn project_help(d: Desk, cols: u64) -> str {
     if cols < 22 || d.cfg.scroll.height < 3 { return "Enlarge window" }
-    let .Some(shown) = d.cfg.project_shown else {
-        if d.cfg.scroll.top < d.cfg.scroll.limit {
-            if cols >= 33 && d.projects.detail is .Some(detail) && detail.offer is .Some(o) && o.actions.len() > 1 {
-                return "←→ action  PgDn more  Esc back"
-            }
-            return "PgDn more  Esc back"
-        }
-        return "Esc back"
+    if d.projects.busy() { return "Running…  PgUp/PgDn  h hooks  Esc" }
+    if d.cfg.project_shown.is_none() {
+        if !d.cfg.scroll.follow { return "Enter return  PgUp/PgDn  Esc" }
+        if d.projects.detail is .Some(detail) && detail.review_plan().is_some() { return "Enlarge to run  PgUp/PgDn  Esc" }
+        return "h hooks  Esc back"
     }
-    if shown is .Refresh { .. } {
-        return if d.cfg.scroll.limit > 0 { "r Review again  PgUp/PgDn  Esc" } else { "r Review again  Esc back" }
+    if d.cfg.scroll.limit > 0 && d.projects.detail is .Some(detail) && d.projects.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
+        let status = match run.receipt.status { "passed" => "✓ Passed", "failed" => "✕ Failed", "stale" => "Stale", _ => "Error" }
+        return if cols < 49 { "$status  PgDn  Enter/r run  Esc" } else { "$status  PgDn result  ↑↓ pick  Enter/r run  h hooks  Esc" }
     }
-    if cols < 33 { "←→  r Run once  Esc" } else { "←→ action  r Run once  Esc back" }
+    if cols < 46 { return "↑↓ ←→  Enter/r run  h hooks  Esc" }
+    if d.cfg.scroll.limit > 0 { return "↑↓ ←→ pick  Enter/r run  PgUp/PgDn  h hooks  Esc" }
+    "↑↓ ←→ pick  Enter/r run  h hooks  Esc back"
+}
+
+fn drawer_header(mut v: tui.View<Intent>, label: str, path: str, width: u64) needs { ActiveTheme } {
+    let name = std.path.file_name(path) ?? path.clone()
+    v.text_untrusted("  $label · ${terminal.sanitize_visible(name)}", tui.TextOptions { height: .Fixed(1), foreground: mint(), bold: true })
+    extension_text(mut v, width, terminal.sanitize_visible(path), soft())
+}
+
+fn drawer_section(mut v: tui.View<Intent>, label: str, hint: str = "") needs { ActiveTheme } {
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text("  $label", tui.TextOptions { foreground: sky(), bold: true })
+        v.text("   $hint", tui.TextOptions { width: .Fill, foreground: soft() })
+    }
+}
+
+fn drawer_line(mut v: tui.View<Intent>, width: u64, text: str, color: tui.Color) {
+    for ln in wrap_editor_lines(text, width.saturating_sub(4)) {
+        v.text_untrusted("    ${text[ln.start..ln.end]}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: color })
+    }
 }
 
 priv fn project_report(mut v: tui.View<Intent>, report: ProjectReport, width: u64) needs { ActiveTheme } {
-    if report.exit_code is .Some(code) { extension_text(mut v, width, "Exit $code", soft()) }
-    if !report.message.is_empty() { extension_text(mut v, width, terminal.sanitize(report.message), ink()) }
+    if report.exit_code is .Some(code) { drawer_line(mut v, width, "Exit $code", soft()) }
+    if !report.message.is_empty() { drawer_line(mut v, width, terminal.sanitize(report.message), ink()) }
     if report.status == "passed" && report.artifact is .Some(path) {
-        extension_text(mut v, width, "Artifact · ${terminal.sanitize_visible(path)}", sky())
+        drawer_line(mut v, width, "Artifact · ${terminal.sanitize_visible(path)}", sky())
     }
-    for failure in report.failures { extension_text(mut v, width, terminal.sanitize(failure), rose()) }
+    for failure in report.failures { drawer_line(mut v, width, terminal.sanitize(failure), rose()) }
     for diag in report.diagnostics {
         if diag.file is .Some(file) {
             let location = terminal.sanitize_visible(file)
             if diag.line is .Some(line) { location.push(":$line") }
             if diag.column is .Some(col) { location.push(":$col") }
-            extension_text(mut v, width, location, sky())
+            drawer_line(mut v, width, location, sky())
         }
-        extension_text(mut v, width, terminal.sanitize(diag.text), ink())
+        drawer_line(mut v, width, terminal.sanitize(diag.text), ink())
     }
 }
 
@@ -105,43 +111,94 @@ fn ProjectRun.tint(run: ProjectRun) -> tui.Color needs { ActiveTheme } {
     match run.receipt.status { "running" => sky(), "passed" => mint(), _ => rose() }
 }
 
-fn draw_project(mut v: tui.View<Intent>, p: Projects, detail: ProjectDetail, width: u64) needs { ActiveTheme } {
-    if p.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
-        extension_text(mut v, width, run.label(), run.tint())
-        if run.origin is .Agent(caller) {
-            extension_text(mut v, width, "Requested by @${terminal.sanitize_visible(caller.handle)}", lavender())
-        }
-        extension_text(mut v, width, terminal.sanitize_visible(run.path), ink())
-        extension_text(mut v, width, "Run ${terminal.sanitize_visible(run.receipt.run_id)}", soft())
-        if run.receipt.report is .Some(report) { project_report(mut v, report, width) }
-        return
+priv fn project_result(mut v: tui.View<Intent>, run: ProjectRun, width: u64) needs { ActiveTheme } {
+    drawer_section(mut v, "RESULT", "Run ${terminal.sanitize_visible(run.receipt.run_id)}")
+    let status = match run.receipt.status {
+        "running" => "● Running…", "passed" => "✓ Passed", "failed" => "✕ Failed", "stale" => "! Stale", _ => "✕ Error",
     }
-    let reviewed = detail.review_plan()
-    let title = if reviewed is .Some(plan) { plan.title.clone() } else { "Project" }
-    extension_text(mut v, width, "$title · Local review", sky())
-    extension_text(mut v, width, terminal.sanitize_visible(detail.path), ink())
-    let .Some(offer) = detail.offer else {
-        if detail.error.is_empty() { extension_text(mut v, width, "Inspecting folder…", soft()) }
-        else { extension_text(mut v, width, terminal.sanitize(detail.error), rose()) }
-        return
-    }
-    for marker in offer.evidence { extension_text(mut v, width, "Found ${terminal.sanitize_visible(marker)}", soft()) }
-    let .Some(plan) = reviewed else {
-        extension_text(mut v, width, "No project actions available", soft())
-        return
-    }
-    let effect = match plan.kind {
+    let who = if run.origin is .Agent(caller) { " · @${terminal.sanitize_visible(caller.handle)}" }
+        else if run.origin is .Hook { " · hook" } else { "" }
+    drawer_line(mut v, width, "$status · ${run.title}$who", run.tint())
+    if run.path != run.attachment { drawer_line(mut v, width, "Slot cwd: ${terminal.sanitize_visible(run.path)}", lavender()) }
+    if run.receipt.report is .Some(report) { project_report(mut v, report, width) }
+}
+
+priv fn ProjectPlan.command(plan: ProjectPlan) -> str { terminal.sanitize_visible(std.text.join(plan.argv, " ")) }
+
+priv fn ProjectPlan.effect(plan: ProjectPlan) -> str {
+    match plan.kind {
         .Check => "Runs code; may update state",
         .Test => "Runs test code; may write files",
         .Build => if plan.provider is .Blood { "Runs build code; writes a new binary. No install or launch." } else { "Runs build code; may write files" },
         .Format => "Runs project code; rewrites files in place",
     }
-    extension_text(mut v, width, effect, amber())
-    let command = ""
-    for arg in plan.argv {
-        if !command.is_empty() { command.push(" ") }
-        command.push(terminal.sanitize_visible(arg))
+}
+
+priv fn project_action_row(mut v: tui.View<Intent>, plan: ProjectPlan, selected: bool, width: u64, title_width: u64) needs { ActiveTheme } {
+    let lead = if selected { "  › " } else { "    " }
+    let kind = std.text.lower(plan.kind.title())
+    let room = width.saturating_sub(4 + title_width + 10)
+    let preview = if room >= 8 { ui.tokens.fit(plan.command(), room, .Right) } else { "" }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
+        v.text("$lead${plan.title}", tui.TextOptions { width: .Fixed((4 + title_width).to_u16()), foreground: if selected { ink() } else { soft() }, bold: selected })
+        v.text_untrusted("  $preview", tui.TextOptions { width: .Fill, foreground: soft() })
+        v.text("$kind  ", tui.TextOptions { foreground: if selected { mint() } else { sky() } })
     }
-    extension_text(mut v, width, command, mint())
-    if p.busy() { extension_text(mut v, width, "Another action is active", soft()) }
+}
+
+priv fn project_actions(mut v: tui.View<Intent>, detail: ProjectDetail, width: u64, height: u64, busy: bool, slot: bool,
+                        mut focus: Option<u32>, mut review_end: Option<u32>) needs { ActiveTheme } {
+    let .Some(offer) = detail.offer else {
+        if detail.error.is_empty() { extension_text(mut v, width, "Inspecting folder…", soft()) }
+        else { extension_text(mut v, width, terminal.sanitize(detail.error), rose()) }
+        return
+    }
+    if !offer.evidence.is_empty() { extension_text(mut v, width, "Detected: ${std.text.join(offer.evidence, " · ")}", soft()) }
+    if !offer.scope.is_empty() { extension_text(mut v, width, "Scope: ${offer.scope}", sky()) }
+    let spaced = height >= 16 && height >= offer.actions.len() + 12
+    if spaced { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    let hint = if busy { "Running…" } else if width >= 52 { "↑↓ pick · Enter/r run · h hooks · Esc back" } else { "↑↓ pick · Enter/r run" }
+    drawer_section(mut v, "ACTIONS", hint)
+    let .Some(plan) = detail.review_plan() else { drawer_line(mut v, width, "No project actions available", soft()); return }
+    let title_width = 0u64
+    let after = 0u64
+    for i in 0..offer.actions.len() {
+        title_width = std.num.max(title_width, offer.actions[i].title.str_width())
+        if offer.actions[i].id == plan.id { after = offer.actions.len() - i - 1 }
+    }
+    let command = plan.command()
+    let effect = plan.effect()
+    let body = width.saturating_sub(4)
+    let local = if slot { "Local cwd: ${terminal.sanitize_visible(detail.path)}" } else { "" }
+    // On short screens put the card directly under its row, so even the
+    // first action of a long provider list can be reviewed in one frame.
+    let rows = (if spaced { 3u64 } else { 2u64 }) + wrapped_line_count(command, body) + wrapped_line_count(effect, body)
+        + (if slot { wrapped_line_count(local, body) } else { 0u64 })
+    let inline = rows + after > height
+    for i in 0..offer.actions.len() {
+        let action = offer.actions[i]
+        let selected = action.id == plan.id
+        project_action_row(mut v, action, selected, width, title_width)
+        if selected { focus = v.last_node_index() }
+        if (inline && selected) || (!inline && i + 1 == offer.actions.len()) {
+            if spaced { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+            drawer_section(mut v, "SELECTED", plan.title)
+            drawer_line(mut v, width, command, mint())
+            if slot { drawer_line(mut v, width, local, lavender()) }
+            drawer_line(mut v, width, effect, amber())
+            if width >= 4 + plan.title.str_width() { review_end = v.last_node_index() }
+        }
+    }
+}
+
+fn draw_project(mut v: tui.View<Intent>, p: Projects, detail: ProjectDetail, width: u64, height: u64,
+                mut focus: Option<u32>, mut review_end: Option<u32>) needs { ActiveTheme } {
+    drawer_header(mut v, "PROJECT", detail.path, width)
+    let receipt = p.run_for(detail.room, detail.path, detail.rev)
+    let slot = receipt is .Some(r) && r.path != r.attachment
+    project_actions(mut v, detail, width, height, p.busy(), slot, mut focus, mut review_end)
+    if receipt is .Some(run) {
+        if height >= 16 { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+        project_result(mut v, run, width)
+    }
 }

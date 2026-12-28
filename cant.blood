@@ -1,6 +1,6 @@
 namespace kea
 
-struct Client { socket: str, handle: str, session: str, cwd: str = ".", config_path: str = "", home: str = "" }
+struct Client { socket: str, handle: str, session: str, cwd: str = ".", config_path: str = "", home: str = "", tool_path: str = "" }
 struct Problem { reason: str }
 
 @derive(std.Json, Eq)
@@ -401,7 +401,8 @@ fn local_client() -> Client needs { std.sys.Env } {
     let cwd = (std.sys.Env.var("PWD") ?? std.sys.Env.var("HOME") ?? ".").trim()
     if cwd.is_empty() { cwd = "." }
     let session = session_id(user)
-    Client { socket: path, handle: user, session, cwd, config_path: cant_config_path(), home: std.sys.Env.var("HOME") ?? "" }
+    Client { socket: path, handle: user, session, cwd, config_path: cant_config_path(),
+        home: std.sys.Env.var("HOME") ?? "", tool_path: std.sys.Env.var("PATH") ?? "" }
 }
 
 const FAST_RPC_NS: u64 = 5_000_000_000

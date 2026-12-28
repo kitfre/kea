@@ -1,7 +1,7 @@
 namespace kea
 
 @derive(Copy, Eq)
-enum ProjectIntent { Inspect, Next, Previous, Run, Refresh }
+enum ProjectIntent { Inspect, Next, Previous, Run, Hooks }
 
 @derive(Copy, Eq)
 enum ProjectMount { Offline, Standby, Ready }
@@ -72,15 +72,6 @@ fn Projects.run_for(p: Projects, room: str, path: str, rev: u64) -> Option<view 
     .None
 }
 
-// Consume the old plan and invalidate in-flight inspections. The fallback is
-// visible only after the receipt leaves the two-run cache.
-priv fn Projects.show_receipt(mut p: Projects, room: str, path: str, rev: u64, action_id: str) {
-    p.ticket += 1
-    p.detail = .Some(ProjectDetail {
-        room: room.clone(), path: path.clone(), rev, action_id: action_id.clone(), error: "Result expired · Esc to reopen",
-    })
-}
-
 // The command and the receipt refer to the same plan, root and requester.
 priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
                        move origin: ProjectOrigin, move plan: ProjectPlan, move slot_of: Option<str> = .None) -> (ProjectReceipt, Command) {
@@ -99,7 +90,14 @@ priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
         p.previous = move prior
     }
     if p.detail is .Some(d) && d.room == room && d.path == attachment && d.rev == rev && !d.detached {
-        p.show_receipt(room, attachment, rev, plan.id)
+        // An incoming receipt invalidates a painted review, not the action list.
+        let detail = d.clone()
+        detail.fresh = false
+        if detail.offer is .Some(offer) {
+            p.ticket += 1
+            if offer.action(plan.id).is_some() { detail.action_id = plan.id.clone() }
+        } else { detail.action_id = plan.id.clone() }
+        p.detail = .Some(move detail)
     }
     let command = Command.RunProject { run_id: id.clone(), room: room.clone(), path: path.clone(), rev, caller, plan, slot_of }
     (move receipt, move command)
@@ -190,40 +188,27 @@ fn Projects.reconcile(mut p: Projects, room: str, folders: Vec<ChannelWorkspace>
 fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
     let .Some(room) = d.room else { return .None }
     if room.ephemeral || !(d.mode is .Config) || !(d.cfg.tab is .Room) { return .None }
-    if intent is .Inspect | .Refresh {
-        let action_id = ""
-        let path = if intent is .Inspect {
-            if d.cfg.room_cursor < 2 || d.cfg.room_cursor >= room.attach_row() { return .None }
-            room.workspaces[d.cfg.room_cursor - 2].path.clone()
-        } else {
-            let .Some(detail) = d.projects.detail else { return .None }
-            if detail.room != room.id || !attached(room.workspaces, detail.path) || d.projects.busy() { return .None }
-            action_id = detail.action_id.clone()
-            detail.path.clone()
-        }
+    if intent is .Hooks { return d.preview_hooks() }
+    if intent is .Inspect {
+        let .Some(path) = d.hook_folder() else { return .None }
+        let action_id = if d.projects.run_for(room.id, path, room.workspaces_rev) is .Some(r) { r.receipt.action.clone() } else { "" }
         d.cfg.scroll = ConfigScroll {}
         d.cfg.project_shown = .None
         d.cfg.notice = ""
-        if intent is .Inspect {
-            if d.projects.run_for(room.id, path, room.workspaces_rev) is .Some(r) {
-                action_id = r.receipt.action.clone()
-                d.projects.show_receipt(room.id, path, room.workspaces_rev, action_id)
-                return .None
-            }
-        }
         d.projects.ticket += 1
-        d.projects.detail = .Some(ProjectDetail { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), action_id, fresh: intent is .Refresh })
+        d.projects.detail = .Some(ProjectDetail { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), action_id })
         return .Some(.InspectProject { ticket: d.projects.ticket, path })
     }
     let .Some(detail) = d.projects.detail else { return .None }
     if detail.room != room.id || detail.rev != room.workspaces_rev || !attached(room.workspaces, detail.path) { return .None }
     if intent is .Next | .Previous {
-        if d.projects.run_for(room.id, detail.path, detail.rev).is_some() { return .None }
+        if d.projects.busy() { return .None }
         let .Some(offer) = detail.offer else { return .None }
         if offer.cwd != detail.path || offer.actions.is_empty() { return .None }
         let count = offer.actions.len()
         let step = if intent is .Next { 1u64 } else { count - 1 }
         let detail = detail.clone()
+        detail.fresh = true
         for i in 0..count {
             if offer.actions[i].id == detail.action_id {
                 detail.action_id = offer.actions[(i + step) % count].id.clone()
@@ -231,11 +216,11 @@ fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
             }
         }
         d.projects.detail = .Some(move detail)
-        d.cfg.scroll = ConfigScroll {}
+        d.cfg.scroll.follow = true
         d.cfg.project_shown = .None
         return .None
     }
-    if !(intent is .Run) || d.projects.busy() || d.projects.run_for(room.id, detail.path, detail.rev).is_some() { return .None }
+    if !(intent is .Run) || d.projects.busy() { return .None }
     let .Some(offer) = detail.offer else { return .None }
     if offer.cwd != detail.path { return .None }
     let .Some(plan) = offer.action(detail.action_id) else { return .None }
@@ -268,6 +253,14 @@ fn Projects.finished(mut p: Projects, id: str, move response: Result<ProjectRepo
     else if move response is .Ok(report) {
         r.receipt.status = report.status.clone()
         r.receipt.report = .Some(move report)
+    }
+    // The displayed Blood output is single-use. Retire it before another
+    // key can arrive; the worker requests a fresh inspection for this panel.
+    if r.origin is .Local && r.receipt.action == "blood.build" && p.detail is .Some(d)
+        && d.room == r.room && d.rev == r.rev && d.path == r.path && !d.detached {
+        let detail = d.clone()
+        detail.offer = .None
+        p.detail = .Some(move detail)
     }
     p.current = .Some(move r)
 }

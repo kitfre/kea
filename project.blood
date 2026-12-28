@@ -13,12 +13,15 @@ enum ProjectProvider { Blood, Cargo, Js, Bazel, Just }
 @derive(Eq)
 struct ProjectPlan {
     id: str, provider: ProjectProvider, kind: ProjectKind, title: str, argv: Vec<str>, build_dir: str = "",
+    // Bind scoped actions (even buildifier -r .) to the detected workspace.
+    marker: str = "", bazel_exe: str = "",
 }
 
 fn ProjectPlan.output(plan: ProjectPlan) -> str { "${plan.build_dir}/app" }
 
 struct ProjectActions {
     project: str, cwd: str, evidence: Vec<str>, actions: Vec<ProjectPlan>,
+    scope: str = "",
     // Only a pooled offer needs a separate attachment for revalidation.
     slot_of: Option<str> = .None,
 }
@@ -130,7 +133,7 @@ fn Client.project_actions(client: Client, caller: ProjectCaller, project: str, a
     // folder. Compare both spellings against the same revision-checked list.
     let selector = if action_id.is_empty() { project.clone() } else { "$project:$action_id" }
     let root = room.project_root(project, selector)?
-    let offer = inspect_project(client.resolve_caller_root(caller, root)?)?
+    let offer = inspect_project(client.resolve_caller_root(caller, root)?, client.tool_path)?
     if offer.cwd != root {
         offer.project = project.clone()
         offer.slot_of = .Some(move root)
@@ -164,12 +167,12 @@ fn Client.validate_project(client: Client, room_id: str, path: str, caller: Opti
     } else if !attached(room.workspaces, path) {
         fail Problem { reason: "Project attachment changed" }
     }
-    let offer = inspect_project(path)?
+    let offer = inspect_project(path, client.tool_path)?
     // Inspection generates fresh names. Revalidate the recipe, not a new output path.
     if offer.action(plan.id) is .Some(fresh) && fresh.provider == plan.provider && fresh.kind == plan.kind {
         if fresh.provider is .Blood && fresh.kind is .Build {
             if !plan.build_dir.is_empty() && blood_build(plan.build_dir) == plan { return }
-        } else if fresh.argv == plan.argv { return }
+        } else if fresh == plan { return }
     }
     fail Problem { reason: "${plan.id} changed or no longer available" }
 }

@@ -10,14 +10,14 @@ priv fn config_tab_row(mut v: tui.View<Intent>, label: str, active: bool) needs 
     }
 }
 
-priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) needs { ActiveTheme } {
+priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>, mut review_end: Option<u32>) needs { ActiveTheme } {
     let .Some(room) = d.room else {
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
         return
     }
-    if d.cfg.hook_panel.is_some() { draw_hooks(mut v, d, width, mut focus); return }
+    if d.cfg.hook_panel.is_some() { draw_hooks(mut v, d, width, height, mut focus, mut review_end); return }
     if d.projects.detail is .Some(detail) {
-        if detail.room == room.id { draw_project(mut v, d.projects, detail, width) }
+        if detail.room == room.id { draw_project(mut v, d.projects, detail, width, height, mut focus, mut review_end) }
         return
     }
     let title = if d.cfg.edit is .None && width >= 31 { "  ROOM SETTINGS    R reset room" } else { "  ROOM SETTINGS" }
@@ -444,36 +444,43 @@ priv fn compact_tab(mut v: tui.View<Intent>, key: str, name: str, active: bool, 
 // Config emits a flat stack of fixed-height rows. Use the rows actually declared
 // (including headings, wrapped lines and editor blocks), not a second per-tab
 // estimate of how much space they will take. Scroll offsets belong to the app.
-fn ConfigScroll.place(mut s: ConfigScroll, mut v: tui.View<Intent>, slot: u64, height: u64, focus: Option<u32>) {
+fn ConfigScroll.place(mut s: ConfigScroll, mut v: tui.View<Intent>, slot: u64, height: u64, focus: Option<u32>, review_end: Option<u32> = .None) {
     let node = v.decl.scrolls[slot].node.to_u64()
     let child = v.decl.first_child[node]
     let total = 0u64
     let active = 0u64
     let bottom = 0u64
+    let end = 0u64
     while child != tui.engine.NO_NODE {
         let idx = child.to_u64()
         let h = if v.decl.h[idx] is .Fixed(cells) { cells.to_u64() } else { 1u64 }
         if focus == .Some(child) { active = total; bottom = total + h }
         total += h
+        if review_end == .Some(child) { end = total }
         child = v.decl.next_sibling[idx]
     }
     s.height = height
     s.limit = total.saturating_sub(height)
     s.top = std.num.min(s.top, s.limit)
     if s.follow && bottom > 0 {
-        s.top = std.num.max(bottom.saturating_sub(height), std.num.min(s.top, active))
+        let target = if end > bottom && end <= active + height { end } else { bottom }
+        s.top = std.num.max(target.saturating_sub(height), std.num.min(s.top, active))
     }
+    // Project: the cursor and the last effect line must fit together.
+    // Hooks: measure Watch here; selection_hidden tracks the separate f warning.
+    s.review_visible = end > 0 && active >= s.top && end <= s.top + height
     s.selection_hidden = bottom > 0 && (bottom <= s.top || active >= s.top + height)
     v.decl.scrolls[slot].offset_y = s.top.to_u32()
 }
 
 priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64) needs { ActiveTheme } {
     let focus: Option<u32> = .None
+    let review_end: Option<u32> = .None
     let slot = v.decl.scrolls.len()
     let w = width.saturating_sub(1) // allow for a scrollbar
     v.scroll("config-body", tui.Scroll { width: .Fill, height: .Fill, background: base() }) { mut v =>
         match d.cfg.tab {
-            .Room => draw_config_room(mut v, d, w, mut focus),
+            .Room => draw_config_room(mut v, d, w, height, mut focus, mut review_end),
             .Prompts => draw_config_prompts(mut v, d, w, height, mut focus),
             .Skills => draw_config_skills(mut v, d, w, mut focus),
             .Theme => draw_config_theme(mut v, d.cfg, w, height),
@@ -484,13 +491,13 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
     // The hooks focus measures the last row of the rewrite warning, not
     // a selection to scroll to. Keep the folder and pause control visible.
     if d.cfg.hook_panel.is_some() { d.cfg.scroll.follow = false }
-    d.cfg.scroll.place(mut v, slot, height, focus)
+    d.cfg.scroll.place(mut v, slot, height, focus, review_end)
     d.cfg.hook_shown = .None
-    if d.cfg.hook_panel.is_some() && w >= 21 && height >= 3 && d.cfg.scroll.top == 0 {
+    if d.cfg.hook_panel.is_some() && w >= 21 && height >= 3 && d.cfg.scroll.top == 0 && d.cfg.scroll.review_visible {
         d.cfg.hook_shown = d.hook_target()
     }
     d.cfg.project_shown = .None
-    if d.projects.detail.is_some() && w >= 21 && height >= 3 {
+    if d.projects.detail.is_some() && focus.is_some() && w >= 21 && d.cfg.scroll.review_visible {
         d.cfg.project_shown = d.project_review()
     }
     d.cfg.review_shown = .None

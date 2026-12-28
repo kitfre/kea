@@ -11,7 +11,13 @@ shareable service ProjectRunner {
 
 layer ProjectRunner.Live: ProjectRunner needs { std.sys.Fs, std.sys.Process } {
     fn run(cwd: str, plan: ProjectPlan) -> ProjectCapture {
-        run_project_command(plan, project_command(cwd, plan))
+        let cmd = project_command(cwd, plan)
+        // Don't let an empty or relative PATH entry resolve a wrapper in the checkout.
+        if plan.provider is .Bazel && !(plan.kind is .Format) {
+            if plan.bazel_exe.is_empty() { return .Error("Could not find ${cmd.program} on PATH") }
+            cmd.program = plan.bazel_exe.clone()
+        }
+        run_project_command(plan, cmd)
     }
 }
 

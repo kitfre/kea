@@ -128,29 +128,27 @@ test "Check needs a painted review and a fresh press, including after a failed r
         assert d.projects.detail is .Some(detail) && detail.offer.is_some()
         assert d.key(r) == .Stay
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Local review") && app.contains("/code/probe") && app.contains("package.blood")
-        assert app.contains("blood check --json") && app.contains("may update state") && app.contains("r Run once")
-        assert d.key(enter) == .Stay && d.key(tui.KeyEvent { code: 'd' }) == .Stay
-        assert d.key(tui.KeyEvent { code: 'r', kind: terminal.KEY_REPEAT }) == .Stay
-        let start = d.key(r)
+        assert app.contains("PROJECT · probe") && app.contains("/code/probe") && app.contains("Detected: package.blood")
+        assert app.contains("ACTIONS") && app.contains("› Blood Check") && app.contains("Blood Test") && app.contains("Blood Build")
+        assert app.contains("SELECTED") && app.contains("blood check --json") && app.contains("may update state") && app.contains("Enter/r run")
+        assert d.key(tui.KeyEvent { code: 'd' }) == .Stay
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER, kind: terminal.KEY_REPEAT }) == .Stay
+        let start = d.key(enter)
         assert start == .Project(.Run) && d.key(r) == .Stay
         let .Some(.RunProject { run_id, .. }) = d.plan(start) else { assert false; return }
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Running") && !app.contains("Run once") && d.key(r) == .Stay
+        assert app.contains("Running") && !app.contains("Enter/r run") && d.key(r) == .Stay
         d.projects.finished(run_id, .Ok(ProjectReport { status: "failed", exit_code: .Some(1), diagnostics: [
             CheckDiagnostic { file: .Some("lib.blood"), line: .Some(4), column: .Some(5), text: "expected str, found bool" },
         ] }))
+        assert d.key(enter) == .Stay
+        app.resize(94, 22)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Failed") && app.contains("lib.blood:4:5") && app.contains("expected str, found bool")
-        app.resize(36, 8)
-        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("r Review again") && d.cfg.scroll.limit > 0
+        assert app.contains("RESULT") && app.contains("✕ Failed") && app.contains("lib.blood:4:5") && app.contains("expected str, found bool")
+        assert app.contains("Exit 1") && app.contains(run_id)
         let again = d.key(r)
-        assert again == .Project(.Refresh) && d.plan(again) is .Some(.InspectProject { .. })
-        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
-        assert d.key(r) == .Stay
-        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Run once") && d.key(r) == .Project(.Run)
+        assert again == .Project(.Run) && d.key(enter) == .Stay
+        assert d.plan(again) is .Some(.RunProject { run_id: next, plan, .. }) && next != run_id && plan == blood_check()
     }
 }
 
@@ -172,7 +170,7 @@ test "a running agent Check points f to the exact folder, with no manual action 
         let _ = d.plan(inspect)
         app.resize(36, 9)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Check · Running") && app.contains("Requested by @fern")
+        assert app.contains("Running… · Blood Check") && app.contains("@fern")
         assert app.contains("/fork/kea") && !app.contains("Run once") && !app.contains("Decline")
         let detach = tui.KeyEvent { code: 'd' }
         assert d.key(tui.KeyEvent { code: 'r' }) == .Stay && d.key(detach) == .Stay
@@ -220,29 +218,41 @@ test "project arrows on a phone require the new action and build output to be pa
         let _ = d.plan(.Project(.Inspect))
         d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("←→ action") && app.contains("blood check --json")
-        let next = d.key(right)
+        assert app.contains("› Blood Check") && app.contains("blood check --json")
+        let next = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
         assert next == .Project(.Next) && d.key(r) == .Stay
         let _ = d.plan(next)
         assert d.key(r) == .Stay
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("blood test --json") && app.contains("Runs test code; may write files")
+        assert app.contains("› Blood Test") && app.contains("Runs test code; may write files")
         let build = d.key(right)
         let _ = d.plan(build)
+        app.resize(36, 8)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Build · Local review") && app.contains("Runs build code")
-        assert d.key(r) == .Stay && app.contains("PgDn")
-        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        assert app.contains("› Blood Build") && !d.cfg.scroll.selection_hidden
+        assert d.key(r) == .Stay && app.contains("Enlarge to run")
+        app.resize(36, 12)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("blood build --release --json -o") && app.contains("/tmp/kea-build-12-34/app")
+        assert app.contains("Runs build code") && app.contains("blood build --release --json") && app.contains("-o /tmp/kea-build-12-34/app")
         let start = d.key(r)
         let .Some(.RunProject { plan, path, run_id, .. }) = d.plan(start) else { assert false; return }
         assert plan.kind is .Build && plan.output() == "/tmp/kea-build-12-34/app" && path == "/code/probe"
         assert d.key(right) == .Stay
-        d.projects.finished(run_id, .Ok(ProjectReport { status: "passed", exit_code: .Some(0), artifact: .Some(plan.output()) }))
+        let done = ProjectReport { status: "passed", exit_code: .Some(0), artifact: .Some(plan.output()) }
+        assert d.apply(.ProjectFinished { run_id, response: .Ok(move done) }, 0) is .Some(.InspectProject { .. })
+        let fresh = ui_project_offer()
+        fresh.actions[2] = blood_build("/tmp/kea-build-12-35")
+        d.projects.inspected(d.projects.ticket, .Ok(move fresh))
+        app.resize(90, 23)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Build · Passed") && app.contains("Artifact") && app.contains(plan.output())
-        assert d.key(right) == .Stay
+        assert app.contains("✓ Passed") && app.contains("Artifact") && app.contains(plan.output()) && app.contains("/tmp/kea-build-12-35/app")
+        let up = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+        assert up == .Project(.Previous) && d.plan(up).is_none()
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("› Blood Test") && !app.contains("RESULT")
+        let hooks = d.key(tui.KeyEvent { code: 'h' })
+        assert d.projects.detail.is_none() && d.cfg.hook_panel == .Some("/code/probe")
+        assert d.plan(hooks) is .Some(.PreviewHooks { path: folder, .. }) && folder == path
     }
 }
 
@@ -255,7 +265,7 @@ test "a fast agent Test replaces a painted local Check without accepting a stale
         let _ = d.plan(.Project(.Inspect))
         d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Check · Local review") && app.contains("r Run once")
+        assert app.contains("› Blood Check") && app.contains("Enter/r run")
         let left = tui.KeyEvent { code: terminal.KEY_LEFT }
         let r = tui.KeyEvent { code: 'r' }
         let _ = d.projects.query("test-1", .Request { caller, offer: ui_project_offer(), kind: .Test })
@@ -264,13 +274,44 @@ test "a fast agent Test replaces a painted local Check without accepting a stale
             message: "1 passed, 1 failed", failures: ["probe.greet: expected hello"] }))
         assert d.key(r) == .Stay
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Test · Failed") && app.contains("1 passed, 1 failed") && app.contains("probe.greet")
-        let refresh = d.key(r)
-        assert refresh == .Project(.Refresh) && d.plan(refresh).is_some()
-        d.projects.inspected(d.projects.ticket, .Ok(ui_project_offer()))
+        app.resize(90, 21)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert app.contains("Test · Local review") && !app.contains("@fern")
+        assert app.contains("✕ Failed · Blood Test · @fern") && app.contains("1 passed, 1 failed") && app.contains("probe.greet")
         let previous = d.key(left)
         assert previous == .Project(.Previous) && d.plan(previous).is_none() && d.key(r) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("› Blood Check") && !app.contains("@fern")
+    }
+}
+
+test "a long scoped action list follows the cursor and paging away disarms Enter" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/code/probe")?
+        for file in ["MODULE.bazel", "probe/BUILD", "probe/Cargo.toml", "probe/package.blood"] {
+            std.sys.write_text("/code/$file", "")?
+        }
+        let d = ui_check_desk()
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.plan(.Project(.Inspect))
+        d.projects.inspected(d.projects.ticket, .Ok(inspect_project("/code/probe")?))
+        let app = tui.TestApp.new<Intent>(100, 13)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Scope: //probe/...") && app.contains("› Blood Check") && d.cfg.project_shown.is_some()
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        assert d.key(enter) == .Stay
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("› Blood Check") && d.key(enter) == .Stay
+        let prev = d.key(tui.KeyEvent { code: 'k' })
+        let _ = d.plan(prev)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("› Bazel Format") && app.contains("buildifier -r .") && app.contains("rewrites files in place")
+        assert d.cfg.project_shown.is_some() && d.cfg.scroll.top > 0
+        let next = d.key(tui.KeyEvent { code: 'j' })
+        let _ = d.plan(next)
+        assert d.key(enter) == .Stay
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("› Blood Check") && d.key(enter) == .Project(.Run)
     }
 }

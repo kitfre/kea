@@ -31,7 +31,7 @@ test "agent Check starts once, only its owner can poll and local reruns stay pri
     assert d.projects.query("poll", .Result { caller: check_agent(), run_id: "one" }) is .Ok((r, .None)) && r.status == "running"
     let _ = d.key(tui.KeyEvent { code: 'f' })
     assert d.cfg.room_cursor == 3
-    assert d.plan(.Project(.Inspect)).is_none()
+    assert d.plan(.Project(.Inspect)) is .Some(.InspectProject { .. })
     assert d.projects.detail is .Some(detail) && detail.path == "/repo/demo"
     assert d.plan(.Project(.Run)).is_none()
     d.projects.finished("one", .Ok(ProjectReport { status: "passed" }))
@@ -46,7 +46,6 @@ test "agent Check starts once, only its owner can poll and local reruns stay pri
     other = check_agent()
     other.rev = 2
     assert d.projects.query("poll", .Result { caller: move other, run_id: "one" }) is .Err(_)
-    assert d.plan(.Project(.Refresh)) is .Some(.InspectProject { .. })
     d.projects.inspected(d.projects.ticket, .Ok(check_offer()))
     let .Some(.RunProject { run_id: local, caller: .None, .. }) = d.plan(.Project(.Run)) else { assert false; return }
     assert d.projects.query("poll", .Result { caller: check_agent(), run_id: move local }) is .Err(_)
@@ -85,7 +84,7 @@ priv fn action_offer(dir: str) -> ProjectActions {
     move offer
 }
 
-test "local Build keeps the reviewed output, locks selection and gets a new path on Review again" {
+test "local Build keeps the reviewed output, locks selection and automatically inspects for a new path" {
     let d = routing_desk()
     let _ = d.key(tui.KeyEvent { code: 'f' })
     d.cfg.room_cursor = 3
@@ -96,18 +95,17 @@ test "local Build keeps the reviewed output, locks selection and gets a new path
     assert d.cfg.project_shown.is_some()
     d.cfg.scroll.top = 3
     let _ = d.plan(.Project(.Previous))
-    assert d.cfg.project_shown.is_none() && d.cfg.scroll.top == 0
+    assert d.cfg.project_shown.is_none() && d.cfg.scroll.follow
     d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-2")))
     let .Some(.RunProject { run_id, plan, path, caller: .None, .. }) = d.plan(.Project(.Run)) else { assert false; return }
     assert path == "/repo/demo" && plan.kind == .Build && plan.output() == "/tmp/kea-build-1-1/app"
     assert d.projects.current is .Some(r) && r.receipt.action == "blood.build"
     let _ = d.plan(.Project(.Next))
     assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build"
-    d.projects.finished(run_id, .Ok(ProjectReport { status: "error" }))
+    assert d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "error" }) }, 0) is .Some(.InspectProject { .. })
     assert d.projects.current is .Some(r) && r.receipt.status == "error"
     let _ = d.plan(.Project(.Next))
     assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build"
-    let _ = d.plan(.Project(.Refresh))
     d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-1")))
     assert d.plan(.Project(.Run)).is_none()
     d.projects.inspected(d.projects.ticket, .Ok(action_offer("/tmp/kea-build-1-3")))
@@ -126,7 +124,7 @@ test "agent Test replaces a fresh local selection, never falls back to Check or 
     let _ = d.plan(.Project(.Run))
     let .Some(local) = d.projects.current else { assert false; return }
     d.projects.finished(local.receipt.run_id.clone(), .Ok(ProjectReport { status: "passed" }))
-    let _ = d.plan(.Project(.Refresh))
+    let _ = d.plan(.Project(.Inspect))
     d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
     let request = ProjectQuery.Request { caller: check_agent(), offer, kind: .Test }
     assert d.projects.query("test", move request) is .Ok((r, .Some(.RunProject { plan, .. }))) && r.action == "blood.test" && plan.kind == .Test
@@ -175,6 +173,6 @@ test "receipt eviction never uncovers the original Build plan or a late inspecti
         d.projects.finished(id, .Ok(ProjectReport { status: "passed" }))
     }
     d.projects.inspected(ticket, .Ok(move offer))
-    assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build" && detail.offer.is_none() && detail.error == "Result expired · Esc to reopen"
+    assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build" && detail.offer.is_none()
     assert d.project_review().is_none() && d.plan(.Project(.Run)).is_none()
 }

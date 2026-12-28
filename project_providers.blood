@@ -14,18 +14,19 @@ fn blood_build(dir: str) -> ProjectPlan {
 }
 
 // Probe a fixed list rather than enumerating the root. Check every candidate
-// (including lower priority aliases), but choose only the first regular file.
-priv fn ProjectActions.marker(mut offer: ProjectActions, names: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+// (including lower priority aliases), but choose only the first match.
+priv fn ProjectActions.marker(mut offer: ProjectActions, names: Vec<str>, root: str = "") -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = if root.is_empty() { offer.cwd.clone() } else { root.clone() }
     let first = ""
     for name in names {
-        let meta = try { std.sys.Fs.lstat(std.path.join(offer.cwd, name))? } catch {
+        let meta = try { std.sys.Fs.lstat(std.path.join(dir, name))? } catch {
             std.sys.IoError { kind: .NotFound, .. } => continue,
             std.sys.IoError { .. } => fail Problem { reason: "Cannot inspect $name" },
         }
         if meta.kind is .Symlink { fail Problem { reason: "Linked project marker: $name" } }
-        if meta.kind is .File {
+        if meta.kind is .File || (name == ".aspect" && meta.kind is .Dir) {
             if first.is_empty() { first = name.clone() }
-            offer.evidence.push(name.clone())
+            offer.evidence.push(if dir == offer.cwd { name.clone() } else { "$name (ancestor)" })
         }
     }
     move first
@@ -37,7 +38,7 @@ priv fn ProjectActions.read_marker(offer: ProjectActions, name: str) -> str need
     std.bytes.Bytes.into_str(move bytes) ?? fail Problem { reason: "Invalid UTF-8 in $name" }
 }
 
-fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Problem } {
+fn inspect_project(path: str, tool_path: str = "") -> ProjectActions needs { std.sys.Fs } fails { Problem } {
     check_project_root(path)?
     let project = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
     let offer = ProjectActions { project, cwd: path.clone(), evidence: [], actions: [] }
@@ -53,18 +54,91 @@ fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Pro
         offer.actions.push(ProjectPlan { id: "cargo.format", provider: .Cargo, kind: .Format, title: "Cargo Format", argv: ["cargo", "fmt", "--all"] })
     }
     if !offer.marker(["package.json"])?.is_empty() { offer.js_actions()? }
-    if !offer.marker(["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"])?.is_empty() {
-        offer.actions.push(ProjectPlan { id: "bazel.check", provider: .Bazel, kind: .Check, title: "Bazel Check", argv: ["bazel", "build", "--nobuild", "//..."] })
-        offer.actions.push(ProjectPlan { id: "bazel.test", provider: .Bazel, kind: .Test, title: "Bazel Test", argv: ["bazel", "test", "//..."] })
-        offer.actions.push(ProjectPlan { id: "bazel.build", provider: .Bazel, kind: .Build, title: "Bazel Build", argv: ["bazel", "build", "//..."] })
-        offer.actions.push(ProjectPlan { id: "bazel.format", provider: .Bazel, kind: .Format, title: "Bazel Format", argv: ["buildifier", "-r", "."] })
-    }
+    offer.bazel_actions(tool_path)?
     let just = offer.marker(["justfile", "Justfile", ".justfile"])?
     if !just.is_empty() {
         let source = offer.read_marker(just)?
         offer.just_actions(source)
     }
     move offer
+}
+
+// check_project_root already lstat'd every component of cwd as a directory.
+// Only probe that chain, stopping at the nearest matching parent.
+priv fn ProjectActions.ancestor(mut offer: ProjectActions, names: Vec<str>, depth: u64) -> (str, str)
+    needs { std.sys.Fs } fails { Problem } {
+    let dir = offer.cwd.clone()
+    for _ in 0..depth {
+        if dir == "/" { break }
+        dir = std.path.parent(dir) ?? break
+        let name = offer.marker(names, dir)?
+        if !name.is_empty() { return (move dir, move name) }
+    }
+    ("", "")
+}
+
+priv fn bazel_package(pkg: str) -> bool {
+    for part in pkg.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part == "..." || part.starts_with("-") { return false }
+        for c in part.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '-' || c == '_' || c == '.' || c == '+') { return false }
+        }
+    }
+    true
+}
+
+// No shell, version probe, relative PATH, or command from a marker. Follow
+// installed symlinks, but require an executable regular file at the end.
+priv fn detect_bazel_bin(root: str, tool_path: str, prefer_bzl: bool) -> (str, str) needs { std.sys.Fs } {
+    let names: Vec<str> = if prefer_bzl { ["bzl", "bazel"] } else { ["bazel", "bzl"] }
+    let dirs = tool_path.split(":")
+    for name in names {
+        for dir in dirs {
+            if !dir.starts_with("/") { continue }
+            let file = std.path.join(dir, name)
+            if std.path.normalize(file).starts_with("$root/") { continue }
+            let meta = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) ?? continue
+            if !(meta.kind is .File) || (meta.mode & 0o111) == 0 { continue }
+            let resolved = std.sys.Fs.resolve(file) ?? continue
+            if resolved.starts_with("$root/") { continue }
+            return (name.clone(), move file)
+        }
+    }
+    (names[0].clone(), "")
+}
+
+priv fn ProjectActions.bazel_actions(mut offer: ProjectActions, tool_path: str) needs { std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"]
+    let root = offer.cwd.clone()
+    let workspace = offer.marker(names)?
+    let target = "//..."
+    let package = ""
+    if workspace.is_empty() {
+        package = offer.marker(["BUILD.bazel", "BUILD"])?
+        if package.is_empty() { return }
+        let (dir, name) = offer.ancestor(names, 12)?
+        if name.is_empty() { return }
+        root = move dir
+        workspace = move name
+        let pkg = std.path.relative(root, offer.cwd)
+        if !bazel_package(pkg) { fail Problem { reason: "Unsafe Bazel package path" } }
+        target = "//$pkg/..."
+        offer.scope = target.clone()
+    }
+    let prefer = !offer.marker([".bzlversion", ".aspect"], root)?.is_empty()
+    let (bin, exe) = detect_bazel_bin(root, tool_path, prefer)
+    let marker = "$root/$workspace:$package"
+    for kind in [ProjectKind.Check, .Test, .Build, .Format] {
+        let argv: Vec<str> = match kind {
+            .Check => [bin.clone(), "build", "--nobuild", target.clone()],
+            .Test => [bin.clone(), "test", target.clone()],
+            .Build => [bin.clone(), "build", target.clone()],
+            .Format => ["buildifier", "-r", "."],
+        }
+        offer.actions.push(ProjectPlan { id: "bazel.${std.text.lower(kind.title())}", provider: .Bazel, kind,
+            title: "Bazel ${kind.title()}", argv, marker: marker.clone(), bazel_exe: if kind is .Format { "" } else { exe.clone() } })
+    }
 }
 
 priv fn js_dependency(pkg: std.json.Value, name: str) -> bool {
@@ -90,7 +164,9 @@ priv fn js_command(pm: str, scripts: std.json.Value, names: Vec<str>, fallback: 
 priv fn ProjectActions.js_actions(mut offer: ProjectActions) needs { std.sys.Fs } fails { Problem } {
     let pkg = std.json.Value.parse(offer.read_marker("package.json")?) ?? fail Problem { reason: "Invalid package.json" }
     let scripts = pkg.get("scripts") ?? .Null
-    let lock = offer.marker(["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"])?
+    let locks: Vec<str> = ["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"]
+    let local = offer.marker(locks)?
+    let (dir, lock) = if local.is_empty() { offer.ancestor(locks, 8)? } else { (offer.cwd.clone(), move local) }
     let pm = match lock { "bun.lock" | "bun.lockb" => "bun", "pnpm-lock.yaml" => "pnpm", "yarn.lock" => "yarn", _ => "npm" }
     let label = match pm { "bun" => "Bun", "yarn" => "Yarn", _ => pm.clone() }
     let config = offer.marker(["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "vite.config.cts"])?
@@ -111,7 +187,7 @@ priv fn ProjectActions.js_actions(mut offer: ProjectActions) needs { std.sys.Fs 
         }
         if argv.is_empty() { continue }
         let title = if kind is .Build && vite { "Vite Build ($label)" } else { "$label ${kind.title()}" }
-        offer.actions.push(ProjectPlan { id: "$pm.${std.text.lower(kind.title())}", provider: .Js, kind, title, argv })
+        offer.actions.push(ProjectPlan { id: "$pm.${std.text.lower(kind.title())}", provider: .Js, kind, title, argv, marker: std.path.join(dir, lock) })
     }
 }
 

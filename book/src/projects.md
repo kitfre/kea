@@ -67,10 +67,29 @@ leaves its files on disk.
 
 ## Run a check by hand
 
-Pick a trusted folder with `j` or `k` and press `Enter`. Use
-`←` and `→` to cycle through all actions and pick a Check. Read the command and press `r` to run it
-once. You can leave with `Esc` while it runs. On the result screen
-`r` brings the command back for review. A second `r` starts a new run.
+Pick a trusted folder with `j` or `k` and press `Enter`. Under **Actions**,
+use `↑`/`↓`, `j`/`k` or `←`/`→` to pick a Check. Read the command and
+warning under **Selected**. Press `Enter` or `r` to run it once. You can
+leave with `Esc` while it runs. Use `PgUp`/`PgDn` for long results.
+After the run, pick another action or press `Enter` or `r` to run again.
+
+## Focus on one package
+
+In a Bazel workspace, attach a folder with `BUILD.bazel` or `BUILD`.
+For example, attaching `services/billing` targets `//services/billing/...`
+for Check, Test and Build. Format runs `buildifier -r .` in that folder.
+Hooks watch only that subtree. Attach the workspace root for `//...`.
+
+Kea looks up to twelve parents away for the Bazel root. It prefers
+`bazel` unless the root has `.bzlversion` or `.aspect`. Then it prefers
+`bzl`. If only one is on `PATH`, Kea uses that one. Action IDs still
+use the `bazel.` prefix.
+
+For a JavaScript or TypeScript package without its own lockfile, Kea
+checks up to eight parents for the nearest lockfile. A package in a
+pnpm workspace can run `pnpm run test` without a second lockfile.
+
+## Ask an agent
 
 Look for **REPL Ready** in Projects. A managed agent in this room can
 inspect a folder by its unique name with `project.actions`. The tools
@@ -95,7 +114,8 @@ open the folder with `Enter` to see what ran before requesting another run.
 
 ## Watch a save
 
-On the folder press `h`. A custom `hooks.janet` replaces the built-in
+Press `h` on a folder or in its action list. `p` returns to the actions.
+A custom `hooks.janet` replaces the built-in
 rules and can run Format or Test. Review your rules before you press `Space`
 to start watching.
 
@@ -104,8 +124,9 @@ source file, such as `src/main.rs` in a Cargo project. Once edits pause, Kea run
 Check. Reopen `h` to read the history. `Space` pauses the watch.
 Changing rooms stops it.
 
-In the built-in watch, press `f` to toggle **Format on save**. It
-starts off. When a formatter is available, it can run before Check.
+With built-in rules and a formatter, press `f` to toggle **Format on save**.
+It starts off. You can turn it on before `Space` or while paused.
+Changing it while watching reloads the rules immediately.
 Only a successful Format starts Check. Kea takes a fresh snapshot
 after formatting to avoid a loop. An edit you make during Format can
 be part of that snapshot too.

@@ -56,6 +56,17 @@ priv fn Desk.watching_hooks(mut d: Desk) -> bool {
     false
 }
 
+priv fn Desk.hook_config(d: Desk) -> str {
+    if d.extensions.dir.is_empty() { "" } else { std.path.join(d.extensions.dir, "hooks.janet") }
+}
+
+fn Desk.preview_hooks(mut d: Desk) -> Option<Command> {
+    let .Some(target) = d.hook_target() else { return .None }
+    if !(target.stage is .Off | .Switch) && !(target.stage is .Paused && d.hooks.offer.is_none()) { return .None }
+    d.projects.ticket += 1
+    .Some(.PreviewHooks { ticket: d.projects.ticket, path: target.path, config: d.hook_config() })
+}
+
 fn Desk.toggle_hooks(mut d: Desk, path: str, reload: bool) -> Option<Command> {
     let .Some(room) = d.room else { return .None }
     if room.ephemeral || !attached(room.workspaces, path) { return .None }
@@ -70,7 +81,10 @@ fn Desk.toggle_hooks(mut d: Desk, path: str, reload: bool) -> Option<Command> {
         room: room.id.clone(), path: path.clone(), rev: room.workspaces_rev,
         active: true, loading: true, ticket, wait: .Load, notice: "Loading hooks…",
     }
-    h.format_on_save = same && d.hooks.format_on_save
+    let formatter: Option<ProjectPlan> = if d.hook_target() is .Some(target) && target.path == path && target.enabled {
+        target.formatter
+    } else { .None }
+    h.format_on_save = formatter.is_some()
     if same && !reload {
         h.disabled = d.hooks.disabled.clone()
         h.history = d.hooks.history.clone()
@@ -78,8 +92,8 @@ fn Desk.toggle_hooks(mut d: Desk, path: str, reload: bool) -> Option<Command> {
     // A job already under way belongs to the previous generation.
     if d.projects.current is .Some(r) { h.seen = r.receipt.run_id.clone() }
     d.hooks = move h
-    let config = if d.extensions.dir.is_empty() { "" } else { std.path.join(d.extensions.dir, "hooks.janet") }
-    .Some(.Hook { ticket, job: .Load { path: path.clone(), config, format_on_save: d.hooks.format_on_save } })
+    d.cfg.hook_preview = HookPreview {}
+    .Some(.Hook { ticket, job: .Load { path: path.clone(), config: d.hook_config(), formatter } })
 }
 
 priv fn Hooks.accepts(h: Hooks, decision: HookDecision, event: str) -> bool {

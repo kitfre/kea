@@ -37,6 +37,7 @@ struct ConfigScroll {
     limit: u64 = 0,
     follow: bool = true,
     selection_hidden: bool = false,
+    review_visible: bool = false,
 }
 
 fn ConfigScroll.by(mut s: ConfigScroll, down: bool, amount: u64) {
@@ -60,6 +61,7 @@ struct ConfigState {
     extension: ConfigExtension = .Usage,
     review_shown: Option<kea_ext.SetupStage> = .None,
     project_shown: Option<ProjectReview> = .None,
+    hook_preview: HookPreview = HookPreview {},
     hook_panel: Option<str> = .None,
     hook_shown: Option<HookTarget> = .None,
     skill_workspace_scope: bool = false,
@@ -404,11 +406,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == 'h' && d.hook_folder() is .Some(path) {
         d.cfg.scroll.follow = true
         if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
-        d.cfg.hook_panel = .Some(path)
-        d.cfg.hook_shown = .None
-        d.cfg.scroll = ConfigScroll {}
-        d.cfg.notice = ""
-        return .Stay
+        return d.open_hooks(path)
     }
     if c == 'h' || c == terminal.KEY_LEFT {
         return d.cfg.select_tab(match tab { .Room => .Theme, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents, .Theme => .Extensions })

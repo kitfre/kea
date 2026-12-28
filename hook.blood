@@ -37,9 +37,19 @@ priv fn hook_edge(event: str, kind: ProjectKind) -> bool {
     }
 }
 
+// Inspection never evaluates hooks or takes a baseline. Keep it separate
+// from the live watch so browsing a second folder cannot stop the first.
+struct HookPreview {
+    offer: Option<ProjectActions> = .None, builtin: bool = false, enabled: bool = false, error: str = "",
+}
+
+fn inspect_hooks(path: str, config: str, tool_path: str) -> HookPreview needs { std.sys.Fs } fails { Problem } {
+    HookPreview { offer: .Some(inspect_project(path, tool_path)?), builtin: read_hooks(config)?.builtin }
+}
+
 // Pin the user's rules and establish the checkout baseline in one job.
 enum HookJob {
-    Load { path: str, config: str, format_on_save: bool },
+    Load { path: str, config: str, formatter: Option<ProjectPlan> },
     Scan { path: str },
     Evaluate { source: str, event: HookEvent, allowed: Vec<str> },
 }
@@ -50,13 +60,16 @@ enum HookReply {
     Evaluated(Vec<HookDecision>),
 }
 
-fn run_hook(move job: HookJob) -> HookReply needs { std.sys.Fs, HookRunner } fails { Problem } {
+fn run_hook(move job: HookJob, tool_path: str) -> HookReply needs { std.sys.Fs, HookRunner } fails { Problem } {
     match move job {
-        .Load { path, config, format_on_save } => {
-            let offer = inspect_project(path)?
+        .Load { path, config, formatter } => {
+            let offer = inspect_project(path, tool_path)?
             if offer.actions.is_empty() { fail Problem { reason: "No supported project actions" } }
             let source = read_hooks(config)?
-            if source.builtin { source.text = default_hooks(offer, format_on_save) }
+            if source.builtin {
+                if formatter.is_some() && formatter != offer.plan(.Format) { fail Problem { reason: "Formatter changed · reopen Hooks" } }
+                source.text = default_hooks(offer, formatter.is_some())
+            }
             let rules = hook_program(source.text, HookEvent { project: offer.project.clone() })?
             let files = scan_hooks(path)?
             .Loaded { offer, source, files, rules }

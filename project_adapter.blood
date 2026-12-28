@@ -258,7 +258,8 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
     let caller = a.client.project_caller(session)?
     let offer = a.client.project_actions(caller, arg, action_id)?
     let .Some(kind) = request else {
-        let ProjectActions { project, cwd, evidence, actions, .. } = move offer
+        let ProjectActions { project, cwd, evidence, actions, scope, .. } = move offer
+        if !scope.is_empty() { evidence.push("scope: $scope") }
         let wire = Vec.new<WireProjectAction>()
         for plan in move actions { wire.push(WireProjectAction { id: plan.id, argv: plan.argv }) }
         return project_value(id, WireProjectActions { project, cwd, evidence, actions: wire })

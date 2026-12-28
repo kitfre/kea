@@ -64,6 +64,7 @@ enum Command {
     Repl { ticket: u64, target: ReplTarget, request: ReplOp },
     BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: ReplOp },
     Hook { ticket: u64, job: HookJob },
+    PreviewHooks { ticket: u64, path: str, config: str },
     InspectProject { ticket: u64, path: str },
     RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller>, slot_of: Option<str> },
     CompleteFolder { ticket: u64, raw: str },
@@ -116,6 +117,7 @@ enum Outcome {
     RotationReady(bool),
     RotationCall { call_id: str, request: RotationRequest, deadline: u64 },
     ProjectCall { call_id: str, query: ProjectQuery, deadline: u64 },
+    HooksPreviewed { ticket: u64, preview: HookPreview },
     ProjectInspected { ticket: u64, response: Result<ProjectActions, Problem> },
     ProjectFinished { run_id: str, response: Result<ProjectReport, Problem> },
     FoldersCompleted { ticket: u64, matches: FolderMatches },
@@ -238,11 +240,17 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             emit_outcome(sink, waker, .Evaluated { ticket, reply: move reply })
         },
         .Hook { ticket, job } => {
-            let reply = try run_hook(move job)
+            let reply = try run_hook(move job, client.tool_path)
             emit_outcome(sink, waker, .Hook { ticket, reply: move reply })
         },
+        .PreviewHooks { ticket, path, config } => {
+            let preview = try { inspect_hooks(path, config, client.tool_path)? } catch {
+                Problem { reason } => HookPreview { error: move reason },
+            }
+            emit_outcome(sink, waker, .HooksPreviewed { ticket, preview })
+        },
         .InspectProject { ticket, path } => {
-            let response: Result<ProjectActions, Problem> = try { .Ok(inspect_project(path)?) } catch {
+            let response: Result<ProjectActions, Problem> = try { .Ok(inspect_project(path, client.tool_path)?) } catch {
                 Problem { reason } => .Err(Problem { reason: move reason }),
             }
             emit_outcome(sink, waker, .ProjectInspected { ticket, response: move response })
@@ -556,12 +564,20 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         },
         .RotationReady(accepted) => d.rotation_ready = accepted,
         .ProjectCall { .. } | .RotationCall { .. } => (), // handled with its reply channel in drain_outcomes
+        .HooksPreviewed { ticket, preview } => {
+            if d.cfg.hook_panel.is_some() && d.projects.ticket == ticket { d.cfg.hook_preview = move preview }
+        },
         .ProjectInspected { ticket, response } => d.projects.inspected(ticket, move response),
         .Hook { ticket, reply } => d.finish_hook(ticket, move reply, now_ns),
         .ProjectFinished { run_id, response } => {
             if d.projects.busy() {
                 d.projects.finished(run_id, move response)
                 d.hook_completion(run_id)
+                if d.projects.current is .Some(r) && r.receipt.run_id == run_id && r.origin is .Local
+                    && d.projects.detail is .Some(detail) && !detail.detached && detail.path == r.path && detail.room == r.room
+                    && (r.receipt.action == "blood.build" || r.receipt.status == "stale") {
+                    return d.plan_project(.Inspect)
+                }
             }
         },
         .FoldersCompleted { ticket, matches } => d.finish_folders(ticket, move matches),

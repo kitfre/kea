@@ -6,7 +6,10 @@ enum HookStage { Off, Switch, Loading, Watching, Paused }
 // A Space intended to pause must not enable a replacement watch, even at
 // the same path in another room or on a newer attachment revision.
 @derive(Eq)
-struct HookTarget { room: str, rev: u64, path: str, stage: HookStage }
+struct HookTarget {
+    room: str, rev: u64, path: str, stage: HookStage,
+    formatter: Option<ProjectPlan> = .None, enabled: bool = false, check: str = "", builtin: bool = false,
+}
 
 fn Desk.hook_folder(d: Desk) -> Option<str> {
     let .Some(room) = d.room else { return .None }
@@ -16,16 +19,37 @@ fn Desk.hook_folder(d: Desk) -> Option<str> {
     .Some(room.workspaces[i - 2].path.clone())
 }
 
+fn Desk.open_hooks(mut d: Desk, path: str) -> Intent {
+    d.projects.detail = .None
+    d.cfg.project_shown = .None
+    d.cfg.hook_panel = .Some(path.clone())
+    d.cfg.hook_shown = .None
+    d.cfg.hook_preview = HookPreview {}
+    d.cfg.scroll = ConfigScroll {}
+    d.cfg.notice = ""
+    .Project(.Hooks)
+}
+
 fn Desk.hook_target(d: Desk) -> Option<HookTarget> {
     let .Some(path) = d.cfg.hook_panel else { return .None }
     let .Some(room) = d.room else { return .None }
     if d.hook_folder() != d.cfg.hook_panel { return .None }
     let h = d.hooks
-    let stage = if h.room != room.id || h.rev != room.workspaces_rev { HookStage.Off }
-        else if h.path != path { if h.active { HookStage.Switch } else { HookStage.Off } }
-        else if !h.active { HookStage.Paused }
+    let same = h.room == room.id && h.rev == room.workspaces_rev && h.path == path
+    let stage = if !same { if h.active { HookStage.Switch } else { HookStage.Off } }
+        else if !h.active { if h.history.is_empty() { HookStage.Off } else { HookStage.Paused } }
         else if h.loading { HookStage.Loading } else { HookStage.Watching }
-    .Some(HookTarget { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), stage })
+    let target = HookTarget { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), stage }
+    let preview = stage is .Off | .Switch || (stage is .Paused && h.offer.is_none())
+    target.builtin = if preview { d.cfg.hook_preview.builtin } else { h.builtin }
+    let offer = if preview { d.cfg.hook_preview.offer } else { h.offer }
+    if target.builtin && offer is .Some(o) && o.cwd == path {
+        target.formatter = o.plan(.Format)
+        if o.plan(.Check) is .Some(check) { target.check = check.title }
+        target.enabled = if same { h.format_on_save && h.offer is .Some(old) && old.plan(.Format) == target.formatter }
+            else { d.cfg.hook_preview.enabled }
+    }
+    .Some(move target)
 }
 
 fn Desk.hook_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
@@ -34,19 +58,34 @@ fn Desk.hook_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == terminal.KEY_DOWN || c == 'j' { d.cfg.scroll.by(true, 1) }
     if c == terminal.KEY_UP || c == 'k' { d.cfg.scroll.by(false, 1) }
     if key.kind != terminal.KEY_PRESS { return .Stay }
-    if c == terminal.KEY_ESCAPE {
+    if c == terminal.KEY_ESCAPE || (c == 'p' && d.hook_target().is_some()) {
         d.cfg.hook_panel = .None
         d.cfg.hook_shown = .None
+        d.cfg.hook_preview = HookPreview {}
         d.cfg.scroll = ConfigScroll { selection_hidden: true }
-        return .Stay
+        return if c == 'p' { .Project(.Inspect) } else { .Stay }
     }
     if c != ' ' && c != 'r' && c != 'f' { return .Stay }
-    let .Some(shown) = d.cfg.hook_shown else { return .Stay }
+    let .Some(shown) = d.cfg.hook_shown.clone() else { return .Stay }
     if d.cfg.scroll.top != 0 || d.cfg.hook_shown != d.hook_target() { return .Stay }
-    if c != ' ' && shown.stage != .Watching { return .Stay }
+    if c == 'r' && shown.stage != .Watching { return .Stay }
     if c == 'f' {
-        if d.cfg.scroll.selection_hidden || !d.hooks.builtin || !(d.hooks.offer is .Some(o) && o.plan(.Format).is_some()) { return .Stay }
-        d.hooks.format_on_save = !d.hooks.format_on_save
+        if d.cfg.scroll.selection_hidden || shown.formatter.is_none() { return .Stay }
+        d.cfg.hook_shown = .None
+        if shown.stage is .Switch {
+            d.cfg.hook_preview.enabled = !shown.enabled
+            return .Stay
+        }
+        if shown.stage is .Off {
+            d.hooks = Hooks { room: shown.room.clone(), rev: shown.rev, path: shown.path.clone(),
+                ticket: d.hooks.ticket, offer: d.cfg.hook_preview.offer.clone() }
+        }
+        if shown.stage is .Paused && d.hooks.offer.is_none() {
+            d.hooks.offer = d.cfg.hook_preview.offer.clone()
+            d.hooks.builtin = true
+        }
+        d.hooks.format_on_save = !shown.enabled
+        if shown.stage != .Watching { return .Stay }
     }
     d.cfg.hook_shown = .None
     .Hooks { reload: c != ' ' }
@@ -54,55 +93,92 @@ fn Desk.hook_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 
 fn hook_help(d: Desk) -> str {
     if d.cfg.scroll.top > 0 { return "PgUp to controls  Esc back" }
-    let .Some(shown) = d.cfg.hook_shown else { return "Esc back" }
-    if shown.stage == .Watching {
-        if d.cfg.scroll.selection_hidden { return "Space pause  Enlarge for f  Esc" }
-        return if d.cfg.scroll.limit > 0 { "Space pause  r reload  ↕  Esc back" } else { "Space pause  r reload  Esc back" }
+    let .Some(shown) = d.cfg.hook_shown else { return "Enlarge for controls  Esc back" }
+    let action = match shown.stage {
+        .Loading | .Watching => "pause", .Paused => "resume", .Off | .Switch => "watch",
     }
-    if shown.stage == .Loading { return "Space pause  Esc back" }
-    if shown.stage == .Paused { return "Space resume  Esc back" }
-    "Space watch  Esc back"
+    let help = "Space $action"
+    if shown.formatter.is_some() {
+        help.push(if d.cfg.scroll.selection_hidden { "  Enlarge for f" } else { "  f format" })
+    }
+    if shown.stage == .Watching { help.push("  r reload") }
+    if d.cfg.scroll.limit > 0 { help.push("  ↕") }
+    help.push("  p project  Esc back")
+    move help
 }
 
-fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) needs { ActiveTheme } {
+priv fn hook_control(mut v: tui.View<Intent>, key: str, name: str, state: str, tint: tui.Color, width: u64) needs { ActiveTheme } {
+    let title = "    $name"
+    let badge = if key.is_empty() { "" } else { "[$key]  " }
+    let split = title.str_width() + 2 + state.str_width() + badge.str_width() > width
+    v.row(tui.Box { height: .Fixed(1), width: .Fill }) { mut v =>
+        v.text(title, tui.TextOptions { foreground: ink(), bold: true })
+        v.text(if split { "" } else { "  $state" }, tui.TextOptions { foreground: tint, width: .Fill })
+        v.text(badge, tui.TextOptions { foreground: sky(), bold: true })
+    }
+    if split { drawer_line(mut v, width, state, tint) }
+}
+
+fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>, mut review_end: Option<u32>) needs { ActiveTheme } {
     let .Some(target) = d.hook_target() else {
         extension_text(mut v, width, "Attachment changed · Esc to return", amber())
         return
     }
-    let name = make_preview(std.path.file_name(target.path) ?? target.path.clone(), width.saturating_sub(10))
-    extension_text(mut v, width, "Hooks · $name", sky())
+    drawer_header(mut v, "HOOKS", target.path, width)
+    let spaced = height >= 16
+    if spaced { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    drawer_section(mut v, "CONTROLS")
     let h = d.hooks
-    let source = if h.builtin { "built-in" } else { "hooks.janet" }
+    let preview = target.stage is .Off | .Switch
+    let source = if target.builtin { "built-in" } else { "hooks.janet" }
     let status = match target.stage {
         .Off => "Off", .Switch => "Off · replaces current watch", .Loading => "Loading…",
-        .Paused => if h.source.is_empty() { "Paused" } else { "Paused · $source" },
-        .Watching => "Watching · $source",
+        .Paused => "Paused", .Watching => "● Watching ($source)",
     }
-    extension_text(mut v, width, status, if target.stage == .Watching { mint() } else { amber() })
-    extension_text(mut v, width, terminal.sanitize_visible(target.path), soft())
-    if target.stage is .Off | .Switch {
-        extension_text(mut v, width, "Space starts your hooks.janet. It may run Test or rewrite files.", amber())
-        extension_text(mut v, width, "If absent: built-in Check on save.", ink())
+    hook_control(mut v, "Space", "Watch", status, if target.stage == .Watching { mint() } else { amber() }, width)
+    review_end = v.last_node_index()
+    if target.formatter is .Some(fmt) {
+        let state = if !target.enabled { "Off" } else if target.check.is_empty() { fmt.title.clone() } else { "${fmt.title} → ${target.check}" }
+        hook_control(mut v, "f", "Format on save", state, if target.enabled { mint() } else { soft() }, width)
+        drawer_line(mut v, width, "${fmt.title} rewrites files in place", amber())
+        focus = v.last_node_index()
+    } else {
+        let state = if preview && !d.cfg.hook_preview.error.is_empty() { "Unavailable" }
+            else if target.stage is .Loading || (preview && d.cfg.hook_preview.offer.is_none()) { "Inspecting…" }
+            else if !target.builtin { "Managed by hooks.janet" } else { "No formatter detected" }
+        hook_control(mut v, "", "Format on save", state, soft(), width)
+    }
+    if preview || target.stage == .Paused {
+        if target.builtin {
+            if !target.enabled && !target.check.is_empty() { drawer_line(mut v, width, "Built-in · ${target.check} on save", soft()) }
+        } else if d.cfg.hook_preview.offer.is_some() || target.stage == .Paused {
+            drawer_line(mut v, width, "hooks.janet may run Test or rewrite files.", amber())
+        }
+    }
+    if spaced { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    drawer_section(mut v, "ACTIVE RULES")
+    if target.stage != .Watching || h.rules.is_empty() { drawer_line(mut v, width, "No active rules", soft()) }
+    else {
+        for rule in h.rules {
+            let fired = h.disabled.contains(rule.id)
+            let suffix = if fired { " · fired" } else if rule.once { " · once" } else { "" }
+            drawer_line(mut v, width, "· ${terminal.sanitize(rule.id)}   ${terminal.sanitize(rule.event)}$suffix", if fired { soft() } else { ink() })
+        }
+    }
+    if spaced { v.text("", tui.TextOptions { height: .Fixed(1) }) }
+    drawer_section(mut v, "RECENT ACTIVITY")
+    if preview {
+        if d.cfg.hook_preview.error.is_empty() { drawer_line(mut v, width, "No activity yet", soft()) }
+        else { drawer_line(mut v, width, terminal.sanitize(d.cfg.hook_preview.error), rose()) }
         return
     }
-    if target.stage == .Watching && h.builtin {
-        if h.offer is .Some(offer) && offer.plan(.Format) is .Some(fmt) {
-            let state = if !h.format_on_save { "Off" } else if offer.plan(.Check).is_some() { "Format → Check" } else { "Format" }
-            extension_text(mut v, width, "f Format on save · $state", amber())
-            extension_text(mut v, width, "${fmt.title} rewrites files", soft())
-            focus = v.last_node_index()
-        } else { extension_text(mut v, width, "Format on save · No formatter", soft()) }
-    }
     if !h.notice.is_empty() && (h.history.is_empty() || h.history[0] != h.notice) {
-        extension_text(mut v, width, terminal.sanitize(h.notice), amber())
+        drawer_line(mut v, width, terminal.sanitize(h.notice), amber())
     }
-    for rule in h.rules {
-        let fired = h.disabled.contains(rule.id)
-        let suffix = if fired { " · fired" } else if rule.once { " · once" } else { "" }
-        extension_text(mut v, width, "${terminal.sanitize(rule.id)}  ${terminal.sanitize(rule.event)}$suffix", if fired { soft() } else { ink() })
-    }
-    if !h.history.is_empty() {
-        extension_text(mut v, width, "Latest · ${terminal.sanitize(h.history[0])}", sky())
-        for i in 1..h.history.len() { extension_text(mut v, width, terminal.sanitize(h.history[i]), soft()) }
+    for i in 0..h.history.len() {
+        let text = h.history[i]
+        let tint = if text == h.notification || text.contains("failed") || text.contains("stopped") { rose() }
+            else if i == 0 { ink() } else { soft() }
+        drawer_line(mut v, width, terminal.sanitize(text), tint)
     }
 }
