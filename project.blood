@@ -17,7 +17,11 @@ struct ProjectPlan {
 
 fn ProjectPlan.output(plan: ProjectPlan) -> str { "${plan.build_dir}/app" }
 
-struct ProjectActions { project: str, cwd: str, evidence: Vec<str>, actions: Vec<ProjectPlan> }
+struct ProjectActions {
+    project: str, cwd: str, evidence: Vec<str>, actions: Vec<ProjectPlan>,
+    // Only a pooled offer needs a separate attachment for revalidation.
+    slot_of: Option<str> = .None,
+}
 
 fn ProjectActions.plan(offer: ProjectActions, kind: ProjectKind, id: str = "") -> Option<ProjectPlan> {
     for plan in offer.actions {
@@ -41,7 +45,7 @@ fn project_driver(name: str) -> Option<ProjectDriver> {
 }
 
 @derive(Eq)
-struct ProjectCaller { id: str, room: str, handle: str, driver: ProjectDriver, rev: u64 = 0 }
+struct ProjectCaller { id: str, room: str, handle: str, driver: ProjectDriver, rev: u64 = 0, cwd: str = "" }
 
 priv fn Client.project_session(client: Client, sid: str) -> ProjectCaller needs { Cant } fails { Problem } {
     if sid.trim().is_empty() { fail Problem { reason: "Missing project caller" } }
@@ -54,7 +58,7 @@ priv fn Client.project_session(client: Client, sid: str) -> ProjectCaller needs 
         let .Some(driver) = project_driver(session.driver) else { fail Problem { reason: "Invalid project driver" } }
         let .Some(room) = session.channel else { fail Problem { reason: "Unbound project caller" } }
         let handle = if session.handle is .Some(h) && !h.trim().is_empty() { h.clone() } else { sid.clone() }
-        found = .Some(ProjectCaller { id: sid.clone(), room: room.clone(), handle, driver })
+        found = .Some(ProjectCaller { id: sid.clone(), room: room.clone(), handle, driver, cwd: session.cwd.clone() })
     }
     let .Some(caller) = move found else { fail Problem { reason: "Unknown project caller" } }
     move caller
@@ -96,6 +100,22 @@ priv fn Channel.project_root(channel: Channel, project: str, selector: str = "")
     move root
 }
 
+// A session cwd is not authority to inspect a path. Only Cant's live lease
+// for this exact attachment, session and room can redirect the request.
+priv fn Client.resolve_caller_root(client: Client, caller: ProjectCaller, root: str) -> str needs { Cant } {
+    if caller.cwd.is_empty() || caller.cwd == root { return root.clone() }
+    let reply = client.pool_rpc(.List { repo: .Some(root.clone()) }) ?? return root.clone()
+    let .Snapshot { snapshot } = reply else { return root.clone() }
+    for repo in snapshot.repos {
+        if repo.repo != root { continue }
+        for slot in repo.slots {
+            if slot.path == caller.cwd && slot.state is .Leased { owner: .Session { session_id, channel_id: .Some(room), .. }, .. }
+                && session_id == caller.id && room == caller.room { return slot.path.clone() }
+        }
+    }
+    root.clone()
+}
+
 fn Client.project_actions(client: Client, caller: ProjectCaller, project: str, action_id: str = "") -> ProjectActions
     needs { Cant, std.sys.Fs } fails { Problem } {
     if caller.id.is_empty() { fail Problem { reason: "Missing project caller" } }
@@ -104,16 +124,24 @@ fn Client.project_actions(client: Client, caller: ProjectCaller, project: str, a
     // A literal attachment must never be mistaken for an action on another
     // folder. Compare both spellings against the same revision-checked list.
     let selector = if action_id.is_empty() { project.clone() } else { "$project:$action_id" }
-    inspect_project(room.project_root(project, selector)?)?
+    let root = room.project_root(project, selector)?
+    let offer = inspect_project(client.resolve_caller_root(caller, root))?
+    if offer.cwd != root {
+        offer.project = project.clone()
+        offer.slot_of = .Some(move root)
+    }
+    move offer
 }
 
-fn Client.validate_project(client: Client, room_id: str, path: str, caller: Option<ProjectCaller>, plan: ProjectPlan, rev: u64 = 0)
+fn Client.validate_project(client: Client, room_id: str, path: str, caller: Option<ProjectCaller>,
+                           plan: ProjectPlan, rev: u64 = 0, slot_of: Option<str> = .None)
     needs { Cant, std.sys.Fs } fails { Problem } {
     let member = ""
     if caller is .Some(requester) {
         if requester.rev != rev { fail Problem { reason: "Project attachment changed" } }
         let fresh = client.project_session(requester.id)?
-        if requester.room != room_id || fresh.room != room_id || fresh.handle != requester.handle || fresh.driver != requester.driver {
+        if requester.room != room_id || fresh.room != room_id || fresh.handle != requester.handle
+            || fresh.driver != requester.driver || fresh.cwd != requester.cwd {
             fail Problem { reason: "Project caller changed" }
         }
         member = requester.id.clone()
@@ -121,9 +149,13 @@ fn Client.validate_project(client: Client, room_id: str, path: str, caller: Opti
     let room = client.project_room(room_id, member)?
     if room.workspaces_rev != rev { fail Problem { reason: "Project attachment changed" } }
     // Guest requests select by name; a local review already identifies the exact path.
-    if caller.is_some() {
-        let name = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
-        if room.project_root(name)? != path { fail Problem { reason: "Project attachment changed" } }
+    if caller is .Some(requester) {
+        // Pin the original attachment rather than searching unrelated pools by cwd.
+        let root = if slot_of is .Some(base) { base.clone() } else { path.clone() }
+        let name = std.path.file_name(root) ?? fail Problem { reason: "Invalid project root" }
+        if room.project_root(name)? != root || client.resolve_caller_root(requester, root) != path {
+            fail Problem { reason: "Project attachment changed" }
+        }
     } else if !attached(room.workspaces, path) {
         fail Problem { reason: "Project attachment changed" }
     }

@@ -65,7 +65,7 @@ enum Command {
     BookRepl { ticket: u64, guest: ReplGuest, cwd: str, request: ReplOp },
     Hook { ticket: u64, job: HookJob },
     InspectProject { ticket: u64, path: str },
-    RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller> },
+    RunProject { plan: ProjectPlan, run_id: str, room: str, path: str, rev: u64, caller: Option<ProjectCaller>, slot_of: Option<str> },
     CompleteFolder { ticket: u64, raw: str },
     Ask { ticket: u64, job: AskJob },
     Notes { room: str, ticket: u64, task: NoteTask },
@@ -247,9 +247,9 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             }
             emit_outcome(sink, waker, .ProjectInspected { ticket, response: move response })
         },
-        .RunProject { plan, run_id, room, path, rev, caller } => {
+        .RunProject { plan, run_id, room, path, rev, caller, slot_of } => {
             let response: Result<ProjectReport, Problem> = try {
-                client.validate_project(room, path, caller, plan, rev)?
+                client.validate_project(room, path, caller, plan, rev, slot_of)?
                 .Ok(run_project(path, plan))
             } catch {
                 Problem { reason } => .Err(Problem { reason: move reason }),

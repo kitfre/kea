@@ -43,7 +43,7 @@ priv fn save_check(mut d: Desk, ms: u64, size: u64) -> str {
     let now = ms * 1_000_000
     request_save_check(mut d, ms)
     watch_scan(mut d, ms, size)
-    let .Some(.RunProject { path, room, rev, plan, run_id, caller: .None }) = d.tick_hooks(now) else { assert false; return "" }
+    let .Some(.RunProject { path, room, rev, plan, run_id, caller: .None, slot_of: .None }) = d.tick_hooks(now) else { assert false; return "" }
     assert path == "/repo/demo" && room == "ch-7" && rev == 4 && plan.kind == .Check
     assert run_id.starts_with("hook-") && d.tick_hooks(now).is_none()
     move run_id

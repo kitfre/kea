@@ -97,7 +97,7 @@ fn ProjectRun.label(run: ProjectRun) -> str {
     let status = match run.receipt.status {
         "running" => "Running…", "passed" => "Passed", "failed" => "Failed", "stale" => "Stale", _ => "Error",
     }
-    let source = if run.origin is .Hook { " · hook" } else { "" }
+    let source = if run.origin is .Hook { " · hook" } else if run.path != run.attachment { " · slot" } else { "" }
     "${run.title} · $status$source"
 }
 
@@ -111,7 +111,7 @@ fn draw_project(mut v: tui.View<Intent>, p: Projects, detail: ProjectDetail, wid
         if run.origin is .Agent(caller) {
             extension_text(mut v, width, "Requested by @${terminal.sanitize_visible(caller.handle)}", lavender())
         }
-        extension_text(mut v, width, terminal.sanitize_visible(detail.path), ink())
+        extension_text(mut v, width, terminal.sanitize_visible(run.path), ink())
         extension_text(mut v, width, "Run ${terminal.sanitize_visible(run.receipt.run_id)}", soft())
         if run.receipt.report is .Some(report) { project_report(mut v, report, width) }
         return

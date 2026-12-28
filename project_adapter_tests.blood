@@ -205,8 +205,71 @@ test "project adapter: one start per named action; polling rechecks caller witho
     }
 }
 
-priv fn adapter_session(driver: str) -> str {
-    let session = Session { id: "agent", driver: driver.clone(), status: "idle", channel: .Some("ch-7") }
+layer ProjectRunner.SlotCheck: ProjectRunner {
+    fn run(cwd: str, plan: ProjectPlan) -> ProjectCapture {
+        if cwd != PROJECT_SLOT || plan != blood_check() { return .Error("Wrong project target") }
+        .Exited { code: 0, stdout: r#"{"ok":true,"diagnostics":[]}"#, stderr: "" }
+    }
+}
+
+test "project slots: adapter, worker and receipt keep the mounted name and run Check in the leased cwd" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        Cant.Scripted(calls, replies), ProjectRunner.SlotCheck, HookRunner.Unexpected, UsageSources.Scripted(script), PeekVcs.Scripted(parent) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let room = project_channel()
+        std.sys.Fs.make_dir_all(PROJECT_SLOT)?
+        std.sys.write_text("$PROJECT_SLOT/package.blood", "")?
+        for tool in ["project/actions", "project/check"] {
+            assert replies.try_send(adapter_session("pi", PROJECT_SLOT)) is .Ok(_)
+            assert replies.try_send(project_metadata(room)) is .Ok(_)
+            assert replies.try_send(project_metadata(room)) is .Ok(_)
+            assert replies.try_send(project_pool(project_lease())) is .Ok(_)
+            if tool == "project/check" {
+                let started = ProjectReceipt { run_id: "check", status: "running", action: "blood.check" }
+                assert answers.try_send(.Project { call_id: "check", reply: .Ok(move started) }) is .Ok(_)
+            }
+            let response = adapter.response(.InvokeCapability {
+                call_id: "check", tool_name: tool.clone(), caller_session_id: .Some("agent"), args: .Str("kea"),
+            })?
+            let value = std.json.Cursor.new(response).field("value")?
+            if tool == "project/actions" {
+                assert value.field("project")?.as_str()? == "kea" && value.field("cwd")?.as_str()? == PROJECT_SLOT
+                assert value.field("evidence")?.decode<Vec<str>>()? == ["package.blood"] && sink.try_recv() is .Err(.Empty)
+            } else { assert value.field("run_id")?.as_str()? == "check" }
+        }
+        let .Ok(.ProjectCall { call_id, query, .. }) = sink.try_recv() else { assert false; return }
+        let projects = Projects { mount: .Ready }
+        let .Ok((receipt, .Some(cmd))) = projects.query(call_id, move query) else { assert false; return }
+        projects.observe(room)
+        assert projects.run_for("ch-7", "/code/kea", 0) is .Some(run) && !run.detached && run.path == PROJECT_SLOT
+        assert replies.try_send(adapter_session("pi", PROJECT_SLOT)) is .Ok(_)
+        assert replies.try_send(project_metadata(room)) is .Ok(_)
+        assert replies.try_send(project_pool(project_lease())) is .Ok(_)
+        execute_command(client, move cmd, sink, waker)
+        let .Ok(.ProjectFinished { run_id, response }) = sink.try_recv() else { assert false; return }
+        assert run_id == receipt.run_id && replies.try_recv() is .Err(.Empty)
+        projects.finished(run_id, move response)
+        let poll = ProjectQuery.Result { caller: check_agent(), run_id }
+        assert projects.query("poll", move poll) is .Ok((r, .None)) && r.status == "passed"
+    }
+}
+
+priv fn adapter_session(driver: str, cwd: str = "") -> str {
+    let session = Session { id: "agent", driver: driver.clone(), status: "idle", channel: .Some("ch-7"), cwd: cwd.clone() }
     std.json.encode(Reply.Sessions { sessions: [move session] })
 }
 

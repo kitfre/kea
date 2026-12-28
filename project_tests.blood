@@ -60,6 +60,107 @@ test "project actions: fresh Pi room membership, exact project, one set of recip
     }
 }
 
+priv const PROJECT_SLOT: str = "/slots/kea/slot-2"
+
+priv fn project_lease(id: str = "agent", room: Option<str> = .Some("ch-7")) -> SlotState {
+    .Leased { owner: .Session { session_id: id.clone(), channel_id: room.clone() },
+        task: "Check", base_ref: "main", base_rev: "r1", leased_at_ms: 1 }
+}
+
+priv fn project_pool(move state: SlotState, repo: str = "/code/kea", path: str = PROJECT_SLOT) -> str {
+    let slot = SlotSummary { id: "slot", path: path.clone(), version: 1, state, busy: false, sccache: "off" }
+    let snapshot = PoolSnapshot { epoch: "a", rev: 1, repos: [RepoSummary {
+        id: "repo", repo: repo.clone(), vcs: "jj", limit: 2, overlay: [], slots: [move slot],
+    }] }
+    std.json.encode(PoolResponse.WorkspacePool { reply: .Snapshot { snapshot } })
+}
+
+test "project slots: only the exact repo, cwd, session and room redirect discovery" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "agent", cwd: "/code/kea" }
+        let room = project_metadata(project_channel())
+        std.sys.Fs.make_dir_all("/code/kea")?
+        std.sys.write_text("/code/kea/package.blood", "")?
+        assert replies.try_send(room.clone()) is .Ok(_)
+        assert client.project_actions(caller, "kea")?.cwd == "/code/kea"
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+
+        assert replies.try_send(adapter_session("pi", caller.cwd)) is .Ok(_)
+        assert replies.try_send(room.clone()) is .Ok(_)
+        client.validate_project("ch-7", caller.cwd, .Some(caller.clone()), blood_check())?
+        assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+
+        let cant = "/slots/cant/slot-1"
+        for (cwd, pool) in [
+            (cant.clone(), project_pool(project_lease(), "/code/cant", cant)),
+            (cant, project_pool(project_lease())),
+            (PROJECT_SLOT, project_pool(project_lease("other"))),
+            (PROJECT_SLOT, project_pool(project_lease("agent", .Some("ch-8")))),
+            (PROJECT_SLOT, project_pool(project_lease("agent", .None))),
+            (PROJECT_SLOT, project_pool(.Idle)),
+            (PROJECT_SLOT, r#"{"type":"workspace_pool","reply":{"kind":"snapshot","snapshot":{"epoch":"a","rev":1,"repos":[]}}}"#),
+        ] {
+            caller.cwd = cwd.clone()
+            assert replies.try_send(room.clone()) is .Ok(_)
+            assert replies.try_send(pool.clone()) is .Ok(_)
+            let offer = client.project_actions(caller, "kea")?
+            assert offer.cwd == "/code/kea" && offer.slot_of.is_none() && offer.evidence == ["package.blood"]
+            assert calls.try_recv() is .Ok(_)
+            let .Ok(call) = calls.try_recv() else { assert false; return }
+            assert call.line == std.json.encode(PoolRpc.WorkspacePool { request: .List { repo: .Some("/code/kea") } })
+        }
+    }
+}
+
+test "project slots: stale lease, cwd or base attachment cannot change a queued run's target" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let room = project_channel()
+        let session = adapter_session("pi", PROJECT_SLOT)
+        for path in ["/code/kea", PROJECT_SLOT] {
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.write_text("$path/package.blood", "")?
+        }
+        assert replies.try_send(session.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(room)) is .Ok(_)
+        let caller = client.project_caller("agent")?
+        assert replies.try_send(project_metadata(room)) is .Ok(_)
+        assert replies.try_send(project_pool(project_lease())) is .Ok(_)
+        let offer = client.project_actions(caller, "kea")?
+        assert offer.cwd == PROJECT_SLOT && offer.slot_of == .Some("/code/kea")
+        for state in [SlotState.Idle, project_lease("other"), project_lease("agent", .Some("ch-8"))] {
+            assert replies.try_send(session.clone()) is .Ok(_)
+            assert replies.try_send(project_metadata(room)) is .Ok(_)
+            assert replies.try_send(project_pool(state.clone())) is .Ok(_)
+            assert (try client.validate_project("ch-7", offer.cwd, .Some(caller.clone()), blood_check(), 0, offer.slot_of)) is .Err(_)
+            assert replies.try_recv() is .Err(.Empty)
+        }
+        // A mounted run must also stop if the same cwd has since gained a lease.
+        assert replies.try_send(session.clone()) is .Ok(_)
+        assert replies.try_send(project_metadata(room)) is .Ok(_)
+        assert replies.try_send(project_pool(project_lease())) is .Ok(_)
+        assert (try client.validate_project("ch-7", "/code/kea", .Some(caller.clone()), blood_check())) is .Err(_)
+        assert replies.try_send(adapter_session("pi", "/code/kea")) is .Ok(_)
+        let moved = try client.validate_project("ch-7", offer.cwd, .Some(caller.clone()), blood_check(), 0, offer.slot_of)
+        assert moved is .Err(Problem { reason: "Project caller changed" })
+        room.workspaces = [ChannelWorkspace { path: "/code/cant" }]
+        assert replies.try_send(move session) is .Ok(_)
+        assert replies.try_send(project_metadata(room)) is .Ok(_)
+        assert replies.try_send(project_pool(project_lease())) is .Ok(_)
+        assert (try client.validate_project("ch-7", offer.cwd, .Some(move caller), blood_check(), 0, offer.slot_of)) is .Err(_)
+        assert replies.try_recv() is .Ok(_) // Detached before any pool lookup.
+    }
+}
+
 test "project caller denies inactive, unbound, duplicate or unsupported sessions and inaccessible rooms" {
     let calls = std.sync.Channel.unbounded<CantCall>()
     defer std.sync.Channel.release(move calls)

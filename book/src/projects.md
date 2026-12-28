@@ -76,6 +76,12 @@ Look for **REPL Ready** in Projects. A managed agent in this room can
 inspect a folder by its unique name with `project.actions`. The tools
 follow the agent's room even when you switch to another one.
 
+If the agent is working at the root of its own leased slot for that
+folder in this room, the tools inspect and run there. Use the same
+folder name and check `cwd` in `project.actions` to see which checkout
+Kea found. Other folders and runs you start by hand use the mounted
+checkout.
+
 `project.check`, `project.test`, `project.build` and `project.format`
 start immediately. A folder name selects the first available action of
 that kind, in the order above. To choose one explicitly, pass a name

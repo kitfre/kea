@@ -477,7 +477,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.cfg.room_cursor = 2
             if d.room is .Some(room) && d.projects.visible_run(room.id, room.workspaces_rev) is .Some(run) {
                 for i in 0..room.workspaces.len() {
-                    if room.workspaces[i].path == run.path { d.cfg.room_cursor = 2 + i; break }
+                    if room.workspaces[i].path == run.attachment { d.cfg.room_cursor = 2 + i; break }
                 }
             }
         }

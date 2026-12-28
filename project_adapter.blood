@@ -3,7 +3,7 @@ namespace kea
 // A scalar schema gives each guest one string, not a map of named fields.
 priv const PROJECT_CAPABILITIES: str = r#"[{
     "toolName":"project/actions", "apiPath":["project","actions"],
-    "description":"Kea read-only. Pass one string: a unique attached folder name, not a path. Returns evidence, cwd and action argv. Does not run commands.",
+    "description":"Kea read-only. Pass a unique attached folder name, not a path. Returns evidence, cwd and action argv. Discovery and runs use your own leased slot for that folder when it is your session cwd.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","additionalProperties":false,"required":["project","cwd","evidence","actions"],
         "properties":{"project":{"type":"string"},"cwd":{"type":"string"},
@@ -258,7 +258,7 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
     let caller = a.client.project_caller(session)?
     let offer = a.client.project_actions(caller, arg, action_id)?
     let .Some(kind) = request else {
-        let ProjectActions { project, cwd, evidence, actions } = move offer
+        let ProjectActions { project, cwd, evidence, actions, .. } = move offer
         let wire = Vec.new<WireProjectAction>()
         for plan in move actions { wire.push(WireProjectAction { id: plan.id, argv: plan.argv }) }
         return project_value(id, WireProjectActions { project, cwd, evidence, actions: wire })

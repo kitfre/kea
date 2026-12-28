@@ -28,7 +28,8 @@ enum ProjectOrigin { Local, Hook, Agent(ProjectCaller) }
 
 struct ProjectRun {
     room: str,
-    path: str,
+    path: str,       // Execution directory, also used to match hook events.
+    attachment: str, // Room folder owning the receipt.
     origin: ProjectOrigin,
     receipt: ProjectReceipt,
     kind: ProjectKind, title: str,
@@ -66,8 +67,8 @@ fn Projects.running(p: Projects, room: str) -> bool {
 
 fn Projects.run_for(p: Projects, room: str, path: str, rev: u64) -> Option<view ProjectRun> {
     if p.detail is .Some(d) && d.fresh && d.room == room && d.path == path && d.rev == rev { return .None }
-    if p.current is .Some(r) && r.room == room && r.path == path && r.rev == rev { return .Some(r) }
-    if p.previous is .Some(r) && r.room == room && r.path == path && r.rev == rev { return .Some(r) }
+    if p.current is .Some(r) && r.room == room && r.attachment == path && r.rev == rev { return .Some(r) }
+    if p.previous is .Some(r) && r.room == room && r.attachment == path && r.rev == rev { return .Some(r) }
     .None
 }
 
@@ -82,11 +83,13 @@ priv fn Projects.show_receipt(mut p: Projects, room: str, path: str, rev: u64, a
 
 // The command and the receipt refer to the same plan, root and requester.
 priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
-                       move origin: ProjectOrigin, move plan: ProjectPlan) -> (ProjectReceipt, Command) {
+                       move origin: ProjectOrigin, move plan: ProjectPlan, move slot_of: Option<str> = .None) -> (ProjectReceipt, Command) {
     let automated = origin is .Hook
     let caller: Option<ProjectCaller> = if origin is .Agent(agent) { .Some(agent.clone()) } else { .None }
     let receipt = ProjectReceipt { run_id: id.clone(), status: "running", action: plan.id.clone() }
+    let attachment = if slot_of is .Some(base) { base.clone() } else { path.clone() }
     let run = ProjectRun {
+        attachment: attachment.clone(),
         room: room.clone(), path: path.clone(), rev, origin, kind: plan.kind, title: plan.title.clone(), receipt: receipt.clone(),
     }
     let prior = std.mem.replace(mut p.current, .Some(move run))
@@ -95,10 +98,10 @@ priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
     if !(automated && prior is .Some(old) && old.origin is .Hook) {
         p.previous = move prior
     }
-    if p.detail is .Some(d) && d.room == room && d.path == path && d.rev == rev && !d.detached {
-        p.show_receipt(room, path, rev, plan.id)
+    if p.detail is .Some(d) && d.room == room && d.path == attachment && d.rev == rev && !d.detached {
+        p.show_receipt(room, attachment, rev, plan.id)
     }
-    let command = Command.RunProject { run_id: id.clone(), room: room.clone(), path: path.clone(), rev, caller, plan }
+    let command = Command.RunProject { run_id: id.clone(), room: room.clone(), path: path.clone(), rev, caller, plan, slot_of }
     (move receipt, move command)
 }
 
@@ -135,7 +138,7 @@ fn Projects.query(mut p: Projects, id: str, move query: ProjectQuery) -> Result<
         .Request { caller, offer, kind, action_id } => {
             if p.busy() { return .Err(Problem { reason: "A project action is already running" }) }
             let .Some(plan) = offer.plan(kind, action_id) else { return .Err(move unavailable) }
-            let (receipt, command) = p.start(id, caller.room, offer.cwd, caller.rev, .Agent(caller.clone()), move plan)
+            let (receipt, command) = p.start(id, caller.room, offer.cwd, caller.rev, .Agent(caller.clone()), move plan, move offer.slot_of)
             .Ok((move receipt, .Some(move command)))
         },
     }
@@ -177,7 +180,7 @@ fn Projects.reconcile(mut p: Projects, room: str, folders: Vec<ChannelWorkspace>
         p.detail = .Some(ProjectDetail { room: d.room.clone(), path: d.path.clone(), action_id: d.action_id.clone(), rev: d.rev,
             fresh: true, detached: true, error: "Attachment changed · Esc to return" })
     }
-    if p.busy() && p.current is .Some(r) && r.room == room && (r.rev != rev || !attached(folders, r.path)) {
+    if p.busy() && p.current is .Some(r) && r.room == room && (r.rev != rev || !attached(folders, r.attachment)) {
         let r = r.clone()
         r.detached = true
         p.current = .Some(move r)
