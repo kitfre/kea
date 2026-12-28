@@ -111,7 +111,7 @@ test "late loads are discarded after escape or replacement; an external Usage ca
 }
 
 test "a room switch releases the installed handle and shutdown drains any undelivered load" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))

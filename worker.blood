@@ -137,6 +137,7 @@ enum Outcome {
     Hook { ticket: u64, reply: Result<HookReply, Problem> },
     ProjectMount(ProjectMount),
     RotationReady(bool),
+    GuestPolicy(GuestPolicyRequest),
     RotationCall { call_id: str, request: RotationRequest, deadline: u64 },
     ProjectCall { call_id: str, query: ProjectQuery, deadline: u64 },
     HooksPreviewed { ticket: u64, preview: HookPreview },
@@ -585,7 +586,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             }
         },
         .RotationReady(accepted) => d.rotation_ready = accepted,
-        .ProjectCall { .. } | .RotationCall { .. } => (), // handled with its reply channel in drain_outcomes
+        .ProjectCall { .. } | .RotationCall { .. } | .GuestPolicy(_) => (), // handled with its reply channel in drain_outcomes
         .HooksPreviewed { ticket, preview } => {
             if d.cfg.hook_panel.is_some() && d.projects.ticket == ticket { d.cfg.hook_preview = move preview }
         },

@@ -280,10 +280,15 @@ across rooms. Only choose a file you trust. The component stays
 loaded so `:ext` can show its state until you reload, change the
 policy or quit.
 
-On a guest policy update, a component can vote for one of the offered
-REPL languages or abstain. The Rust counter counts these updates and
-chooses the first offer. Kea rejects votes on other events or on
-render. Cant does not send these updates to Kea yet.
+When a new session could use more than one REPL language and none
+was explicitly chosen, Cant can ask Kea for a vote. The component
+gets the offered languages, a fresh random seed and a flag telling
+it whether the agent is a peer. It gets no room name or messages.
+Cant skips private rooms for Kea.
+
+The Rust counter counts these requests and votes for the first offer.
+Open `:ext counter` to see the count. A component can also abstain.
+If the policy is off, still loading or fails, Cant chooses as usual.
 
 Kea runs components up to 64 MiB in Wasmtime. It gives each start
 and each call 100 million units of fuel to spend on Wasm instructions.

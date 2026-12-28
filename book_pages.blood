@@ -671,7 +671,9 @@ Kea checks the whole reply against the permissions it gave the component, called
 
 You can give one disk component the **guest policy** grant. In Extensions, press `g` on its name. Press `g` again to turn it off, or on a different name to switch. Kea saves this choice by name across rooms. Only choose a file you trust. The component stays loaded so `:ext` can show its state until you reload, change the policy or quit.
 
-On a guest policy update, a component can vote for one of the offered REPL languages or abstain. The Rust counter counts these updates and chooses the first offer. Kea rejects votes on other events or on render. Cant does not send these updates to Kea yet.
+When a new session could use more than one REPL language and none was explicitly chosen, Cant can ask Kea for a vote. The component gets the offered languages, a fresh random seed and a flag telling it whether the agent is a peer. It gets no room name or messages. Cant skips private rooms for Kea.
+
+The Rust counter counts these requests and votes for the first offer. Open `:ext counter` to see the count. A component can also abstain. If the policy is off, still loading or fails, Cant chooses as usual.
 
 Kea runs components up to 64 MiB in Wasmtime. It gives each start and each call 100 million units of fuel to spend on Wasm instructions. The three built-ins, Usage, Compaction and Voice, import nothing and have up to 8 MiB of linear memory each. Runtimes such as Python and JavaScript can use WASI, the WebAssembly System Interface. Kea gives these components up to 128 MiB and an empty WASI environment, with no access to your files, network or environment variables. Fuel doesn't limit the time it takes to compile a component. Run code you trust.
 

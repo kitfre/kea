@@ -158,6 +158,16 @@ fn Projects.visible_run(p: Projects, room: str, rev: u64) -> Option<view Project
     .None
 }
 
+// Cant can ask about a new session outside the displayed room. Never use the
+// active room's settings or supply a predictable fallback seed.
+fn Desk.guest_decision(d: Desk, mut runtime: ExtensionRuntime, req: GuestPolicyRequest)
+    -> Option<str> needs { std.sys.Random, kea_host.Wasm } {
+    let bytes = std.sys.Random.bytes(8) ?? return .None
+    let reader = std.bytes.Reader.new(bytes)
+    let seed = reader.u64_le() ?? return .None
+    d.extensions.vote_guest_policy(mut runtime, seed, req.peer, req.available)
+}
+
 fn Desk.project_dir(d: Desk) -> str {
     if d.room is .Some(r) && !r.workspaces.is_empty() { return r.workspaces[0].path.clone() }
     d.default_cwd.clone()

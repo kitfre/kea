@@ -37,7 +37,12 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
         let ack = adapter.frame(fd, mut pending, true)?
         let mount = ProjectMount.Offline
         let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
-        assert !ready && sink.try_recv() is .Ok(.ProjectMount(.Ready))
+        assert !ready.rotation && !ready.guest && sink.try_recv() is .Ok(.ProjectMount(.Ready))
+        let unnegotiated = adapter.response(.GuestPolicyV1 {
+            call_id: "guest", role: .Peer, driver: "pi", available: [.Janet, .Psychoscript],
+        }, ready)?
+        let decline = std.json.Cursor.new(unnegotiated)
+        assert decline.field("ok")?.as_bool()? && decline.field("value")?.field("guest")?.decode<Option<str>>()? is .None
         for expected in ["policy", "a", "b", "c", "d", "e", "f"] {
             let frame = adapter.frame(fd, mut pending, false)?
             let response = adapter.response(move frame, ready)?
@@ -84,7 +89,7 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
         assert adapter.attached(mut mount, "fixture", unrelated) is .None
         assert adapter.attached(mut mount, "other", ack) is .None && sink.try_recv() is .Err(.Empty)
         let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
-        assert ready && sink.try_recv() is .Ok(.ProjectMount(.Ready))
+        assert ready.rotation && !ready.guest && sink.try_recv() is .Ok(.ProjectMount(.Ready))
         assert sink.try_recv() is .Ok(.RotationReady(true))
 
         assert answers.try_send(.Rotation { call_id: "old", rotate: .Some(true) }) is .Ok(_)
@@ -279,6 +284,7 @@ test "Kea registers Project and Board tools under their exact guest paths" {
     assert envelope.field("kind")?.as_str()? == "request" && envelope.field("id")?.as_str()? == "attach-1"
     let attach = envelope.field("request")?
     assert attach.field("type")?.as_str()? == "attach_adapter" && attach.field("rotation_policy_v1")?.as_bool()?
+    assert attach.field("guest_policy_v1")?.as_bool()?
     let capabilities = attach.field("capabilities")?.decode<Vec<std.json.Value>>()?
     let names = Vec.new<str>()
     for tool in capabilities {
@@ -342,7 +348,7 @@ test "Board adapter: fresh member can write without a project; no caller means n
     }
 }
 
-test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negotiated rotation on one socket" {
+test "Cant v2: adapter answers Ping, tools and both policies on one socket despite invalid guest votes" {
     let calls = std.sync.Channel.unbounded<CantCall>()
     defer std.sync.Channel.release(move calls)
     let replies = std.sync.Channel.unbounded<str>()
@@ -362,8 +368,13 @@ test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negot
         defer std.sys.Net.close_quiet(move fd)
         defer std.sys.Net.close_quiet(move peer)
         let wire = std.bytes.Bytes.from_vec(std.bytes.of_str(V2_SWITCH))
-        server_text(mut wire, r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}}"#)
+        server_text(mut wire, r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true,"guest_policy_v1":true}}"#)
         wire.push_bytes(b"\x89\x02hi")
+        server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"empty","role":"peer","driver":"pi","available":[]}"#)
+        for id in ["invalid", "unavailable", "abstain"] {
+            server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"ID","role":"steward","driver":"pi","available":["psychoscript"]}"#.replace("ID", id))
+        }
+        server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"choose","channel_id":"ch-7","role":"peer","driver":"pi","available":["janet","psychoscript"]}"#)
         server_text(mut wire, r#"{"kind":"invoke_capability","call_id":"poll","tool_name":"project/result","caller_session_id":"agent","args":"run"}"#)
         server_text(mut wire, r#"{"kind":"rotation_policy_v1","call_id":"rot","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)
         wire.push_bytes(b"\x88\x00")
@@ -371,6 +382,11 @@ test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negot
         assert replies.try_send(adapter_session("pi")) is .Ok(_)
         let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room", members: ["agent"] }
         assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)
+        assert answers.try_send(.GuestPolicy { call_id: "late", guest: .Some("psychoscript") }) is .Ok(_)
+        assert answers.try_send(.GuestPolicy { call_id: "invalid", guest: .Some("PsychoScript") }) is .Ok(_)
+        assert answers.try_send(.GuestPolicy { call_id: "unavailable", guest: .Some("janet") }) is .Ok(_)
+        assert answers.try_send(.GuestPolicy { call_id: "abstain", guest: .None }) is .Ok(_)
+        assert answers.try_send(.GuestPolicy { call_id: "choose", guest: .Some("janet") }) is .Ok(_)
         assert answers.try_send(.Project { call_id: "poll", reply: .Ok(ProjectReceipt { run_id: "run", status: "running", action: "blood.check" }) }) is .Ok(_)
         assert answers.try_send(.Rotation { call_id: "rot", rotate: .Some(false) }) is .Ok(_)
         let mount = ProjectMount.Offline
@@ -378,7 +394,14 @@ test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negot
             Problem { reason } => assert reason == "Cant project adapter disconnected",
             _ => ?,
         }
-        assert mount == .Ready
+        assert mount == .Ready && sink.try_recv() is .Ok(.ProjectMount(.Ready))
+        assert sink.try_recv() is .Ok(.RotationReady(true))
+        for id in ["invalid", "unavailable", "abstain", "choose"] {
+            let .Ok(.GuestPolicy(req)) = sink.try_recv() else { assert false; return }
+            assert req.call_id == id && req.peer == (id == "choose")
+            if req.peer { assert req.available == ["janet", "psychoscript"] }
+            else { assert req.available == ["psychoscript"] }
+        }
         let pending = std.bytes.Bytes.new()
         read_upgrade(peer, mut pending)?
         let first = client_frame(peer, mut pending, 0x81)?
@@ -386,14 +409,16 @@ test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negot
         assert request.field("kind")?.as_str()? == "request" && request.field("id")?.as_str()? == "attach-1"
         assert request.field("request")?.field("type")?.as_str()? == "attach_adapter"
         assert client_frame(peer, mut pending, 0x8a)? == "hi"
-        for id in ["poll", "rot"] {
+        for id in ["empty", "invalid", "unavailable", "abstain", "choose", "poll", "rot"] {
             let text = client_frame(peer, mut pending, 0x81)?
             let reply = std.json.Cursor.new(text)
             assert reply.field("kind")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == id
             assert reply.field("ok")?.as_bool()?
             let value = reply.field("value")?
             if id == "poll" { assert value.field("run_id")?.as_str()? == "run" }
-            else { assert !value.field("rotate")?.as_bool()? }
+            else if id == "rot" { assert !value.field("rotate")?.as_bool()? }
+            else if id == "choose" { assert value.field("guest")?.as_str()? == "janet" }
+            else { assert value.field("guest")?.decode<Option<str>>()? is .None }
         }
     }
 }

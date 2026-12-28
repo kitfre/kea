@@ -57,7 +57,9 @@ The [Blood bridge](bridge/host.blood) checks the complete reply against the hook
 
 In Extensions, select a trusted disk component and press `g`. The `[guest policy]` marker moves to that component. Press `g` on it again to switch off. The selection defaults to off and is saved by file stem in `extensions.json` across rooms and restarts. Replacing the file under that name also replaces the policy on reload. Rebuild older components against the current WIT before loading them.
 
-The host hook receives a `guest-policy` update with a seed, a peer flag and at most 16 offered guest IDs (1–48 ASCII letters, digits, `-` or `_`). Reply with a `guest-policy` vote naming one ID exactly, or `none` in the vote's `guest` field to abstain. A vote on render or any other event, an unavailable ID or a missing grant invalidates the entire update. A fault or unavailable handler means no vote. **The Cant adapter does not send policy requests yet.**
+The local Projects adapter negotiates `guest_policy_v1` on attach. When a new session has no explicit guest and the driver supports multiple available guests, Cant can ask the owning Kea window for a vote. This applies even outside the displayed room. Cant skips private rooms for this adapter. If the policy is off, loading or unavailable, Kea replies `{"guest":null}` without waiting for a load. An abstention, fault, timeout or disconnect leaves the choice to Cant.
+
+The `guest-policy` update contains only a fresh random seed, a peer flag and at most 16 offered guest IDs (1–48 ASCII letters, digits, `-` or `_`). The component receives no channel ID, driver or session contents. Reply with a `guest-policy` vote naming one ID exactly, or `none` in the vote's `guest` field to abstain. A vote on render or any other event, an unavailable ID or a missing grant invalidates the entire update.
 
 The disk Rust counter shows a minimal handler: it counts calls and votes for the first offered guest. The armed component stays loaded, so `:ext counter` shows the same state. Reloading, switching policy, disarming or quitting drops that state. No policy is bundled.
 

@@ -29,7 +29,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
     let parent: Option<PeekParent> = .None
     provide {
         PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
-        HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test,
+        HookRunner.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.Random.Live,
         std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
     } {
         let wake = terminal.WakeChannel.open()
@@ -80,7 +80,7 @@ test "agent project call dispatches once without input; expired calls and polls 
     defer std.sync.Channel.release(move outcomes)
     let answers = std.sync.Channel.unbounded<ProjectAnswer>()
     defer std.sync.Channel.release(move answers)
-    provide { std.sys.Clock.Test, kea_host.Wasm } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, kea_host.Wasm } {
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(80, 24, caps, tui.RunConfig {})
         let d = Desk.new(.None)
@@ -105,6 +105,53 @@ test "agent project call dispatches once without input; expired calls and polls 
             assert answers.try_recv() is .Ok(.Project { call_id, reply: .Ok(r) }) && call_id == id
                 && r.run_id == "start" && r.status == "running" && r.action == "blood.test"
         }
+    }
+}
+
+priv layer PolicySeeds(seeds: std.sync.Channel<Vec<u8>>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        assert n == 8
+        let .Ok(seed) = seeds.try_recv() else { fail std.os.Errno { code: std.os.EIO } }
+        move seed
+    }
+}
+
+test "guest policy: Desk answers immediately, voting only with a ready counter and fresh seed" {
+    let commands = std.sync.Channel.unbounded<Command>()
+    defer std.sync.Channel.release(move commands)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    let seeds = std.sync.Channel.unbounded<Vec<u8>>()
+    defer std.sync.Channel.release(move seeds)
+    provide { std.sys.Clock.Test, PolicySeeds(seeds), std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
+        let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+        let screen = Screen.new(80, 24, caps, tui.RunConfig {})
+        let d = Desk.new()
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        for id in ["off", "loading", "expired", "ready", "no-entropy"] {
+            if id == "loading" {
+                d.extensions.guest_policy = .Some("counter")
+                runtime.policy_name = "counter"
+            }
+            if id == "expired" {
+                let job = LoadExternalExt { ticket: runtime.policy_ticket, name: "counter", config: ".", policy: true }
+                d.loaded_external(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
+                assert runtime.policy.is_some()
+            }
+            if id != "expired" && id != "no-entropy" { assert seeds.try_send(std.bytes.of_str("abcdefgh")) is .Ok(_) }
+            let deadline = std.sys.Clock.now() + (if id == "expired" { 0u64 } else { 400_000_000 })
+            let req = GuestPolicyRequest { call_id: id.clone(), peer: true, available: ["janet", "psychoscript"], deadline }
+            assert outcomes.try_send(.GuestPolicy(move req)) is .Ok(_)
+            drain_outcomes(mut screen, mut d, mut runtime, commands, outcomes, answers)
+            if id == "expired" { assert answers.try_recv() is .Err(.Empty); continue }
+            let .Ok(.GuestPolicy { call_id, guest }) = answers.try_recv() else { assert false; return }
+            assert call_id == id && seeds.try_recv() is .Err(.Empty)
+            if id == "ready" { assert guest == .Some("janet") } else { assert guest.is_none() }
+        }
+        assert commands.try_recv() is .Err(.Empty)
     }
 }
 

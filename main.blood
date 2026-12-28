@@ -689,9 +689,14 @@ fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
 
 fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime,
                   cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
-                  answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock, kea_host.Wasm } {
+                  answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock, std.sys.Random, kea_host.Wasm } {
     loop {
         match out_ch.try_recv() {
+            .Ok(.GuestPolicy(req)) => {
+                if std.sys.Clock.now() >= req.deadline || answers.is_closed() { continue }
+                let guest = d.guest_decision(mut runtime, req)
+                let _ = answers.try_send(.GuestPolicy { call_id: req.call_id, guest })
+            },
             .Ok(.RotationCall { call_id, request, deadline }) => {
                 if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
                 let rotate = d.rotation_decision(mut runtime, request)
@@ -809,7 +814,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                mut d: Desk, mut runtime: ExtensionRuntime, client: Client,
                cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
                answers: std.sync.Channel<ProjectAnswer>, loader: ExternalLoader, until: Until) -> bool
-    needs { std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    needs { std.sys.Clock, std.sys.Random, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
             std.sys.Fs, std.sys.Env, std.sys.Process, kea_host.Wasm, Voice } {
     let (extra, deadline) = match until {
         .Feed(fd) => (fd.raw_fd(), 0u64),

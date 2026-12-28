@@ -16,9 +16,12 @@ struct RotationRequest {
     used_tokens: u64, effective_window: u64, threshold: u64,
 }
 
+struct GuestPolicyRequest { call_id: str, peer: bool, available: Vec<str>, deadline: u64 }
+
 enum ProjectAnswer {
     Project { call_id: str, reply: Result<ProjectReceipt, Problem> },
     Rotation { call_id: str, rotate: Option<bool> },
+    GuestPolicy { call_id: str, guest: Option<str> },
 }
 
 @derive(std.Json)
