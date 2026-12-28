@@ -1,10 +1,10 @@
 namespace kea
 
-// At 120×30 the 86×26 frame leaves 17 columns and two rows on each side.
+// At 120×30 the 80×20 frame leaves 20 columns and five rows on each side.
 priv fn floating_over_garden(app: tui.TestApp<Intent>) -> bool needs { ActiveTheme } {
     app.row(0).contains("#garden") && app.row(1).contains("@fern") && app.row(2).contains("line 10")
         && terminal.cell_style(app.rt.grid, 2, 1).fg != sky().to_term()
-        && terminal.cell_style(app.rt.grid, 17, 2).fg == amber().to_term()
+        && terminal.cell_style(app.rt.grid, 20, 5).fg == amber().to_term()
 }
 
 test "Ask floats over an unread room, fills a narrow terminal and restores the room on Esc" {
@@ -44,10 +44,10 @@ test "Ask floats over an unread room, fills a narrow terminal and restores the r
             }
         }
         // After re-widening, select the first word in the private pane, not the backdrop.
-        assert app.row(5).contains("line 30")
-        let _ = d.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 22, row: 5, mods: 0 }, b"")
-        let _ = d.input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 25, row: 5, mods: 0 }, b"")
-        let _ = d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 25, row: 5, mods: 0 }, b"")
+        assert app.row(8).contains("line 30")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 25, row: 8, mods: 0 }, b"")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 28, row: 8, mods: 0 }, b"")
+        let _ = d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 28, row: 8, mods: 0 }, b"")
         assert d.stream.pick.text() == "line"
         let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
         assert d.key(esc) == .Stay && !d.stream.pick.selected() && d.ask.active() && d.id() == "ch-9"
@@ -57,6 +57,37 @@ test "Ask floats over an unread room, fills a narrow terminal and restores the r
         let _ = app.draw { mut v => draw(mut v, mut d, "you") }
         assert app.contains("#garden") && app.contains("line 15") && !app.contains("line 34")
     }
+}
+
+test "Ask uses two thirds, follows a corner drag and restores its size after fullscreen or a small terminal" {
+    let d = Desk.new(.Some(fixture(1)))
+    let app = tui.TestApp.new<Intent>(180, 54)
+    let _ = d.open_ask()
+    let question = std.text.repeat("word ", 19)
+    d.ask.editor.set_text(question.clone())
+    d.test_frame(mut app)
+    assert d.ask_frame() == ui.tokens.Area.new(30, 9, 120, 36)
+    assert app.row(10).contains("Alt+Shift+←→↑↓ resize") && app.row(12).contains(question)
+    let _ = d.input(.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 149, row: 44, mods: 0 }, b"")
+    let _ = d.input(.Mouse { kind: terminal.MOUSE_DRAG, button: 0, col: 155, row: 46, mods: 0 }, b"")
+    let _ = d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 155, row: 46, mods: 0 }, b"")
+    let larger = ui.tokens.Area.new(24, 7, 132, 40)
+    assert d.ask_frame() == larger
+    let toggle = tui.KeyEvent { code: 'm', mods: terminal.MOD_ALT }
+    let _ = d.key(toggle)
+    d.test_frame(mut app)
+    assert app.row(0).contains("Fullscreen") && !app.contains("#garden")
+    let _ = d.key(toggle)
+    let _ = d.leave_ask()
+    let _ = d.open_ask()
+    app.resize(67, 26)
+    d.test_frame(mut app)
+    assert app.row(0).contains("kea / Ask") && !app.contains("#garden")
+    app.resize(180, 54)
+    d.test_frame(mut app)
+    assert d.ask_frame() == larger && app.row(8).contains("kea / Ask")
+    let _ = d.key(tui.KeyEvent { code: '0', mods: terminal.MOD_ALT })
+    assert d.ask_frame() == ui.tokens.Area.new(30, 9, 120, 36) && d.ask.editor.text() == question
 }
 
 test "Channels marks the room with a draft both while active and after switching away" {

@@ -22,6 +22,17 @@ when there's space and fills a small terminal. Press `Esc` while
 reading it. Your previous screen comes back, and the agent can finish
 the answer while you read.
 
+## Resize the popup
+
+The popup starts at about two thirds of the terminal's width and
+height. Drag an edge or corner, or hold `Alt+Shift` and press `←` or
+`→` to make it narrower or wider. Use `↑` or `↓` with the same keys
+to make it shorter or taller.
+
+Press `Alt+M` to fill the screen or return to your previous size.
+Kea remembers your size until you quit. Press `Alt+0` to restore the
+default. These shortcuts work while asking, reading or writing a reply.
+
 ## Give it a try
 
 - Press `?` to open the editor. Type a second question and press `Esc`.

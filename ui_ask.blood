@@ -62,22 +62,27 @@ priv fn ask_background(mut v: tui.View<Intent>, mut d: Desk, session: str) needs
 }
 
 fn ask_window(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
-    let notebook = d.mode is .Ask
-    let over_room = d.ask.origin is .Some(.Read) || d.ask.origin is .Some(.Channels)
-    if !over_room || (!notebook && d.ask.parked.is_none()) || screen.w < 68 || screen.h < 18 {
+    let frame = d.ask_frame()
+    if frame == screen {
         ask_content(mut v, mut d, session, screen)
         return
     }
     ask_background(mut v, mut d, session)
-    let width = std.num.min(86u16, screen.w - 8)
-    let height = std.num.min(28u16, screen.h - 4)
-    let frame = ui.tokens.Area.new((screen.w - width) / 2, (screen.h - height) / 2, width, height)
     v.overlay("quick-ask", tui.Overlay {
-        width: .Fixed(width), height: .Fixed(height), background: base(),
+        width: .Fixed(frame.w), height: .Fixed(frame.h), background: base(),
         border: .Rounded, border_color: d.nav.quick.color.tint(), backdrop_alpha: 128,
     }) { mut v =>
         ask_content(mut v, mut d, session, frame.inset(1, 1))
     }
+}
+
+fn ask_size_hint(mut v: tui.View<Intent>, d: Desk, spare: u64) needs { ActiveTheme } {
+    if !d.ask_resizable() { return }
+    let hint = if d.ask.size.maximized && spare < 30 { "Fullscreen" }
+               else if d.ask.size.maximized { "Fullscreen · Alt+M restore" }
+               else if spare >= 52 { "Alt+Shift+←→↑↓ resize   Alt+M full   Alt+0 reset" }
+               else { "Alt+Shift+←→↑↓ resize" }
+    if hint.str_width() + 4 <= spare { v.text("$hint   ", tui.TextOptions { foreground: soft() }) }
 }
 
 fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
@@ -86,7 +91,7 @@ fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.toke
     let tint = d.nav.quick.color.tint()
     let cols = pane.w.to_u64()
     let rows = pane.h.to_u64()
-    let margin = std.num.clamp(cols.saturating_sub(78) / 2, 1u64, 255u64)
+    let margin = if cols >= 90 { 2u64 } else { 1u64 }
     let width = cols.saturating_sub(2 * margin)
     let writing = a.cursor.is_none()
     let notice = clean_one_line(a.notice)
@@ -110,8 +115,11 @@ fn ask_content(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.toke
                 let title = make_preview(d.quick_title(), width.saturating_sub(16))
                 v.text_untrusted("$title · Private · 24h", tui.TextOptions { width: .Fill, foreground: tint, bold: true })
             } else {
-                v.text_untrusted("kea / ${d.quick_title()}", tui.TextOptions { width: .Fill, foreground: tint, bold: true })
-                v.text(if width < 32 { "Private" } else { "Private · 24h default" }, tui.TextOptions { foreground: soft() })
+                let title = "kea / ${d.quick_title()}"
+                let scope = if width < 32 { "Private" } else { "Private · 24h default" }
+                v.text_untrusted(title, tui.TextOptions { width: .Fill, foreground: tint, bold: true })
+                ask_size_hint(mut v, d, width.saturating_sub(title.str_width() + scope.str_width()))
+                v.text(scope, tui.TextOptions { foreground: soft() })
             }
         }
         if editor_h > 0 {

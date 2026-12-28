@@ -89,6 +89,9 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
             v.text_untrusted("$title  ", tui.TextOptions { foreground: d.nav.quick.color.tint(), bold: true })
             if cols >= 52 {
                 v.text_untrusted(clean_one_line(room.name), tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
+                if d.quick_chat() {
+                    ask_size_hint(mut v, d, cols.saturating_sub(title.str_width() + scope.str_width() + label.str_width() + 22))
+                }
             }
             v.text("$scope  ", tui.TextOptions { width: if cols >= 52 { .Hug } else { .Fill },
                 foreground: if room.visibility == "private" { soft() } else { amber() } })

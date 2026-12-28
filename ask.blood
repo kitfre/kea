@@ -8,6 +8,7 @@ enum AskSurface {
 }
 struct Ask {
     surface: AskSurface = .Modal,
+    size: AskSize = AskSize {},
     origin: Option<Mode> = .None,
     parked: Option<Room> = .None,
     backdrop: Stream = Stream {},
@@ -25,6 +26,86 @@ struct Ask {
     review: AskReview = .Ready,
     ticket: u64 = 0,
     profile: AskProfile = AskProfile {},
+}
+
+// Keep offsets from the responsive default, not the last screen's dimensions.
+struct AskSize {
+    cols: i64 = 0,
+    rows: i64 = 0,
+    maximized: bool = false,
+    drag: Option<AskDrag> = .None,
+}
+
+@derive(Copy)
+struct AskDrag { left: bool, right: bool, top: bool, bottom: bool }
+
+fn Desk.ask_resizable(d: Desk) -> bool {
+    (d.ask.origin is .Some(.Read) || d.ask.origin is .Some(.Channels))
+        && (d.mode is .Ask || (d.quick_chat() && d.ask.parked.is_some() && !d.peek_visible()))
+        && d.cols >= 68 && d.rows >= 18
+}
+
+// Step from the visible edge, even after a terminal resize. Reversing at
+// either limit should move the border immediately, without any dead travel.
+priv fn ask_extent(screen: u16, minimum: i64, gap: i64, offset: i64, step: i64) -> u16 {
+    let maximum = screen.to_i64() - gap
+    let current = std.num.clamp(screen.to_i64() * 2 / 3 + offset, minimum, maximum)
+    std.num.clamp(current + step, minimum, maximum).to_u16()
+}
+
+fn Desk.ask_frame(d: Desk, dx: i64 = 0, dy: i64 = 0) -> ui.tokens.Area {
+    if !d.ask_resizable() || d.ask.size.maximized { return ui.tokens.Area.new(0, 0, d.cols, d.rows) }
+    let width = ask_extent(d.cols, 60, 4, d.ask.size.cols, dx)
+    let height = ask_extent(d.rows, 16, 2, d.ask.size.rows, dy)
+    ui.tokens.Area.new((d.cols - width) / 2, (d.rows - height) / 2, width, height)
+}
+
+priv fn Desk.resize_ask(mut d: Desk, dx: i64, dy: i64) {
+    let frame = d.ask_frame(dx, dy)
+    if dx != 0 { d.ask.size.cols = frame.w.to_i64() - d.cols.to_i64() * 2 / 3 }
+    if dy != 0 { d.ask.size.rows = frame.h.to_i64() - d.rows.to_i64() * 2 / 3 }
+}
+
+fn Desk.ask_size_key(mut d: Desk, key: tui.KeyEvent) -> bool {
+    if !d.ask_resizable() { return false }
+    let c = key.code
+    if key.mods == terminal.MOD_ALT && (c == 'm' || c == '0') {
+        if key.kind == terminal.KEY_PRESS {
+            if c == '0' { d.ask.size = AskSize {} }
+            else { d.ask.size.maximized = !d.ask.size.maximized }
+        }
+        return true
+    }
+    // Alt+Left/Right without Shift belong to the editor (word motion).
+    if key.mods != (terminal.MOD_ALT | terminal.MOD_SHIFT) { return false }
+    let dx = if c == terminal.KEY_LEFT { -6i64 } else if c == terminal.KEY_RIGHT { 6i64 } else { 0i64 }
+    let dy = if c == terminal.KEY_UP { -2i64 } else if c == terminal.KEY_DOWN { 2i64 } else { 0i64 }
+    if dx == 0 && dy == 0 { return false }
+    d.ask.size.maximized = false
+    d.resize_ask(dx, dy)
+    true
+}
+
+// Claim only gestures starting on the frame. A selection dragged across a
+// border still belongs to the conversation.
+fn Desk.ask_size_mouse(mut d: Desk, kind: u8, button: u8, col: u32, row: u32, mods: u8) -> bool {
+    if kind == terminal.MOUSE_PRESS { d.ask.size.drag = .None }
+    if !d.ask_resizable() || d.ask.size.maximized || button != 0 { return false }
+    let f = d.ask_frame()
+    let x = col.to_u64()
+    let y = row.to_u64()
+    if kind == terminal.MOUSE_PRESS && mods == 0 && f.contains(x, y) && !f.inset(1, 1).contains(x, y) {
+        d.ask.size.drag = .Some(AskDrag { left: x == f.x.to_u64(), right: x + 1 == f.right(),
+            top: y == f.y.to_u64(), bottom: y + 1 == f.bottom() })
+        return true
+    }
+    let .Some(edge) = d.ask.size.drag else { return false }
+    if kind == terminal.MOUSE_RELEASE { d.ask.size.drag = .None; return true }
+    if kind != terminal.MOUSE_DRAG { return false }
+    let dx = if edge.left { f.x.to_i64() - x.to_i64() } else if edge.right { x.to_i64() + 1 - f.right().to_i64() } else { 0i64 }
+    let dy = if edge.top { f.y.to_i64() - y.to_i64() } else if edge.bottom { y.to_i64() + 1 - f.bottom().to_i64() } else { 0i64 }
+    d.resize_ask(dx * 2, dy * 2)
+    true
 }
 
 @derive(Copy)

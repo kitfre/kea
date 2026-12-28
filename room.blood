@@ -413,6 +413,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if d.repl.target.is_none() && c != terminal.KEY_ESCAPE { return .Stay }
         return d.repl_key(key)
     }
+    if d.ask_size_key(key) { return .Stay }
     if d.mode is .Ask | .Promote { return d.ask_key(key) }
     if d.cfg.hook_panel.is_none() && d.projects.detail.is_none() && d.can_ask() && (c == '?' || (c == '/' && key.mods == terminal.MOD_SHIFT))
         && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && key.kind == terminal.KEY_PRESS {
@@ -680,6 +681,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
             .Stay
         },
         .Mouse { kind, button, col, row, mods, .. } => {
+            if d.ask_size_mouse(kind, button, col, row, mods) { return .Stay }
             if kind == terminal.MOUSE_PRESS && button == 0 && mods == 0 && d.rail_click(col, row) is .Some(intent) { return intent }
             if (d.mode is .Read | .Write) && !d.voice.recording() {
                 if d.peek_mouse(kind, button, col) { return .Stay }

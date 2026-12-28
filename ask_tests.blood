@@ -4,6 +4,50 @@ priv fn quick_room() -> Room {
     Room { id: "ch-9", name: "why", ephemeral: true, visibility: "private", messages: [] }
 }
 
+test "Ask: resize respects bounds and editor word motion in the launcher and chat" {
+    let d = Desk.new(.Some(fixture(1)))
+    let app = tui.TestApp.new<Intent>(180, 54)
+    let _ = d.open_ask()
+    d.test_frame(mut app)
+    let mods = terminal.MOD_ALT | terminal.MOD_SHIFT
+    let right = tui.KeyEvent { code: terminal.KEY_RIGHT, mods }
+    let down = tui.KeyEvent { code: terminal.KEY_DOWN, mods }
+    let left = tui.KeyEvent { code: terminal.KEY_LEFT, mods }
+    let up = tui.KeyEvent { code: terminal.KEY_UP, mods }
+    for _ in 0u64..20u64 { let _ = d.key(left); let _ = d.key(up) }
+    assert d.ask_frame() == ui.tokens.Area.new(60, 19, 60, 16)
+    let _ = d.key(right)
+    let _ = d.key(down)
+    assert d.ask_frame() == ui.tokens.Area.new(57, 18, 66, 18)
+    d.ask.editor.set_text("first second")
+    let word = tui.KeyEvent { code: terminal.KEY_LEFT, mods: terminal.MOD_ALT }
+    let _ = d.key(word)
+    let _ = d.key(tui.KeyEvent { code: '!' })
+    assert d.ask.editor.text() == "first !second"
+    d.ask.update([Channel { id: "ch-9", name: .Some("why"), visibility: "private", ephemeral: true }])
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+    let _ = d.key(up)
+    assert d.ask.cursor == .Some(0) && d.ask_frame().h == 16
+    let .Some(.Ask { ticket, job: .Open(_) }) = d.plan_ask() else { assert false; return }
+    let _ = d.finish_ask(ticket, .Opened(quick_room()), 1)
+    for _ in 0u64..20u64 { let _ = d.key(right); let _ = d.key(down) }
+    d.test_frame(mut app)
+    assert d.ask_frame() == ui.tokens.Area.new(2, 1, 176, 52) && d.stream.width == 168
+    assert app.contains("Alt+Shift+←→↑↓ resize")
+    app.resize(80, 22)
+    d.test_frame(mut app)
+    assert d.ask_frame() == ui.tokens.Area.new(2, 1, 76, 20)
+    let _ = d.key(tui.KeyEvent { code: 'i' })
+    d.draft.set_text("first second")
+    let _ = d.key(left)
+    let _ = d.key(up)
+    let _ = d.key(word)
+    let _ = d.key(tui.KeyEvent { code: '!' })
+    d.test_frame(mut app)
+    assert d.mode is .Write && d.ask_frame() == ui.tokens.Area.new(5, 2, 70, 18)
+    assert app.contains("first !second") && d.stream.width == 62
+}
+
 test "Ask: question marks stay punctuation in editors, Esc returns to the room draft" {
     let d = Desk.new(.Some(fixture(1)), "/project")
     let q = tui.KeyEvent { code: '?' }
