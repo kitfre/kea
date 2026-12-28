@@ -833,7 +833,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 dispatch(cmd_ch, move cmd)
             }
             // Workers wake us on every reply. Only arm a timer while idle.
-            if d.hooks.active && d.hooks.wait is .Idle {
+            if d.hooks.active && d.hooks.wait is .Idle && !d.formatting() {
                 let poll_at = d.hooks.scan_at
                 if !d.projects.busy() && !d.hooks.changed.is_empty() {
                     poll_at = std.num.min(poll_at, d.hooks.quiet_at)

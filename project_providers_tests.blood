@@ -1,0 +1,118 @@
+namespace kea
+
+test "mixed providers compose; primary and selected plans are separate across review and refresh" {
+    provide { std.sys.MemFs } {
+        let root = "/code/probe"
+        std.sys.Fs.make_dir_all(root)?
+        for name in ["workspace.blood", "Cargo.toml", "bun.lock", "vite.config.mts", "MODULE.bazel", "WORKSPACE"] {
+            std.sys.write_text("$root/$name", "")?
+        }
+        std.sys.write_text("$root/package.json", r#"{"scripts":{"build":"example","typecheck":"x","lint":"x","fmt":"x"}}"#)?
+        std.sys.write_text("$root/Justfile", "test:\ncheck:\nformat:\nrelease:\n")?
+        let offer = inspect_project(root)?
+        assert offer.actions.len() == 19 && offer.evidence.contains("vite.config.mts")
+        assert offer.plan(.Test) is .Some(t) && t.id == "blood.test"
+        assert offer.plan(.Format) is .Some(f) && f.id == "cargo.format"
+        assert offer.plan(.Test, "just.test") is .Some(j) && j.argv == ["just", "test"]
+        assert offer.plan(.Test, "just.check").is_none()
+        assert offer.action("bun.check") is .Some(c) && c.argv == ["bun", "run", "typecheck"]
+        assert offer.action("bun.build") is .Some(b) && b.title == "Vite Build (Bun)" && b.argv == ["bun", "run", "build"]
+        assert offer.action("bun.test") is .Some(bt) && bt.argv == ["bun", "test"]
+        assert offer.action("bazel.check") is .Some(bc) && bc.argv == ["bazel", "build", "--nobuild", "//..."]
+        let d = ui_check_desk()
+        let _ = d.key(tui.KeyEvent { code: 'f' })
+        let _ = d.plan(.Project(.Inspect))
+        d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
+        for plan in offer.actions {
+            assert d.projects.detail is .Some(detail) && detail.action_id == plan.id
+            let _ = d.plan(.Project(.Next))
+        }
+        assert d.projects.detail is .Some(first) && first.action_id == "blood.check"
+        let _ = d.plan(.Project(.Previous))
+        let .Some(.RunProject { run_id, plan, .. }) = d.plan(.Project(.Run)) else { assert false; return }
+        assert plan.id == "just.format" && plan.argv == ["just", "format"]
+        d.projects.finished(run_id, .Ok(ProjectReport { status: "passed" }))
+        let _ = d.plan(.Project(.Refresh))
+        d.projects.inspected(d.projects.ticket, .Ok(move offer))
+        assert d.projects.detail is .Some(last) && last.action_id == "just.format"
+    }
+}
+
+test "JS tools use manager-specific argv, script priorities and declared dependencies only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/demo")?
+        std.sys.write_text("/demo/package.json", r#"{"devDependencies":{"typescript":"1","vite":"2","prettier":"3"}}"#)?
+        for lock in ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb"] {
+            std.sys.write_text("/demo/$lock", "")?
+            let offer = inspect_project("/demo")?
+            assert offer.evidence.contains("vite (package.json)")
+            let prefix = match lock {
+                "bun.lockb" => "bun x", "pnpm-lock.yaml" => "pnpm exec", "yarn.lock" => "yarn", _ => "npm exec --",
+            }
+            assert offer.plan(.Check) is .Some(c) && std.text.join(c.argv, " ") == "$prefix tsc --noEmit"
+            assert offer.plan(.Build) is .Some(b) && std.text.join(b.argv, " ") == "$prefix vite build"
+            assert offer.plan(.Format) is .Some(f) && std.text.join(f.argv, " ") == "$prefix prettier --write ."
+        }
+        std.sys.write_text("/demo/package.json", r#"{"dependencies":{"@biomejs/biome":"1","prettier":"1"},"scripts":{"test:unit":"x","test":"y"}}"#)?
+        let offer = inspect_project("/demo")?
+        assert offer.actions.len() == 2 && offer.actions[0].argv == ["bun", "run", "test"]
+        assert offer.actions[1].argv == ["bun", "x", "biome", "format", "--write", "."]
+    }
+}
+
+test "Just recipe discovery ignores private, attributed private, parameterized and non-recipe lines" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/demo")?
+        std.sys.write_text("/demo/.justfile", r#"# check:
+set shell := ["sh"]
+_check:
+  check:
+check arg:
+alias ci := other
+ci := "x"
+[private]
+lint:
+vet:
+clippy: vet
+-test:
+test x:
+tests:
+fmt := "x"
+format:
+[doc('example')]
+release:
+"#)?
+        let offer = inspect_project("/demo")?
+        assert offer.actions.len() == 4 && offer.actions[0].argv == ["just", "clippy"]
+        assert offer.actions[1].argv == ["just", "tests"] && offer.actions[2].argv == ["just", "release"]
+        assert offer.actions[3].argv == ["just", "format"]
+    }
+}
+
+test "project markers reject links, oversized reads and stale command arguments" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    provide { std.sys.MemFs, Cant.Scripted(calls, replies) } {
+        let root = "/code/kea"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/package.json", "{}")?
+        for name in ["Cargo.toml", "Justfile", "pnpm-lock.yaml", "vite.config.ts", "WORKSPACE"] {
+            std.sys.Fs.symlink("$root/package.json", "$root/$name")?
+            assert (try inspect_project(root)) is .Err(_)
+            std.sys.Fs.remove("$root/$name")?
+        }
+        for name in ["Justfile", "package.json"] {
+            std.sys.write_text("$root/$name", std.text.repeat(" ", 65537))?
+            assert (try inspect_project(root)) is .Err(_)
+            std.sys.Fs.remove("$root/$name")?
+        }
+        std.sys.write_text("$root/Justfile", "fmt:\n")?
+        let .Some(plan) = inspect_project(root)?.plan(.Format) else { assert false; return }
+        std.sys.write_text("$root/Justfile", "format:\n")?
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        assert replies.try_send(project_metadata(project_channel())) is .Ok(_)
+        assert (try client.validate_project("ch-7", root, .None, plan)) is .Err(_)
+    }
+}

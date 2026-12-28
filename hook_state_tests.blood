@@ -17,7 +17,7 @@ priv fn hook_snapshot(size: u64) -> Vec<HookFile> {
 }
 
 priv fn watch_load() -> HookReply {
-    .Loaded { source: HookSource { text: "fixture", builtin: false }, files: hook_snapshot(1), rules: [
+    .Loaded { offer: action_offer("/tmp/fixture"), source: HookSource { text: "fixture", builtin: false }, files: hook_snapshot(1), rules: [
         HookDecision { id: "save", event: "project/changed", once: false },
         HookDecision { id: "green", event: "check/finished", once: true },
         HookDecision { id: "named", event: "test/finished", once: true },
@@ -50,7 +50,7 @@ priv fn save_check(mut d: Desk, ms: u64, size: u64) -> str {
 }
 
 priv fn quota_watch(once: bool) -> HookReply {
-    .Loaded { source: HookSource { text: "quota", builtin: false }, files: [], rules: [
+    .Loaded { offer: action_offer("/tmp/fixture"), source: HookSource { text: "quota", builtin: false }, files: [], rules: [
         HookDecision { id: "low", event: "usage/changed", once },
     ] }
 }
@@ -121,7 +121,7 @@ test "hooks: a usage burst never evicts project results and a spent once rule st
     let d = watched_desk()
     let _ = d.toggle_hooks("/repo/demo", false)
     d.finish_hook(d.hooks.ticket, .Ok(quota_watch(true)), 0)
-    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, .Check) else { assert false; return }
+    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, blood_check()) else { assert false; return }
     let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, 1)
     for i in 0u64..12 {
         let quota = Quota { windows: [QuotaWindow { label: "Day", remaining: 11 - i }] }
@@ -198,7 +198,7 @@ test "hooks: a save during evaluation cancels Test without consuming its once ru
     let d = watched_desk()
     let _ = d.toggle_hooks("/repo/demo", false)
     d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 0)
-    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, .Check) else { assert false; return }
+    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, blood_check()) else { assert false; return }
     let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, 1)
     let .Some(.Hook { ticket, job: .Evaluate { .. } }) = d.tick_hooks(2) else { assert false; return }
     let test_rule = HookDecision { id: "green", event: "check/finished", once: true, action: "run", value: "blood.test" }
@@ -213,10 +213,10 @@ test "hooks: edits cancel a queued Test behind a busy run; stale completion clea
     let d = watched_desk()
     let _ = d.toggle_hooks("/repo/demo", false)
     d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 0)
-    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, .Check) else { assert false; return }
+    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, blood_check()) else { assert false; return }
     let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, 1)
     let .Some(.Hook { ticket, .. }) = d.tick_hooks(2) else { assert false; return }
-    let .Some(.RunProject { run_id: busy, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, .Check) else { assert false; return }
+    let .Some(.RunProject { run_id: busy, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, blood_check()) else { assert false; return }
     let tests = HookDecision { id: "green", event: "check/finished", once: true, action: "run", value: "blood.test" }
     d.finish_hook(ticket, .Ok(.Evaluated([move tests])), 3)
     watch_scan(mut d, 1, 1)
@@ -234,7 +234,7 @@ test "hooks: agent results carry named tests, once notifications survive pause, 
     let _ = d.toggle_hooks("/repo/demo", false)
     d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 0)
     let caller = ProjectCaller { driver: .Pi, room: "ch-7", rev: 4, id: "pi", handle: "fern" }
-    let offer = ProjectActions { project: "demo", cwd: "/repo/demo", evidence: [], actions: [ProjectPlan { kind: .Test }] }
+    let offer = ProjectActions { project: "demo", cwd: "/repo/demo", evidence: [], actions: [blood_test()] }
     assert d.projects.query("agent", .Request { caller, offer, kind: .Test }) is .Ok(_)
     let report = ProjectReport { status: "passed", tests: [HookTest { name: "demo.one", status: "passed" }] }
     let _ = d.apply(.ProjectFinished { run_id: "agent", response: .Ok(move report) }, 1)
@@ -245,7 +245,7 @@ test "hooks: agent results carry named tests, once notifications survive pause, 
     let loopback = HookDecision { id: "named", event: "test/finished", once: true, action: "run", value: "blood.check" }
     d.finish_hook(ticket, .Ok(.Evaluated([move loopback])), 3)
     assert d.hooks.disabled.is_empty() && d.tick_hooks(4).is_none()
-    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, .Test) else { assert false; return }
+    let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, blood_test()) else { assert false; return }
     let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, 5)
     let .Some(.Hook { ticket: next, .. }) = d.tick_hooks(6) else { assert false; return }
     d.status = "Send unconfirmed"
@@ -277,7 +277,7 @@ test "hooks: local failed Check cannot start tests, mismatched rules and old gen
     d.cfg.room_cursor = 3
     let _ = d.plan(.Project(.Inspect))
     d.projects.inspected(d.projects.ticket, .Ok(ProjectActions {
-        project: "demo", cwd: "/repo/demo", evidence: [], actions: [ProjectPlan { kind: .Check }],
+        project: "demo", cwd: "/repo/demo", evidence: [], actions: [blood_check()],
     }))
     let .Some(.RunProject { run_id, .. }) = d.plan(.Project(.Run)) else { assert false; return }
     let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "failed" }) }, 1)
@@ -290,7 +290,7 @@ test "hooks: local failed Check cannot start tests, mismatched rules and old gen
         HookDecision { id: "ghost", event: "check/finished", once: true, action: "notify", value: "bad" },
     ])), 3)
     assert d.tick_hooks(4).is_none() && d.hooks.disabled.is_empty() && d.hooks.notification.is_empty()
-    let .Some(.RunProject { run_id: old, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, .Check) else { assert false; return }
+    let .Some(.RunProject { run_id: old, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, blood_check()) else { assert false; return }
     let _ = d.toggle_hooks("/repo/demo", true)
     d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 5)
     let _ = d.apply(.ProjectFinished { run_id: move old, response: .Ok(ProjectReport { status: "passed" }) }, 6)
@@ -300,4 +300,59 @@ test "hooks: local failed Check cannot start tests, mismatched rules and old gen
     changed.workspaces_rev = 5
     d.refresh(move changed)
     assert !d.hooks.active && d.tick_hooks(500_000_000).is_none()
+}
+
+priv fn disk_scan(mut d: Desk, now: u64, baseline: bool = false) needs { std.sys.Fs } fails { Problem } {
+    let .Some(.Hook { ticket, job: .Scan { path } }) = d.tick_hooks(now) else { assert false; return }
+    assert (d.hooks.wait is .Rebaseline) == baseline
+    d.finish_hook(ticket, .Ok(.Scanned(scan_hooks(path)?)), now)
+}
+
+test "Format writes are rebaselined before Check and never cause another save" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-format")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/src")?
+        let file = tmp.join("src/main.rs")?
+        std.sys.write_text("$root/Cargo.toml", "")?
+        std.sys.write_text(file, "initial")?
+        let room = fixture(1)
+        room.workspaces = [ChannelWorkspace { path: root.clone() }]
+        let d = Desk.new(.Some(move room))
+        let _ = d.toggle_hooks(root, false)
+        let save = HookDecision { id: "save", event: "project/changed", once: false, action: "run", value: "cargo.format" }
+        let check = HookDecision { id: "green", event: "format/finished", once: false, action: "run", value: "cargo.check" }
+        d.finish_hook(d.hooks.ticket, .Ok(.Loaded { offer: inspect_project(root)?, source: HookSource { text: "", builtin: false },
+            files: scan_hooks(root)?, rules: [save.clone(), check.clone()] }), 0)
+        std.sys.write_text(file, "fn main(){}")?
+        disk_scan(mut d, 400_000_000)?
+        disk_scan(mut d, 800_000_000)?
+        let .Some(.Hook { ticket, job: .Evaluate { event, .. } }) = d.tick_hooks(900_000_000) else { assert false; return }
+        assert event.paths == ["src/main.rs"]
+        d.finish_hook(ticket, .Ok(.Evaluated([move save])), 900_000_000)
+        disk_scan(mut d, 900_000_000)?
+        let .Some(.RunProject { run_id, plan, .. }) = d.tick_hooks(900_000_000) else { assert false; return }
+        assert plan.id == "cargo.format"
+        std.sys.write_text(file, "fn main() {}\n")?
+        assert d.tick_hooks(1_400_000_000).is_none() && d.hooks.changed.is_empty()
+        let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, 1_500_000_000)
+        assert d.hooks.events.is_empty()
+        assert changed_hooks(d.hooks.files, scan_hooks(root)?) == ["src/main.rs"]
+        disk_scan(mut d, 1_500_000_000, true)?
+        assert d.hooks.changed.is_empty() && d.hooks.files == scan_hooks(root)?
+        let .Some(.Hook { ticket: pass, job: .Evaluate { event: fmt, .. } }) = d.tick_hooks(1_500_000_000) else { assert false; return }
+        assert fmt.event == "format/finished" && fmt.status == "passed"
+        d.finish_hook(pass, .Ok(.Evaluated([move check])), 1_500_000_000)
+        disk_scan(mut d, 1_500_000_000)?
+        let .Some(.RunProject { run_id: next, plan: cmd, .. }) = d.tick_hooks(1_500_000_000) else { assert false; return }
+        assert cmd.id == "cargo.check"
+        let _ = d.apply(.ProjectFinished { run_id: next, response: .Ok(ProjectReport { status: "passed" }) }, 1_600_000_000)
+        let .Some(.Hook { ticket: done, job: .Evaluate { event: result, .. } }) = d.tick_hooks(1_600_000_000) else { assert false; return }
+        assert result.event == "check/finished"
+        d.finish_hook(done, .Ok(.Evaluated([])), 1_600_000_000)
+        disk_scan(mut d, 2_000_000_000)?
+        disk_scan(mut d, 2_600_000_000)?
+        assert d.hooks.active && d.hooks.changed.is_empty() && d.tick_hooks(2_700_000_000).is_none() && d.projects.hook_seq == 2
+    }
 }

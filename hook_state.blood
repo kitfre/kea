@@ -2,11 +2,13 @@ namespace kea
 
 // At most one load/scan/evaluation per generation. Project execution uses
 // the ordinary worker lane, so scans continue while a Check or Test runs.
-enum HookWait { Idle, Load, Scan, Evaluate { event: str, passed: bool, provider: str }, Superseded }
+enum HookWait { Idle, Load, Scan, Rebaseline, Evaluate { event: str, passed: bool, provider: str }, Superseded }
 
 struct Hooks {
     room: str = "", path: str = "", rev: u64 = 0,
     active: bool = false, loading: bool = false, builtin: bool = true,
+    format_on_save: bool = false, offer: Option<ProjectActions> = .None,
+    rebaseline: bool = false, after_format: Option<HookEvent> = .None,
     rules: Vec<HookDecision> = [], disabled: Vec<str> = [],
     history: Vec<str> = [], notice: str = "", notification: str = "",
     ticket: u64 = 0, wait: HookWait = .Idle,
@@ -64,6 +66,7 @@ fn Desk.toggle_hooks(mut d: Desk, path: str, reload: bool) -> Option<Command> {
         room: room.id.clone(), path: path.clone(), rev: room.workspaces_rev,
         active: true, loading: true, ticket, wait: .Load, notice: "Loading hooks…",
     }
+    h.format_on_save = same && d.hooks.format_on_save
     if same && !reload {
         h.disabled = d.hooks.disabled.clone()
         h.history = d.hooks.history.clone()
@@ -72,7 +75,7 @@ fn Desk.toggle_hooks(mut d: Desk, path: str, reload: bool) -> Option<Command> {
     if d.projects.current is .Some(r) { h.seen = r.receipt.run_id.clone() }
     d.hooks = move h
     let config = if d.extensions.dir.is_empty() { "" } else { std.path.join(d.extensions.dir, "hooks.janet") }
-    .Some(.Hook { ticket, job: .Load { path: path.clone(), config } })
+    .Some(.Hook { ticket, job: .Load { path: path.clone(), config, format_on_save: d.hooks.format_on_save } })
 }
 
 priv fn Hooks.accepts(h: Hooks, decision: HookDecision, event: str) -> bool {
@@ -98,11 +101,12 @@ priv fn Desk.hook_decisions(mut d: Desk, event: str, passed: bool, provider: str
             d.hooks.notification = d.hooks.notice.clone()
             d.hooks.notification_provider = provider.clone()
         } else if item.action == "run" && d.hooks.run.is_none() {
-            let check = event == "project/changed" && item.value == "blood.check"
-            let tests = event == "check/finished" && item.value == "blood.test" && passed && d.hooks.changed.is_empty()
-            if check || tests {
+            let .Some(offer) = d.hooks.offer else { continue }
+            let .Some(plan) = offer.action(item.value) else { continue }
+            let fresh = event == "project/changed" || (passed && d.hooks.changed.is_empty())
+            if fresh && hook_edge(event, plan.kind) {
                 // A save during debounce or VM evaluation can precede the next poll.
-                // Confirm the snapshot before acting on it, for Check and Test alike.
+                // Confirm the snapshot before acting on it, even for a passing completion.
                 d.hooks.run = .Some(item.clone())
                 d.hooks.scan_at = 0
             }
@@ -124,13 +128,20 @@ priv fn Hooks.scanned(mut h: Hooks, move files: Vec<HookFile>, now: u64) {
     }
 }
 
+fn Desk.formatting(d: Desk) -> bool {
+    d.projects.current is .Some(run) && run.kind is .Format && run.receipt.status == "running"
+        && run.path == d.hooks.path
+}
+
 fn Desk.finish_hook(mut d: Desk, ticket: u64, move reply: Result<HookReply, Problem>, now: u64) {
     if !d.watching_hooks() || ticket != d.hooks.ticket || d.hooks.wait is .Idle { return }
     let wait = std.mem.replace(mut d.hooks.wait, .Idle)
     match move reply {
         .Err(problem) => d.hooks.stop("Hooks stopped · ${problem.reason}"),
-        .Ok(.Loaded { source, files, rules }) => {
+        .Ok(.Loaded { offer, source, files, rules }) => {
             if !(wait is .Load) { d.hooks.stop("Unexpected hooks response"); return }
+            d.hooks.format_on_save = d.hooks.format_on_save && source.builtin && offer.plan(.Format).is_some()
+            d.hooks.offer = .Some(move offer)
             d.hooks.source = source.text
             d.hooks.builtin = source.builtin
             d.hooks.rules = move rules
@@ -140,6 +151,18 @@ fn Desk.finish_hook(mut d: Desk, ticket: u64, move reply: Result<HookReply, Prob
             d.hooks.record("Watching · ${d.hooks.rules.len()} rules")
         },
         .Ok(.Scanned(files)) => {
+            // A local or agent Format may overlap an already-issued scan.
+            if d.formatting() || d.hooks.rebaseline { return }
+            if wait is .Rebaseline {
+                d.hooks.files = move files
+                d.hooks.scan_at = now + 400_000_000
+                d.hooks.changed.clear()
+                d.hooks.run = .None
+                if std.mem.replace(mut d.hooks.after_format, .None) is .Some(event) {
+                    d.hooks.enqueue(move event)
+                }
+                return
+            }
             if !(wait is .Scan) { d.hooks.stop("Unexpected hooks response"); return }
             d.hooks.scanned(move files, now)
         },
@@ -153,17 +176,20 @@ fn Desk.finish_hook(mut d: Desk, ticket: u64, move reply: Result<HookReply, Prob
 
 fn Desk.tick_hooks(mut d: Desk, now: u64) -> Option<Command> {
     if !d.watching_hooks() || !(d.hooks.wait is .Idle) { return .None }
-    if now >= d.hooks.scan_at {
+    if d.formatting() { return .None }
+    if d.hooks.rebaseline || now >= d.hooks.scan_at {
         d.hooks.ticket += 1
-        d.hooks.wait = .Scan
+        d.hooks.wait = if d.hooks.rebaseline { .Rebaseline } else { .Scan }
+        d.hooks.rebaseline = false
         return .Some(.Hook { ticket: d.hooks.ticket, job: .Scan { path: d.hooks.path.clone() } })
     }
     if d.hooks.run.is_some() {
         if d.projects.busy() { return .None }
         let .Some(rule) = std.mem.replace(mut d.hooks.run, .None) else { return .None }
-        let kind = if rule.value == "blood.check" { ProjectKind.Check } else { ProjectKind.Test }
-        let cmd = d.projects.start_hook(d.hooks.room, d.hooks.path, d.hooks.rev, kind)
-        if kind is .Check { d.hooks.changed.clear() }
+        let .Some(offer) = d.hooks.offer else { return .None }
+        let .Some(plan) = offer.action(rule.value) else { return .None }
+        let cmd = d.projects.start_hook(d.hooks.room, d.hooks.path, d.hooks.rev, move plan)
+        if rule.event == "project/changed" { d.hooks.changed.clear() }
         if cmd.is_some() {
             d.hooks.notification = ""
             d.hooks.fired(rule)
@@ -178,11 +204,16 @@ fn Desk.tick_hooks(mut d: Desk, now: u64) -> Option<Command> {
         if d.hooks.changed.is_empty() || now < d.hooks.quiet_at || d.projects.busy() { return .None }
         HookEvent { event: "project/changed", paths: d.hooks.changed.clone() }
     }
+    if event.event == "project/changed" { event.paths.sort() }
     event.project = std.path.file_name(d.hooks.path) ?? return .None
     event.disabled = d.hooks.disabled.clone()
     d.hooks.ticket += 1
     d.hooks.wait = .Evaluate { event: event.event.clone(), passed: event.status == "passed", provider: event.provider.clone() }
-    .Some(.Hook { ticket: d.hooks.ticket, job: .Evaluate { source: d.hooks.source.clone(), event } })
+    let allowed = Vec.new<str>()
+    if d.hooks.offer is .Some(offer) {
+        for plan in offer.actions { if hook_edge(event.event, plan.kind) { allowed.push(plan.id.clone()) } }
+    }
+    .Some(.Hook { ticket: d.hooks.ticket, job: .Evaluate { source: d.hooks.source.clone(), event, allowed } })
 }
 
 priv fn Hooks.watches_usage(h: Hooks) -> bool {
@@ -230,19 +261,26 @@ fn Desk.hook_quota(mut d: Desk, provider: str, quota: Quota) {
 }
 
 fn Desk.hook_completion(mut d: Desk, id: str) {
-    if !d.watching_hooks() || d.hooks.seen == id { return }
+    if !d.watching_hooks() { return }
     let .Some(run) = d.projects.current else { return }
-    if run.receipt.run_id != id || run.room != d.hooks.room || run.path != d.hooks.path
-        || run.rev != d.hooks.rev || run.receipt.status == "running" { return }
+    if run.receipt.run_id != id || run.path != d.hooks.path || run.receipt.status == "running" { return }
+    // Writes affect the same checkout even across rooms or a reload. Only
+    // the original watch may receive the event, never a different room.
+    if run.kind is .Format { d.hooks.rebaseline = true }
+    if run.room != d.hooks.room || run.rev != d.hooks.rev || d.hooks.seen == id { return }
     d.hooks.seen = id.clone()
     d.hooks.notification = ""
     d.hooks.record("${run.kind.title()} · ${run.receipt.status}")
     // A stale completion has no report. Clear the last notification but
     // never feed a stale run to the callbacks.
     let .Some(report) = run.receipt.report else { return }
-    let name = match run.kind { .Check => "check/finished", .Test => "test/finished", .Build => "build/finished" }
-    d.hooks.enqueue(HookEvent {
+    let name = match run.kind { .Check => "check/finished", .Test => "test/finished", .Build => "build/finished", .Format => "format/finished" }
+    let event = HookEvent {
         event: name, status: report.status.clone(), message: report.message.clone(),
         failures: report.failures.clone(), tests: report.tests.clone(),
-    })
+    }
+    // No formatter write can reach changed_hooks: drain the previous job,
+    // then take a fresh snapshot before releasing the completion to Janet.
+    if run.kind is .Format { d.hooks.after_format = .Some(move event) }
+    else { d.hooks.enqueue(move event) }
 }

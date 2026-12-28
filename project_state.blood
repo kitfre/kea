@@ -7,7 +7,7 @@ enum ProjectIntent { Inspect, Next, Previous, Run, Refresh }
 enum ProjectMount { Offline, Standby, Ready }
 
 enum ProjectQuery {
-    Request { caller: ProjectCaller, offer: ProjectActions, kind: ProjectKind },
+    Request { caller: ProjectCaller, offer: ProjectActions, kind: ProjectKind, action_id: str = "" },
     Result { caller: ProjectCaller, run_id: str },
 }
 
@@ -22,7 +22,7 @@ enum ProjectAnswer {
 }
 
 @derive(std.Json)
-struct ProjectReceipt { run_id: str, status: str, action: str = "blood.check", report: Option<ProjectReport> = .None }
+struct ProjectReceipt { run_id: str, status: str, action: str, report: Option<ProjectReport> = .None }
 
 enum ProjectOrigin { Local, Hook, Agent(ProjectCaller) }
 
@@ -31,7 +31,7 @@ struct ProjectRun {
     path: str,
     origin: ProjectOrigin,
     receipt: ProjectReceipt,
-    kind: ProjectKind = .Check,
+    kind: ProjectKind, title: str,
     rev: u64 = 0,
     detached: bool = false,
 }
@@ -39,7 +39,7 @@ struct ProjectRun {
 struct ProjectDetail {
     room: str,
     path: str,
-    kind: ProjectKind = .Check,
+    action_id: str = "",
     offer: Option<ProjectActions> = .None,
     error: str = "",
     fresh: bool = false,
@@ -73,10 +73,10 @@ fn Projects.run_for(p: Projects, room: str, path: str, rev: u64) -> Option<view 
 
 // Consume the old plan and invalidate in-flight inspections. The fallback is
 // visible only after the receipt leaves the two-run cache.
-priv fn Projects.show_receipt(mut p: Projects, room: str, path: str, rev: u64, kind: ProjectKind) {
+priv fn Projects.show_receipt(mut p: Projects, room: str, path: str, rev: u64, action_id: str) {
     p.ticket += 1
     p.detail = .Some(ProjectDetail {
-        room: room.clone(), path: path.clone(), rev, kind, error: "Result expired · Esc to reopen",
+        room: room.clone(), path: path.clone(), rev, action_id: action_id.clone(), error: "Result expired · Esc to reopen",
     })
 }
 
@@ -85,9 +85,9 @@ priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
                        move origin: ProjectOrigin, move plan: ProjectPlan) -> (ProjectReceipt, Command) {
     let automated = origin is .Hook
     let caller: Option<ProjectCaller> = if origin is .Agent(agent) { .Some(agent.clone()) } else { .None }
-    let receipt = ProjectReceipt { run_id: id.clone(), status: "running", action: plan.kind.id() }
+    let receipt = ProjectReceipt { run_id: id.clone(), status: "running", action: plan.id.clone() }
     let run = ProjectRun {
-        room: room.clone(), path: path.clone(), rev, origin, kind: plan.kind, receipt: receipt.clone(),
+        room: room.clone(), path: path.clone(), rev, origin, kind: plan.kind, title: plan.title.clone(), receipt: receipt.clone(),
     }
     let prior = std.mem.replace(mut p.current, .Some(move run))
     // A burst of automatic Check → Test runs can finish between two agent
@@ -96,18 +96,18 @@ priv fn Projects.start(mut p: Projects, id: str, room: str, path: str, rev: u64,
         p.previous = move prior
     }
     if p.detail is .Some(d) && d.room == room && d.path == path && d.rev == rev && !d.detached {
-        p.show_receipt(room, path, rev, plan.kind)
+        p.show_receipt(room, path, rev, plan.id)
     }
     let command = Command.RunProject { run_id: id.clone(), room: room.clone(), path: path.clone(), rev, caller, plan }
     (move receipt, move command)
 }
 
 // No path, flags or arguments come from Janet. Like a local run this goes
-// through validate_project on the worker just before invoking Blood.
-fn Projects.start_hook(mut p: Projects, room: str, path: str, rev: u64, kind: ProjectKind) -> Option<Command> {
-    if p.busy() || kind is .Build { return .None }
+// through validate_project on the worker just before spawn.
+fn Projects.start_hook(mut p: Projects, room: str, path: str, rev: u64, move plan: ProjectPlan) -> Option<Command> {
+    if p.busy() || plan.kind is .Build { return .None }
     p.hook_seq += 1
-    let (_, cmd) = p.start("hook-${p.hook_seq}", room, path, rev, .Hook, ProjectPlan { kind })
+    let (_, cmd) = p.start("hook-${p.hook_seq}", room, path, rev, .Hook, move plan)
     .Some(move cmd)
 }
 
@@ -132,9 +132,9 @@ fn Projects.query(mut p: Projects, id: str, move query: ProjectQuery) -> Result<
             if p.previous is .Some(r) && r.owned_by(caller, run_id) { return .Ok((r.agent_receipt(), .None)) }
             .Err(move unavailable)
         },
-        .Request { caller, offer, kind } => {
+        .Request { caller, offer, kind, action_id } => {
             if p.busy() { return .Err(Problem { reason: "A project action is already running" }) }
-            let .Some(plan) = offer.plan(kind) else { return .Err(move unavailable) }
+            let .Some(plan) = offer.plan(kind, action_id) else { return .Err(move unavailable) }
             let (receipt, command) = p.start(id, caller.room, offer.cwd, caller.rev, .Agent(caller.clone()), move plan)
             .Ok((move receipt, .Some(move command)))
         },
@@ -174,7 +174,7 @@ fn Projects.reconcile(mut p: Projects, room: str, folders: Vec<ChannelWorkspace>
     if p.detail is .Some(d) && d.room == room && (d.rev != rev || !attached(folders, d.path)) {
         // Keep the modal until Esc so a key can't target an unseen folder.
         p.ticket += 1
-        p.detail = .Some(ProjectDetail { room: d.room.clone(), path: d.path.clone(), kind: d.kind, rev: d.rev,
+        p.detail = .Some(ProjectDetail { room: d.room.clone(), path: d.path.clone(), action_id: d.action_id.clone(), rev: d.rev,
             fresh: true, detached: true, error: "Attachment changed · Esc to return" })
     }
     if p.busy() && p.current is .Some(r) && r.room == room && (r.rev != rev || !attached(folders, r.path)) {
@@ -184,26 +184,18 @@ fn Projects.reconcile(mut p: Projects, room: str, folders: Vec<ChannelWorkspace>
     }
 }
 
-priv fn ProjectKind.adjacent(kind: ProjectKind, forward: bool) -> ProjectKind {
-    match kind {
-        .Check => if forward { .Test } else { .Build },
-        .Test => if forward { .Build } else { .Check },
-        .Build => if forward { .Check } else { .Test },
-    }
-}
-
 fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
     let .Some(room) = d.room else { return .None }
     if room.ephemeral || !(d.mode is .Config) || !(d.cfg.tab is .Room) { return .None }
     if intent is .Inspect | .Refresh {
-        let kind = ProjectKind.Check
+        let action_id = ""
         let path = if intent is .Inspect {
             if d.cfg.room_cursor < 2 || d.cfg.room_cursor >= room.attach_row() { return .None }
             room.workspaces[d.cfg.room_cursor - 2].path.clone()
         } else {
             let .Some(detail) = d.projects.detail else { return .None }
             if detail.room != room.id || !attached(room.workspaces, detail.path) || d.projects.busy() { return .None }
-            kind = detail.kind
+            action_id = detail.action_id.clone()
             detail.path.clone()
         }
         d.cfg.scroll = ConfigScroll {}
@@ -211,13 +203,13 @@ fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
         d.cfg.notice = ""
         if intent is .Inspect {
             if d.projects.run_for(room.id, path, room.workspaces_rev) is .Some(r) {
-                kind = r.kind
-                d.projects.show_receipt(room.id, path, room.workspaces_rev, kind)
+                action_id = r.receipt.action.clone()
+                d.projects.show_receipt(room.id, path, room.workspaces_rev, action_id)
                 return .None
             }
         }
         d.projects.ticket += 1
-        d.projects.detail = .Some(ProjectDetail { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), kind, fresh: intent is .Refresh })
+        d.projects.detail = .Some(ProjectDetail { room: room.id.clone(), rev: room.workspaces_rev, path: path.clone(), action_id, fresh: intent is .Refresh })
         return .Some(.InspectProject { ticket: d.projects.ticket, path })
     }
     let .Some(detail) = d.projects.detail else { return .None }
@@ -225,10 +217,16 @@ fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
     if intent is .Next | .Previous {
         if d.projects.run_for(room.id, detail.path, detail.rev).is_some() { return .None }
         let .Some(offer) = detail.offer else { return .None }
-        let kind = detail.kind.adjacent(intent is .Next)
-        if offer.cwd != detail.path || offer.plan(kind).is_none() { return .None }
+        if offer.cwd != detail.path || offer.actions.is_empty() { return .None }
+        let count = offer.actions.len()
+        let step = if intent is .Next { 1u64 } else { count - 1 }
         let detail = detail.clone()
-        detail.kind = kind
+        for i in 0..count {
+            if offer.actions[i].id == detail.action_id {
+                detail.action_id = offer.actions[(i + step) % count].id.clone()
+                break
+            }
+        }
         d.projects.detail = .Some(move detail)
         d.cfg.scroll = ConfigScroll {}
         d.cfg.project_shown = .None
@@ -237,7 +235,7 @@ fn Desk.plan_project(mut d: Desk, intent: ProjectIntent) -> Option<Command> {
     if !(intent is .Run) || d.projects.busy() || d.projects.run_for(room.id, detail.path, detail.rev).is_some() { return .None }
     let .Some(offer) = detail.offer else { return .None }
     if offer.cwd != detail.path { return .None }
-    let .Some(plan) = offer.plan(detail.kind) else { return .None }
+    let .Some(plan) = offer.action(detail.action_id) else { return .None }
     let path = detail.path.clone()
     let id = "local-${d.projects.ticket}"
     let (_, command) = d.projects.start(id, room.id, path, room.workspaces_rev, .Local, move plan)
@@ -250,7 +248,10 @@ fn Projects.inspected(mut p: Projects, ticket: u64, move response: Result<Projec
     if p.detail is .Some(d) && (d.offer.is_some() || !d.error.is_empty()) { return }
     let .Some(d) = std.mem.replace(mut p.detail, .None) else { return }
     match move response {
-        .Ok(offer) => if offer.cwd == d.path { d.offer = .Some(move offer) },
+        .Ok(offer) => if offer.cwd == d.path {
+            if !offer.actions.is_empty() && offer.action(d.action_id).is_none() { d.action_id = offer.actions[0].id.clone() }
+            d.offer = .Some(move offer)
+        },
         .Err(e) => d.error = e.reason,
     }
     p.detail = .Some(move d)

@@ -1,0 +1,38 @@
+namespace kea
+
+test "Cargo Build uses compiler-message primary spans without a Blood artifact" {
+    let plan = ProjectPlan { id: "cargo.build", provider: .Cargo, kind: .Build, title: "Cargo Build", argv: ["cargo", "build"] }
+    let row = r#"{"reason":"compiler-message","message":{"level":"error","message":"wrong\u001btype","spans":[
+{"file_name":"other.rs","line_start":1,"column_start":2},
+{"file_name":"src/lib.rs","line_start":5,"column_start":7,"is_primary":true}]}}"#
+    let stdout = std.text.repeat("${row.replace("\n", "")}\n", 10)
+    let report = parse_project(plan, .Exited { code: 101, stdout, stderr: "" })
+    assert report.status == "failed" && report.diagnostics.len() == 8
+    let diag = report.diagnostics[0]
+    assert diag.file == .Some("src/lib.rs") && diag.line == .Some(5) && diag.column == .Some(7)
+    assert !terminal.has_term_hazard(diag.text) && diag.text.contains("error")
+    let capture = ProjectCapture.Exited { code: 0, stdout: "", stderr: "" }
+    provide { ProjectRunner.Scripted(capture) } {
+        let built = run_project("/workspace/demo", plan)
+        assert built.status == "passed" && built.artifact.is_none()
+    }
+}
+
+test "Cargo test aggregates suites and exposes only unambiguous observations to hooks" {
+    let plan = ProjectPlan { id: "cargo.test", provider: .Cargo, kind: .Test, title: "Cargo Test", argv: ["cargo", "test"] }
+    let stdout = "test same ... ok\ntest result: ok. 3 passed; 0 failed; 0 ignored;\ntest same ... ok\ntest demo::red ... FAILED\ntest ignored ... ignored\ntest result: FAILED. 1 passed; 1 failed; 1 ignored;"
+    let report = parse_project(plan, .Exited { code: 101, stdout, stderr: "" })
+    assert report.status == "failed" && report.passed == .Some(4) && report.failed == .Some(1)
+    assert report.failures == ["demo::red"] && report.tests.len() == 1 && report.tests[0].name == "demo::red"
+}
+
+test "generic tools parse TypeScript and Bazel coordinates, and bound unlocated failures" {
+    let plan = ProjectPlan { id: "just.format", provider: .Just, kind: .Format, title: "Just Format (fmt)", argv: ["just", "fmt"] }
+    let report = parse_project(plan, .Exited { code: 1, stderr: "ERROR: lib/BUILD:23:4: broken\n", stdout: "src/app.tsx(4,9): unexpected\nsrc/test.ts:8:3: missing" })
+    assert report.status == "failed" && report.diagnostics.len() == 3
+    assert report.diagnostics[0].file == .Some("lib/BUILD") && report.diagnostics[0].line == .Some(23)
+    assert report.diagnostics[1].file == .Some("src/app.tsx") && report.diagnostics[1].column == .Some(9)
+    assert report.diagnostics[2].file == .Some("src/test.ts") && report.diagnostics[2].line == .Some(8)
+    let failed = parse_project(plan, .Exited { code: 2, stdout: "", stderr: std.text.repeat("bad", 500) })
+    assert failed.message.contains("bad") && failed.message.len() <= 512
+}

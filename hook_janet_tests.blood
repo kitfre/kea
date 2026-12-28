@@ -22,14 +22,16 @@ test "Janet hooks: reject malformed manifests and unauthorized effects before di
     }
 }
 
-test "Janet hooks: only changed can request Check and only check completion can request Test" {
-    for name in ["project/changed", "check/finished", "test/finished", "build/finished", "usage/changed"] {
+test "Janet hooks: only changed and Format can request Check and only check completion can request Test" {
+    for name in ["project/changed", "format/finished", "check/finished", "test/finished", "build/finished", "usage/changed"] {
         let event = HookEvent { event: name.clone(), provider: "codex" }
-        for action in ["blood.check", "blood.test"] {
+        let ids = Vec.new<str>()
+        for plan in action_offer("/tmp/fixture").actions { if hook_edge(name, plan.kind) { ids.push(plan.id.clone()) } }
+        for action in ["blood.check", "blood.test", "blood.build", "other.check"] {
             let row = HookDecision { id: "next", event: name.clone(), once: false, action: "run", value: action.clone() }
-            let allowed = (name == "project/changed" && action == "blood.check") || (name == "check/finished" && action == "blood.test")
+            let allowed = ((name == "project/changed" || name == "format/finished") && action == "blood.check") || (name == "check/finished" && action == "blood.test")
             provide { HookRunner.Answer("[${std.json.encode(row)}]") } {
-                assert ((try hook_program("[]", event)) is .Ok(_)) == allowed
+                assert ((try hook_program("[]", event, ids)) is .Ok(_)) == allowed
             }
         }
     }
@@ -60,15 +62,15 @@ test "Janet hooks: notify accepts one printable line up to 512 UTF-8 bytes" {
 test "Janet hooks: built-in manifest, changed paths and check notifications" {
     provide { std.sys.Host, HookRunner.Live } {
         if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
-        let source = default_hooks()
+        let source = default_hooks(check_offer(), false)
         let rules = hook_program(source, HookEvent {})?
         assert rules.len() == 2 && rules[0].id == "check-on-save" && rules[1].id == "notify-failure"
         assert rules[0].action.is_empty() && rules[1].action.is_empty()
-        let changed = hook_program(source, HookEvent { event: "project/changed", paths: ["src.blood"] })?
+        let changed = hook_program(source, HookEvent { event: "project/changed", paths: ["src.blood"] }, ["blood.check"])?
         assert changed[0].action == "run" && changed[0].value == "blood.check" && changed[1].action.is_empty()
         let failed = hook_program(source, HookEvent { event: "check/finished", project: "demo", status: "failed" })?
         assert failed[0].action.is_empty() && failed[1].action == "notify" && failed[1].value.contains("demo")
-        let passed = hook_program(source, HookEvent { event: "check/finished", status: "passed" })?
+        let passed = hook_program(source, HookEvent { event: "check/finished", status: "passed" }, ["blood.test"])?
         assert passed[1].action.is_empty() && passed[1].value.is_empty()
     }
 }
@@ -87,7 +89,7 @@ test "Janet hooks: keyword events, literal paths and named tests; never call on 
         assert changed[0].value == path && changed[2].action.is_empty()
         let multiline = HookEvent { event: "project/changed", paths: ["x\nλ.blood"] }
         assert (try hook_program(source, multiline)) is .Err(_)
-        let passed = hook_program(source, HookEvent { event: "check/finished", status: "passed" })?
+        let passed = hook_program(source, HookEvent { event: "check/finished", status: "passed" }, ["blood.test"])?
         assert passed[1].action == "run" && passed[1].value == "blood.test"
         let event = HookEvent { event: "test/finished", message: "green!", tests: [HookTest { name: "probe.beacon", status: "passed" }] }
         assert hook_program(source, event)?[2].value == "green!"
@@ -145,6 +147,27 @@ test "Janet hooks: malformed source, registration and effect shapes fail closed"
             "[(hooks/on :project/changed :bad (fn [e] false))]",
         ] {
             assert (try hook_program(source, HookEvent { event: "project/changed" })) is .Err(_)
+        }
+    }
+}
+
+
+test "built-in Format uses the primary formatter then Check only after success" {
+    provide { std.sys.Host, HookRunner.Live } {
+        if std.sys.which("cant-janet-runner", .BinaryOnly).is_none() { return }
+        let tmp = std.r#test.TempDir.with_prefix("kea-rules")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("Cargo.toml")?, "")?
+        std.sys.write_text(tmp.join("Justfile")?, "fmt:\ncheck:\n")?
+        let offer = inspect_project(tmp.path())?
+        let edit = HookEvent { event: "project/changed", paths: ["src/lib.rs"] }
+        assert hook_program(default_hooks(offer, false), edit, ["cargo.check"])?[0].value == "cargo.check"
+        let source = default_hooks(offer, true)
+        assert hook_program(source, edit, ["cargo.format"])?[0].value == "cargo.format"
+        for status in ["passed", "failed", "error"] {
+            let effect = hook_program(source, HookEvent { event: "format/finished", status: status.clone() }, ["cargo.check"])?
+            if status == "passed" { assert effect[1].value == "cargo.check" && effect[2].action.is_empty() }
+            else { assert effect[1].action.is_empty() && effect[2].action == "notify" }
         }
     }
 }

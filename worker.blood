@@ -249,7 +249,7 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
         },
         .RunProject { plan, run_id, room, path, rev, caller } => {
             let response: Result<ProjectReport, Problem> = try {
-                client.validate_project(room, path, caller, plan.kind, rev)?
+                client.validate_project(room, path, caller, plan, rev)?
                 .Ok(run_project(path, plan))
             } catch {
                 Problem { reason } => .Err(Problem { reason: move reason }),

@@ -87,7 +87,7 @@ test "agent project call dispatches once without input; expired calls and polls 
         d.projects.mount = .Ready
         let caller = ProjectCaller { driver: .Pi, id: "agent", room: "ch-7", handle: "fern", rev: 3 }
         let offer = ProjectActions { project: "demo", cwd: "/code/demo", evidence: ["package.blood"],
-            actions: [ProjectPlan { kind: .Test }] }
+            actions: [blood_test()] }
         let now = std.sys.Clock.now()
         for id in ["expired", "start"] {
             let deadline = if id == "expired" { now } else { now + 1_000_000_000 }

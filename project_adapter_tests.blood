@@ -130,30 +130,44 @@ test "project adapter: one start per named action; polling rechecks caller witho
         std.sys.write_text("/code/api/package.blood", "")?
         assert answers.try_send(.Rotation { call_id: "ask-Check", rotate: .Some(true) }) is .Ok(_)
         assert answers.try_send(.Project { call_id: "old", reply: .Err(Problem { reason: "late" }) }) is .Ok(_)
-        for expected in [ProjectKind.Check, .Test, .Build] {
-            let tool = match expected { .Check => "project/check", .Test => "project/test", .Build => "project/build" }
+        std.sys.write_text("/code/api/Cargo.toml", "")?
+        std.sys.write_text("/code/api/Justfile", "test:\n")?
+        for expected in [ProjectKind.Check, .Test, .Build, .Format] {
+            let tool = "project/${std.text.lower(expected.title())}"
+            let action = match expected { .Check => "blood.check", .Test => "just.test", .Build => "blood.build", .Format => "cargo.format" }
+            let arg = if expected is .Test { "api:just.test" } else { "api" }
             let id = "ask-${expected.title()}"
-            let driver = match expected { .Check => "pi", .Test => "agy", .Build => "codex" }
+            let driver = match expected { .Check => "pi", .Test => "agy", .Build | .Format => "codex" }
             assert replies.try_send(adapter_session(driver)) is .Ok(_)
             assert replies.try_send(metadata.clone()) is .Ok(_)
             assert replies.try_send(metadata.clone()) is .Ok(_)
-            let started = ProjectReceipt { run_id: id.clone(), action: expected.id(), status: "running" }
+            let started = ProjectReceipt { run_id: id.clone(), action: action.clone(), status: "running" }
             assert answers.try_send(.Project { call_id: id.clone(), reply: .Ok(move started) }) is .Ok(_)
             let result = adapter.response(.InvokeCapability {
-                call_id: id.clone(), tool_name: move tool, caller_session_id: .Some("agent"), args: .Str("api"),
+                call_id: id.clone(), tool_name: move tool, caller_session_id: .Some("agent"), args: .Str(move arg),
             })?
             let receipt = std.json.Cursor.new(result).field("value")?
             assert receipt.field("run_id")?.as_str()? == id && receipt.field("status")?.as_str()? == "running"
-            assert receipt.field("action")?.as_str()? == expected.id()
-            let .Ok(.ProjectCall { call_id, query: .Request { caller, offer, kind }, deadline }) = sink.try_recv() else {
+            assert receipt.field("action")?.as_str()? == action
+            let .Ok(.ProjectCall { call_id, query: .Request { caller, offer, kind, action_id }, deadline }) = sink.try_recv() else {
                 assert false; return
             }
             assert deadline == std.sys.Clock.now() + 1_000_000_000
             assert call_id == id && caller.room == "ch-7" && caller.id == "agent" && offer.cwd == "/code/api"
-            assert kind == expected && offer.plan(kind).is_some() && project_driver(driver) == .Some(caller.driver)
+            assert kind == expected && action_id == action && offer.plan(kind, action_id).is_some() && project_driver(driver) == .Some(caller.driver)
             assert sink.try_recv() is .Err(.Empty)
         }
 
+        // Neither a mismatched kind nor an absent ID may fall back to Blood.
+        for target in ["api:cargo.format", "api:missing.test"] {
+            assert replies.try_send(adapter_session("pi")) is .Ok(_)
+            assert replies.try_send(metadata.clone()) is .Ok(_)
+            assert replies.try_send(metadata.clone()) is .Ok(_)
+            let response = adapter.response(.InvokeCapability {
+                call_id: "wrong", tool_name: "project/test", caller_session_id: .Some("agent"), args: .Str(target.clone()),
+            })?
+            assert !std.json.Cursor.new(response).field("ok")?.as_bool()? && sink.try_recv() is .Err(.Empty)
+        }
         assert replies.try_send(adapter_session("codex")) is .Ok(_)
         assert replies.try_send(move metadata) is .Ok(_)
         let running = ProjectReceipt { run_id: "ask-Build", action: "blood.build", status: "running" }
@@ -202,7 +216,7 @@ test "Kea registers Project and Board tools under their exact guest paths" {
     }
     names.sort()
     assert names == ["board/digest", "board/friction", "board/receipt", "project/actions", "project/build",
-        "project/check", "project/result", "project/test"]
+        "project/check", "project/format", "project/result", "project/test"]
 }
 
 test "Board adapter: fresh member can write without a project; no caller means no RPC" {
@@ -280,7 +294,7 @@ test "Cant v2: dedicated adapter WS attaches first, answers Ping, tool and negot
         assert replies.try_send(adapter_session("pi")) is .Ok(_)
         let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room", members: ["agent"] }
         assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)
-        assert answers.try_send(.Project { call_id: "poll", reply: .Ok(ProjectReceipt { run_id: "run", status: "running" }) }) is .Ok(_)
+        assert answers.try_send(.Project { call_id: "poll", reply: .Ok(ProjectReceipt { run_id: "run", status: "running", action: "blood.check" }) }) is .Ok(_)
         assert answers.try_send(.Rotation { call_id: "rot", rotate: .Some(false) }) is .Ok(_)
         let mount = ProjectMount.Offline
         try { adapter.listen(mut mount, fd, client.endpoint()?, "fixture")?; assert false } catch {

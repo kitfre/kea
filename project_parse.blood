@@ -1,0 +1,138 @@
+namespace kea
+
+@derive(std.Json)
+priv struct CargoMessage { reason: str, message: CargoDiagnostic }
+
+@derive(std.Json)
+priv struct CargoDiagnostic { message: str, level: str = "", spans: Vec<CargoSpan> }
+
+@derive(std.Json)
+priv struct CargoSpan { file_name: str, line_start: u64, column_start: u64, is_primary: bool = false }
+
+priv fn cargo_messages(mut report: ProjectReport, stdout: str) {
+    for row in stdout.lines() {
+        let .Ok(record) = try std.json.decode<CargoMessage>(row) else { continue }
+        if record.reason != "compiler-message" { continue }
+        let msg = record.message
+        let text = if msg.level.is_empty() { msg.message.clone() } else { "${msg.level}: ${msg.message}" }
+        let diag = CheckDiagnostic { text: check_excerpt(text, 2048) }
+        for span in msg.spans {
+            if !span.is_primary && diag.file.is_some() { continue }
+            diag.file = .Some(check_excerpt(span.file_name, 512))
+            diag.line = .Some(span.line_start)
+            diag.column = .Some(span.column_start)
+            if span.is_primary { break }
+        }
+        report.diagnostics.push(move diag)
+        if report.diagnostics.len() == 8 { break }
+    }
+}
+
+priv fn cargo_summary(row: str) -> Option<(u64, u64)> {
+    let detail = row.strip_prefix("test result: ok. ") ?? (row.strip_prefix("test result: FAILED. ") ?? return .None)
+    let parts = detail.split("; ")
+    if parts.len() < 2 { return .None }
+    let green = parts[0].strip_suffix(" passed") ?? return .None
+    let red = parts[1].strip_suffix(" failed") ?? return .None
+    .Some((std.num.parse_u64(green) ?? return .None, std.num.parse_u64(red) ?? return .None))
+}
+
+// A workspace may contain several harnesses, even with overlapping test
+// names. Count all runs but don't publish ambiguous names to a named hook.
+priv fn cargo_tests(mut report: ProjectReport, stdout: str) {
+    let passed = 0u64
+    let failed = 0u64
+    let unique = Map.new<str, bool>()
+    let tests = Vec.new<HookTest>()
+    let remaining = 32u64 * 1024 - 2
+    let totals: Option<(u64, u64)> = .None
+    for row in stdout.lines() {
+        if cargo_summary(row) is .Some((green, red)) {
+            let (p, f) = totals ?? (0u64, 0u64)
+            totals = .Some((p.saturating_add(green), f.saturating_add(red)))
+            continue
+        }
+        let result = row.strip_prefix("test ") ?? continue
+        let split = std.text.rfind(result, " ... ") ?? continue
+        let name = result[0..split].clone()
+        let status = match result[split + 5..result.len()] {
+            "ok" => { passed += 1; "passed" },
+            "FAILED" => {
+                failed += 1
+                if report.failures.len() < 8 { report.failures.push(check_excerpt(name, 256)) }
+                "failed"
+            },
+            _ => continue,
+        }
+        if name.is_empty() || terminal.has_term_hazard(name) { continue }
+        if unique.contains(name) { unique.insert(name.clone(), false); continue }
+        if name.len() > remaining { continue }
+        let entry = HookTest { name: name.clone(), status }
+        let size = std.json.encode(entry).len() + 1
+        if size > remaining { continue }
+        remaining -= size
+        unique.insert(name.clone(), true)
+        tests.push(move entry)
+    }
+    for entry in move tests {
+        if unique.lookup(entry.name) ?? false { report.tests.push(move entry) }
+    }
+    if totals.is_some() || passed + failed > 0 {
+        let (passed, failed) = totals ?? (passed, failed)
+        report.passed = .Some(passed)
+        report.failed = .Some(failed)
+        report.message = "$passed passed · $failed failed"
+    }
+}
+
+// Match the numeric pair, not arbitrary colon-delimited prose. Treat all
+// paths as display-only data, including Bazel's absolute checkout paths.
+priv fn text_diagnostic(row: str) -> Option<CheckDiagnostic> {
+    let text = check_excerpt(row, 2048).trim()
+    let location = text.strip_prefix("ERROR: ") ?? text.clone()
+    for i in 1..location.len() {
+        let parens = location.byte(i) == '('
+        if !parens && location.byte(i) != ':' { continue }
+        let mid = location.skip_bytes(i + 1, std.text.is_ascii_digit)
+        if mid == i + 1 || mid == location.len() { continue }
+        if parens && location.byte(mid) != ',' || !parens && location.byte(mid) != ':' { continue }
+        let end = location.skip_bytes(mid + 1, std.text.is_ascii_digit)
+        if end == mid + 1 || (parens && (end == location.len() || location.byte(end) != ')')) { continue }
+        let line = std.num.parse_u64(location[i + 1..mid]) ?? continue
+        let column = std.num.parse_u64(location[mid + 1..end]) ?? continue
+        let file = location[0..i].trim()
+        if file.is_empty() || line == 0 || column == 0 { continue }
+        return .Some(CheckDiagnostic { text, file: .Some(move file), line: .Some(line), column: .Some(column) })
+    }
+    .None
+}
+
+priv fn text_diagnostics(mut report: ProjectReport, stream: str) {
+    if report.diagnostics.len() + report.failures.len() >= 8 { return }
+    for row in stream.lines() {
+        if text_diagnostic(row) is .Some(d) { report.diagnostics.push(move d) }
+        if report.diagnostics.len() + report.failures.len() >= 8 { break }
+    }
+}
+
+fn parse_project(plan: ProjectPlan, move capture: ProjectCapture) -> ProjectReport {
+    let (code, stdout, stderr) = match move capture {
+        .Error(reason) => return ProjectReport { status: "error", message: check_excerpt(reason, 512) },
+        .Exited { code, stdout, stderr } => (code, move stdout, move stderr),
+    }
+    let status = if code == 0 { "passed" } else { "failed" }
+    let report = ProjectReport { status: status.clone(), exit_code: .Some(code), message: "${plan.title} $status (exit $code)" }
+    let compiler = plan.provider is .Cargo && (plan.kind is .Check | .Build)
+    if compiler { cargo_messages(mut report, stdout) }
+    if plan.provider is .Cargo && plan.kind is .Test { cargo_tests(mut report, stdout) }
+    if !compiler {
+        text_diagnostics(mut report, stderr)
+        text_diagnostics(mut report, stdout)
+    }
+    if report.diagnostics.is_empty() && report.passed.is_none() {
+        let detail = if !stderr.trim().is_empty() { check_excerpt(stderr, 384) }
+            else if !compiler { check_excerpt(stdout, 384) } else { "" }
+        if !detail.is_empty() { report.message.push(": ${detail.trim()}") }
+    }
+    move report
+}

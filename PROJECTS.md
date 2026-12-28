@@ -1,8 +1,8 @@
 # Programmable projects in Kea
 
-**Implemented:** automatic discovery and Blood Check, Test and Build, from the TUI or a managed room agent, plus [local Janet hooks](#local-janet-hooks). See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
+**Implemented:** automatic discovery of Check, Test, Build and Format across Blood, Cargo, JS/TS, Bazel and Just, from the TUI or a managed room agent, plus [local Janet hooks](#local-janet-hooks). See [README.md](README.md) for keys. Custom providers and remote workers are proposals.
 
-Kea owns detection, execution, parsing and display. Cant exposes five Project tools and three [Board writes](README.md#board-and-notes) over one global adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
+Kea owns detection, execution, parsing and display. Cant exposes six Project tools and three [Board writes](README.md#board-and-notes) over one global adapter. No project-specific Cant code, installed prelude, new daemon, room prompt edits or changes to Cant's `workspaces/*` leases.
 
 ## What works now
 
@@ -29,9 +29,25 @@ In Janet, external tools live under `tools/` and results use JSON string keys. R
 (r "report")
 ```
 
-- **Actions** resolves a unique attached basename to `{project, cwd, evidence, actions}`. Kea checks the root path and marker metadata, not repository contents. `package.blood` and `workspace.blood` together still mean one set of recipes. No evidence means `actions: []`. Nothing runs. No caller-supplied path, flags or shell text.
-- **Check, Test and Build** start the named action immediately, without a confirmation prompt. The immediate reply has `run_id`, `action` (e.g. `blood.test`) and `status: "running"`. Run one command per call and poll the receipt for completion. Busy, unavailable or ambiguous targets fail instead of queuing work. Don't automatically retry an unconfirmed request.
-- **Result** reads a receipt, never starts a process. States are `running`, `stale`, `passed`, `failed` and `error`. A completed report contains `status`, optional `exit_code`, `diagnostics` and `message`. Test adds `passed`, `failed` and `failures` (bounded descriptions); a successful Build includes `artifact`. Optional fields can be null. Diagnostics carry `text` and optional `file`, `line`, `column`. Keep errors without locations. No automatic file opens, edits or chat posts.
+- **Actions** resolves a unique attached basename to `{project, cwd, evidence, actions}`. Kea checks root markers and reads bounded manifests, without executing code. `package.blood` and `workspace.blood` together still mean one set of recipes. No evidence means `actions: []`. Nothing runs. No caller-supplied path, flags or shell text.
+- **Check, Test, Build and Format** start the named action immediately, without a confirmation prompt. A bare folder name picks the first provider offering that kind. To choose another, pass `"demo:just.test"` to `project.test` or `"demo:cargo.format"` to `project.format`. A missing or wrong-kind ID fails without falling back. **Use trusted projects only:** all actions can run checkout code; Format can rewrite the entire project. The immediate reply has `run_id`, `action` (e.g. `blood.test`) and `status: "running"`. Run one command per call and poll the receipt for completion. Busy, unavailable or ambiguous targets fail instead of queuing work. Don't automatically retry an unconfirmed request.
+- **Result** reads a receipt, never starts a process. States are `running`, `stale`, `passed`, `failed` and `error`. A completed report contains `status`, optional `exit_code`, `diagnostics` and `message`. Blood and Cargo tests can add `passed`, `failed` and `failures` (bounded descriptions); only a successful Blood Build includes `artifact`. Optional fields can be null. Diagnostics carry `text` and optional `file`, `line`, `column`. Keep errors without locations. No automatic file opens, edits or chat posts.
+
+## Choosing an action
+
+Press `f` then `Enter` on a folder. `←` and `→` cycle through **all** detected actions. Review the title, evidence and exact command. Press `r` to run once. After a result, `r` reviews again before a second press can run. Providers compose in this order; `Cargo.toml` and `Justfile` can offer different tests in one checkout.
+
+| Root evidence | Actions, in order when available |
+| --- | --- |
+| `package.blood`, `workspace.blood` | Blood Check, Test, Build. No Blood formatter. |
+| `Cargo.toml` | `cargo check --message-format=json`, `cargo test`, `cargo build --release --message-format=json`, `cargo fmt --all` |
+| `package.json` | Package manager scripts or tools for Check, Test, Build and Format (below). |
+| `MODULE.bazel`, `WORKSPACE.bazel`, `WORKSPACE` | `bazel build --nobuild //...`, `bazel test //...`, `bazel build //...`, `buildifier -r .` |
+| `justfile`, `Justfile`, `.justfile` | `just` plus the first recognized public, top-level, argument-free recipe in each group: `check/ci/lint/typecheck/clippy/vet`, `test/tests`, `build/release`, `fmt/format`. No imports or aliases resolved. |
+
+Discovery rejects linked markers and reads only a regular `package.json` and Justfile (64 KiB each at most). It doesn't check tool installation. JS uses `bun.lock`/`bun.lockb`, then `pnpm-lock.yaml`, then `yarn.lock`, otherwise npm. The manager prefixes the action ID, e.g. `pnpm.check`. The first matching script wins: `check/typecheck/type-check/lint`, `test/test:unit`, `build`, `format/fmt/format:write`. Without one, Kea offers declared TypeScript (`tsc --noEmit`), Bun's `bun test`, Vite (`vite build` for a dependency or root config), and declared Biome or Prettier (write mode, whole project), as applicable. Package managers may fetch tools when run.
+
+Non-Blood commands have a 120 s limit (Build: 180 s). Kea uses their exit status, Cargo compiler JSON and test output, or bounded text with recognized file coordinates. A Build can update the project's normal output directory.
 
 ## Ownership and lifetime
 
@@ -53,7 +69,7 @@ The dedicated socket uses `AttachAdapter` with global scope and a unique ID. One
 
 **Dispatch.** `Desk` owns a single running slot and the previous receipt in memory. A managed agent’s request returns a running receipt and dispatches one typed command; polling never dispatches work. Agent requests do not depend on the visible room, selection or any keystroke. The UI shows who started the run. Only the requesting session in the original room can poll it. Local runs use `r` on the displayed plan and aren’t shared with agents. A stale keypress can’t rerun a result that arrived after the last paint.
 
-**Execution.** The worker revalidates the caller (including driver), attachment revision (`workspacesRev`), path, markers and selected action immediately before spawn. Detach/reattach invalidates a run, even at the same path. The checkout is mutable, not a sandbox or snapshot. Commands run in the displayed directory with null stdin, bounded stdout/stderr (1 MiB each) and a time limit. Quit joins running work. The UI and REPL get summaries and up to eight findings, not a raw log.
+**Execution.** The worker revalidates the caller (including driver), attachment revision (`workspacesRev`), path, markers, action ID and argv immediately before spawn. Detach/reattach invalidates a run, even at the same path. The checkout is mutable, not a sandbox or snapshot. Commands run in the displayed directory with null stdin, bounded stdout/stderr (1 MiB each) and a time limit. Quit joins running work. The UI and REPL get summaries and up to eight findings, not a raw log.
 
 - `blood check --json` (4 s): compiler diagnostics.
 - `blood test --json` (120 s): runs project code. Blood 0.0.19 counts cached passes in `passed`, not `executed`. Failed assertions include test names and details; refusals (including no matching tests) aren't passes.
@@ -72,11 +88,11 @@ Preserve the text. Extract optional file and 1-based line/column from a recogniz
 
 ## Local Janet hooks
 
-**Try it without a config file.** In a normal room press `f`, pick a trusted Blood folder, `h` → `Space`. Wait for **Watching · built-in**. The first scan is a baseline, not a run. Save a root `.blood` file; a burst of edits should give you one Check. Try a type error, then fix it. `f` → `Enter` on that folder shows diagnostics. `f` → `h` shows the loaded rules and recent activity, newest first. No chat posts.
+**Try it without a config file.** In a normal room press `f`, pick a trusted Blood folder, `h` → `Space`. Wait for **Watching · built-in**. The first scan is a baseline, not a run. Save a `.blood` file; a burst of edits should give you one Check. Try a type error, then fix it. `f` → `Enter` on that folder shows diagnostics. `f` → `h` shows the loaded rules and recent activity, newest first. No chat posts.
 
 - `Esc` leaves the panel. `Space` pauses or resumes from a new baseline; already dispatched commands finish normally. While watching, `r` rereads the rules and resets history and one-shot IDs. Fix a load error and press `Space` to try again.
 - The watch belongs to **one exact room, attachment revision and folder per window**, not to a basename or an agent. Watching another folder replaces it. Changing rooms, changing attachments, losing the feed or quitting stops it. A fresh window starts off. Use the Projects **Ready** window to observe agent actions; other windows don't receive its results.
-- Kea reads `$XDG_CONFIG_HOME/kea/hooks.janet` (default `~/.config/kea/hooks.janet`) on start, resume and reload. Absent means built-in Check on save and notify on failed Check. A file **replaces** the defaults; invalid rules stop the watch. Kea never loads hooks from a repository. Review [examples/hooks.janet](examples/hooks.janet) before copying: it can run **Test**, which executes checkout code as you.
+- Kea reads `$XDG_CONFIG_HOME/kea/hooks.janet` (default `~/.config/kea/hooks.janet`) on start, resume and reload. Absent means the first available Check on save and a notice on failure. While watching with built-ins, `f` toggles **Format on save** (off initially) when a formatter exists. This reloads the watch. Format runs first; only a pass starts Check, if offered. A failed Format notifies instead. A file **replaces** the defaults; invalid rules stop the watch. Kea never loads hooks from a repository. Review [examples/hooks.janet](examples/hooks.janet) before copying: custom rules can run **Test** and **Format** as you, independently of the built-in toggle.
 
 A file is a Janet expression returning a tuple of rules. This one checks edits and notifies once on the first successful Check:
 
@@ -88,12 +104,13 @@ A file is a Janet expression returning a tuple of rules. This one checks edits a
      (if (= status :passed) [:notify "Back to green!"])))]
 ```
 
-The second argument is a unique keyword ID (1–48 ASCII letters, digits, `-` or `_`). `hooks/once` is consumed when its effect fires, not when an event arrives. Pause/resume preserves fired IDs. Use `def`, `fn` and `if` rather than REPL macros like `defn` or `when`. Helpers can return closures; see the named-test example in the sample file. Return `nil` for no action. Any event can return `[:notify "text"]` (one nonblank line, ≤512 UTF-8 bytes). Notices stay local. For runs, only the following two edges are supported:
+The second argument is a unique keyword ID (1–48 ASCII letters, digits, `-` or `_`). `hooks/once` is consumed when its effect fires, not when an event arrives. Pause/resume preserves fired IDs. Use `def`, `fn` and `if` rather than REPL macros like `defn` or `when`. Helpers can return closures; see the named-test example in the sample file. Return `nil` for no action. Any event can return `[:notify "text"]` (one nonblank line, ≤512 UTF-8 bytes). Notices stay local. Use exact discovered IDs in `[:run :action-id]`. Only these transitions are allowed; Build can never be triggered by a hook:
 
 | Event | Data in addition to `:event` and `:project` (folder name) | Permitted run |
 | --- | --- | --- |
-| `:project/changed` | `:paths` — changed basenames, including creates and deletes | `[:run :blood.check]` |
-| `:check/finished` | `:status` — `:passed`, `:failed` or `:error`; `:message` | `[:run :blood.test]` only after a pass |
+| `:project/changed` | `:paths`, relative to the folder, including creates and deletes | Format or Check, e.g. `[:run :cargo.format]` |
+| `:format/finished` | `:status` and `:message` | Check only after a pass, e.g. `[:run :cargo.check]` |
+| `:check/finished` | `:status` — `:passed`, `:failed` or `:error`; `:message` | Test only after a pass, e.g. `[:run :blood.test]` |
 | `:test/finished` | Same, plus `:tests` (exact name → `:passed` or `:failed`) and `:failures` (display summaries) | None |
 | `:build/finished` | `:status`, `:message` | None |
 | `:usage/changed` | `:provider` (`"codex"` or `"agy"`), `:remaining` (minimum % across live windows) | None |
@@ -102,7 +119,7 @@ The second argument is a unique keyword ID (1–48 ASCII letters, digits, `-` or
 
 ### Execution and limits
 
-- `hook_files.blood` polls metadata about every 400 ms on a worker. Only non-hidden regular `.blood` files at the selected root count, not symlinks, nested packages or `.blood/` outputs. At most 4,096 directory entries. `hook_state.blood` waits 500 ms after the last observed change, coalesces saves during a run and rescans before dispatch. A newer observed save cancels a queued Test. This is a mutable checkout, not a file snapshot.
+- `hook_files.blood` polls metadata about every 400 ms on a worker. Watches source and config files through four directory levels (4,096 entries total). Skips symlinks, hidden directories, `node_modules`, `vendor`, `target`, `build`, `dist`, `out` and `bazel-*`. `hook_state.blood` waits 500 ms after the last observed change, coalesces saves during a run and rescans before dispatch. A newer observed save cancels queued follow-ups. During Format, polling pauses. Kea takes a new baseline before delivering `:format/finished`, so formatter writes do not trigger another Format. Edits made during that interval also become part of the baseline. This is a mutable checkout, not a file snapshot.
 - One matching run per event, in rule order. Local, agent and hook completions for this folder can produce events. The scheduler uses the same single slot and fresh pre-spawn validation as Projects. Consecutive hook runs reuse one receipt slot so they don't immediately evict an agent's result. History (12 entries) and pending completions (8) are in memory only.
 - `hook_janet.blood` runs the user file (≤16 KiB, ≤16 rules) in a fresh Pure VM via `cant-janet-runner --room-compute`. No live REPL bindings, filesystem tools, shells, agent calls or daemon writes. State is JSON data, never evaluated as code. The runner limits state to 64 KiB; Kea bounds execution to one second and output to 512 KiB. Kea validates effects and owns command arguments. A bad reply or timeout stops the watch; inspect the panel, fix the file and resume.
 
@@ -114,27 +131,9 @@ The second argument is a unique keyword ID (1–48 ASCII letters, digits, `-` or
 - [x] **Hooks:** isolated two-room terminal with real Blood and Janet. Five quick saves → one failing Check, then repair. Pause/resume without replay, reload Check → Test rules, one notification across two named passes, no further starts after a room switch. Simulated quota results exercise the Usage hook without probing accounts.
 - [x] **State and I/O:** exercise stale rendering, late replies, busy rejection, expired calls, polling without replay, attachment changes and lost adapter. Exercise timeout, simultaneous stdout/stderr, oversized output and parser drift. Run `blood check`, `blood test`, `blood lint *.blood`.
 
-## Design beyond Blood (proposed)
+## Future customization (proposed)
 
-The useful pipe is **result → ordinary data → next decision**. Filter errors, compare failed tests, render a private preview or hand a specific build artifact to a terminal tester. The customization examples below are sketches, not installed bindings.
-
-A **checkout** is one concrete attached folder on one host. Don't infer equivalence from a basename or Git remote. A **provider** offers actions from bounded root facts, produces plans and optionally parses captured output. Only the host executor runs processes. Keep this a small set of Blood functions until a second provider proves a shared interface worthwhile.
-
-### Automatic discovery, deliberate execution
-
-On attach, open or refresh, inspect the attached root off the UI thread. Start with filenames and bounded, regular-file reads via `std.sys.Fs`. Don't follow links outside the root, load code from the repo, run tool probes or scan the whole tree. Coalesce refreshes; discard replies for an old room, root or generation. An unrecognized folder is still a useful project.
-
-| Evidence at the selected root | Offers | Parsing strategy |
-| --- | --- | --- |
-| `package.blood` and/or `workspace.blood` | One Blood provider: check, test, build | Verify `--json` output against real success and failure fixtures; preserve raw output on drift. |
-| `Cargo.toml` | Cargo check, test, build | Cargo JSON diagnostics where available. Don't claim compiler messages are test results. |
-| `justfile`, `Justfile`, `.justfile` | Just provider; discover named recipes and required inputs | Prefer an explicit, reviewed `just --dump --dump-format json` import over inventing a Just parser. Detection alone runs nothing. Don't guess arguments or execute recipes to discover them. |
-
-**Compose providers, don't classify a repo as one language.** This repo's root is Blood, `extensions/` is another Blood workspace and `extensions/runtime/` is Rust. Keep them separate unless the user selects a subproject. A root build is not a promise to bootstrap `extensions/build.sh`.
-
-Keep `cargo.test` and `just.test` independently addressable. For unqualified `test`: explicit local choice → sole matching offer → ask. No silent tie-breaker. Cant's own `Justfile` clears inherited `CANT_*` variables before running tests; a bare `cargo test` isn't equivalent. Show the evidence and let the user remember a default per checkout. If it disappears, ask again.
-
-**Customization ladder:** use the defaults → remember an alias or hide an offer → define a local named action with literal argv and an existing parser → add a provider. Store choices in Kea's user config, not Cant. A checked-in recommendation is a proposal, not permission. Start with built-in Blood functions behind one contract. Prove a second parser can plug in without changing the UI or adapter before designing a package ABI.
+A checkout is one concrete folder on one host. Keep nested projects separate unless the user attaches them. A provider offers actions from bounded root facts and optionally parses captured output. Only the host executor runs processes. User preferences could remember a default per checkout or hide offers; checked-in suggestions would not constitute permission.
 
 ## What customization should cost
 
@@ -149,13 +148,12 @@ For this checkout I should be able to teach Kea a new action and make it the def
 }
 ```
 
-Now `(project/build "kea")` and **Build** both propose the release command. `blood.build` still means the built-in action. Use a provider only when a new detector or parser is needed.
+Under this proposal, `(project/build "kea")` and **Build** would both propose the release command. `blood.build` still means the built-in action. Use a provider only when a new detector or parser is needed.
 
 ## Later cuts
 
 | Cut | Smallest demo and decision | Likely Kea footprint |
 | --- | --- | --- |
-| **2 · Prove extensibility** | Add Cargo and Just. Exercise a real Cargo + Just collision, a remembered choice disappearing and an explicitly selected nested root. Add a custom action without touching Cant or REPL signatures. | New `project_cargo.blood`, `project_just.blood`, `project_prefs.blood`; extend provider, UI and fixture tests. ~300–550 lines. |
 | **3 · Make results travel** | Pipe failed tests into a private view. Run a built binary through a PTY worker. Change the binary underneath it and prove we don't test the wrong artifact. | Kea result, artifact and view modules; no new language-specific Cant calls. |
 | **4 · Distribute** | Run the same plan on a second host with an explicitly matched checkout. | Separate design review for worker transport, permissions, snapshot transfer and recovery. |
 

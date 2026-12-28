@@ -100,9 +100,9 @@ test "New Room shows folder picks in the 24-column dock and on a phone" {
 priv fn ui_project_offer() -> ProjectActions {
     ProjectActions { project: "probe", cwd: "/code/probe", evidence: ["package.blood"],
         actions: [
-            ProjectPlan { kind: .Check },
-            ProjectPlan { kind: .Test },
-            ProjectPlan { kind: .Build, build_dir: "/tmp/kea-build-12-34" },
+            blood_check(),
+            blood_test(),
+            blood_build("/tmp/kea-build-12-34"),
         ] }
 }
 

@@ -1,0 +1,145 @@
+namespace kea
+
+fn blood_check() -> ProjectPlan {
+    ProjectPlan { id: "blood.check", provider: .Blood, kind: .Check, title: "Blood Check", argv: ["blood", "check", "--json"] }
+}
+
+fn blood_test() -> ProjectPlan {
+    ProjectPlan { id: "blood.test", provider: .Blood, kind: .Test, title: "Blood Test", argv: ["blood", "test", "--json"] }
+}
+
+fn blood_build(dir: str) -> ProjectPlan {
+    ProjectPlan { id: "blood.build", provider: .Blood, kind: .Build, title: "Blood Build", build_dir: dir.clone(),
+        argv: ["blood", "build", "--release", "--json", "-o", "$dir/app"] }
+}
+
+// Probe a fixed list rather than enumerating the root. Check every candidate
+// (including lower priority aliases), but choose only the first regular file.
+priv fn ProjectActions.marker(mut offer: ProjectActions, names: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    let first = ""
+    for name in names {
+        let meta = try { std.sys.Fs.lstat(std.path.join(offer.cwd, name))? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail Problem { reason: "Cannot inspect $name" },
+        }
+        if meta.kind is .Symlink { fail Problem { reason: "Linked project marker: $name" } }
+        if meta.kind is .File {
+            if first.is_empty() { first = name.clone() }
+            offer.evidence.push(name.clone())
+        }
+    }
+    move first
+}
+
+priv fn ProjectActions.read_marker(offer: ProjectActions, name: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(offer.cwd, name), 64 * 1024)
+        ?? fail Problem { reason: "Cannot read $name (regular file, max 64 KiB)" }
+    std.bytes.Bytes.into_str(move bytes) ?? fail Problem { reason: "Invalid UTF-8 in $name" }
+}
+
+fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Problem } {
+    check_project_root(path)?
+    let project = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
+    let offer = ProjectActions { project, cwd: path.clone(), evidence: [], actions: [] }
+    if !offer.marker(["package.blood", "workspace.blood"])?.is_empty() {
+        // Choose a name without touching disk. Reserve it exclusively at launch.
+        let (pid, nonce) = std.sys.Fs.temp_seed(path)
+        offer.actions = [blood_check(), blood_test(), blood_build("/tmp/kea-build-$pid-$nonce")]
+    }
+    if !offer.marker(["Cargo.toml"])?.is_empty() {
+        offer.actions.push(ProjectPlan { id: "cargo.check", provider: .Cargo, kind: .Check, title: "Cargo Check", argv: ["cargo", "check", "--message-format=json"] })
+        offer.actions.push(ProjectPlan { id: "cargo.test", provider: .Cargo, kind: .Test, title: "Cargo Test", argv: ["cargo", "test"] })
+        offer.actions.push(ProjectPlan { id: "cargo.build", provider: .Cargo, kind: .Build, title: "Cargo Build", argv: ["cargo", "build", "--release", "--message-format=json"] })
+        offer.actions.push(ProjectPlan { id: "cargo.format", provider: .Cargo, kind: .Format, title: "Cargo Format", argv: ["cargo", "fmt", "--all"] })
+    }
+    if !offer.marker(["package.json"])?.is_empty() { offer.js_actions()? }
+    if !offer.marker(["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"])?.is_empty() {
+        offer.actions.push(ProjectPlan { id: "bazel.check", provider: .Bazel, kind: .Check, title: "Bazel Check", argv: ["bazel", "build", "--nobuild", "//..."] })
+        offer.actions.push(ProjectPlan { id: "bazel.test", provider: .Bazel, kind: .Test, title: "Bazel Test", argv: ["bazel", "test", "//..."] })
+        offer.actions.push(ProjectPlan { id: "bazel.build", provider: .Bazel, kind: .Build, title: "Bazel Build", argv: ["bazel", "build", "//..."] })
+        offer.actions.push(ProjectPlan { id: "bazel.format", provider: .Bazel, kind: .Format, title: "Bazel Format", argv: ["buildifier", "-r", "."] })
+    }
+    let just = offer.marker(["justfile", "Justfile", ".justfile"])?
+    if !just.is_empty() {
+        let source = offer.read_marker(just)?
+        offer.just_actions(source)
+    }
+    move offer
+}
+
+priv fn js_dependency(pkg: std.json.Value, name: str) -> bool {
+    for section in ["dependencies", "devDependencies"] {
+        if pkg.get_view(section) is .Some(deps) && deps.get_view(name).is_some() { return true }
+    }
+    false
+}
+
+priv fn js_command(pm: str, scripts: std.json.Value, names: Vec<str>, fallback: Vec<str>) -> Vec<str> {
+    for name in names {
+        if scripts.get_view(name) is .Some(script) && script.is_str() { return [pm.clone(), "run", name.clone()] }
+    }
+    if fallback.is_empty() { return [] }
+    let argv: Vec<str> = match pm {
+        "bun" => ["bun", "x"], "pnpm" => ["pnpm", "exec"], "yarn" => ["yarn"], _ => ["npm", "exec", "--"],
+    }
+    for arg in fallback { argv.push(arg.clone()) }
+    move argv
+}
+
+priv fn ProjectActions.js_actions(mut offer: ProjectActions) needs { std.sys.Fs } fails { Problem } {
+    let pkg = std.json.Value.parse(offer.read_marker("package.json")?) ?? fail Problem { reason: "Invalid package.json" }
+    let scripts = pkg.get("scripts") ?? .Null
+    let lock = offer.marker(["bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json"])?
+    let pm = match lock { "bun.lock" | "bun.lockb" => "bun", "pnpm-lock.yaml" => "pnpm", "yarn.lock" => "yarn", _ => "npm" }
+    let label = match pm { "bun" => "Bun", "yarn" => "Yarn", _ => pm.clone() }
+    let config = offer.marker(["vite.config.ts", "vite.config.js", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "vite.config.cts"])?
+    let vite = !config.is_empty() || js_dependency(pkg, "vite")
+    if vite && config.is_empty() { offer.evidence.push("vite (package.json)") }
+    for kind in [ProjectKind.Check, .Test, .Build, .Format] {
+        let argv: Vec<str> = match kind {
+            .Check => js_command(pm, scripts, ["check", "typecheck", "type-check", "lint"],
+                if js_dependency(pkg, "typescript") { ["tsc", "--noEmit"] } else { [] }),
+            .Test => {
+                let cmd = js_command(pm, scripts, ["test", "test:unit"], [])
+                if cmd.is_empty() && pm == "bun" { ["bun", "test"] } else { move cmd }
+            },
+            .Build => js_command(pm, scripts, ["build"], if vite { ["vite", "build"] } else { [] }),
+            .Format => js_command(pm, scripts, ["format", "fmt", "format:write"],
+                if js_dependency(pkg, "@biomejs/biome") { ["biome", "format", "--write", "."] }
+                else if js_dependency(pkg, "prettier") { ["prettier", "--write", "."] } else { [] }),
+        }
+        if argv.is_empty() { continue }
+        let title = if kind is .Build && vite { "Vite Build ($label)" } else { "$label ${kind.title()}" }
+        offer.actions.push(ProjectPlan { id: "$pm.${std.text.lower(kind.title())}", provider: .Js, kind, title, argv })
+    }
+}
+
+// Only literal, public, argument-free headers. Membership in a fixed allowlist
+// below also excludes option-like, private and otherwise invalid recipe names.
+priv fn ProjectActions.just_actions(mut offer: ProjectActions, source: str) {
+    let recipes = Set.new<str>()
+    let hidden = false
+    for row in source.lines() {
+        if row.is_empty() || row.starts_with("#") || row.starts_with(" ") || row.starts_with("\t") { continue }
+        if row.starts_with("[") {
+            if row.contains("private") { hidden = true }
+            continue
+        }
+        if hidden { hidden = false; continue }
+        let colon = row.find(":") ?? continue
+        if row[colon..row.len()].starts_with(":=") { continue }
+        recipes.insert(row[0..colon].trim())
+    }
+    for kind in [ProjectKind.Check, .Test, .Build, .Format] {
+        let names: Vec<str> = match kind {
+            .Check => ["check", "ci", "lint", "typecheck", "clippy", "vet"], .Test => ["test", "tests"],
+            .Build => ["build", "release"], .Format => ["fmt", "format"],
+        }
+        for name in names {
+            if !recipes.contains(name) { continue }
+            offer.actions.push(ProjectPlan { id: "just.${std.text.lower(kind.title())}", provider: .Just, kind,
+                title: "Just ${kind.title()} ($name)", argv: ["just", name.clone()] })
+            break
+        }
+    }
+}

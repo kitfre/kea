@@ -5,16 +5,17 @@ reading to see the folders. The first one is the primary folder.
 It's where the room REPL and new agents start. Agents already running
 stay where they started.
 
-Kea recognizes a Blood project by `package.blood` or `workspace.blood`
-at the root. You can run Check from the folder list to see compiler
-diagnostics. Test runs project code as you. Build produces a release
-binary under `/tmp`. Managed agents can request the same actions with
-`project.check`, `project.test` and `project.build`.
+Kea looks for Blood, Cargo, JavaScript or TypeScript (including Vite),
+Bazel and Just projects at the folder root. One folder can offer all
+of them. Kea reads markers without running project code. Use trusted
+folders: Check, Test, Build and Format can run code as you. **Format
+can rewrite files across the whole project.** Blood has no Format
+action. A Blood Build produces a release binary under `/tmp`.
 
 A hook is a rule that reacts to an event. Press `f` in a room and `h`
 on a folder to see Hooks. The built-in rules run Check after you save
-a Blood file and show a notice if Check fails. You can supply your own
-rules in `~/.config/kea/hooks.janet`.
+if a Check is available, and show a notice if it fails. You can supply
+your own rules in `~/.config/kea/hooks.janet`.
 
 ## Recognize a failed check
 
@@ -66,8 +67,8 @@ leaves its files on disk.
 
 ## Run a check by hand
 
-Pick a trusted Blood folder with `j` or `k` and press `Enter`. Use
-`←` and `→` to pick Check. Read the command and press `r` to run it
+Pick a trusted folder with `j` or `k` and press `Enter`. Use
+`←` and `→` to cycle through all actions and pick a Check. Read the command and press `r` to run it
 once. You can leave with `Esc` while it runs. On the result screen
 `r` brings the command back for review. A second `r` starts a new run.
 
@@ -75,21 +76,33 @@ Look for **REPL Ready** in Projects. A managed agent in this room can
 inspect a folder by its unique name with `project.actions`. The tools
 follow the agent's room even when you switch to another one.
 
-The agent's run commands start immediately. Ask for one run and the
-final report. The agent can poll `project.result` with the same
+`project.check`, `project.test`, `project.build` and `project.format`
+start immediately. A folder name selects the first available action of
+that kind, in the order above. To choose one explicitly, pass a name
+and ID, such as `"demo:just.test"` to `project.test`. JS IDs use the
+package manager: Bun, pnpm, Yarn or npm.
+
+Ask for one run and the final report. The agent can poll
+`project.result` with the same
 `run_id` until the job finishes. If the start reply goes missing,
 open the folder with `Enter` to see what ran before requesting another run.
 
 ## Watch a save
 
 On the folder press `h`. A custom `hooks.janet` replaces the built-in
-rules and can run Test. Review your rules before you press `Space`
+rules and can run Format or Test. Review your rules before you press `Space`
 to start watching.
 
 With the built-in rules, the first scan records what's there. Save a
-`.blood` file at the root of the project. Once edits pause, Kea runs
+source file, such as `src/main.rs` in a Cargo project. Once edits pause, Kea runs
 Check. Reopen `h` to read the history. `Space` pauses the watch.
 Changing rooms stops it.
+
+In the built-in watch, press `f` to toggle **Format on save**. It
+starts off. When a formatter is available, it can run before Check.
+Only a successful Format starts Check. Kea takes a fresh snapshot
+after formatting to avoid a loop. An edit you make during Format can
+be part of that snapshot too.
 
 While watching, `r` reloads your hook file. In the next chapter we'll
 look at the other features you can reload from inside Kea.

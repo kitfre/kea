@@ -95,13 +95,15 @@ REPL. Try `:book repl`, then `1` and `Enter` to run the first example.
 
 ### Projects and Hooks
 
-Press `f` to see attached folders or `+` in that list to attach one. On a
-Blood project, `Enter` shows Check, Test and Build. Review the command and
+Press `f` to see attached folders or `+` in that list to attach one. `Enter`
+shows actions for Blood, Cargo, JS/TS, Bazel and Just. Use `←` and `→`
+to choose Check, Test, Build or Format. Review the command and
 press `r` to run it. Managed agents can start these actions without a prompt.
-Use trusted checkouts: tests run as your user.
+Use trusted checkouts: actions run as you and Format rewrites files.
 
 Press `h` on a folder and `Space` to watch for changes. The default rules
-check saved Blood files. Kea reads `~/.config/kea/hooks.janet` when you start
+check saved sources. Press `f` while watching to opt into Format on save
+when available. Kea reads `~/.config/kea/hooks.janet` when you start
 watching. Press `r` to reload it. See [Projects and hooks](PROJECTS.md) for
 the event types, commands and agent tools.
 

@@ -10,7 +10,7 @@ priv fn routing_desk() -> Desk {
 
 priv fn check_offer() -> ProjectActions {
     ProjectActions { project: "demo", cwd: "/repo/demo", evidence: ["package.blood"],
-        actions: [ProjectPlan { kind: .Check }] }
+        actions: [blood_check()] }
 }
 
 priv fn check_agent() -> ProjectCaller { ProjectCaller { driver: .Pi, room: "ch-7", id: "agent", handle: "fern" } }
@@ -67,7 +67,7 @@ test "agent Build targets its own room even while viewing another; reattach disc
     let .Ok((receipt, .Some(.RunProject { plan, room, path, rev, .. }))) = d.projects.query("build", move request) else { assert false; return }
     assert receipt.action == "blood.build" && plan.output() == "/tmp/kea-build-3-1/app"
     assert room == "ch-7" && rev == 1 && path == "/repo/demo" && d.projects.running("ch-7") && !d.projects.running("ch-8")
-    assert d.projects.detail is .Some(detail) && detail.kind == .Check && d.projects.run_for("ch-8", path, 0).is_none()
+    assert d.projects.detail is .Some(detail) && detail.action_id.is_empty() && d.projects.run_for("ch-8", path, 0).is_none()
     let changes = Changes {}
     let updated = r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-7","visibility":"private","workspacesRev":2,"workspaces":[{"path":"/repo/demo"}]}}}"#
     changes.frame(updated, mut d, "kea-you", 0)?
@@ -80,8 +80,8 @@ test "agent Build targets its own room even while viewing another; reattach disc
 
 priv fn action_offer(dir: str) -> ProjectActions {
     let offer = check_offer()
-    offer.actions.push(ProjectPlan { kind: .Test })
-    offer.actions.push(ProjectPlan { kind: .Build, build_dir: dir.clone() })
+    offer.actions.push(blood_test())
+    offer.actions.push(blood_build(dir))
     move offer
 }
 
@@ -102,11 +102,11 @@ test "local Build keeps the reviewed output, locks selection and gets a new path
     assert path == "/repo/demo" && plan.kind == .Build && plan.output() == "/tmp/kea-build-1-1/app"
     assert d.projects.current is .Some(r) && r.receipt.action == "blood.build"
     let _ = d.plan(.Project(.Next))
-    assert d.projects.detail is .Some(detail) && detail.kind == .Build
+    assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build"
     d.projects.finished(run_id, .Ok(ProjectReport { status: "error" }))
     assert d.projects.current is .Some(r) && r.receipt.status == "error"
     let _ = d.plan(.Project(.Next))
-    assert d.projects.detail is .Some(detail) && detail.kind == .Build
+    assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build"
     let _ = d.plan(.Project(.Refresh))
     d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-1")))
     assert d.plan(.Project(.Run)).is_none()
@@ -130,13 +130,13 @@ test "agent Test replaces a fresh local selection, never falls back to Check or 
     d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
     let request = ProjectQuery.Request { caller: check_agent(), offer, kind: .Test }
     assert d.projects.query("test", move request) is .Ok((r, .Some(.RunProject { plan, .. }))) && r.action == "blood.test" && plan.kind == .Test
-    assert d.projects.detail is .Some(detail) && !detail.fresh && detail.kind == .Test
+    assert d.projects.detail is .Some(detail) && !detail.fresh && detail.action_id == "blood.test"
     assert d.projects.run_for("ch-7", "/repo/demo", 0) is .Some(run) && run.receipt.run_id == "test"
     d.refresh(fixture(1))
     d.projects.finished("test", .Ok(ProjectReport { status: "failed", message: "late" }))
     assert d.projects.query("poll", .Result { caller: check_agent(), run_id: "test" }) is .Ok((r, .None)) && r.status == "stale" && r.report.is_none()
     assert d.projects.query("new", request_check()) is .Ok(_)
-    assert d.projects.detail is .Some(detail) && detail.kind == .Test && detail.offer.is_none() && !detail.error.is_empty()
+    assert d.projects.detail is .Some(detail) && detail.action_id == "blood.test" && detail.offer.is_none() && !detail.error.is_empty()
     assert d.projects.run_for("ch-7", "/repo/demo", 0).is_none()
 }
 
@@ -146,8 +146,8 @@ test "automatic Check and Test keep the prior agent receipt but not its hook inp
     assert d.projects.query("agent-test", move req) is .Ok(_)
     let report = ProjectReport { status: "passed", tests: [HookTest { name: "demo.one", status: "passed" }] }
     d.projects.finished("agent-test", .Ok(move report))
-    for kind in [ProjectKind.Check, ProjectKind.Test] {
-        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 0, kind) else { assert false; return }
+    for plan in [blood_check(), blood_test()] {
+        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 0, plan.clone()) else { assert false; return }
         d.projects.finished(run_id, .Ok(ProjectReport { status: "passed" }))
     }
     let poll = ProjectQuery.Result { caller: check_agent(), run_id: "agent-test" }
@@ -175,6 +175,6 @@ test "receipt eviction never uncovers the original Build plan or a late inspecti
         d.projects.finished(id, .Ok(ProjectReport { status: "passed" }))
     }
     d.projects.inspected(ticket, .Ok(move offer))
-    assert d.projects.detail is .Some(detail) && detail.kind == .Build && detail.offer.is_none() && detail.error == "Result expired · Esc to reopen"
+    assert d.projects.detail is .Some(detail) && detail.action_id == "blood.build" && detail.offer.is_none() && detail.error == "Result expired · Esc to reopen"
     assert d.project_review().is_none() && d.plan(.Project(.Run)).is_none()
 }

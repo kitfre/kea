@@ -1,5 +1,13 @@
 # Review before copying to ~/.config/kea/hooks.janet. This replaces
 # the built-ins. Space starts watching only the folder selected in Projects.
+# For a trusted Cargo folder, replace :check-on-save below with these two
+# rules to write files on save. Use exact IDs from project.actions. The
+# built-in Format toggle does not control custom rules.
+# (hooks/on :project/changed :format-on-save (fn [e] [:run :cargo.format]))
+# (hooks/on :format/finished :after-format
+#   (fn [{:status status}]
+#     (if (= status :passed) [:run :cargo.check] [:notify "Format failed"])))
+
 (def tell-me-when-green
   (fn [name]
     (fn [{:tests tests}]

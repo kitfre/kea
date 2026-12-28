@@ -95,7 +95,7 @@ test "Cant: supported room agents get Board hints; only attached rooms get Proje
                 } else {
                     assert wire.field("driver")?.as_str()? == kind
                     assert hint.contains("project.actions (read-only)") && hint.contains("start immediately")
-                    assert hint.contains("project.check") && hint.contains("project.test") && hint.contains("project.build")
+                    assert hint.contains("project.check") && hint.contains("project.test") && hint.contains("project.build") && hint.contains("project.format")
                     assert hint.contains("project.result") && hint.contains("run_id") && hint.contains("don't resubmit a running or unconfirmed")
                 }
             }
@@ -198,7 +198,7 @@ test "Cant v2: sequenced channel_deleted revokes hooks, REPL and project attachm
     d.hooks.active = true
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
     assert d.nav.selected() == "ch-7"
-    d.projects.detail = .Some(ProjectDetail { room: "ch-7", path: "/first", kind: .Check })
+    d.projects.detail = .Some(ProjectDetail { room: "ch-7", path: "/first", action_id: "blood.check" })
     let changes = Changes {}
     changes.frame(r#"{"kind":"event","seq":82,"event":{"event":"channel_deleted","channel_id":"ch-7"}}"#, mut d, "you", 1)?
     assert changes.rail && changes.feed_seq == .Some(82)

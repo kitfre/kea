@@ -12,17 +12,22 @@ priv const PROJECT_CAPABILITIES: str = r#"[{
                 "properties":{"id":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}}}}}}}
 }, {
     "toolName":"project/check", "apiPath":["project","check"],
-    "description":"Start one Blood check immediately. Pass a unique attached folder name, not a path or flags. Returns running status and run_id. Poll project.result; never retry a running or unconfirmed request.",
+    "description":"Start check immediately. Pass a unique attached name or name:action_id (e.g. demo:cargo.check). Runs project code. Poll project.result with run_id; never retry an unconfirmed request.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
 }, {
     "toolName":"project/test", "apiPath":["project","test"],
-    "description":"Start Blood tests immediately. Pass a unique attached folder name, not a path or flags. Runs repository code. Poll project.result with run_id; never retry a running or unconfirmed request.",
+    "description":"Start test immediately. Pass a unique attached name or name:action_id (e.g. demo:cargo.test). Runs project code. Poll project.result with run_id; never retry an unconfirmed request.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
 }, {
     "toolName":"project/build", "apiPath":["project","build"],
-    "description":"Start a Blood release build immediately. Pass a unique attached folder name, not a path or flags. Poll project.result with run_id for the artifact path. Never retry an unconfirmed request. Does not run or install it.",
+    "description":"Start build immediately. Pass a unique attached name or name:action_id (e.g. demo:cargo.build). Runs project code. Poll project.result with run_id; never retry an unconfirmed request.",
+    "paramsSchema":{"type":"string"},
+    "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
+}, {
+    "toolName":"project/format", "apiPath":["project","format"],
+    "description":"Start format immediately. Pass a unique attached name or name:action_id (e.g. demo:cargo.format). Runs project code and rewrites files. Poll project.result with run_id; never retry an unconfirmed request.",
     "paramsSchema":{"type":"string"},
     "resultSchema":{"type":"object","required":["run_id","action","status"],"properties":{"run_id":{"type":"string"},"action":{"type":"string"},"status":{"type":"string"}}}
 }, {
@@ -238,7 +243,14 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
         "project/check" => .Some(.Check),
         "project/test" => .Some(.Test),
         "project/build" => .Some(.Build),
+        "project/format" => .Some(.Format),
         _ => fail Problem { reason: "Unknown project tool" },
+    }
+    let action_id = ""
+    if request.is_some() && (try std.text.rfind(arg, ":")) is .Ok(colon) {
+        action_id = arg[colon + 1..arg.len()].clone()
+        if action_id.is_empty() { fail Problem { reason: "Missing project action" } }
+        arg = arg[0..colon].clone()
     }
     if arg.is_empty() || arg == "." || arg == ".." || arg.contains("/") {
         fail Problem { reason: "Expected an attached folder name, not a path" }
@@ -248,12 +260,12 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
     let .Some(kind) = request else {
         let ProjectActions { project, cwd, evidence, actions } = move offer
         let wire = Vec.new<WireProjectAction>()
-        for plan in actions { wire.push(WireProjectAction { id: plan.kind.id(), argv: plan.argv() }) }
+        for plan in move actions { wire.push(WireProjectAction { id: plan.id, argv: plan.argv }) }
         return project_value(id, WireProjectActions { project, cwd, evidence, actions: wire })
     }
-    if offer.plan(kind).is_none() { fail Problem { reason: "${kind.title()} unavailable" } }
-    let receipt = a.query(id, .Request { caller, offer, kind })?
-    if receipt.action != kind.id() { fail Problem { reason: "Unexpected project action" } }
+    let .Some(plan) = offer.plan(kind, action_id) else { fail Problem { reason: "${kind.title()} unavailable" } }
+    let receipt = a.query(id, .Request { caller, offer, kind, action_id: plan.id.clone() })?
+    if receipt.action != plan.id { fail Problem { reason: "Unexpected project action" } }
     project_value(id, move receipt)
 }
 

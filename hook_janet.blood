@@ -1,12 +1,22 @@
 namespace kea
 
-fn default_hooks() -> str {
-    r#"[(hooks/on :project/changed :check-on-save
-   (fn [{:paths paths}]
-     (if (some (fn [p] (string/has-suffix? ".blood" p)) paths) [:run :blood.check])))
- (hooks/on :check/finished :notify-failure
-   (fn [{:project project :status status}]
-     (if (some (fn [s] (= s status)) [:failed :error]) [:notify (string project ": Blood check failed")])))]"#
+// Only Kea's fixed action IDs enter this source, never a script or recipe body.
+fn default_hooks(offer: ProjectActions, format_on_save: bool) -> str {
+    let source = "["
+    let check = offer.plan(.Check)
+    if format_on_save && offer.plan(.Format) is .Some(fmt) {
+        source.push("(hooks/on :project/changed :format-on-save (fn [e] [:run :${fmt.id}])) ")
+        if check is .Some(plan) {
+            source.push("(hooks/on :format/finished :check-after-format (fn [e] (if (= :passed (e :status)) [:run :${plan.id}]))) ")
+        }
+        source.push(r#"(hooks/on :format/finished :format-failure (fn [e]
+          (if (not= :passed (e :status)) [:notify (string (e :project) ": Format failed")]))) "#)
+    } else if check is .Some(plan) {
+        source.push("(hooks/on :project/changed :check-on-save (fn [e] [:run :${plan.id}])) ")
+    }
+    source.push(r#"(hooks/on :check/finished :notify-failure (fn [e]
+      (if (not= :passed (e :status)) [:notify (string (e :project) ": Check failed")]))) ]"#)
+    move source
 }
 
 // One fresh Pure VM. Only the configured rules are code. Filenames, test names
@@ -71,8 +81,8 @@ priv fn valid_hook_notice(text: str) -> bool {
 }
 
 // Validate the complete manifest before handing any effect to the scheduler.
-// The scheduler still checks that Check passed before starting Test.
-fn hook_program(source: str, event: HookEvent) -> Vec<HookDecision> needs { HookRunner } fails { Problem } {
+// The scheduler resolves exact IDs against the pinned offer and gates passes.
+fn hook_program(source: str, event: HookEvent, allowed: Vec<str> = []) -> Vec<HookDecision> needs { HookRunner } fails { Problem } {
     if event.event == "usage/changed" && (event.remaining > 100 || (event.provider != "codex" && event.provider != "agy")) {
         fail Problem { reason: "Invalid usage hook data" }
     }
@@ -86,7 +96,7 @@ fn hook_program(source: str, event: HookEvent) -> Vec<HookDecision> needs { Hook
         if ids.contains(rule.id) { fail Problem { reason: "Duplicate hook ID: ${rule.id}" } }
         ids.push(rule.id.clone())
         match rule.event {
-            "project/changed" | "check/finished" | "test/finished" | "build/finished" | "usage/changed" => (),
+            "project/changed" | "format/finished" | "check/finished" | "test/finished" | "build/finished" | "usage/changed" => (),
             _ => fail Problem { reason: "Unknown hook event" },
         }
         if rule.action.is_empty() && rule.value.is_empty() { continue }
@@ -94,8 +104,7 @@ fn hook_program(source: str, event: HookEvent) -> Vec<HookDecision> needs { Hook
             fail Problem { reason: "Unexpected effect from inactive hook" }
         }
         match rule.action {
-            "run" if rule.event == "project/changed" && rule.value == "blood.check" => (),
-            "run" if rule.event == "check/finished" && rule.value == "blood.test" => (),
+            "run" if allowed.contains(rule.value) => (),
             "notify" if valid_hook_notice(rule.value) => (),
             _ => fail Problem { reason: "Invalid hook effect: ${rule.id}" },
         }

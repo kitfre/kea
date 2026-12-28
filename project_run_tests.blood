@@ -21,14 +21,14 @@ priv fn check_fixture(script: str, timeout_ns: u64) -> ProjectCapture
     needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let temp = std.r#test.TempDir.with_prefix("kea-check")?
     defer std.r#test.TempDir.close_quiet(move temp)
-    let cmd = project_fixture(temp, ProjectPlan { kind: .Check }, script)?
+    let cmd = project_fixture(temp, blood_check(), script)?
     cmd.timeout_ns = timeout_ns
     capture_project(cmd)
 }
 
 test "project runner: check arguments, cwd, null stdin and separate pipes larger than a pipe buffer" {
     provide { std.sys.Host } {
-        assert project_command("/example", ProjectPlan { kind: .Check }).timeout_ns == 4_000_000_000
+        assert project_command("/example", blood_check()).timeout_ns == 4_000_000_000
         let script = r#"[ "$#" = 2 ] && [ "$1" = check ] && [ "$2" = --json ] || exit 1
 [ "$0" -ef ./fixture ] && [ /dev/null -ef /proc/self/fd/0 ] || exit 2
 printf '%131072s' out
@@ -55,7 +55,7 @@ test "project runner: Test launches only at the reviewed root and parses test co
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("kea-test")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let plan = ProjectPlan { kind: .Test }
+        let plan = blood_test()
         let script = r#"[ "$#" = 2 ] && [ "$1" = test ] && [ "$2" = --json ] && [ "$0" -ef ./fixture ] || exit 1
 printf '%s' '{"ok":true,"exit_code":0,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[],"refusals":[]}'"#
         let cmd = project_fixture(temp, plan, script)?
@@ -72,7 +72,7 @@ test "project runner: Build reserves the reviewed output once, never overwriting
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("kea-build")?
         defer std.r#test.TempDir.close_quiet(move temp)
-        let plan = ProjectPlan { kind: .Build, build_dir: temp.join("private output")? }
+        let plan = blood_build(temp.join("private output")?)
         let script = r#"[ "$#" = 5 ] && [ "$1" = build ] && [ "$2" = --release ] && [ "$3" = --json ] && [ "$4" = -o ] || exit 1
 printf 'built' >> "$5"
 printf '%s' '{"ok":true,"stage":"check","diagnostics":[]}'"#
@@ -92,7 +92,7 @@ test "project runner: a successful build reply alone cannot attest to an artifac
         for write in [":", r#": > "$5""#, r#"ln -s "$0" "$5""#] {
             let temp = std.r#test.TempDir.with_prefix("kea-build")?
             defer std.r#test.TempDir.close_quiet(move temp)
-            let plan = ProjectPlan { kind: .Build, build_dir: temp.join("out")? }
+            let plan = blood_build(temp.join("out")?)
             let script = "$write\nprintf '%s' '{\"ok\":true,\"stage\":\"check\",\"diagnostics\":[]}'"
             let cmd = project_fixture(temp, plan, script)?
             assert run_project_command(plan, cmd) is .Error(_)
@@ -101,7 +101,7 @@ test "project runner: a successful build reply alone cannot attest to an artifac
 }
 
 test "project runner: a zero exit with a malformed reply never reports an artifact" {
-    let plan = ProjectPlan { kind: .Build, build_dir: "/tmp/fixture" }
+    let plan = blood_build("/tmp/fixture")
     let capture = ProjectCapture.Exited { code: 0, stdout: "{}", stderr: "" }
     provide { ProjectRunner.Scripted(capture) } {
         let report = run_project("/example", plan)

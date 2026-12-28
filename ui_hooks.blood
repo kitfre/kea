@@ -40,12 +40,16 @@ fn Desk.hook_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.scroll = ConfigScroll { selection_hidden: true }
         return .Stay
     }
-    if c != ' ' && c != 'r' { return .Stay }
+    if c != ' ' && c != 'r' && c != 'f' { return .Stay }
     let .Some(shown) = d.cfg.hook_shown else { return .Stay }
     if d.cfg.scroll.top != 0 || d.cfg.scroll.selection_hidden || d.cfg.hook_shown != d.hook_target() { return .Stay }
-    if c == 'r' && shown.stage != .Watching { return .Stay }
+    if c != ' ' && shown.stage != .Watching { return .Stay }
+    if c == 'f' {
+        if !d.hooks.builtin || !(d.hooks.offer is .Some(o) && o.plan(.Format).is_some()) { return .Stay }
+        d.hooks.format_on_save = !d.hooks.format_on_save
+    }
     d.cfg.hook_shown = .None
-    .Hooks { reload: c == 'r' }
+    .Hooks { reload: c != ' ' }
 }
 
 fn hook_help(d: Desk) -> str {
@@ -76,9 +80,16 @@ fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64) needs { ActiveTheme 
     extension_text(mut v, width, status, if target.stage == .Watching { mint() } else { amber() })
     extension_text(mut v, width, terminal.sanitize_visible(target.path), soft())
     if target.stage is .Off | .Switch {
-        extension_text(mut v, width, "Space starts your hooks.janet, which may run Test.", amber())
+        extension_text(mut v, width, "Space starts your hooks.janet. It may run Test or rewrite files.", amber())
         extension_text(mut v, width, "If absent: built-in Check on save.", ink())
         return
+    }
+    if target.stage == .Watching && h.builtin {
+        if h.offer is .Some(offer) && offer.plan(.Format) is .Some(fmt) {
+            let state = if !h.format_on_save { "Off" } else if offer.plan(.Check).is_some() { "Format → Check" } else { "Format" }
+            extension_text(mut v, width, "f Format on save · $state", amber())
+            extension_text(mut v, width, "${fmt.title} rewrites files", soft())
+        } else { extension_text(mut v, width, "Format on save · No formatter", soft()) }
     }
     if !h.notice.is_empty() && (h.history.is_empty() || h.history[0] != h.notice) {
         extension_text(mut v, width, terminal.sanitize(h.notice), amber())

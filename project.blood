@@ -1,35 +1,33 @@
 namespace kea
 
 @derive(Copy, Eq)
-enum ProjectKind { Check, Test, Build }
-
-fn ProjectKind.id(k: ProjectKind) -> str {
-    match k { .Check => "blood.check", .Test => "blood.test", .Build => "blood.build" }
-}
+enum ProjectKind { Check, Test, Build, Format }
 
 fn ProjectKind.title(k: ProjectKind) -> str {
-    match k { .Check => "Check", .Test => "Test", .Build => "Build" }
+    match k { .Check => "Check", .Test => "Test", .Build => "Build", .Format => "Format" }
 }
 
+@derive(Copy, Eq)
+enum ProjectProvider { Blood, Cargo, Js, Bazel, Just }
+
 @derive(Eq)
-struct ProjectPlan { kind: ProjectKind, build_dir: str = "" }
+struct ProjectPlan {
+    id: str, provider: ProjectProvider, kind: ProjectKind, title: str, argv: Vec<str>, build_dir: str = "",
+}
 
 fn ProjectPlan.output(plan: ProjectPlan) -> str { "${plan.build_dir}/app" }
 
-fn ProjectPlan.argv(plan: ProjectPlan) -> Vec<str> {
-    match plan.kind {
-        .Check => ["blood", "check", "--json"],
-        .Test => ["blood", "test", "--json"],
-        .Build => ["blood", "build", "--release", "--json", "-o", plan.output()],
-    }
-}
-
 struct ProjectActions { project: str, cwd: str, evidence: Vec<str>, actions: Vec<ProjectPlan> }
 
-fn ProjectActions.plan(offer: ProjectActions, kind: ProjectKind) -> Option<ProjectPlan> {
+fn ProjectActions.plan(offer: ProjectActions, kind: ProjectKind, id: str = "") -> Option<ProjectPlan> {
     for plan in offer.actions {
-        if plan.kind == kind { return .Some(plan.clone()) }
+        if plan.kind == kind && (id.is_empty() || plan.id == id) { return .Some(plan.clone()) }
     }
+    .None
+}
+
+fn ProjectActions.action(offer: ProjectActions, id: str) -> Option<ProjectPlan> {
+    for plan in offer.actions { if plan.id == id { return .Some(plan.clone()) } }
     .None
 }
 
@@ -105,7 +103,7 @@ fn Client.project_actions(client: Client, caller: ProjectCaller, project: str) -
     inspect_project(room.project_root(project)?)?
 }
 
-fn Client.validate_project(client: Client, room_id: str, path: str, caller: Option<ProjectCaller>, kind: ProjectKind, rev: u64 = 0)
+fn Client.validate_project(client: Client, room_id: str, path: str, caller: Option<ProjectCaller>, plan: ProjectPlan, rev: u64 = 0)
     needs { Cant, std.sys.Fs } fails { Problem } {
     let member = ""
     if caller is .Some(requester) {
@@ -127,7 +125,12 @@ fn Client.validate_project(client: Client, room_id: str, path: str, caller: Opti
     }
     let offer = inspect_project(path)?
     // Inspection generates fresh names. Revalidate the recipe, not a new output path.
-    if offer.plan(kind).is_none() { fail Problem { reason: "${kind.title()} no longer available" } }
+    if offer.action(plan.id) is .Some(fresh) && fresh.provider == plan.provider && fresh.kind == plan.kind {
+        if fresh.provider is .Blood && fresh.kind is .Build {
+            if !plan.build_dir.is_empty() && blood_build(plan.build_dir) == plan { return }
+        } else if fresh.argv == plan.argv { return }
+    }
+    fail Problem { reason: "${plan.id} changed or no longer available" }
 }
 
 fn check_project_root(path: str) needs { std.sys.Fs } fails { Problem } {
@@ -140,27 +143,4 @@ fn check_project_root(path: str) needs { std.sys.Fs } fails { Problem } {
         let dir = std.sys.Fs.lstat(prefix) ?? fail Problem { reason: "Project root unavailable" }
         if !(dir.kind is .Dir) { fail Problem { reason: "Project root unavailable" } }
     }
-}
-
-fn inspect_project(path: str) -> ProjectActions needs { std.sys.Fs } fails { Problem } {
-    check_project_root(path)?
-    let project = std.path.file_name(path) ?? fail Problem { reason: "Invalid project root" }
-    let evidence = Vec.new<str>()
-    for marker in ["package.blood", "workspace.blood"] {
-        let meta = try { std.sys.Fs.lstat(std.path.join(path, marker))? } catch {
-            std.sys.IoError { kind: .NotFound, .. } => continue,
-            std.sys.IoError { .. } => fail Problem { reason: "Cannot inspect project markers" },
-        }
-        if meta.kind is .Symlink { fail Problem { reason: "Linked project marker" } }
-        if meta.kind is .File { evidence.push(marker.clone()) }
-    }
-    let actions = Vec.new<ProjectPlan>()
-    if !evidence.is_empty() {
-        // Choose a name without touching disk. The runner must create it exclusively at launch.
-        let (pid, nonce) = std.sys.Fs.temp_seed(path)
-        actions.push(ProjectPlan { kind: .Check })
-        actions.push(ProjectPlan { kind: .Test })
-        actions.push(ProjectPlan { kind: .Build, build_dir: "/tmp/kea-build-$pid-$nonce" })
-    }
-    ProjectActions { project, cwd: path.clone(), evidence, actions }
 }

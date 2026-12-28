@@ -28,30 +28,40 @@ struct HookDecision {
     action: str = "", value: str = "",
 }
 
+priv fn hook_edge(event: str, kind: ProjectKind) -> bool {
+    match event {
+        "project/changed" => kind is .Check | .Format,
+        "format/finished" => kind is .Check,
+        "check/finished" => kind is .Test,
+        _ => false,
+    }
+}
+
 // Pin the user's rules and establish the checkout baseline in one job.
 enum HookJob {
-    Load { path: str, config: str },
+    Load { path: str, config: str, format_on_save: bool },
     Scan { path: str },
-    Evaluate { source: str, event: HookEvent },
+    Evaluate { source: str, event: HookEvent, allowed: Vec<str> },
 }
 
 enum HookReply {
-    Loaded { source: HookSource, files: Vec<HookFile>, rules: Vec<HookDecision> },
+    Loaded { offer: ProjectActions, source: HookSource, files: Vec<HookFile>, rules: Vec<HookDecision> },
     Scanned(Vec<HookFile>),
     Evaluated(Vec<HookDecision>),
 }
 
 fn run_hook(move job: HookJob) -> HookReply needs { std.sys.Fs, HookRunner } fails { Problem } {
     match move job {
-        .Load { path, config } => {
+        .Load { path, config, format_on_save } => {
             let offer = inspect_project(path)?
-            if offer.actions.is_empty() { fail Problem { reason: "Hooks need a Blood project" } }
+            if offer.actions.is_empty() { fail Problem { reason: "No supported project actions" } }
             let source = read_hooks(config)?
-            let rules = hook_program(source.text, HookEvent { project: offer.project })?
+            if source.builtin { source.text = default_hooks(offer, format_on_save) }
+            let rules = hook_program(source.text, HookEvent { project: offer.project.clone() })?
             let files = scan_hooks(path)?
-            .Loaded { source, files, rules }
+            .Loaded { offer, source, files, rules }
         },
         .Scan { path } => .Scanned(scan_hooks(path)?),
-        .Evaluate { source, event } => .Evaluated(hook_program(source, event)?),
+        .Evaluate { source, event, allowed } => .Evaluated(hook_program(source, event, allowed)?),
     }
 }

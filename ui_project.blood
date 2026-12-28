@@ -4,13 +4,13 @@ namespace kea
 @derive(Eq)
 enum ProjectReview {
     Run { ticket: u64, path: str, plan: ProjectPlan },
-    Refresh { ticket: u64, path: str, run_id: str, kind: ProjectKind },
+    Refresh { ticket: u64, path: str, run_id: str, action_id: str },
 }
 
 priv fn ProjectDetail.review_plan(detail: ProjectDetail) -> Option<ProjectPlan> {
     let .Some(offer) = detail.offer else { return .None }
     if offer.cwd != detail.path { return .None }
-    offer.plan(detail.kind)
+    offer.action(detail.action_id)
 }
 
 fn Desk.project_review(d: Desk) -> Option<ProjectReview> {
@@ -18,8 +18,8 @@ fn Desk.project_review(d: Desk) -> Option<ProjectReview> {
     if detail.room != d.id() || d.projects.busy() { return .None }
     let ticket = d.projects.ticket
     if d.projects.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
-        if run.kind != detail.kind { return .None }
-        return .Some(.Refresh { ticket, path: detail.path.clone(), run_id: run.receipt.run_id.clone(), kind: run.kind })
+        if run.receipt.action != detail.action_id { return .None }
+        return .Some(.Refresh { ticket, path: detail.path.clone(), run_id: run.receipt.run_id.clone(), action_id: run.receipt.action.clone() })
     }
     if d.cfg.scroll.top != d.cfg.scroll.limit { return .None }
     let .Some(plan) = detail.review_plan() else { return .None }
@@ -61,7 +61,13 @@ fn Desk.project_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 fn project_help(d: Desk, cols: u64) -> str {
     if cols < 22 || d.cfg.scroll.height < 3 { return "Enlarge window" }
     let .Some(shown) = d.cfg.project_shown else {
-        return if d.cfg.scroll.top < d.cfg.scroll.limit { "PgDn more  Esc back" } else { "Esc back" }
+        if d.cfg.scroll.top < d.cfg.scroll.limit {
+            if cols >= 33 && d.projects.detail is .Some(detail) && detail.offer is .Some(o) && o.actions.len() > 1 {
+                return "←→ action  PgDn more  Esc back"
+            }
+            return "PgDn more  Esc back"
+        }
+        return "Esc back"
     }
     if shown is .Refresh { .. } {
         return if d.cfg.scroll.limit > 0 { "r Review again  PgUp/PgDn  Esc" } else { "r Review again  Esc back" }
@@ -92,7 +98,7 @@ fn ProjectRun.label(run: ProjectRun) -> str {
         "running" => "Running…", "passed" => "Passed", "failed" => "Failed", "stale" => "Stale", _ => "Error",
     }
     let source = if run.origin is .Hook { " · hook" } else { "" }
-    "${run.kind.title()} · $status$source"
+    "${run.title} · $status$source"
 }
 
 fn ProjectRun.tint(run: ProjectRun) -> tui.Color needs { ActiveTheme } {
@@ -110,27 +116,29 @@ fn draw_project(mut v: tui.View<Intent>, p: Projects, detail: ProjectDetail, wid
         if run.receipt.report is .Some(report) { project_report(mut v, report, width) }
         return
     }
-    let arrows = if detail.offer is .Some(o) && o.actions.len() > 1 { "   ←→ action" } else { "" }
-    extension_text(mut v, width, "${detail.kind.title()} · Local review$arrows", sky())
+    let reviewed = detail.review_plan()
+    let title = if reviewed is .Some(plan) { plan.title.clone() } else { "Project" }
+    extension_text(mut v, width, "$title · Local review", sky())
     extension_text(mut v, width, terminal.sanitize_visible(detail.path), ink())
     let .Some(offer) = detail.offer else {
         if detail.error.is_empty() { extension_text(mut v, width, "Inspecting folder…", soft()) }
         else { extension_text(mut v, width, terminal.sanitize(detail.error), rose()) }
         return
     }
-    let .Some(plan) = detail.review_plan() else {
-        extension_text(mut v, width, "No Blood ${detail.kind.title()} available", soft())
+    for marker in offer.evidence { extension_text(mut v, width, "Found ${terminal.sanitize_visible(marker)}", soft()) }
+    let .Some(plan) = reviewed else {
+        extension_text(mut v, width, "No project actions available", soft())
         return
     }
-    for marker in offer.evidence { extension_text(mut v, width, "Found ${terminal.sanitize_visible(marker)}", soft()) }
     let effect = match plan.kind {
-        .Check => "Local tool · may update state",
+        .Check => "Runs code; may update state",
         .Test => "Runs test code; may write files",
-        .Build => "Runs build code; writes a new binary. No install or launch.",
+        .Build => if plan.provider is .Blood { "Runs build code; writes a new binary. No install or launch." } else { "Runs build code; may write files" },
+        .Format => "Runs project code; rewrites files in place",
     }
     extension_text(mut v, width, effect, amber())
     let command = ""
-    for arg in plan.argv() {
+    for arg in plan.argv {
         if !command.is_empty() { command.push(" ") }
         command.push(terminal.sanitize_visible(arg))
     }

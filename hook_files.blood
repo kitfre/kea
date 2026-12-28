@@ -7,23 +7,50 @@ struct HookFile { name: str, stamp: std.sys.Stat }
 fn scan_hooks(path: str) -> Vec<HookFile> needs { std.sys.Fs } fails { Problem } {
     if path == "/" { fail Problem { reason: "Invalid hook root" } }
     check_project_root(path)?
-    let entries = std.sys.Fs.list(path) ?? fail Problem { reason: "Cannot list hook root" }
-    // Fs.list materializes the directory. Bound subsequent stats and never diff a truncated scan.
-    if entries.len() > 4096 { fail Problem { reason: "Too many entries in hook root" } }
     let files = Vec.new<HookFile>()
-    for entry in entries {
-        if !entry.name.ends_with(".blood") || entry.name.starts_with(".") { continue }
-        let stamp = try { std.sys.Fs.lstat(std.path.join(path, entry.name))? } catch {
-            std.sys.IoError { kind: .NotFound, .. } => continue,
-            std.sys.IoError { .. } => fail Problem { reason: "Cannot inspect hook source file" },
-        }
-        if stamp.kind is .File { files.push(HookFile { name: entry.name.clone(), stamp }) }
-    }
+    let remaining = 4096u64
+    scan_dir(path, "", 4, mut remaining, mut files)?
     files.sort_by { a, b => std.text.cmp(a.name, b.name) }
     move files
 }
 
-// Merge sorted scans, emitting each created, modified or removed basename once.
+priv fn hook_source(name: str) -> bool {
+    match name {
+        "BUILD" | "BUILD.bazel" | "MODULE.bazel" | "WORKSPACE" | "WORKSPACE.bazel" | "Justfile" | "justfile" | ".justfile" => return true,
+        _ => (),
+    }
+    let dot = std.text.rfind(name, ".") ?? return false
+    match name[dot..name.len()] {
+        ".blood" | ".rs" | ".toml" | ".ts" | ".tsx" | ".js" | ".jsx" | ".mjs" | ".cjs" | ".mts" | ".cts"
+        | ".json" | ".css" | ".html" | ".svelte" | ".vue" | ".bzl" => true,
+        _ => false,
+    }
+}
+
+priv fn scan_dir(path: str, prefix: str, depth: u64, mut remaining: u64, mut files: Vec<HookFile>)
+    needs { std.sys.Fs } fails { Problem } {
+    // Fs.list materializes one directory. Never diff a partial traversal.
+    let entries = std.sys.Fs.list(path) ?? fail Problem { reason: "Cannot list hook directory" }
+    if entries.len() > remaining { fail Problem { reason: "Too many entries in hook tree (max 4096)" } }
+    remaining -= entries.len()
+    for entry in entries {
+        let name = entry.name
+        let full = std.path.join(path, name)
+        let stamp = try { std.sys.Fs.lstat(full)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail Problem { reason: "Cannot inspect hook source file" },
+        }
+        if stamp.kind is .Dir && depth > 0 {
+            if name.starts_with(".") || name.starts_with("bazel-") || name == "node_modules" || name == "target"
+                || name == "dist" || name == "build" || name == "out" || name == "vendor" { continue }
+            scan_dir(full, "$prefix$name/", depth - 1, mut remaining, mut files)?
+        } else if stamp.kind is .File && hook_source(name) {
+            files.push(HookFile { name: "$prefix$name", stamp })
+        }
+    }
+}
+
+// Merge sorted scans, emitting each created, modified or removed path once.
 fn changed_hooks(before: Vec<HookFile>, after: Vec<HookFile>) -> Vec<str> {
     let names = Vec.new<str>()
     let i = 0u64
@@ -40,9 +67,9 @@ fn changed_hooks(before: Vec<HookFile>, after: Vec<HookFile>) -> Vec<str> {
 }
 
 fn read_hooks(config: str) -> HookSource needs { std.sys.Fs } fails { Problem } {
-    if config.is_empty() { return HookSource { text: default_hooks(), builtin: true } }
+    if config.is_empty() { return HookSource { text: "", builtin: true } }
     let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(config, 16 * 1024)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return HookSource { text: default_hooks(), builtin: true },
+        std.sys.IoError { kind: .NotFound, .. } => return HookSource { text: "", builtin: true },
         std.sys.IoError { .. } => fail Problem { reason: "Cannot read hooks.janet (regular file, max 16 KiB)" },
     }
     let text = std.bytes.Bytes.into_str(move bytes) ?? fail Problem { reason: "Invalid UTF-8 in hooks.janet" }

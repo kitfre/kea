@@ -27,11 +27,12 @@ test "Hooks on a phone: only the painted folder toggles, pauses and reloads" {
         assert on == .Hooks { reload: false } && d.key(space) == .Stay
         let .Some(.Hook { ticket, job: .Load { path, .. } }) = d.plan(on) else { assert false; return }
         assert path == "/fork/kea"
-        d.finish_hook(ticket, .Ok(.Loaded { source: HookSource { text: "", builtin: true }, files: [], rules: [
+        d.finish_hook(ticket, .Ok(.Loaded { offer: action_offer("/tmp/fixture"), source: HookSource { text: "", builtin: true }, files: [], rules: [
             HookDecision { id: "check-on-save", event: "project/changed", once: false },
             HookDecision { id: "check-failed", event: "check/finished", once: false },
         ] }), 0)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("No formatter") && d.key(tui.KeyEvent { code: 'f' }) == .Stay
         assert app.contains("Watching · built-in") && app.contains("check-on-save  project/changed")
         assert app.contains("check-failed  check/finished") && app.contains("Space pause  r reload")
         let pause = d.key(space)
@@ -47,7 +48,7 @@ test "Hooks on a phone: only the painted folder toggles, pauses and reloads" {
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         let resume = d.key(space)
         let .Some(.Hook { ticket: next, .. }) = d.plan(resume) else { assert false; return }
-        d.finish_hook(next, .Ok(.Loaded { source: HookSource { text: "", builtin: false }, files: [], rules: [] }), 1)
+        d.finish_hook(next, .Ok(.Loaded { offer: action_offer("/tmp/fixture"), source: HookSource { text: "", builtin: false }, files: [], rules: [] }), 1)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert app.contains("Watching · hooks.janet") && d.key(reload) == .Hooks { reload: true }
         assert d.key(reload) == .Stay
@@ -91,7 +92,7 @@ test "a passing Check clears the hook alert but preserves a send warning" {
         let app = tui.TestApp.new<Intent>(90, 12)
         let rule = HookDecision { id: "check-failed", event: "check/finished", once: false }
         d.hooks = Hooks { room: "ch-7", path: "/code/kea", rev: 4, active: true, scan_at: 100, rules: [rule.clone()] }
-        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/code/kea", 4, .Check) else { assert false; return }
+        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/code/kea", 4, blood_check()) else { assert false; return }
         let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "failed" }) }, 1)
         let .Some(.Hook { ticket, job: .Evaluate { .. } }) = d.tick_hooks(2) else { assert false; return }
         rule.action = "notify"
@@ -108,7 +109,7 @@ test "a passing Check clears the hook alert but preserves a send warning" {
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert !app.row(0).contains("Watching") && !app.contains("Blood check failed")
         d.hooks.room = "ch-7"
-        let .Some(.RunProject { run_id: next, .. }) = d.projects.start_hook("ch-7", "/code/kea", 4, .Check) else { assert false; return }
+        let .Some(.RunProject { run_id: next, .. }) = d.projects.start_hook("ch-7", "/code/kea", 4, blood_check()) else { assert false; return }
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert app.row(0).contains("Watching · kea") && app.contains("Check · Running… · hook")
         assert !app.contains("Blood check failed")
@@ -117,5 +118,32 @@ test "a passing Check clears the hook alert but preserves a send warning" {
         assert hints(d, false) == "Send failed" && d.hooks.notification.is_empty()
         d.status = ""
         assert !hints(d, false).contains("Blood check failed")
+    }
+}
+
+
+test "Format on save is opt-in for the painted built-in watch only" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/code/kea")?
+        std.sys.write_text("/code/kea/Cargo.toml", "")?
+        let d = Desk.new(.Some(hook_ui_room()))
+        let app = tui.TestApp.new<Intent>(64, 14)
+        let f = tui.KeyEvent { code: 'f' }
+        let _ = d.key(f)
+        let _ = d.key(tui.KeyEvent { code: 'h' })
+        let _ = d.toggle_hooks("/code/kea", false)
+        let loaded = HookReply.Loaded { offer: inspect_project("/code/kea")?, source: HookSource { text: "", builtin: true }, files: [], rules: [] }
+        d.finish_hook(d.hooks.ticket, .Ok(loaded.clone()), 0)
+        assert !d.hooks.format_on_save
+        for enabled in [true, false] {
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert app.contains("f Format on save") && app.contains("Cargo Format rewrites files")
+            assert app.contains(if enabled { "Off" } else { "Format → Check" })
+            let toggle = d.key(f)
+            assert d.key(f) == .Stay
+            assert d.plan(toggle) is .Some(.Hook { job: .Load { format_on_save, .. }, .. }) && format_on_save == enabled
+            d.finish_hook(d.hooks.ticket, .Ok(loaded.clone()), 1)
+            assert d.hooks.format_on_save == enabled
+        }
     }
 }

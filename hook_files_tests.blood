@@ -1,6 +1,6 @@
 namespace kea
 
-test "hook scans diff root Blood files and markers, ignoring generated trees and links" {
+test "hook scans diff nested sources and markers, ignoring generated trees and links" {
     provide { std.sys.MemFs } {
         let root = "/demo"
         std.sys.Fs.make_dir_all("/demo/.blood/build")?
@@ -10,7 +10,7 @@ test "hook scans diff root Blood files and markers, ignoring generated trees and
         }
         std.sys.Fs.symlink("/demo/base.blood", "/demo/link.blood")?
         let before = scan_hooks(root)?
-        assert changed_hooks([], before) == ["a.blood", "base.blood", "package.blood", "z.blood"]
+        assert changed_hooks([], before) == ["a.blood", "base.blood", "package.blood", "sub/nested.blood", "z.blood"]
         std.sys.Fs.remove("/demo/a.blood")?
         std.sys.Fs.remove("/demo/z.blood")?
         std.sys.write_text("/demo/workspace.blood", "")?
@@ -49,7 +49,7 @@ test "only absent hook config selects builtins; bad files fail closed" {
         let path = "/hooks.janet"
         assert read_hooks("")?.builtin
         let missing = read_hooks(path)?
-        assert missing.builtin && missing.text == default_hooks()
+        assert missing.builtin && missing.text.is_empty()
         let full = std.text.repeat("x", 16 * 1024)
         std.sys.write_text(path, full)?
         let custom = read_hooks(path)?
@@ -63,5 +63,19 @@ test "only absent hook config selects builtins; bad files fail closed" {
         }
         std.sys.Fs.write(path, [255u8])?
         assert (try read_hooks(path)) is .Err(_)
+    }
+}
+
+
+test "watch traverses four levels but skips links, hidden, build and vendor trees" {
+    provide { std.sys.MemFs } {
+        for dir in ["target", "node_modules", ".git", "bazel-out", "build", "vendor", "dist", "out", "a/b/c/d/e"] {
+            std.sys.Fs.make_dir_all("/demo/$dir")?
+            std.sys.write_text("/demo/$dir/skip.json", "")?
+        }
+        std.sys.Fs.symlink("/demo/a", "/demo/link")?
+        let names: Vec<str> = [".justfile", "BUILD.bazel", "a/b/c/d/deep.tsx", "a/lib.rs", "a/style.css", "site.vue"]
+        for name in names { std.sys.write_text("/demo/$name", "")? }
+        assert changed_hooks([], scan_hooks("/demo")?) == names
     }
 }

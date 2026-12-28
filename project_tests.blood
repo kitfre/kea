@@ -35,11 +35,11 @@ test "project actions: fresh Pi room membership, exact project, one set of recip
         assert found.project == "kea" && found.cwd == "/code/kea"
         assert found.evidence == ["package.blood", "workspace.blood"]
         assert found.actions.len() == 3 && found.actions[0].kind == .Check
-        assert found.actions[0].build_dir.is_empty() && found.actions[0].argv() == ["blood", "check", "--json"]
-        assert found.plan(.Test) is .Some(t) && t.build_dir.is_empty() && t.argv() == ["blood", "test", "--json"]
+        assert found.actions[0].build_dir.is_empty() && found.actions[0].argv == ["blood", "check", "--json"]
+        assert found.plan(.Test) is .Some(t) && t.build_dir.is_empty() && t.argv == ["blood", "test", "--json"]
         let .Some(build) = found.plan(.Build) else { assert false; return }
         assert build.output().starts_with("/tmp/kea-build-") && build.output().ends_with("/app")
-        assert build.argv() == ["blood", "build", "--release", "--json", "-o", build.output()]
+        assert build.argv == ["blood", "build", "--release", "--json", "-o", build.output()]
         assert (try std.sys.Fs.lstat(build.build_dir)) is .Err(_)
         assert replies.try_send(room.clone()) is .Ok(_)
         let other = client.project_actions(caller, "cant")?
@@ -47,7 +47,7 @@ test "project actions: fresh Pi room membership, exact project, one set of recip
 
         assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
         assert replies.try_send(move room) is .Ok(_)
-        client.validate_project("ch-7", found.cwd, .Some(move caller), .Test)?
+        client.validate_project("ch-7", found.cwd, .Some(move caller), blood_test())?
         for kind in ["list_sessions", "channel_read", "channel_read", "channel_read", "list_sessions", "channel_read"] {
             let .Ok(call) = calls.try_recv() else { assert false; return }
             let request = std.json.Cursor.new(call.line)
@@ -109,9 +109,9 @@ test "Project launch revalidates the requesting session, exact attachment and re
         std.sys.write_text("$root/package.blood", "")?
         let ch = project_channel()
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        client.validate_project("ch-7", root, .None, .Check)?
+        client.validate_project("ch-7", root, .None, blood_check())?
         assert replies.try_send(r#"{"type":"sessions","sessions":[]}"#) is .Ok(_)
-        let stale = try { client.validate_project("ch-7", root, .Some(caller.clone()), .Build)?; false } catch { Problem { .. } => true }
+        let stale = try { client.validate_project("ch-7", root, .Some(caller.clone()), blood_build("/tmp/kea-build-fixture"))?; false } catch { Problem { .. } => true }
         assert stale
 
         // Same session and room, but a different supported driver took over.
@@ -119,7 +119,7 @@ test "Project launch revalidates the requesting session, exact attachment and re
         switched.driver = .Codex
         assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        let handoff = try { client.validate_project("ch-7", root, .Some(move switched), .Check)?; false } catch { Problem { .. } => true }
+        let handoff = try { client.validate_project("ch-7", root, .Some(move switched), blood_check())?; false } catch { Problem { .. } => true }
         assert handoff && replies.try_recv() is .Ok(_)
 
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
@@ -128,17 +128,17 @@ test "Project launch revalidates the requesting session, exact attachment and re
         let changed = ch.clone()
         changed.workspaces[1].path = "/other/kea"
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
-        let swapped = try { client.validate_project("ch-7", root, .None, .Check)?; false } catch { Problem { .. } => true }
+        let swapped = try { client.validate_project("ch-7", root, .None, blood_check())?; false } catch { Problem { .. } => true }
         assert swapped
         changed.workspaces.push(ChannelWorkspace { path: root.clone() })
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
         let ambiguous = try { let _ = client.project_actions(caller, "kea")?; false } catch { Problem { .. } => true }
         assert ambiguous
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
-        client.validate_project("ch-7", root, .None, .Check)?
+        client.validate_project("ch-7", root, .None, blood_check())?
         assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
         assert replies.try_send(project_metadata(changed)) is .Ok(_)
-        let duplicate = try { client.validate_project("ch-7", root, .Some(move caller), .Test)?; false } catch { Problem { .. } => true }
+        let duplicate = try { client.validate_project("ch-7", root, .Some(move caller), blood_test())?; false } catch { Problem { .. } => true }
         assert duplicate
 
         std.sys.Fs.symlink(root, "/alias")?
@@ -146,7 +146,7 @@ test "Project launch revalidates the requesting session, exact attachment and re
         assert linked
         std.sys.Fs.symlink("$root/package.blood", "$root/workspace.blood")?
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        let symlinked = try { client.validate_project("ch-7", root, .None, .Check)?; false } catch { Problem { .. } => true }
+        let symlinked = try { client.validate_project("ch-7", root, .None, blood_check())?; false } catch { Problem { .. } => true }
         assert symlinked
     }
 }
@@ -169,18 +169,18 @@ test "Project actions bind discovery and launch to the attachment revision even 
         assert caller.rev == 5
         assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        client.validate_project("ch-7", root, .Some(caller.clone()), .Build, 5)?
+        client.validate_project("ch-7", root, .Some(caller.clone()), blood_build("/tmp/kea-build-fixture"), 5)?
 
         ch.workspaces_rev = 7
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
         let discovery = try { let _ = client.project_actions(caller, "kea")?; false } catch { Problem { .. } => true }
         assert discovery
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        let local = try { client.validate_project("ch-7", root, .None, .Build, 5)?; false } catch { Problem { .. } => true }
+        let local = try { client.validate_project("ch-7", root, .None, blood_build("/tmp/kea-build-fixture"), 5)?; false } catch { Problem { .. } => true }
         assert local
         assert replies.try_send(PROJECT_SESSIONS.clone()) is .Ok(_)
         assert replies.try_send(project_metadata(ch)) is .Ok(_)
-        let guest = try { client.validate_project("ch-7", root, .Some(move caller), .Test, 7)?; false } catch { Problem { .. } => true }
+        let guest = try { client.validate_project("ch-7", root, .Some(move caller), blood_test(), 7)?; false } catch { Problem { .. } => true }
         assert guest
     }
 }
