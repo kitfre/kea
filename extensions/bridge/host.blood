@@ -109,7 +109,7 @@ fn accept(bytes: [u8], grants: Grants, hook: kea_ext.Hook = .Render) -> kea_ext.
         check_label(panel.subtitle)?
         check_label(panel.footer)?
         if panel.lines.len() > 256 { fail .Limit }
-        for line in panel.lines { check_label(line, 512)? }
+        for line in panel.lines { check_label(line.text, 512)? }
     }
     if reply.view.setup is .Some(setup) {
         if !grants.voice || reply.view.dashboard.is_some() { fail .Denied }

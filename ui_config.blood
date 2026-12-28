@@ -374,6 +374,7 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
             v.row(tui.Box { width: .Fill, height: .Fixed(1), background: if active { highlight() } else { base() } }) { mut v =>
                 v.text_untrusted("$lead${e.external[i]}", tui.TextOptions { width: .Fill, foreground: if active { ink() } else { soft() }, bold: active })
                 if e.socket_for(e.external[i]).is_some() { v.text("[local-rpc] ", tui.TextOptions { foreground: mint() }) }
+                if e.shortcut_for(e.external[i]) is .Some(key) { v.text("[key: $key] ", tui.TextOptions { foreground: mint() }) }
                 if e.policy_for(e.external[i]) { v.text("[language picker] ", tui.TextOptions { foreground: mint() }) }
                 else if active && width >= 34 { v.text("g enable · Enter open ", tui.TextOptions { foreground: soft() }) }
                 else if active && width >= 24 { v.text("Enter open ", tui.TextOptions { foreground: soft() }) }

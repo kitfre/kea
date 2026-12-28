@@ -12,6 +12,7 @@ struct Extensions {
     external: Vec<str> = [],
     guest_policy: Option<str> = .None,
     local_sockets: Map<str, str> = Map.new<str, str>(),
+    shortcuts: Map<str, str> = Map.new<str, str>(),
 }
 
 // Legacy files default Voice off and Compaction on. Reject unknown settings.
@@ -23,11 +24,12 @@ struct ExtensionPrefs {
     compaction: bool = true,
     @std.Json(omit_empty) guest_policy: Option<str> = .None,
     @std.Json(omit_empty) local_sockets: Map<str, str> = Map.new<str, str>(),
+    @std.Json(omit_empty) shortcuts: Map<str, str> = Map.new<str, str>(),
 }
 
 priv fn Extensions.prefs(e: Extensions) -> ExtensionPrefs {
     ExtensionPrefs { usage: e.enabled, voice: e.voice, compaction: e.compaction,
-        guest_policy: e.guest_policy.clone(), local_sockets: e.local_sockets.clone() }
+        guest_policy: e.guest_policy.clone(), local_sockets: e.local_sockets.clone(), shortcuts: e.shortcuts.clone() }
 }
 
 priv fn extension_dir() -> str needs { std.sys.Env } {
@@ -36,8 +38,10 @@ priv fn extension_dir() -> str needs { std.sys.Env } {
     ""
 }
 
+const EXTENSION_PREFS_BYTES: u64 = 4096
+
 priv fn read_extension_prefs(dir: str) -> ExtensionPrefs needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
-    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow("$dir/extensions.json", 4096)? } catch {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow("$dir/extensions.json", EXTENSION_PREFS_BYTES)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => return ExtensionPrefs { usage: true },
         _ => ?,
     }
@@ -47,6 +51,15 @@ priv fn read_extension_prefs(dir: str) -> ExtensionPrefs needs { std.sys.Fs } fa
         if !valid_extension_name(name) || !path.starts_with("/") || path.contains("\x00") || path.split("/").contains("..") {
             fail std.json.Bad { at: 0, field: .Some("local_sockets"), expected: "extension name and absolute socket path", found: .Str }
         }
+    }
+    // Normal-mode bindings include Home refresh (r) and jump to bottom (t).
+    let taken = "aAbcdfFgGhijklnNopPqrtuvwxy"
+    for name in prefs.shortcuts.keys_view() {
+        let key = prefs.shortcuts.lookup(name) ?? ""
+        if !valid_extension_name(name) || key.len() != 1 || !std.text.is_ascii_alpha(key.byte(0)) || taken.contains(key) {
+            fail std.json.Bad { at: 0, field: .Some("shortcuts"), expected: "extension name and unused ASCII letter", found: .Str }
+        }
+        taken.push(key)
     }
     move prefs
 }
@@ -94,6 +107,7 @@ fn Extensions.load() -> Extensions needs { std.sys.Fs, std.sys.Env } {
         e.compaction = prefs.compaction
         e.guest_policy = move prefs.guest_policy
         e.local_sockets = move prefs.local_sockets
+        e.shortcuts = move prefs.shortcuts
     } catch {
         std.json.Bad { .. } => e.notice = "Invalid extensions.json · r reload",
         std.sys.IoError { .. } => e.notice = "Cannot read extensions.json · r reload",
@@ -106,9 +120,11 @@ priv fn Extensions.save(e: Extensions, next: ExtensionPrefs) needs { std.sys.Fs 
     std.sys.Fs.make_dir_all(e.dir)?
     std.sys.Fs.with_lock("${e.dir}/extensions.lock", .ExclusiveNonBlocking) {
         if read_extension_prefs(e.dir)? != e.prefs() { fail Problem { reason: "Settings changed · r reload" } }
-        let file = std.sys.AtomicFile.create("${e.dir}/extensions.json", 0o600)?
         let text = std.json.encode(next)
-        try { file.write_all("$text\n")? } catch {
+        text.push("\n")
+        if text.len() > EXTENSION_PREFS_BYTES { fail Problem { reason: "extensions.json exceeds 4096 bytes · not saved" } }
+        let file = std.sys.AtomicFile.create("${e.dir}/extensions.json", 0o600)?
+        try { file.write_all(text)? } catch {
             err => { std.sys.AtomicFile.abort(move file); fail err },
         }
         std.sys.AtomicFile.commit_durable(move file, .Ordered)?
@@ -148,6 +164,18 @@ fn Extensions.toggle_compaction(mut e: Extensions) needs { std.sys.Fs } {
     let next = e.prefs()
     next.compaction = !next.compaction
     e.apply_prefs(next)
+}
+
+fn Extensions.shortcut_for(e: Extensions, name: str) -> Option<str> {
+    e.shortcuts.lookup(name)
+}
+
+fn Extensions.extension_for_shortcut(e: Extensions, ch: u32) -> Option<u64> {
+    if e.shortcuts.is_empty() || ch >= 128 || !std.text.is_ascii_alpha(ch.to_u8()) { return .None }
+    for i in 0..e.external.len() {
+        if e.shortcuts.get_view(e.external[i]) is .Some(key) && key.byte(0) == ch.to_u8() { return .Some(i) }
+    }
+    .None
 }
 
 fn Extensions.socket_for(e: Extensions, name: str) -> Option<str> {

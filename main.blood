@@ -696,7 +696,7 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
             .Ok(.ExtLocalRpc { ticket, reply }) => {
                 d.runner.pending_rpcs = d.runner.pending_rpcs.saturating_sub(1)
                 if d.runner.phase is .Ready && d.runner.ticket == ticket {
-                    let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows, d.runner.panel.is_some()).viewport
+                    let size = d.runner.layout(screen.rt.cols, screen.rt.rows).viewport
                     d.runner.dispatch(mut runtime, .LocalRpc(move reply), size)
                     screen.rt.mark_dirty()
                 }
@@ -835,8 +835,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     while host.is_tty() {
         drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
         while loader.results.try_recv() is .Ok(result) {
-            let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows, true).viewport
-            d.loaded_external(mut runtime, move result, size)
+            d.loaded_external(mut runtime, move result, screen.rt.cols, screen.rt.rows)
             d.runner.flush_rpcs(cmd_ch)
             screen.rt.mark_dirty()
         }
@@ -871,7 +870,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         }
         if screen.rt.is_dirty() {
             if d.runner.phase is .Ready {
-                let size = RunnerLayout.new(screen.rt.cols, screen.rt.rows, d.runner.panel.is_some()).viewport
+                let size = d.runner.layout(screen.rt.cols, screen.rt.rows).viewport
                 d.runner.resize(mut runtime, size)
             }
             d.observe_compaction(mut runtime)
@@ -919,8 +918,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             d.cfg.resolve_theme()
             d.resolve_default()
             if input is .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_) || runtime.external.is_some() {
-                let panel = d.runner.panel.is_some() || input is .LoadExternalExt(_)
-                d.resolve_external(mut runtime, loader, input, RunnerLayout.new(screen.rt.cols, screen.rt.rows, panel).viewport)
+                d.resolve_external(mut runtime, loader, input, screen.rt.cols, screen.rt.rows)
                 d.runner.flush_rpcs(cmd_ch)
             }
             if input is .EditPeek { break true }

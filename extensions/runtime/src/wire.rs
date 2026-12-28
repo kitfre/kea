@@ -107,7 +107,7 @@ pub fn encode(reply: Reply, cap: usize) -> Result<Vec<u8>, Error> {
                 || p.subtitle.len() > 256
                 || p.footer.len() > 256
                 || p.lines.len() > 256
-                || p.lines.iter().any(|line| line.len() > 512)
+                || p.lines.iter().any(|line| line.text.len() > 512)
         })
     {
         return Err(Error::Limit);

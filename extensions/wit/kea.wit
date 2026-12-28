@@ -36,14 +36,21 @@ interface reducer {
     record guest-policy-sample { seed: u64, peer: bool, available: list<string> }
     record guest-policy-vote { guest: option<string> }
 
+    enum line-tone { normal, dim, accent, ok, warn, err, selected }
+    record panel-line { text: string, tone: line-tone }
     record panel-view {
         title: string,
         subtitle: string,
-        lines: list<string>,
+        lines: list<panel-line>,
         footer: string,
         can-back: bool,
+        full-page: bool,
     }
-    record room-context { channel-id: option<string>, workspaces: list<string> }
+    record room-context {
+        channel-id: option<string>,
+        channel-name: option<string>,
+        workspaces: list<string>,
+    }
     record key-input { key: string, shift: bool }
     enum http-method { get, post }
     record local-rpc-call {

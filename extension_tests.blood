@@ -66,6 +66,47 @@ test "extension preferences survive restart without overwriting stale or invalid
     }
 }
 
+test "extension shortcuts reject reserved letters, malformed bindings and duplicate keys" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-shortcuts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea")?
+        std.sys.Fs.make_dir_all(dir)?
+        for key in ["a", "A", "b", "c", "d", "f", "F", "g", "G", "h", "i", "j", "k", "l", "n", "N", "o", "p", "P",
+                    "q", "r", "t", "u", "v", "w", "x", "y", "", "BB", "1", "?", "é"] {
+            std.sys.write_text("$dir/extensions.json", "{\"usage\":true,\"shortcuts\":{\"demo-panel\":\"$key\"}}")?
+            let e = Extensions.load()
+            assert e.shortcuts.is_empty() && e.notice.contains("Invalid")
+        }
+        for invalid in [r#"{"demo-panel":"B","other":"B"}"#, r#"{"bad.name":"B"}"#] {
+            std.sys.write_text("$dir/extensions.json", "{\"usage\":true,\"shortcuts\":$invalid}")?
+            let e = Extensions.load()
+            assert e.shortcuts.is_empty() && e.notice.contains("Invalid")
+        }
+    }
+}
+
+test "extension preference saves count the newline against the 4096 byte read limit" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-pref-size")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea")?
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "$dir/extensions.json"
+        let prefs = ExtensionPrefs { usage: false, guest_policy: .Some("") }
+        prefs.guest_policy = .Some(std.text.repeat("a", 4096 - std.json.encode(prefs).len()))
+        std.sys.write_text(path, std.json.encode(prefs))?
+        let e = Extensions.load()
+        e.toggle()
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.len() == 4096 && saved.ends_with("\n") && Extensions.load().enabled
+        e.toggle()
+        assert e.enabled && e.notice.contains("4096") && std.sys.Fs.read_text(path)? == saved
+    }
+}
+
 test "extension browser shows permissions, routes keys and scrolls at narrow widths" {
     provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))

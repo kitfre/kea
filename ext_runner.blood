@@ -77,7 +77,7 @@ priv fn ExtRunner.error(mut r: ExtRunner, reason: str) {
 }
 
 fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: ExternalLoader, input: Intent,
-                         size: kea_ext.Viewport) needs { std.sys.Fs, kea_host.Wasm } {
+                         cols: u16, rows: u16) needs { std.sys.Fs, kea_host.Wasm } {
     if input is .ToggleGuestPolicy(index) {
         let before = d.extensions.guest_policy.clone()
         d.extensions.toggle_policy(index)
@@ -85,6 +85,7 @@ fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: Ext
         return
     }
     if d.runner.phase is .Closed { runtime.set_external(.None) }
+    let size = d.runner.layout(cols, rows).viewport
     if input is .ExternalKey(key) {
         if panel_key(key) is .Some(k) { d.runner.dispatch(mut runtime, .Key(move k), size) }
         return
@@ -103,7 +104,7 @@ fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: Ext
     if d.extensions.policy_for(name) {
         d.runner.policy = true
         if name != runtime.policy_name || runtime.policy.is_none() { d.runner.error("Guest policy not ready · try again or reload"); return }
-        d.open_external(mut runtime, size)
+        d.open_external(mut runtime, cols, rows)
         return
     }
     let job = LoadExternalExt { ticket: d.runner.ticket, name: name.clone(), config: d.extensions.dir.clone(),
@@ -112,18 +113,22 @@ fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: Ext
 }
 
 fn Desk.external_context(d: Desk) -> kea_ext.RoomContext {
-    let ctx = kea_ext.RoomContext { channel_id: .None, workspaces: [] }
+    let ctx = kea_ext.RoomContext { channel_id: .None, channel_name: .None, workspaces: [] }
     if !d.browsing() && d.room is .Some(room) {
         ctx.channel_id = .Some(room.id.clone())
+        // Client.read uses the ID as the display label for unnamed rooms.
+        if !room.name.is_empty() && room.name != room.id { ctx.channel_name = .Some(room.name.clone()) }
         for workspace in room.workspaces { ctx.workspaces.push(workspace.path.clone()) }
     }
     move ctx
 }
 
-priv fn Desk.open_external(mut d: Desk, mut runtime: ExtensionRuntime, size: kea_ext.Viewport) needs { kea_host.Wasm } {
-    d.runner.dispatch(mut runtime, .Opened, size)
+priv fn Desk.open_external(mut d: Desk, mut runtime: ExtensionRuntime, cols: u16, rows: u16) needs { kea_host.Wasm } {
+    // Opened chooses the presentation. Offer the whole page, then use the returned layout.
+    d.runner.dispatch(mut runtime, .Opened, RunnerLayout.page(cols, rows).viewport)
     if d.runner.phase is .Ready {
         let ctx = d.external_context()
+        let size = d.runner.layout(cols, rows).viewport
         d.runner.dispatch(mut runtime, .Context(move ctx), size)
     }
 }
@@ -166,7 +171,7 @@ fn ExtRunner.flush_rpcs(mut r: ExtRunner, commands: std.sync.Channel<Command>) {
     }
 }
 
-fn Desk.loaded_external(mut d: Desk, mut runtime: ExtensionRuntime, move result: ExternalExtLoaded, size: kea_ext.Viewport)
+fn Desk.loaded_external(mut d: Desk, mut runtime: ExtensionRuntime, move result: ExternalExtLoaded, cols: u16, rows: u16)
     needs { kea_host.Wasm } {
     if result.policy {
         if result.ticket != runtime.policy_ticket || !d.extensions.policy_for(runtime.policy_name) {
@@ -191,7 +196,7 @@ fn Desk.loaded_external(mut d: Desk, mut runtime: ExtensionRuntime, move result:
         .Err(problem) => d.runner.error(problem.reason),
         .Ok(p) => {
             runtime.set_external(.Some(move p))
-            d.open_external(mut runtime, size)
+            d.open_external(mut runtime, cols, rows)
         },
     }
 }

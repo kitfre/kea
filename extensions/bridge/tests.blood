@@ -163,17 +163,19 @@ test "guest policy requires an explicit grant, a matching update and an exact of
 
 test "panel labels and rows are bounded single lines" {
     let panel = kea_ext.PanelView {
-        title: "Demo", subtitle: "Overview", lines: [std.text.repeat("λ", 256)], footer: "Esc", can_back: false,
+        title: "Demo", subtitle: "Overview", lines: [kea_ext.PanelLine { text: std.text.repeat("λ", 256), tone: .Selected }],
+        footer: "Esc", can_back: false, full_page: true,
     }
     let reply = kea_ext.Reply { state: std.buf.new<u8>(), view: kea_ext.View { panel: .Some(panel.clone()) }, effect: .None }
-    let _ = accept(reply.encode(), Grants {})?
+    let valid = accept(reply.encode(), Grants {})?
+    assert valid.view.panel is .Some(page) && page.full_page && page.lines == panel.lines
     for bad in ["split\nrow", "\x1b[2J", "\x7f", std.text.repeat("a", 513)] {
-        panel.lines = [bad.clone()]
+        panel.lines = [kea_ext.PanelLine { text: bad.clone() }]
         reply.view.panel = .Some(panel.clone())
         assert rejected(reply.encode())?
     }
     panel.lines = []
-    for _ in 0..257 { panel.lines.push("row") }
+    for _ in 0..257 { panel.lines.push(kea_ext.PanelLine { text: "row" }) }
     reply.view.panel = .Some(panel.clone())
     assert rejected(reply.encode())?
     panel.lines = []

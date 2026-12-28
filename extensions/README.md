@@ -37,6 +37,19 @@ If `XDG_CONFIG_HOME` is an absolute path, use `$XDG_CONFIG_HOME/kea/extensions/`
 
 In a room press `,` then `5` for Extensions. Press `r` to rescan, select `counter` with `j` or `k` and press `Enter`. Or run `:ext counter` in Read mode. Use `n` for Next, `r` for Reset and `Esc` to close. To run the Python version, copy `examples/counter-py/counter-py.wasm` to the same directory, rescan and run `:ext counter-py`.
 
+### One-key shortcuts
+
+To open `demo-panel.wasm` with `B` from a room or Home, add `shortcuts` to `extensions.json` beside the `extensions/` directory. Keep your existing settings. For example:
+
+```json
+{
+  "usage": true,
+  "shortcuts": { "demo-panel": "B" }
+}
+```
+
+Press `r` in Extensions to reload. Look for `[key: B]` beside the installed component. Use one distinct ASCII letter per extension. Case matters. Kea rejects the settings file if a key is duplicated or already used in a room or at Home (`abcdfghijklnopqrtuvwxy` and `AFGNP`). The file limit is 4096 bytes, including the final newline.
+
 ## Write a reducer
 
 Generate bindings from `wit/kea.wit` for the `extension` world. Rust uses `wit-bindgen` and Python uses `componentize-py`. Other languages with Component Model tooling, including JavaScript, TypeScript, Go and C, can target the same interface.
@@ -55,9 +68,11 @@ The [Blood bridge](bridge/host.blood) checks the complete reply against the hook
 
 ## Interactive panels
 
-Rebuild disk components against the current WIT. Kea sends `opened`, then `context` with the active channel ID and attached workspace paths in order (no ID or paths at Home). A disk component receives this context even without a socket grant. The standalone demo only exercises the compact text view.
+Rebuild disk components against the current WIT. Kea sends `opened`, then `context` with the active channel ID, optional channel name and attached workspace paths in order (no ID, name or paths at Home). A disk component receives this context even without a socket grant. The standalone demo only exercises the compact text view.
 
-Return `view.panel` with a title, subtitle, up to 256 single-line rows, a footer and `can-back`. The viewport describes the body, excluding the frame and labels. Kea clips to that many rows; keep your scroll offset in state. A notice temporarily replaces the footer. Return no panel to use the compact text view again.
+Return `view.panel` with a title, subtitle, up to 256 lines, a footer, `can-back` and `full-page`. Each `panel-line` has `text` (up to 512 UTF-8 bytes, no control characters) and a `tone`: `normal`, `dim`, `accent`, `ok`, `warn`, `err` or `selected`. Kea applies the current theme and highlights the entire selected row. A notice temporarily replaces the footer.
+
+Set `full-page` to true for a page instead of a centered panel. Return no panel for the compact text view. `opened` initially offers the full terminal width and reserves three rows for the title, subtitle and footer. Return your chosen layout on `opened` so `context` receives its body dimensions. Kea clips to the viewport; keep your scroll offset in state.
 
 Panel updates receive `key` with a printable ASCII character or `enter`, `tab`, `backspace`, `up`, `down`, `left`, `right`, `home`, `end`, `pageup` or `pagedown`. The `shift` flag is also true for uppercase letters. `Esc` sends `escape` only when `can-back` is true; otherwise it closes the panel. `Ctrl+C` always closes it.
 

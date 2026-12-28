@@ -17,30 +17,69 @@ fn RunnerLayout.new(cols: u16, rows: u16, expanded: bool = false) -> RunnerLayou
     } }
 }
 
+fn RunnerLayout.page(cols: u16, rows: u16) -> RunnerLayout {
+    RunnerLayout { width: cols, height: rows, framed: false, viewport: kea_ext.Viewport {
+        columns: cols.to_u64(), rows: rows.to_u64().saturating_sub(3),
+    } }
+}
+
+fn ExtRunner.layout(r: ExtRunner, cols: u16, rows: u16) -> RunnerLayout {
+    if r.panel is .Some(content) && content.full_page { return RunnerLayout.page(cols, rows) }
+    RunnerLayout.new(cols, rows, r.panel.is_some())
+}
+
+priv fn panel_line(tone: kea_ext.LineTone) -> tui.TextOptions needs { ActiveTheme } {
+    let foreground = match tone {
+        .Normal | .Selected => ink(), .Dim => soft(), .Accent => sky(),
+        .Ok => mint(), .Warn => amber(), .Err => rose(),
+    }
+    tui.TextOptions {
+        width: .Fill, height: .Fixed(1), foreground, bold: tone is .Accent | .Selected,
+        background: if tone is .Selected { panel() } else { base() },
+    }
+}
+
 priv fn draw_ext_panel(mut v: tui.View<Intent>, box: RunnerLayout, content: kea_ext.PanelView, notice: str)
     needs { ActiveTheme } {
     let height = if box.framed { box.height - 2 } else { box.height }
+    let page = content.full_page
     if height >= 3 {
-        v.text_untrusted(content.title, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: sky(), bold: true })
+        v.text_untrusted(content.title, tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(),
+            foreground: if page { mint() } else { sky() }, bold: true })
     }
-    if height >= 4 {
-        v.text_untrusted(content.subtitle, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft() })
+    if height >= 4 && (!page || !content.subtitle.is_empty()) {
+        v.text_untrusted(content.subtitle, tui.TextOptions { width: .Fill, height: .Fixed(1),
+            background: if page { base() } else { panel() }, foreground: if page { sky() } else { soft() } })
     }
     // The reducer owns navigation; expose precisely the rows it can paint.
-    v.scroll("ext-panel-body", tui.Scroll { width: .Fill, height: .Fill }) { mut v =>
+    v.scroll("ext-panel-body", tui.Scroll { width: .Fill, height: .Fill, background: base() }) { mut v =>
         for i in 0..std.num.min(box.viewport.rows, content.lines.len()) {
-            v.text_untrusted(content.lines[i], tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: ink() })
+            let line = content.lines[i]
+            v.text_untrusted(line.text, panel_line(line.tone))
         }
     }
     if height >= 2 {
-        let style = tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if notice.is_empty() { soft() } else { mint() } }
-        if notice.is_empty() { v.text_untrusted(content.footer, style) } else { v.text_untrusted(notice, style) }
+        let label = if !notice.is_empty() { notice.clone() }
+            else if page && content.can_back {
+                let exit = "  ·  Ctrl+C close"
+                let available = box.viewport.columns.saturating_sub(exit.str_width())
+                if available == 0 || content.footer.is_empty() { "Ctrl+C close" }
+                else { "${ui.tokens.fit(content.footer, available, .Right)}$exit" }
+            } else { content.footer.clone() }
+        v.text_untrusted(label, tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(),
+            foreground: if notice.is_empty() { soft() } else { mint() } })
     }
 }
 
 fn draw_ext_runner(mut v: tui.View<Intent>, r: ExtRunner) needs { ActiveTheme } {
-    let box = RunnerLayout.new(v.cols, v.rows, r.panel.is_some())
+    let box = r.layout(v.cols, v.rows)
     if box.width == 0 || box.height == 0 { return }
+    if r.panel is .Some(content) && content.full_page {
+        v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
+            draw_ext_panel(mut v, box, content, r.notice)
+        }
+        return
+    }
     let text = if r.phase is .Loading { "Loading ${r.name}…" } else { r.text.clone() }
     let keys = if !(r.phase is .Ready) { "Esc close" }
         else if box.width >= 34 { "n next   r reset   Esc close" } else { "n  r  Esc" }

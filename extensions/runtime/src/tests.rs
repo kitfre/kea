@@ -21,7 +21,7 @@ fn fixture(extra: &str, body: &str) -> Vec<u8> {
         (memory (export "memory") 1)
         (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) i32.const 1024)
         (func (export "kea:extension/reducer@0.1.0#handle")
-            (param i32 i32 i32 i32 i32 i64 i64 i32 i32 i64 i32 i64 i64 i64) (result i32)
+            (param i32 i32 i32 i32 i32 i64 i64 i32 i32 i64 i32 i64 i32 i64 i64) (result i32)
             {body} i32.const 0))"#
     ))
     .unwrap();
@@ -253,7 +253,7 @@ fn panel_wire_keeps_one_blood_wrapper_per_variant() {
     for (name, payload) in [
         (
             "Context",
-            json!({"channel_id":"ch-2","workspaces":["/workspace/demo"]}),
+            json!({"channel_id":"ch-2","channel_name":"garden","workspaces":["/workspace/demo"]}),
         ),
         ("Key", json!({"key":"A","shift":true})),
         (
@@ -274,7 +274,12 @@ fn panel_wire_keeps_one_blood_wrapper_per_variant() {
         Err(Error::Limit)
     ));
 
-    let panel = json!({"title":"Demo","subtitle":"Ready","lines":["first","second"],"footer":"Esc","can_back":false});
+    let lines = ["Normal", "Dim", "Accent", "Ok", "Warn", "Err", "Selected"]
+        .map(|tone| json!({"text": "row", "tone": tone}));
+    let panel = json!({
+        "title":"Demo", "subtitle":"Ready", "lines":lines, "footer":"Esc",
+        "can_back":false, "full_page":true,
+    });
     let call = json!({"id":42,"method":"Post","path":"/items","body":"{}","idempotency_key":"one"});
     let encode = |panel: Value, calls: Vec<Value>| {
         let reply: Reply = serde_json::from_value(
@@ -292,6 +297,6 @@ fn panel_wire_keeps_one_blood_wrapper_per_variant() {
         Err(Error::Limit)
     ));
     let mut big = panel;
-    big["lines"] = json!(["x".repeat(513)]);
+    big["lines"][0]["text"] = json!("x".repeat(513));
     assert!(matches!(encode(big, vec![call]), Err(Error::Limit)));
 }

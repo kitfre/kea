@@ -415,9 +415,13 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.status == NO_FILE_LINKS { d.status = "" }
     if d.peek_visible() && (d.peek.focused || c == terminal.KEY_TAB) { return d.peek_key(key) }
     if (d.mode is .Read | .Channels) && !d.ask.active() && key.kind == terminal.KEY_PRESS
-        && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && (c == ':' || (c == ';' && key.mods == terminal.MOD_SHIFT)) {
-        d.open_command_line()
-        return .Stay
+        && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) {
+        if c == ':' || (c == ';' && key.mods == terminal.MOD_SHIFT) {
+            d.open_command_line()
+            return .Stay
+        }
+        let letter = if key.mods == terminal.MOD_SHIFT && c >= 'a' && c <= 'z' { c - 'a' + 'A' } else { c }
+        if d.extensions.extension_for_shortcut(letter) is .Some(index) { return .LoadExternalExt(index) }
     }
     if d.mode is .Slots { return d.slots_key(key) }
     if d.mode is .Book { return d.book_key(key) }

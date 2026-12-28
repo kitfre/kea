@@ -6,17 +6,24 @@ pub struct GuestPolicySample { seed: u64, peer: bool, available: Vec<str> }
 @derive(std.Json)
 pub struct GuestPolicyVote { guest: Option<str> }
 
+@derive(std.Json, Copy, Eq)
+pub enum LineTone { Normal, Dim, Accent, Ok, Warn, Err, Selected }
+
+@derive(std.Json, Eq)
+pub struct PanelLine { text: str, tone: LineTone = .Normal }
+
 @derive(std.Json)
 pub struct PanelView {
     title: str,
     subtitle: str,
-    lines: Vec<str>,
+    lines: Vec<PanelLine>,
     footer: str,
     can_back: bool,
+    full_page: bool = false,
 }
 
 @derive(std.Json, Eq)
-pub struct RoomContext { channel_id: Option<str>, workspaces: Vec<str> }
+pub struct RoomContext { channel_id: Option<str>, channel_name: Option<str>, workspaces: Vec<str> }
 
 @derive(std.Json, Eq)
 pub struct KeyInput { key: str, shift: bool }

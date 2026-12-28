@@ -57,7 +57,7 @@ test "worker transfers a real counter to the modal, which follows its viewport a
         d.command_paste("ext counter")
         let open = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
         assert open == .LoadExternalExt(0) && d.mode is .Read
-        d.resolve_external(mut runtime, loader, open, wide)
+        d.resolve_external(mut runtime, loader, open, 80, 24)
         d.test_frame(mut app)
         assert d.runner.phase is .Loading && app.contains("Loading counter…")
         let loads = loader.loads
@@ -68,23 +68,23 @@ test "worker transfers a real counter to the modal, which follows its viewport a
             std.sync.Channel.close(loads)
             std.tasks.Task.join_ok(move task)
             let .Ok(result) = move loaded else { assert false; return }
-            d.loaded_external(mut runtime, move result, wide)
+            d.loaded_external(mut runtime, move result, 80, 24)
         }
         d.test_frame(mut app)
         assert app.contains("Count: 0") && d.runner.viewport.columns == 74 && d.runner.viewport.rows == 5
         let next = d.key(tui.KeyEvent { code: 'n' })
-        d.resolve_external(mut runtime, loader, next, wide)
+        d.resolve_external(mut runtime, loader, next, 80, 24)
         assert d.runner.text == "Count: 1" && !(d.mode is .Notes)
         let narrow = RunnerLayout.new(11, 6).viewport
         d.runner.resize(mut runtime, narrow)
         assert d.runner.text == "1"
         d.runner.resize(mut runtime, wide)
         let reset = d.key(tui.KeyEvent { code: 'r' })
-        d.resolve_external(mut runtime, loader, reset, wide)
+        d.resolve_external(mut runtime, loader, reset, 80, 24)
         d.test_frame(mut app)
         assert app.contains("Count: 0") && app.contains("Counter reset")
         let close = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
-        d.resolve_external(mut runtime, loader, close, wide)
+        d.resolve_external(mut runtime, loader, close, 80, 24)
         assert d.runner.phase is .Closed && runtime.external.is_none() && d.mode is .Read
     }
 }
@@ -94,17 +94,16 @@ test "late loads are discarded after escape or replacement; an external Usage ca
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
-        let size = RunnerLayout.new(60, 18).viewport
         let job = LoadExternalExt { ticket: 1, name: "counter", config: "." }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
-        d.loaded_external(mut runtime, job.load(), size)
+        d.loaded_external(mut runtime, job.load(), 60, 18)
         assert d.runner.phase is .Closed && runtime.external.is_none()
         d.runner = ExtRunner { ticket: 2, phase: .Loading }
-        d.loaded_external(mut runtime, job.load(), size)
+        d.loaded_external(mut runtime, job.load(), 60, 18)
         assert d.runner.phase is .Loading && runtime.external.is_none()
         let denied = LoadExternalExt { ticket: 2, name: "usage", config: "." }
-        d.loaded_external(mut runtime, denied.load(), size)
+        d.loaded_external(mut runtime, denied.load(), 60, 18)
         assert d.runner.phase is .Failed && d.runner.text == "Permission denied"
         assert runtime.external.is_none() && !d.usage.loading
     }
@@ -117,7 +116,7 @@ test "a room switch releases the installed handle and shutdown drains any undeli
         let d = Desk.new(.Some(fixture(1)))
         let job = LoadExternalExt { ticket: 1, name: "counter", config: "." }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
-        d.loaded_external(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
+        d.loaded_external(mut runtime, job.load(), 80, 24)
         assert runtime.external.is_some()
         let commands = std.sync.Channel.unbounded<Command>()
         defer std.sync.Channel.release(move commands)
@@ -157,11 +156,10 @@ test "runner reports missing, symlink, invalid and oversized components without 
         d.cfg.tab = .Extensions
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
-        let size = RunnerLayout.new(60, 18).viewport
         for (name, reason) in [("missing", "missing"), ("link", "no symlinks"), ("bad", "Invalid Wasm"), ("large", "64 MiB")] {
             let job = LoadExternalExt { ticket: 1, name: name.clone(), config: tmp.path().clone() }
             d.runner = ExtRunner { ticket: 1, phase: .Loading }
-            d.loaded_external(mut runtime, job.load(), size)
+            d.loaded_external(mut runtime, job.load(), 60, 18)
             assert d.runner.phase is .Failed && d.runner.text.contains(reason) && runtime.external.is_none()
             let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
             assert d.runner.phase is .Closed && d.mode is .Config && d.cfg.tab is .Extensions
@@ -185,7 +183,6 @@ test "guest policy is opt-in, shares authorized state with the runner and fences
         defer ExtensionRuntime.close(move runtime)
         let loader = ExternalLoader.new()
         defer ExternalLoader.close(move loader)
-        let size = RunnerLayout.new(80, 24).viewport
         assert d.extensions.guest_policy.is_none()
         assert d.extensions.vote_guest_policy(mut runtime, 1, false, ["janet"]) is .None
         d.mode = .Config
@@ -194,29 +191,29 @@ test "guest policy is opt-in, shares authorized state with the runner and fences
         assert d.key(tui.KeyEvent { code: 'g', kind: terminal.KEY_REPEAT }) == .Stay
         let toggle = d.key(tui.KeyEvent { code: 'g' })
         assert toggle == .ToggleGuestPolicy(0)
-        d.resolve_external(mut runtime, loader, toggle, size)
+        d.resolve_external(mut runtime, loader, toggle, 80, 24)
         assert Extensions.load().policy_for("counter")
         let app = tui.TestApp.new<Intent>(80, 24)
         d.test_frame(mut app)
         assert app.contains("[language picker]")
         let .Ok(job) = loader.loads.try_recv() else { assert false; return }
-        d.loaded_external(mut runtime, job.load(), size)
+        d.loaded_external(mut runtime, job.load(), 80, 24)
         assert d.extensions.vote_guest_policy(mut runtime, std.u64.MAX, true, ["monty", "janet"]) == .Some("monty")
         assert d.extensions.vote_guest_policy(mut runtime, 2, false, ["bad id"]) is .None
         assert d.extensions.vote_guest_policy(mut runtime, 3, false, ["future"]) == .Some("future")
-        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), size)
+        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), 80, 24)
         assert d.runner.text == "Count: 2" && runtime.external.is_none()
         let close = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
-        d.resolve_external(mut runtime, loader, close, size)
+        d.resolve_external(mut runtime, loader, close, 80, 24)
         assert d.extensions.vote_guest_policy(mut runtime, 4, true, []) is .None
-        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), size)
+        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), 80, 24)
         assert d.runner.text == "Count: 3"
         d.runner.close()
-        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(1), size)
+        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(1), 80, 24)
         assert Extensions.load().policy_for("second") && runtime.policy.is_none()
         let .Ok(late) = loader.loads.try_recv() else { assert false; return }
-        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(1), size)
-        d.loaded_external(mut runtime, late.load(), size)
+        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(1), 80, 24)
+        d.loaded_external(mut runtime, late.load(), 80, 24)
         assert runtime.policy.is_none() && Extensions.load().guest_policy.is_none()
         assert d.extensions.vote_guest_policy(mut runtime, 5, true, ["janet"]) is .None
     }
@@ -237,13 +234,12 @@ test "guest policy rejects a linked extensions directory during discovery and af
         defer ExtensionRuntime.close(move runtime)
         let loader = ExternalLoader.new()
         defer ExternalLoader.close(move loader)
-        let size = RunnerLayout.new(80, 24).viewport
-        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(0), size)
+        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(0), 80, 24)
         let .Ok(job) = loader.loads.try_recv() else { assert false; return }
         assert job.policy && job.name == "counter"
         std.sys.Fs.rename(dir, target)?
         std.sys.Fs.symlink(target, dir)?
-        d.loaded_external(mut runtime, job.load(), size)
+        d.loaded_external(mut runtime, job.load(), 80, 24)
         assert runtime.policy.is_none() && d.extensions.notice.contains("no symlinks")
         d.extensions = Extensions.load()
         assert d.extensions.policy_for("counter") && d.extensions.external.is_empty()
@@ -257,9 +253,9 @@ test "external panel shows the visible rows, routes navigation and never traps C
     let room = fixture(1)
     room.workspaces = [ChannelWorkspace { path: "/workspace/demo" }]
     let d = Desk.new(.Some(move room))
-    assert d.external_context() == kea_ext.RoomContext { channel_id: .Some("ch-7"), workspaces: ["/workspace/demo"] }
+    assert d.external_context() == kea_ext.RoomContext { channel_id: .Some("ch-7"), channel_name: .Some("garden"), workspaces: ["/workspace/demo"] }
     let panel = kea_ext.PanelView { title: "Demo panel", subtitle: "Choose a row", lines: [], footer: "Esc back", can_back: true }
-    for i in 0..30 { panel.lines.push("Item $i") }
+    for i in 0..30 { panel.lines.push(kea_ext.PanelLine { text: "Item $i", tone: .Warn }) }
     d.runner = ExtRunner { phase: .Ready, panel: .Some(panel.clone()) }
     let app = tui.TestApp.new<Intent>(120, 40)
     d.test_frame(mut app)
@@ -267,6 +263,7 @@ test "external panel shows the visible rows, routes navigation and never traps C
     assert box.viewport.columns == 106 && box.viewport.rows == 29
     assert app.contains("Demo panel") && app.contains("Choose a row") && app.contains("Esc back")
     assert app.contains("Item 0") && app.contains("Item 28") && !app.contains("Item 29")
+    assert terminal.cell_style(app.rt.grid, 7, 6).fg == d.cfg.active_theme_colors().amber.to_term()
     d.runner.notice = "Saved"
     d.test_frame(mut app)
     assert app.contains("Saved") && !app.contains("Esc back")
@@ -285,7 +282,87 @@ test "external panel shows the visible rows, routes navigation and never traps C
     d.runner = ExtRunner { phase: .Ready, panel: .Some(move panel) }
     assert d.key(esc) == .Stay && d.runner.phase is .Closed
     d.mode = .Channels
-    assert d.external_context() == kea_ext.RoomContext { channel_id: .None, workspaces: [] }
+    assert d.external_context() == kea_ext.RoomContext { channel_id: .None, channel_name: .None, workspaces: [] }
+}
+
+test "full-page panel fills the screen, paints semantic tones and keeps the host exit visible" {
+    let room = fixture(1)
+    room.name = room.id.clone()
+    let d = Desk.new(.Some(move room))
+    assert d.external_context().channel_name.is_none()
+    let page = kea_ext.PanelView {
+        title: "Demo panel", subtitle: "Overview", lines: [], footer: "Esc back", can_back: true, full_page: true,
+    }
+    for tone in [kea_ext.LineTone.Normal, .Dim, .Accent, .Ok, .Warn, .Err, .Selected] {
+        page.lines.push(kea_ext.PanelLine { text: "Item", tone })
+    }
+    page.lines.push(kea_ext.PanelLine { text: "Outside viewport" })
+    d.runner = ExtRunner { phase: .Ready, panel: .Some(page.clone()) }
+    let box = d.runner.layout(120, 10)
+    assert !box.framed && box.viewport.columns == 120 && box.viewport.rows == 7
+    assert d.runner.layout(12, 2).viewport.rows == 0
+    let app = tui.TestApp.new<Intent>(120, 10)
+    d.test_frame(mut app)
+    let c = d.cfg.active_theme_colors()
+    assert app.row(0).starts_with("Demo panel") && app.row(1).starts_with("Overview") && !app.contains("Outside viewport")
+    assert app.row(9).contains("Esc back  ·  Ctrl+C close") && !app.contains("i Write")
+    let colors = [c.mint, c.sky, c.ink, c.soft, c.sky, c.mint, c.amber, c.rose, c.ink, c.soft]
+    for y in 0..colors.len() {
+        let cell = terminal.cell_style(app.rt.grid, 0, y)
+        assert cell.fg == colors[y].to_term()
+        assert (cell.attr == terminal.ATTR_BOLD) == (y == 0 || y == 4 || y == 8)
+        let bg = if y == 0 || y >= 8 { c.panel } else { c.base }
+        assert terminal.cell_style(app.rt.grid, 119, y).bg == bg.to_term()
+    }
+    page.subtitle = ""
+    page.footer = std.text.repeat("x", 150)
+    d.runner.panel = .Some(move page)
+    d.test_frame(mut app)
+    assert app.row(1).starts_with("Item") && app.row(9).ends_with("Ctrl+C close")
+    d.runner.notice = "Saved"
+    d.test_frame(mut app)
+    assert app.row(9).starts_with("Saved") && !app.contains("Ctrl+C close")
+    assert terminal.cell_style(app.rt.grid, 0, 9).fg == c.mint.to_term()
+}
+
+test "extension shortcuts follow installed names in rooms and Home without intercepting typing" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-keys")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea")?
+        std.sys.Fs.make_dir_all("$dir/extensions")?
+        for name in ["demo-panel", "counter"] { std.sys.write_text("$dir/extensions/$name.wasm", "fixture")? }
+        std.sys.write_text("$dir/extensions.json", r#"{"usage":true,"shortcuts":{"demo-panel":"B","counter":"z","missing":"Z"}}"#)?
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions = Extensions.load()
+        d.extensions.toggle_voice()
+        assert Extensions.load().shortcut_for("demo-panel") == .Some("B")
+        let app = tui.TestApp.new<Intent>(160, 22)
+        d.test_frame(mut app)
+        assert app.contains("u usage   v voice   z counter   B demo-panel") && !app.contains("Z missing")
+        let narrow = tui.TestApp.new<Intent>(54, 16)
+        d.test_frame(mut narrow)
+        assert !narrow.contains("z counter") && !narrow.contains("B demo-panel")
+        for mode in [Mode.Read, .Channels] {
+            d.mode = mode
+            for key in [tui.KeyEvent { code: 'B' }, tui.KeyEvent { code: 'b', mods: terminal.MOD_SHIFT },
+                        tui.KeyEvent { code: 'B', mods: terminal.MOD_SHIFT }] {
+                assert d.key(key) == .LoadExternalExt(1)
+            }
+            assert d.key(tui.KeyEvent { code: 'z' }) == .LoadExternalExt(0)
+            assert d.key(tui.KeyEvent { code: 'z', mods: terminal.MOD_SHIFT }) == .Stay
+            assert d.key(tui.KeyEvent { code: 'B', kind: terminal.KEY_REPEAT }) == .Stay
+            assert d.key(tui.KeyEvent { code: 'B', mods: terminal.MOD_ALT }) == .Stay
+        }
+        assert d.key(tui.KeyEvent { code: 'r' }) == .Reload
+        d.mode = .Write
+        assert d.key(tui.KeyEvent { code: 'B' }) == .Stay && d.draft.text() == "B"
+        d.mode = .Config
+        d.cfg.tab = .Extensions
+        d.test_frame(mut app)
+        assert app.contains("[key: B]") && app.contains("[key: z]")
+    }
 }
 
 test "local RPC grants require exact names and absolute paths and survive preference writes" {
@@ -319,7 +396,7 @@ test "local RPC grants require exact names and absolute paths and survive prefer
         defer ExtensionRuntime.close(move runtime)
         let loader = ExternalLoader.new()
         defer ExternalLoader.close(move loader)
-        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), RunnerLayout.new(84, 22, true).viewport)
+        d.resolve_external(mut runtime, loader, .LoadExternalExt(0), 84, 22)
         assert loader.loads.try_recv() is .Ok(job) && job.local_rpc && d.runner.socket == .Some("/tmp/demo.sock")
     }
 }

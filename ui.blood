@@ -309,7 +309,7 @@ fn search_panel(mut v: tui.View<Intent>, mut d: Desk, cols: u64) needs { ActiveT
     }
 }
 
-fn hints(d: Desk, narrow: bool) -> str {
+fn hints(d: Desk, narrow: bool, cols: u64 = std.u64.MAX) -> str {
     if d.mode is .Read && d.stream.pick.selected() {
         return if narrow { "y copy  Esc clear" } else { "y / Ctrl+C copy selection   Esc clear" }
     }
@@ -337,8 +337,6 @@ fn hints(d: Desk, narrow: bool) -> str {
     }
     let busy = !rid.is_empty() && d.live.has_interruptible(rid)
     let queued = !rid.is_empty() && !d.live.queued_interrupt_targets(rid).is_empty()
-    let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
-    if d.extensions.voice { usage_hint.push("   v voice") }
 
     if d.mode is .Write {
         let has_draft = !d.draft.text().trim().is_empty()
@@ -355,14 +353,29 @@ fn hints(d: Desk, narrow: bool) -> str {
         else { "g channels   P keep   ? Ask   a live   n notes   o peek   : commands   i reply" }
     } else if d.quick_chat() {
         if d.ask.editor.is_empty() { "? new   P keep   Esc back" } else { "? draft   P keep   Esc back" }
-    } else if queued {
-        if narrow { "x run queued  ? Ask  b Board  a live  , cfg" }
-        else { "x / Ctrl+X run queued   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   q quit" }
-    } else if busy {
-        if narrow { "x interrupt  ? Ask  b Board  a live  , cfg" }
-        else { "x interrupt   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   i write   q quit" }
-    } else if narrow { "c ch ? Ask a live n notes b Board , cfg$usage_hint  q" }
-    else { "c channels   ? Ask   a live   n notes   b Board   ; REPL   , config$usage_hint   / search   q quit" }
+    } else {
+        let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
+        if d.extensions.voice { usage_hint.push("   v voice") }
+        let lead = if queued { "x / Ctrl+X run queued" } else if busy { "x interrupt" } else { "c channels" }
+        let prefix = "$lead   ? Ask   a live   n notes   b Board   ; REPL   , config"
+        let tail = if busy && !queued { "   / search   i write   q quit" } else { "   / search   q quit" }
+        if narrow || (!d.extensions.shortcuts.is_empty() && prefix.len() + usage_hint.len() + tail.len() + 1 > cols) {
+            prefix = if queued { "x run queued  ? Ask  b Board  a live  , cfg" }
+                else if busy { "x interrupt  ? Ask  b Board  a live  , cfg" }
+                else { "c ch ? Ask a live n notes b Board , cfg" }
+            tail = if queued || busy { "" } else { "  q" }
+            if queued || busy { usage_hint = "" }
+        }
+        if !d.extensions.shortcuts.is_empty() {
+            // All labels and installed stems here are ASCII. Keep whole hints and the trailing commands.
+            for name in d.extensions.external {
+                let .Some(key) = d.extensions.shortcut_for(name) else { continue }
+                let hint = "   $key $name"
+                if 1 + prefix.len() + usage_hint.len() + hint.len() + tail.len() <= cols { usage_hint.push(hint) }
+            }
+        }
+        "$prefix$usage_hint$tail"
+    }
 }
 
 priv fn voice_composer(mut v: tui.View<Intent>, d: Desk, height: u64, cols: u64) needs { ActiveTheme } {
@@ -451,7 +464,7 @@ fn composer(mut v: tui.View<Intent>, mut d: Desk, input_h: u64, cols: u64) needs
             draw_wrapped_editor(mut v, d.draft, "Write a message…", editor_w, input_h, !d.peek.focused, d.known_refs())
         }
     }
-    let help = hints(d, cols < 60)
+    let help = hints(d, cols < 60, cols)
     v.text_untrusted(" $help", tui.TextOptions {
         width: .Fill, height: .Fixed(1), background: panel(),
         foreground: if d.browsing() { if d.nav.notice.is_empty() { mint() } else { amber() } }
@@ -559,7 +572,8 @@ fn draw(mut v: tui.View<Intent>, mut d: Desk, session: str) needs { std.sys.Cloc
     d.book.retheme(colors)
     d.peek.retheme(colors)
     provide { ActiveTheme.With(colors) } {
-        draw_scene(mut v, mut d, session)
+        let page = d.runner.panel is .Some(content) && content.full_page && d.approval.is_none()
+        if !page { draw_scene(mut v, mut d, session) }
         if d.confirm_quit { draw_quit(mut v, d) }
         else if d.reset.is_some() { draw_reset(mut v, mut d) }
         else if !(d.runner.phase is .Closed) && d.approval.is_none() { draw_ext_runner(mut v, d.runner) }

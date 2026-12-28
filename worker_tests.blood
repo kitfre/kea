@@ -145,7 +145,7 @@ test "guest policy: Desk answers immediately, voting only with a ready counter a
             }
             if id == "expired" {
                 let job = LoadExternalExt { ticket: runtime.policy_ticket, name: "counter", config: ".", policy: true }
-                d.loaded_external(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
+                d.loaded_external(mut runtime, job.load(), 80, 24)
                 assert runtime.policy.is_some()
             }
             if id != "expired" && id != "no-entropy" { assert seeds.try_send(std.bytes.of_str("abcdefgh")) is .Ok(_) }
