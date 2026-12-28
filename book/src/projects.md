@@ -79,8 +79,8 @@ follow the agent's room even when you switch to another one.
 If the agent is working at the root of its own leased slot for that
 folder in this room, the tools inspect and run there. Use the same
 folder name and check `cwd` in `project.actions` to see which checkout
-Kea found. Other folders and runs you start by hand use the mounted
-checkout.
+Kea found. If Kea can't verify the slot, it stops rather than running
+in the wrong folder. Runs you start by hand use the mounted checkout.
 
 `project.check`, `project.test`, `project.build` and `project.format`
 start immediately. A folder name selects the first available action of

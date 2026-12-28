@@ -117,6 +117,61 @@ test "project slots: only the exact repo, cwd, session and room redirect discove
     }
 }
 
+test "project slots: an unverifiable pool blocks discovery and queued mounted Format before spawn" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
+    let capture = ProjectCapture.Error("Unexpected project run")
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs, std.sys.Clock.Test, std.os.Libc,
+        terminal.TermWakeCtlSys, terminal.TermWakeSys, ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, UsageSources.Scripted(script), PeekVcs.Scripted(parent) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let room = project_metadata(project_channel())
+        let session = adapter_session("pi", PROJECT_SLOT)
+        std.sys.Fs.make_dir_all("/code/kea")?
+        std.sys.write_text("/code/kea/Cargo.toml", "")?
+        assert replies.try_send(session.clone()) is .Ok(_)
+        assert replies.try_send(room.clone()) is .Ok(_)
+        let caller = client.project_caller("agent")?
+        // An unrelated unavailable repo doesn't prevent a valid mounted offer.
+        let snapshot = PoolSnapshot { epoch: "a", rev: 1, repos: [],
+            unavailable: [UnavailableRepo { repo: "/code/cant", reason: "offline" }] }
+        assert replies.try_send(room.clone()) is .Ok(_)
+        assert replies.try_send(std.json.encode(PoolResponse.WorkspacePool { reply: .Snapshot { snapshot: snapshot.clone() } })) is .Ok(_)
+        let offer = client.project_actions(caller, "kea")?
+        assert offer.cwd == "/code/kea"
+        snapshot.unavailable[0].repo = "/code/kea"
+        for bad in [
+            r#"{"type":"error","message":"offline"}"#,
+            r#"{"type":"workspace_pool","reply":{"kind":"failed","code":"offline","message":"offline"}}"#,
+            r#"{"type":"workspace_pool","reply":{"kind":"granted","grant":{"slotId":"a","path":"/slots/a"}}}"#,
+            std.json.encode(PoolResponse.WorkspacePool { reply: .Snapshot { snapshot } }),
+        ] {
+            assert replies.try_send(room.clone()) is .Ok(_)
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            let discovery = try client.project_actions(caller, "kea")
+            assert discovery is .Err(Problem { reason: "Cannot verify workspace slot" })
+
+            let projects = Projects { mount: .Ready }
+            let query = ProjectQuery.Request { caller: caller.clone(), offer: offer.clone(), kind: .Format }
+            let .Ok((_, .Some(cmd))) = projects.query("fmt", move query) else { assert false; return }
+            assert replies.try_send(session.clone()) is .Ok(_)
+            assert replies.try_send(room.clone()) is .Ok(_)
+            assert replies.try_send(bad.clone()) is .Ok(_)
+            execute_command(client, move cmd, sink, wake.waker())
+            // A runner error would be an Ok(report), not a pre-spawn rejection.
+            assert sink.try_recv() is .Ok(.ProjectFinished { run_id: "fmt", response: .Err(Problem { reason: "Cannot verify workspace slot" }) })
+        }
+    }
+}
+
 test "project slots: stale lease, cwd or base attachment cannot change a queued run's target" {
     let calls = std.sync.Channel.unbounded<CantCall>()
     defer std.sync.Channel.release(move calls)

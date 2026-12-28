@@ -102,10 +102,15 @@ priv fn Channel.project_root(channel: Channel, project: str, selector: str = "")
 
 // A session cwd is not authority to inspect a path. Only Cant's live lease
 // for this exact attachment, session and room can redirect the request.
-priv fn Client.resolve_caller_root(client: Client, caller: ProjectCaller, root: str) -> str needs { Cant } {
+priv fn Client.resolve_caller_root(client: Client, caller: ProjectCaller, root: str) -> str needs { Cant } fails { Problem } {
     if caller.cwd.is_empty() || caller.cwd == root { return root.clone() }
-    let reply = client.pool_rpc(.List { repo: .Some(root.clone()) }) ?? return root.clone()
-    let .Snapshot { snapshot } = reply else { return root.clone() }
+    // A failed lookup isn't evidence that it's safe to run on the mount.
+    let .Ok(.Snapshot { snapshot }) = try client.pool_rpc(.List { repo: .Some(root.clone()) }) else {
+        fail Problem { reason: "Cannot verify workspace slot" }
+    }
+    for unavailable in snapshot.unavailable {
+        if unavailable.repo == root { fail Problem { reason: "Cannot verify workspace slot" } }
+    }
     for repo in snapshot.repos {
         if repo.repo != root { continue }
         for slot in repo.slots {
@@ -125,7 +130,7 @@ fn Client.project_actions(client: Client, caller: ProjectCaller, project: str, a
     // folder. Compare both spellings against the same revision-checked list.
     let selector = if action_id.is_empty() { project.clone() } else { "$project:$action_id" }
     let root = room.project_root(project, selector)?
-    let offer = inspect_project(client.resolve_caller_root(caller, root))?
+    let offer = inspect_project(client.resolve_caller_root(caller, root)?)?
     if offer.cwd != root {
         offer.project = project.clone()
         offer.slot_of = .Some(move root)
@@ -153,7 +158,7 @@ fn Client.validate_project(client: Client, room_id: str, path: str, caller: Opti
         // Pin the original attachment rather than searching unrelated pools by cwd.
         let root = if slot_of is .Some(base) { base.clone() } else { path.clone() }
         let name = std.path.file_name(root) ?? fail Problem { reason: "Invalid project root" }
-        if room.project_root(name)? != root || client.resolve_caller_root(requester, root) != path {
+        if room.project_root(name)? != root || client.resolve_caller_root(requester, root)? != path {
             fail Problem { reason: "Project attachment changed" }
         }
     } else if !attached(room.workspaces, path) {
