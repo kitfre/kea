@@ -64,7 +64,7 @@ fn Desk.resolve_external(mut d: Desk, mut runtime: ExtensionRuntime, loader: Ext
         d.runner.dispatch(mut runtime, .Opened, size)
         return
     }
-    let job = LoadExternalExt { ticket: d.runner.ticket, name: name.clone(), path: "${d.extensions.dir}/extensions/$name.wasm" }
+    let job = LoadExternalExt { ticket: d.runner.ticket, name: name.clone(), config: d.extensions.dir.clone() }
     if loader.loads.try_send(move job) is .Err(_) { d.runner.error("Loader busy · try again") }
 }
 

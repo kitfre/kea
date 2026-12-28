@@ -90,12 +90,12 @@ test "worker transfers a real counter to the modal, which follows its viewport a
 }
 
 test "late loads are discarded after escape or replacement; an external Usage cannot refresh" {
-    provide { std.sys.SystemFs, kea_host.Wasm } {
+    provide { std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
         let size = RunnerLayout.new(60, 18).viewport
-        let job = LoadExternalExt { ticket: 1, name: "counter", path: "extensions/counter.wasm" }
+        let job = LoadExternalExt { ticket: 1, name: "counter", config: "." }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
         d.loaded_external(mut runtime, job.load(), size)
@@ -103,7 +103,7 @@ test "late loads are discarded after escape or replacement; an external Usage ca
         d.runner = ExtRunner { ticket: 2, phase: .Loading }
         d.loaded_external(mut runtime, job.load(), size)
         assert d.runner.phase is .Loading && runtime.external.is_none()
-        let denied = LoadExternalExt { ticket: 2, name: "usage", path: "extensions/usage.wasm" }
+        let denied = LoadExternalExt { ticket: 2, name: "usage", config: "." }
         d.loaded_external(mut runtime, denied.load(), size)
         assert d.runner.phase is .Failed && d.runner.text == "Permission denied"
         assert runtime.external.is_none() && !d.usage.loading
@@ -111,11 +111,11 @@ test "late loads are discarded after escape or replacement; an external Usage ca
 }
 
 test "a room switch releases the installed handle and shutdown drains any undelivered load" {
-    provide { std.sys.Clock.Fixed, std.sys.SystemFs, kea_host.Wasm } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
-        let job = LoadExternalExt { ticket: 1, name: "counter", path: "extensions/counter.wasm" }
+        let job = LoadExternalExt { ticket: 1, name: "counter", config: "." }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
         d.loaded_external(mut runtime, job.load(), RunnerLayout.new(80, 24).viewport)
         assert runtime.external.is_some()
@@ -142,10 +142,11 @@ test "a room switch releases the installed handle and shutdown drains any undeli
 }
 
 test "runner reports missing, symlink, invalid and oversized components without leaving Config" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
         let tmp = std.r#test.TempDir.with_prefix("kea-bad-components")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir = tmp.path()
+        let dir = tmp.join("extensions")?
+        std.sys.Fs.make_dir_all(dir)?
         std.sys.write_text("$dir/bad.wasm", "not wasm")?
         std.sys.Fs.symlink("$dir/bad.wasm", "$dir/link.wasm")?
         let fd = std.sys.Fs.open("$dir/large.wasm", .CreateNew)?
@@ -158,7 +159,7 @@ test "runner reports missing, symlink, invalid and oversized components without 
         defer ExtensionRuntime.close(move runtime)
         let size = RunnerLayout.new(60, 18).viewport
         for (name, reason) in [("missing", "missing"), ("link", "no symlinks"), ("bad", "Invalid Wasm"), ("large", "64 MiB")] {
-            let job = LoadExternalExt { ticket: 1, name: name.clone(), path: "$dir/$name.wasm" }
+            let job = LoadExternalExt { ticket: 1, name: name.clone(), config: tmp.path().clone() }
             d.runner = ExtRunner { ticket: 1, phase: .Loading }
             d.loaded_external(mut runtime, job.load(), size)
             assert d.runner.phase is .Failed && d.runner.text.contains(reason) && runtime.external.is_none()
@@ -169,7 +170,7 @@ test "runner reports missing, symlink, invalid and oversized components without 
 }
 
 test "guest policy is opt-in, shares authorized state with the runner and fences stale loads" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
         let tmp = std.r#test.TempDir.with_prefix("kea-policy")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
@@ -218,5 +219,35 @@ test "guest policy is opt-in, shares authorized state with the runner and fences
         d.loaded_external(mut runtime, late.load(), size)
         assert runtime.policy.is_none() && Extensions.load().guest_policy.is_none()
         assert d.extensions.vote_guest_policy(mut runtime, 5, true, ["janet"]) is .None
+    }
+}
+
+test "guest policy rejects a linked extensions directory during discovery and after queuing preload" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-policy-links")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
+        let dir = tmp.join("kea/extensions")?
+        let target = tmp.join("elsewhere")?
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file("extensions/counter.wasm", "$dir/counter.wasm")?
+        let d = Desk.new(.Some(fixture(1)))
+        d.extensions = Extensions.load()
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let loader = ExternalLoader.new()
+        defer ExternalLoader.close(move loader)
+        let size = RunnerLayout.new(80, 24).viewport
+        d.resolve_external(mut runtime, loader, .ToggleGuestPolicy(0), size)
+        let .Ok(job) = loader.loads.try_recv() else { assert false; return }
+        assert job.policy && job.name == "counter"
+        std.sys.Fs.rename(dir, target)?
+        std.sys.Fs.symlink(target, dir)?
+        d.loaded_external(mut runtime, job.load(), size)
+        assert runtime.policy.is_none() && d.extensions.notice.contains("no symlinks")
+        d.extensions = Extensions.load()
+        assert d.extensions.policy_for("counter") && d.extensions.external.is_empty()
+        d.prepare_guest_policy(mut runtime, loader)
+        assert loader.loads.try_recv() is .Err(.Empty) && runtime.policy.is_none()
     }
 }
