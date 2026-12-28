@@ -15,7 +15,7 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
         return
     }
-    if d.cfg.hook_panel.is_some() { draw_hooks(mut v, d, width); return }
+    if d.cfg.hook_panel.is_some() { draw_hooks(mut v, d, width, mut focus); return }
     if d.projects.detail is .Some(detail) {
         if detail.room == room.id { draw_project(mut v, d.projects, detail, width) }
         return
@@ -481,6 +481,9 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
             .Agents => draw_config_agents(mut v, d, w, height, mut focus),
         }
     }
+    // The hooks focus measures the last row of the rewrite warning, not
+    // a selection to scroll to. Keep the folder and pause control visible.
+    if d.cfg.hook_panel.is_some() { d.cfg.scroll.follow = false }
     d.cfg.scroll.place(mut v, slot, height, focus)
     d.cfg.hook_shown = .None
     if d.cfg.hook_panel.is_some() && w >= 21 && height >= 3 && d.cfg.scroll.top == 0 {

@@ -2,7 +2,10 @@ namespace kea
 
 // At most one load/scan/evaluation per generation. Project execution uses
 // the ordinary worker lane, so scans continue while a Check or Test runs.
-enum HookWait { Idle, Load, Scan, Rebaseline, Evaluate { event: str, passed: bool, provider: str }, Superseded }
+enum HookWait {
+    Idle, Load, Scan { idle: bool }, Rebaseline,
+    Evaluate { event: str, passed: bool, provider: str }, Superseded,
+}
 
 struct Hooks {
     room: str = "", path: str = "", rev: u64 = 0,
@@ -14,6 +17,7 @@ struct Hooks {
     ticket: u64 = 0, wait: HookWait = .Idle,
     source: str = "", files: Vec<HookFile> = [], scan_at: u64 = 0,
     changed: Vec<str> = [], quiet_at: u64 = 0,
+    monitoring_run: bool = false, feedback_paths: Vec<str> = [],
     seen: str = "", events: Vec<HookEvent> = [], run: Option<HookDecision> = .None,
     notification_provider: str = "",
     remaining: Map<str, u64> = Map.new<str, u64>(),
@@ -163,8 +167,11 @@ fn Desk.finish_hook(mut d: Desk, ticket: u64, move reply: Result<HookReply, Prob
                 }
                 return
             }
-            if !(wait is .Scan) { d.hooks.stop("Unexpected hooks response"); return }
+            let .Scan { idle } = wait else { d.hooks.stop("Unexpected hooks response"); return }
             d.hooks.scanned(move files, now)
+            // A poll started during a run may miss its final writes, even if
+            // delivered after completion. Require a quiet post-run poll.
+            if idle && d.hooks.changed.is_empty() { d.hooks.monitoring_run = false }
         },
         .Ok(.Evaluated(decisions)) => {
             if wait is .Superseded { return }
@@ -179,7 +186,7 @@ fn Desk.tick_hooks(mut d: Desk, now: u64) -> Option<Command> {
     if d.formatting() { return .None }
     if d.hooks.rebaseline || now >= d.hooks.scan_at {
         d.hooks.ticket += 1
-        d.hooks.wait = if d.hooks.rebaseline { .Rebaseline } else { .Scan }
+        d.hooks.wait = if d.hooks.rebaseline { .Rebaseline } else { .Scan { idle: !d.projects.busy() } }
         d.hooks.rebaseline = false
         return .Some(.Hook { ticket: d.hooks.ticket, job: .Scan { path: d.hooks.path.clone() } })
     }
@@ -188,9 +195,21 @@ fn Desk.tick_hooks(mut d: Desk, now: u64) -> Option<Command> {
         let .Some(rule) = std.mem.replace(mut d.hooks.run, .None) else { return .None }
         let .Some(offer) = d.hooks.offer else { return .None }
         let .Some(plan) = offer.action(rule.value) else { return .None }
+        // Allow one save during a Check/Test. Stop before another identical
+        // feedback burst can start a third cycle, even through Format → Check.
+        if rule.event == "project/changed" {
+            if d.hooks.monitoring_run && d.hooks.feedback_paths == d.hooks.changed {
+                d.hooks.stop("Hooks paused · repeated changes during automated run")
+                if d.status.is_empty() { d.status = d.hooks.notice.clone() }
+                return .None
+            }
+            d.hooks.feedback_paths = if d.hooks.monitoring_run { d.hooks.changed.clone() } else { [] }
+            d.hooks.changed.clear()
+        }
+        let monitor = !(plan.kind is .Format)
         let cmd = d.projects.start_hook(d.hooks.room, d.hooks.path, d.hooks.rev, move plan)
-        if rule.event == "project/changed" { d.hooks.changed.clear() }
         if cmd.is_some() {
+            d.hooks.monitoring_run = monitor
             d.hooks.notification = ""
             d.hooks.fired(rule)
         }
@@ -202,9 +221,9 @@ fn Desk.tick_hooks(mut d: Desk, now: u64) -> Option<Command> {
         move item
     } else {
         if d.hooks.changed.is_empty() || now < d.hooks.quiet_at || d.projects.busy() { return .None }
+        d.hooks.changed.sort()
         HookEvent { event: "project/changed", paths: d.hooks.changed.clone() }
     }
-    if event.event == "project/changed" { event.paths.sort() }
     event.project = std.path.file_name(d.hooks.path) ?? return .None
     event.disabled = d.hooks.disabled.clone()
     d.hooks.ticket += 1
@@ -266,7 +285,10 @@ fn Desk.hook_completion(mut d: Desk, id: str) {
     if run.receipt.run_id != id || run.path != d.hooks.path || run.receipt.status == "running" { return }
     // Writes affect the same checkout even across rooms or a reload. Only
     // the original watch may receive the event, never a different room.
-    if run.kind is .Format { d.hooks.rebaseline = true }
+    if run.kind is .Format {
+        d.hooks.rebaseline = true
+        d.hooks.after_format = .None
+    }
     if run.room != d.hooks.room || run.rev != d.hooks.rev || d.hooks.seen == id { return }
     d.hooks.seen = id.clone()
     d.hooks.notification = ""

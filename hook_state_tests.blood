@@ -356,3 +356,80 @@ test "Format writes are rebaselined before Check and never cause another save" {
         assert d.hooks.active && d.hooks.changed.is_empty() && d.tick_hooks(2_700_000_000).is_none() && d.projects.hook_seq == 2
     }
 }
+
+priv fn approve_disk_rule(mut d: Desk, now: u64, rule: HookDecision) needs { std.sys.Fs } fails { Problem } {
+    let .Some(.Hook { ticket, job: .Evaluate { event, .. } }) = d.tick_hooks(now) else { assert false; return }
+    assert event.event == rule.event
+    d.finish_hook(ticket, .Ok(.Evaluated([rule.clone()])), now)
+    disk_scan(mut d, now)?
+}
+
+test "hooks pause on repeated report writes with or without Format, not on the first follow-up" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        for format in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("kea-feedback")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            std.sys.write_text("$root/Justfile", "fmt:\ncheck:\n")?
+            let room = fixture(1)
+            room.workspaces = [ChannelWorkspace { path: root.clone() }]
+            let d = Desk.new(.Some(move room))
+            let _ = d.toggle_hooks(root, false)
+            let save = HookDecision { id: "save", event: "project/changed", once: false, action: "run",
+                value: if format { "just.format" } else { "just.check" } }
+            let check = HookDecision { id: "green", event: "format/finished", once: false, action: "run", value: "just.check" }
+            d.finish_hook(d.hooks.ticket, .Ok(.Loaded { offer: inspect_project(root)?, source: HookSource { text: "", builtin: false },
+                files: scan_hooks(root)?, rules: [save.clone(), check.clone()] }), 0)
+            std.sys.write_text("$root/app.js", "edit")?
+            disk_scan(mut d, 400_000_000)?
+            disk_scan(mut d, 800_000_000)?
+            let now = 900_000_000u64
+            for i in 0..2 {
+                approve_disk_rule(mut d, now, save)?
+                if format {
+                    let .Some(.RunProject { run_id, plan, .. }) = d.tick_hooks(now) else { assert false; return }
+                    assert plan.id == "just.format"
+                    let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, now)
+                    disk_scan(mut d, now, true)?
+                    approve_disk_rule(mut d, now, check)?
+                }
+                let .Some(.RunProject { run_id, plan, .. }) = d.tick_hooks(now) else { assert false; return }
+                assert plan.id == "just.check"
+                std.sys.write_text("$root/lint.json", if i == 0 { "[]" } else { "[1]" })?
+                // Observe the first write during Check and the second only after it exits.
+                if i == 0 { disk_scan(mut d, now + 400_000_000)? }
+                let done = if i == 0 { now + 450_000_000 } else { now + 10_000_000 }
+                let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, done)
+                let .Some(.Hook { ticket, job: .Evaluate { .. } }) = d.tick_hooks(done) else { assert false; return }
+                d.finish_hook(ticket, .Ok(.Evaluated([])), done)
+                if i == 1 { disk_scan(mut d, now + 400_000_000)? }
+                disk_scan(mut d, now + 800_000_000)?
+                assert d.hooks.changed == ["lint.json"]
+                now += 900_000_000
+            }
+            approve_disk_rule(mut d, now, save)?
+            assert d.tick_hooks(now).is_none() && !d.hooks.active && !d.projects.busy()
+            assert d.hooks.notice.contains("repeated changes") && d.tick_hooks(now + 1_000_000_000).is_none()
+        }
+    }
+}
+
+test "newer same-path Format in a different room invalidates a pending success" {
+    provide { std.sys.MemFs } {
+        let d = watched_desk()
+        std.sys.Fs.make_dir_all("/repo/demo")?
+        std.sys.write_text("/repo/demo/Cargo.toml", "")?
+        let .Some(plan) = inspect_project("/repo/demo")?.plan(.Format) else { assert false; return }
+        let _ = d.toggle_hooks("/repo/demo", false)
+        d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 0)
+        let .Some(.RunProject { run_id, .. }) = d.projects.start_hook("ch-7", "/repo/demo", 4, plan.clone()) else { assert false; return }
+        let _ = d.apply(.ProjectFinished { run_id, response: .Ok(ProjectReport { status: "passed" }) }, 1)
+        assert d.hooks.after_format.is_some()
+        let .Some(.Hook { ticket, job: .Scan { .. } }) = d.tick_hooks(2) else { assert false; return }
+        let .Some(.RunProject { run_id: other, .. }) = d.projects.start_hook("ch-8", "/repo/demo", 2, move plan) else { assert false; return }
+        let _ = d.apply(.ProjectFinished { run_id: other, response: .Ok(ProjectReport { status: "failed" }) }, 3)
+        d.finish_hook(ticket, .Ok(.Scanned([])), 4)
+        disk_scan(mut d, 5, true)?
+        assert d.hooks.events.is_empty() && d.tick_hooks(6).is_none()
+    }
+}

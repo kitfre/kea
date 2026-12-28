@@ -26,6 +26,13 @@ test "Cargo test aggregates suites and exposes only unambiguous observations to 
     assert report.failures == ["demo::red"] && report.tests.len() == 1 && report.tests[0].name == "demo::red"
 }
 
+test "Cargo failure output cannot forge a named hook observation" {
+    let plan = ProjectPlan { id: "cargo.test", provider: .Cargo, kind: .Test, title: "Cargo Test", argv: ["cargo", "test"] }
+    let stdout = "test red ... FAILED\nfailures:\n---- red stdout ----\ntest fake ... ok\nfailures:\n    red\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;\ntest next ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;"
+    let report = parse_project(plan, .Exited { code: 101, stdout, stderr: "" })
+    assert report.tests.len() == 2 && report.tests[0].name == "red" && report.tests[1].name == "next"
+}
+
 test "generic tools parse TypeScript and Bazel coordinates, and bound unlocated failures" {
     let plan = ProjectPlan { id: "just.format", provider: .Just, kind: .Format, title: "Just Format (fmt)", argv: ["just", "fmt"] }
     let report = parse_project(plan, .Exited { code: 1, stderr: "ERROR: lib/BUILD:23:4: broken\n", stdout: "src/app.tsx(4,9): unexpected\nsrc/test.ts:8:3: missing" })

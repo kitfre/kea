@@ -83,10 +83,11 @@ fn Client.project_caller(client: Client, sid: str) -> ProjectCaller needs { Cant
     move caller
 }
 
-priv fn Channel.project_root(channel: Channel, project: str) -> str fails { Problem } {
+priv fn Channel.project_root(channel: Channel, project: str, selector: str = "") -> str fails { Problem } {
     let root = ""
     for folder in channel.workspaces {
         let name = std.path.file_name(folder.path) ?? continue
+        if name == selector && selector.contains(":") { fail Problem { reason: "Ambiguous project selector" } }
         if name != project { continue }
         if !root.is_empty() { fail Problem { reason: "Ambiguous project name" } }
         root = folder.path.clone()
@@ -95,12 +96,15 @@ priv fn Channel.project_root(channel: Channel, project: str) -> str fails { Prob
     move root
 }
 
-fn Client.project_actions(client: Client, caller: ProjectCaller, project: str) -> ProjectActions
+fn Client.project_actions(client: Client, caller: ProjectCaller, project: str, action_id: str = "") -> ProjectActions
     needs { Cant, std.sys.Fs } fails { Problem } {
     if caller.id.is_empty() { fail Problem { reason: "Missing project caller" } }
     let room = client.project_room(caller.room, caller.id)?
     if room.workspaces_rev != caller.rev { fail Problem { reason: "Project attachment changed" } }
-    inspect_project(room.project_root(project)?)?
+    // A literal attachment must never be mistaken for an action on another
+    // folder. Compare both spellings against the same revision-checked list.
+    let selector = if action_id.is_empty() { project.clone() } else { "$project:$action_id" }
+    inspect_project(room.project_root(project, selector)?)?
 }
 
 fn Client.validate_project(client: Client, room_id: str, path: str, caller: Option<ProjectCaller>, plan: ProjectPlan, rev: u64 = 0)

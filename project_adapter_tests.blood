@@ -180,6 +180,20 @@ test "project adapter: one start per named action; polling rechecks caller witho
         let .Ok(.ProjectCall { call_id: key, query: .Result { caller, run_id }, .. }) = sink.try_recv() else { assert false; return }
         assert key == "poll" && caller.id == "agent" && caller.room == "ch-7" && run_id == "ask-Build"
         assert sink.try_recv() is .Err(.Empty)
+        room.workspaces.push(ChannelWorkspace { path: "/code/api:cargo.format" })
+        std.sys.Fs.make_dir_all("/code/api:cargo.format")?
+        for tool in ["project/actions", "project/format"] {
+            let both = std.json.encode(Reply.ChannelMessages { channel: room.clone(), messages: [] })
+            assert replies.try_send(adapter_session("pi")) is .Ok(_)
+            assert replies.try_send(both.clone()) is .Ok(_)
+            assert replies.try_send(move both) is .Ok(_)
+            let collision = adapter.response(.InvokeCapability {
+                call_id: "collision", tool_name: tool.clone(), caller_session_id: .Some("agent"), args: .Str("api:cargo.format"),
+            })?
+            let rejected = std.json.Cursor.new(collision)
+            assert !rejected.field("ok")?.as_bool()? && rejected.field("error")?.as_str()? == "Ambiguous project selector"
+            assert !collision.contains("run_id") && sink.try_recv() is .Err(.Empty)
+        }
         room.members.clear()
         assert replies.try_send(adapter_session("codex")) is .Ok(_)
         assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)

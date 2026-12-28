@@ -46,12 +46,18 @@ priv fn cargo_tests(mut report: ProjectReport, stdout: str) {
     let tests = Vec.new<HookTest>()
     let remaining = 32u64 * 1024 - 2
     let totals: Option<(u64, u64)> = .None
+    let captured = false
     for row in stdout.lines() {
+        // libtest prints failed tests' captured stdout verbatim here. It
+        // is not evidence that another named test ran.
+        if row == "failures:" { captured = true; continue }
         if cargo_summary(row) is .Some((green, red)) {
+            captured = false
             let (p, f) = totals ?? (0u64, 0u64)
             totals = .Some((p.saturating_add(green), f.saturating_add(red)))
             continue
         }
+        if captured { continue }
         let result = row.strip_prefix("test ") ?? continue
         let split = std.text.rfind(result, " ... ") ?? continue
         let name = result[0..split].clone()

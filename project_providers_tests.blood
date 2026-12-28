@@ -38,25 +38,25 @@ test "mixed providers compose; primary and selected plans are separate across re
     }
 }
 
-test "JS tools use manager-specific argv, script priorities and declared dependencies only" {
+test "JS fallbacks never request installation in a checkout without node_modules" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/demo")?
-        std.sys.write_text("/demo/package.json", r#"{"devDependencies":{"typescript":"1","vite":"2","prettier":"3"}}"#)?
+        std.sys.write_text("/demo/package.json", r#"{"devDependencies":{"typescript":"1","vite":"2","prettier":"3","@biomejs/biome":"4"}}"#)?
         for lock in ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb"] {
             std.sys.write_text("/demo/$lock", "")?
             let offer = inspect_project("/demo")?
             assert offer.evidence.contains("vite (package.json)")
             let prefix = match lock {
-                "bun.lockb" => "bun x", "pnpm-lock.yaml" => "pnpm exec", "yarn.lock" => "yarn", _ => "npm exec --",
+                "bun.lockb" => "bun run", "pnpm-lock.yaml" => "pnpm exec", "yarn.lock" => "yarn exec", _ => "npm exec --no --",
             }
             assert offer.plan(.Check) is .Some(c) && std.text.join(c.argv, " ") == "$prefix tsc --noEmit"
             assert offer.plan(.Build) is .Some(b) && std.text.join(b.argv, " ") == "$prefix vite build"
-            assert offer.plan(.Format) is .Some(f) && std.text.join(f.argv, " ") == "$prefix prettier --write ."
+            assert offer.plan(.Format) is .Some(f) && std.text.join(f.argv, " ") == "$prefix biome format --write ."
         }
-        std.sys.write_text("/demo/package.json", r#"{"dependencies":{"@biomejs/biome":"1","prettier":"1"},"scripts":{"test:unit":"x","test":"y"}}"#)?
+        std.sys.write_text("/demo/package.json", r#"{"dependencies":{"prettier":"1"},"scripts":{"test:unit":"x","test":"y"}}"#)?
         let offer = inspect_project("/demo")?
         assert offer.actions.len() == 2 && offer.actions[0].argv == ["bun", "run", "test"]
-        assert offer.actions[1].argv == ["bun", "x", "biome", "format", "--write", "."]
+        assert offer.actions[1].argv == ["bun", "run", "prettier", "--write", "."]
     }
 }
 

@@ -79,8 +79,9 @@ priv fn js_command(pm: str, scripts: std.json.Value, names: Vec<str>, fallback: 
         if scripts.get_view(name) is .Some(script) && script.is_str() { return [pm.clone(), "run", name.clone()] }
     }
     if fallback.is_empty() { return [] }
+    // Never use auto-install runners for tools missing from a fresh checkout.
     let argv: Vec<str> = match pm {
-        "bun" => ["bun", "x"], "pnpm" => ["pnpm", "exec"], "yarn" => ["yarn"], _ => ["npm", "exec", "--"],
+        "bun" => ["bun", "run"], "pnpm" | "yarn" => [pm.clone(), "exec"], _ => ["npm", "exec", "--no", "--"],
     }
     for arg in fallback { argv.push(arg.clone()) }
     move argv

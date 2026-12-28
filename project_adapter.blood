@@ -256,7 +256,7 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
         fail Problem { reason: "Expected an attached folder name, not a path" }
     }
     let caller = a.client.project_caller(session)?
-    let offer = a.client.project_actions(caller, arg)?
+    let offer = a.client.project_actions(caller, arg, action_id)?
     let .Some(kind) = request else {
         let ProjectActions { project, cwd, evidence, actions } = move offer
         let wire = Vec.new<WireProjectAction>()

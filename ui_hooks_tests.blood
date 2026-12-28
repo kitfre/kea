@@ -135,6 +135,11 @@ test "Format on save is opt-in for the painted built-in watch only" {
         let loaded = HookReply.Loaded { offer: inspect_project("/code/kea")?, source: HookSource { text: "", builtin: true }, files: [], rules: [] }
         d.finish_hook(d.hooks.ticket, .Ok(loaded.clone()), 0)
         assert !d.hooks.format_on_save
+        app.resize(64, 7)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("f Format on save") && !app.contains("rewrites files")
+        assert d.key(f) == .Stay && !d.hooks.format_on_save
+        app.resize(64, 14)
         for enabled in [true, false] {
             let _ = app.draw { mut v => draw(mut v, mut d, "me") }
             assert app.contains("f Format on save") && app.contains("Cargo Format rewrites files")

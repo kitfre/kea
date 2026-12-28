@@ -42,10 +42,10 @@ fn Desk.hook_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if c != ' ' && c != 'r' && c != 'f' { return .Stay }
     let .Some(shown) = d.cfg.hook_shown else { return .Stay }
-    if d.cfg.scroll.top != 0 || d.cfg.scroll.selection_hidden || d.cfg.hook_shown != d.hook_target() { return .Stay }
+    if d.cfg.scroll.top != 0 || d.cfg.hook_shown != d.hook_target() { return .Stay }
     if c != ' ' && shown.stage != .Watching { return .Stay }
     if c == 'f' {
-        if !d.hooks.builtin || !(d.hooks.offer is .Some(o) && o.plan(.Format).is_some()) { return .Stay }
+        if d.cfg.scroll.selection_hidden || !d.hooks.builtin || !(d.hooks.offer is .Some(o) && o.plan(.Format).is_some()) { return .Stay }
         d.hooks.format_on_save = !d.hooks.format_on_save
     }
     d.cfg.hook_shown = .None
@@ -56,6 +56,7 @@ fn hook_help(d: Desk) -> str {
     if d.cfg.scroll.top > 0 { return "PgUp to controls  Esc back" }
     let .Some(shown) = d.cfg.hook_shown else { return "Esc back" }
     if shown.stage == .Watching {
+        if d.cfg.scroll.selection_hidden { return "Space pause  Enlarge for f  Esc" }
         return if d.cfg.scroll.limit > 0 { "Space pause  r reload  ↕  Esc back" } else { "Space pause  r reload  Esc back" }
     }
     if shown.stage == .Loading { return "Space pause  Esc back" }
@@ -63,7 +64,7 @@ fn hook_help(d: Desk) -> str {
     "Space watch  Esc back"
 }
 
-fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64) needs { ActiveTheme } {
+fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) needs { ActiveTheme } {
     let .Some(target) = d.hook_target() else {
         extension_text(mut v, width, "Attachment changed · Esc to return", amber())
         return
@@ -89,6 +90,7 @@ fn draw_hooks(mut v: tui.View<Intent>, d: Desk, width: u64) needs { ActiveTheme 
             let state = if !h.format_on_save { "Off" } else if offer.plan(.Check).is_some() { "Format → Check" } else { "Format" }
             extension_text(mut v, width, "f Format on save · $state", amber())
             extension_text(mut v, width, "${fmt.title} rewrites files", soft())
+            focus = v.last_node_index()
         } else { extension_text(mut v, width, "Format on save · No formatter", soft()) }
     }
     if !h.notice.is_empty() && (h.history.is_empty() || h.history[0] != h.notice) {
