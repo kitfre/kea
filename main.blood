@@ -890,8 +890,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         if n < 0 { return false }
         screen.events.clear()
         screen.rt.step_host_bytes(scratch[0..n.to_u64()], n > 0 && host.last_read_was_report(), std.sys.Clock.now(), mut screen.events)
-        let edit = false
-        for event in screen.events {
+        let edit = for event in screen.events {
             if event is .Resize { cols, rows, inband, .. } {
                 d.invalidate_review()
                 if !inband { screen.host_size = terminal.winsize_cells(cols.to_u16(), rows.to_u16()) }
@@ -909,7 +908,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             if input is .LoadExternalExt(_) | .ExternalEvent(_) | .ToggleGuestPolicy(_) || runtime.external.is_some() {
                 d.resolve_external(mut runtime, loader, input, RunnerLayout.new(screen.rt.cols, screen.rt.rows).viewport)
             }
-            if input is .EditPeek { edit = true; break }
+            if input is .EditPeek { break true }
             if input is .CopySelection {
                 let text = d.stream.pick.text()
                 d.stream.deselect()
@@ -929,7 +928,7 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             if d.plan(intent) is .Some(cmd) {
                 dispatch(cmd_ch, move cmd)
             }
-        }
+        } else { false }
         if edit && screen.edit_peek(mut host, mut d) {
             if d.plan(.LoadPeek) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
         }

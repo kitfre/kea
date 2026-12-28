@@ -90,14 +90,11 @@ fn collect_file_targets(rows: Vec<Row>, seq: u64, base_dir: str, home: str) -> V
             for link in line.links {
                 if !seen.insert(link.dest.clone()) { continue }
                 let .Some(target) = parse_file_target(link.dest, base_dir, home) else { continue }
-                let duplicate = false
                 for prior in targets {
                     if prior.path == target.path && prior.start_line == target.start_line && prior.end_line == target.end_line {
-                        duplicate = true
                         break
                     }
-                }
-                if !duplicate { targets.push(move target) }
+                } else { targets.push(move target) }
             }
         }
     }

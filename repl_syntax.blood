@@ -151,7 +151,7 @@ fn repl_source(mut v: tui.View<Intent>, language: Option<ReplGuest>, text: str, 
 }
 
 // Emit complete, byte-indexed runs for both wrapped REPL rows and file lines.
-fn repl_spans(guest: ReplGuest, text: str, start: u64, end: u64, emit: |syntax.Span| -> ()) {
+fn repl_spans(guest: ReplGuest, text: str, start: u64, end: u64, emit: syntax.Span -> ()) {
     let plain = start
     let i = start
     let literal = repl_first_literal(guest, text, start, end)

@@ -17,7 +17,7 @@ It's written in [Blood](https://github.com/anomalyco/blood) and built on **[Cant
 
 ## Quick start
 
-On Linux you'll need Blood 0.0.19 and a current stable Rust toolchain
+On Linux you'll need Blood 0.0.25 and a current stable Rust toolchain
 with Cargo and rustup. Start a Cant v2 daemon, then run these commands from
 the repository root:
 

@@ -334,7 +334,8 @@ fn Desk.finish_ask(mut d: Desk, ticket: u64, move reply: AskReply, now_ns: u64) 
     }
     if d.ask.submitted is .Some((id, text)) && id == ticket {
         if !active && reply is .Failed(_) {
-            if std.mem.replace(mut d.ask.surface, .Modal) is .Channel { modal_editor, review } {
+            let surface = std.mem.replace(mut d.ask.surface, .Modal)
+            if move surface is .Channel { modal_editor, review } {
                 if modal_editor.is_empty() { modal_editor.set_text(text.clone()); review = .Recovered }
                 d.ask.surface = .Channel { modal_editor, review }
             } else if d.ask.editor.is_empty() {

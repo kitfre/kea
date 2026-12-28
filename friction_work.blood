@@ -54,11 +54,9 @@ fn Client.run_friction(client: Client, room: str, move task: FrictionTask) -> Bo
             // session's actual membership last, along with both reviewed names
             // and visibility settings. Never retry an uncertain send.
             let channels = client.channels()?
-            let same_origin = false
             for ch in channels {
-                if ch.id == room && ch.friction_room() is .Some(current) && current == origin { same_origin = true; break }
-            }
-            if !same_origin { fail Problem { reason: "Origin changed · review again" } }
+                if ch.id == room && ch.friction_room() is .Some(current) && current == origin { break }
+            } else { fail Problem { reason: "Origin changed · review again" } }
             if !friction_targets(channels, room, client.session).contains(target) {
                 fail Problem { reason: "Destination changed · review again" }
             }

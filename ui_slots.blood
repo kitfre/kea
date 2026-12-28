@@ -123,8 +123,11 @@ fn draw_slots(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
         v.text(" Slots   $scope   ·   $state", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true, background: panel() })
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-            if d.pool.panel is .Form(f) { draw_slot_form(mut v, mut f, width) }
-            else if d.pool.panel is .Diff { lines, .. } {
+            if d.pool.panel is .Form {
+                let .Form(f) = std.mem.replace(mut d.pool.panel, .List) else { return }
+                draw_slot_form(mut v, mut f, width)
+                d.pool.panel = .Form(move f)
+            } else if d.pool.panel is .Diff { lines, .. } {
                 d.pool.scroll = std.num.min(d.pool.scroll, lines.len().saturating_sub(height))
                 for i in d.pool.scroll..std.num.min(lines.len(), d.pool.scroll + height) {
                     let text = lines[i]

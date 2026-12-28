@@ -46,3 +46,14 @@ repository instructions below.
 This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
+
+### Blood upgrades
+
+Every few days, compare `gh release list -R anomalyco/blood --limit 5` with the
+pin in `workspace.blood`. Give new releases 12–24 hours for quick patch fixes.
+Upgrade in an isolated pooled slot: bump both `workspace.blood` and
+`extensions/workspace.blood`, run `blood pkg update`, then preview the release's
+`blood rewrite --to ...` migrations before applying. Check `cant/clients/blood`
+against the new toolchain. Look for small wins from new idioms and stdlib or
+compiler features, then run `blood check`, `blood test` and `blood lint` in both
+workspaces.

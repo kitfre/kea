@@ -4,7 +4,7 @@ A Kea extension is a WebAssembly component. The [WIT contract](wit/kea.wit) defi
 
 ## Run the counter
 
-From this directory on Linux, with Blood 0.0.19 and a current stable Rust toolchain with Cargo:
+From this directory on Linux, with Blood 0.0.25 and a current stable Rust toolchain with Cargo:
 
 ```sh
 rustup target add wasm32-unknown-unknown

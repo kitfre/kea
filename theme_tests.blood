@@ -13,7 +13,7 @@ test "theme selection updates only the config value, keeps AskProfile, refuses b
         assert empty.saved == 0 && empty.entries.len() == 10 && empty.warning.is_empty()
         save_theme_selection("catppuccin-latte")?
         assert std.sys.Fs.read_text(path)? == config.replace("{}", "\"catppuccin-latte\"")
-        let profile = AskProfile.load()?
+        let profile = WorkbenchPrefs.load()?.steward
         assert profile.driver == "pi" && profile.model == .Some("pinned")
         for bad in ["[1]", "{bad", "{}[]", r#"{"theme":"nord","theme":"kanagawa"}"#] {
             std.sys.write_text(path, bad)?

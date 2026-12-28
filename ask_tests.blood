@@ -258,7 +258,7 @@ test "Ask: reads steward driver, model and canonical handle from Kea" {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
         std.sys.Fs.make_dir_all("/config/kea")?
         std.sys.write_text("/config/kea/config.json", r#"{"defaultSteward":{"driver":"pi","model":"pinned","handle":"Team__Guide-"},"theme":{}}"#)?
-        let p = AskProfile.load()?
+        let p = WorkbenchPrefs.load()?.steward
         assert p.driver == "pi" && p.model == .Some("pinned") && p.handle == "team-guide"
     }
 }
@@ -308,7 +308,7 @@ test "Agents defaults splice just one leaf per save and reject malformed setting
         assert prefs.quick.name == "Ideas" && prefs.quick.color is .Lavender
         assert std.sys.Fs.read_text(path)? == original.replace("old", "team-guide").replace("before", "Ideas").replace("bad", "lavender")
         for broken in ["{", "{}[]", r#"{"quickAsk":42}"#, r#"{"quickAsk":{"color":1,"color":2}}"#, r#"{"quickAsk":{},"quickAsk":{}}"#] {
-            std.sys.write_text(path, broken.clone())?
+            std.sys.write_text(path, broken)?
             let _ = d.key(enter)
             d.resolve_default()
             assert !d.cfg.notice.contains("Saved") && d.nav.quick.color is .Lavender && std.sys.Fs.read_text(path)? == broken

@@ -88,10 +88,7 @@ test "Cant v2: fragmented UTF-8, interleaved Ping/Pong, 16- and 64-bit lengths" 
         let pending = std.bytes.Bytes.new()
         // Poll between fragments. The already answered Ping must not replay.
         std.sys.Net.send(peer, b"\x01\x01\xe2\x89\x05Hello\x8a\x00\x80")?
-        try { let _ = cant_client.v2_ws_recv(fd, mut pending, 0, 3)?; assert false } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => {},
-            _ => ?,
-        }
+        assert (try cant_client.v2_ws_recv(fd, mut pending, 0, 3)) is .Err(e) && e.kind is .TimedOut
         v2_expect(peer, b"\x8a\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58")?
         std.sys.Net.send(peer, b"\x02\x82\xac")?
         let frame = cant_client.v2_ws_recv(fd, mut pending, V2_TEST_NS, 3)?
@@ -144,13 +141,10 @@ test "Cant v2: reject ambiguous, oversized and truncated HTTP responses" {
 }
 
 priv fn v2_reject_frame(fd: std.os.Fd, wire: [u8])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let pending = std.bytes.Bytes.new()
     pending.push_bytes(wire)
-    try { let _ = cant_client.v2_ws_recv(fd, mut pending, 0, 3)?; assert false } catch {
-        std.sys.IoError { kind: .Invalid, .. } => {},
-        _ => ?,
-    }
+    assert (try cant_client.v2_ws_recv(fd, mut pending, 0, 3)) is .Err(e) && e.kind is .Invalid
 }
 
 test "Cant v2: reject bad upgrade, illegal frames, invalid UTF-8 and excess aggregate text" {
@@ -161,18 +155,15 @@ test "Cant v2: reject bad upgrade, illegal frames, invalid UTF-8 and excess aggr
         for bad in ["s3pPL", "Upgrade: WebSocket", "keep-alive, Upgrade", "101"] {
             let pending = std.bytes.Bytes.new()
             std.sys.Net.send(peer, V2_SWITCH.replace(bad, "bad"))?
-            try { cant_client.v2_ws_handshake(fd, "localhost", "/v2/ws", mut pending, V2_TEST_NS)?; assert false } catch {
-                std.sys.IoError { kind: .Invalid, .. } => {},
-                _ => ?,
-            }
+            assert (try cant_client.v2_ws_handshake(fd, "localhost", "/v2/ws", mut pending, V2_TEST_NS)) is .Err(e) && e.kind is .Invalid
         }
-        v2_reject_frame(fd, b"\x81\x80\x00\x00\x00\x00")?
-        v2_reject_frame(fd, b"\xc1\x00")?
-        v2_reject_frame(fd, b"\x81\x01\xff")?
-        v2_reject_frame(fd, b"\x80\x00")?
-        v2_reject_frame(fd, b"\x09\x00")?
-        v2_reject_frame(fd, b"\x01\x02ab\x80\x02cd")?
-        v2_reject_frame(fd, b"\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff")?
+        v2_reject_frame(fd, b"\x81\x80\x00\x00\x00\x00")
+        v2_reject_frame(fd, b"\xc1\x00")
+        v2_reject_frame(fd, b"\x81\x01\xff")
+        v2_reject_frame(fd, b"\x80\x00")
+        v2_reject_frame(fd, b"\x09\x00")
+        v2_reject_frame(fd, b"\x01\x02ab\x80\x02cd")
+        v2_reject_frame(fd, b"\x81\x7f\xff\xff\xff\xff\xff\xff\xff\xff")
     }
 }
 

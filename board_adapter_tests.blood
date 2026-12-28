@@ -95,7 +95,7 @@ test "Board adapter: digest replaces projected fields only at the supplied revis
         let args = std.json.Value.parse(r#"{"expected_rev":3,"direction":"next"}"#)?
         for bad in [board_before("digest", "[]"), before.replace("ch-9", "ch-2"), before.replace("\"rev\":3", "\"rev\":4")] {
             assert replies.try_send(bad.clone()) is .Ok(_)
-            try { let _ = client.board_tool(board_author(), "board/digest", args)?; assert false } catch { Problem { .. } => {} }
+            assert (try client.board_tool(board_author(), "board/digest", args)) is .Err(_)
             assert calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
         }
         board_replies(replies, before, r#"{"type":"room_env","snapshot":{"channelId":"ch-9","rev":9,"bindings":[{"key":"room/digest","kind":"value","ownerSessionId":"sid","doc":"Keep","rev":9,"value":{"direction":"next","ext":true}}]}}"#)
@@ -169,8 +169,7 @@ test "Board adapter: guarded friction updates round trip into the Board without 
         for bad in [input.replace("low", "urgent"), input.replace(":3", ":-1"), input.replace("\"ash\"", "42"),
                     input.replace("\"goal\"", "\"by\"")] {
             let invalid = std.json.Value.parse(bad)?
-            try { let _ = client.board_tool(board_author(), "board/friction", invalid)?; assert false }
-            catch { Problem { .. } => {} }
+            assert (try client.board_tool(board_author(), "board/friction", invalid)) is .Err(_)
         }
         assert calls.try_recv() is .Err(.Empty)
     }

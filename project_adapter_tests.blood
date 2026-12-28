@@ -53,17 +53,20 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
         assert calls.try_recv() is .Err(.Empty)
         assert sink.try_recv() is .Err(.Empty)
 
-        // No more traffic and the peer stays open. Quitting must still join.
+        // Wait for Pong so shutdown happens during a receive with the peer still open.
+        std.sys.Net.send(peer, b"\x89\x02hi")?
         scope {
             let stop = fork {
-                std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                let received = std.bytes.Bytes.new()
+                let pong: Option<str> = try client_frame(peer, mut received, 0x8a)
                 std.sync.Channel.close(answers)
+                move pong
             }
             try { let _ = adapter.frame(fd, mut pending, false)?; assert false } catch {
                 Problem { .. } => assert answers.is_closed(),
                 std.sys.IoError { .. } => assert false,
             }
-            std.tasks.Task.join_ok(move stop)
+            assert std.tasks.Task.join_ok(move stop) == .Some("hi")
         }
     }
 }
