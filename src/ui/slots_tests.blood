@@ -159,6 +159,28 @@ test "Slots: a competing overlay change disarms the editor but slot churn does n
     assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay && d.plan(.Pool).is_none()
 }
 
+test "Slots: typed overlay_entries load known modes and disarm on competing mode changes" {
+    let d = slot_desk()?
+    d.pool.snapshot.repos[0].overlay_entries = [cant_client.OverlayEntry { path: "build/out.a", mode: .Seed }]
+    let app = tui.TestApp.new<Intent>(56, 21)
+    let _ = d.open_slots()
+    d.test_frame(mut app)
+    assert app.contains("1 · build/out.a")
+    let _ = d.key(tui.KeyEvent { code: 'o' })
+    d.test_frame(mut app)
+    assert app.contains("› [seed]") && app.contains("build/out.a")
+    let fresh = d.pool.snapshot.clone()
+    fresh.rev += 1
+    fresh.repos[0].overlay_entries[0].mode = .Copy
+    d.pool.observe(move fresh)
+    assert d.pool.panel is .List && d.pool.notice.contains("changed")
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'o' })
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Pool
+    let .Some(.Pool { request, .. }) = d.plan(.Pool) else { assert false; return }
+    assert same_wire(std.json.encode(request), r#"{"op":"upsert_repo","repo":"/workspace/demo","overlay":[{"path":"build/out.a","mode":"copy"}]}"#)?
+}
+
 test "Slots: a live version change disarms confirm, edit and targeted land" {
     let keys: Vec<u32> = ['l', 'E', 'L']
     for code in keys {

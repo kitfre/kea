@@ -48,9 +48,13 @@ struct OverlayEditor {
     adding: bool = false, input: tui.TextInputState = tui.TextInputState.single_line(),
 }
 
-// Legacy summaries contain paths only. Never guess a mode for a replacement list.
+// Prefer typed overlay_entries; legacy summaries contain paths only. Never guess a mode.
 fn repo_overlays(r: cant_client.RepoSummary) -> Vec<OverlayRow> {
     let rows = Vec.new<OverlayRow>()
+    if !r.overlay_entries.is_empty() {
+        for entry in r.overlay_entries { rows.push(OverlayRow { path: entry.path.clone(), mode: .Some(entry.mode) }) }
+        return move rows
+    }
     for path in r.overlay { rows.push(OverlayRow { path: path.clone(), mode: .None }) }
     move rows
 }
