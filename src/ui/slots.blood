@@ -1,9 +1,9 @@
 namespace kea
 
 @derive(Copy)
-priv struct SlotCounts { dirty: u64 = 0, leased: u64 = 0, ready: u64 = 0, idle: u64 = 0 }
+struct SlotCounts { dirty: u64 = 0, leased: u64 = 0, ready: u64 = 0, idle: u64 = 0 }
 
-priv fn SlotCounts.count(mut n: SlotCounts, repo: cant_client.RepoSummary) {
+fn SlotCounts.count(mut n: SlotCounts, repo: cant_client.RepoSummary) {
     for s in repo.slots {
         match s.state {
             .Dirty { .. } => n.dirty += 1, .Leased { .. } => n.leased += 1,
@@ -43,11 +43,11 @@ priv fn slots_header(mut v: tui.View<Intent>, d: Desk, rows: Vec<PoolRow>, width
     }
 }
 
-priv fn slot_name(s: cant_client.SlotSummary) -> str {
+fn slot_name(s: cant_client.SlotSummary) -> str {
     clean_one_line(std.path.file_name(s.path) ?? s.id.clone())
 }
 
-priv fn slot_who(s: cant_client.SlotSummary) -> str {
+fn slot_who(s: cant_client.SlotSummary) -> str {
     match slot_owner(s.state) {
         .Some(.Session { session_id, handle, .. }) => "@${clean_one_line(handle ?? session_id)}",
         .Some(.External { client, .. }) => clean_one_line(client),
@@ -55,9 +55,9 @@ priv fn slot_who(s: cant_client.SlotSummary) -> str {
     }
 }
 
-priv struct SlotBadge { glyph: str, label: str, tone: ui.tokens.PackedColor }
+struct SlotBadge { glyph: str, label: str, tone: ui.tokens.PackedColor }
 
-priv fn slot_badge(s: cant_client.SlotSummary, detail: bool = false) -> SlotBadge needs { ActiveTheme } {
+fn slot_badge(s: cant_client.SlotSummary, detail: bool = false) -> SlotBadge needs { ActiveTheme } {
     let badge = match s.state {
         .Idle => SlotBadge { glyph: "○", label: "idle", tone: soft() },
         .Dirty { reason, .. } => SlotBadge { glyph: "✗", label: if detail { "dirty · ${pool_label(reason)}" } else { "dirty" }, tone: rose() },
@@ -152,7 +152,7 @@ priv fn slot_actions(mut v: tui.View<Intent>, keys: Vec<str>, width: u64) needs 
     }
 }
 
-priv fn slot_keys(s: cant_client.SlotSummary) -> Vec<str> {
+fn slot_keys(s: cant_client.SlotSummary) -> Vec<str> {
     if s.busy { return ["d diff", "r refresh"] }
     match s.state {
         .Leased { owner: .External { .. }, .. } => ["d diff", "E edit", "u release"],

@@ -1,0 +1,382 @@
+namespace kea_gui
+
+const M4_SLOT_FIXTURE: str = r#"{
+    "epoch":"run-m4","rev":7,"unavailableRepos":[{"repo":"/workspace/away","reason":"missing folder"}],
+    "repos":[{"id":"repo-a","repo":"/workspace/demo","vcs":"jj","limit":6,"baseRef":"main","sccache":"auto",
+    "overlay":["build/cache","env.local","shared"],
+    "overlayEntries":[
+      {"path":"build/cache","mode":"seed"},
+      {"path":"env.local","mode":"copy"},
+      {"path":"shared","mode":"symlink"}
+    ],
+    "runCmd":["blood","test"],"slots":[
+      {"id":"slot-a","path":"/workspace/demo/slot-1","version":17,"busy":false,"sccache":"active","headLabel":"abc","headSubject":"First draft","ahead":2,"observedAtMs":5,
+       "state":{"kind":"leased","owner":{"kind":"session","session_id":"s1","handle":"fern","channel_id":"ch-7"},"task":"Review parser","base_ref":"main","base_rev":"r1","leased_at_ms":1}},
+      {"id":"slot-b","path":"/workspace/demo/slot-2","version":18,"busy":false,"sccache":"off",
+       "state":{"kind":"ready_to_land","last_owner":{"kind":"external","client":"kea","run_id":"run1","expires_at_ms":100},"task":"Docs","base_ref":"main","head_rev":"r2","commit_count":1}},
+      {"id":"slot-c","path":"/workspace/demo/slot-3","version":19,"busy":false,"sccache":"unavailable",
+       "state":{"kind":"dirty","last_owner":{"kind":"session","session_id":"s2"},"task":"Polish","reason":"edits"}},
+      {"id":"slot-d","path":"/workspace/demo/slot-4","version":20,"busy":false,"sccache":"off","state":{"kind":"idle"}}
+    ]},{"id":"repo-b","repo":"/workspace/other","vcs":"git","limit":2,"overlay":["legacy.cfg"],"slots":[]}]
+}"#
+
+priv fn m4_room() -> RoomView {
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        topic: "Harvest",
+        workspaces: [
+            kea.ChannelWorkspace { path: "/workspace/demo" },
+            kea.ChannelWorkspace { path: "/workspace/away" },
+            kea.ChannelWorkspace { path: "/workspace/new" },
+        ],
+        messages: [],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard") },
+    ], "h")
+    d.live.seed([kea.Session { id: "s1", handle: .Some("fern"), status: "running", channel: .Some("h") }], 1)
+    let s = RoomView { desk: move d, size: ui.Size { w: 1200.0, h: 780.0 } }
+    m4_layout(mut s)
+    move s
+}
+
+priv fn m4_layout(mut s: RoomView) {
+    s.desk.cols = (s.size.w / s.cell).to_u16()
+    s.desk.rows = (s.size.h / LINE).to_u16()
+    match s.desk.mode {
+        .Slots => slots_layout(mut s),
+        .Board => board_layout(mut s),
+        .Notes => notes_layout(mut s),
+        _ => s.layout(),
+    }
+}
+
+priv fn m4_draw(state: RoomView, mut v: ui.View<Msg>) {
+    let c = state.desk.cfg.active_theme_colors()
+    v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        match state.desk.mode {
+            .Slots => draw_slots(mut v, state, c),
+            .Board => draw_board(mut v, state, c),
+            .Notes => draw_notes(mut v, state, c),
+            _ => label(mut v, "other", "read", c.soft),
+        }
+    }
+    bind_keyboard(mut v, state.desk)
+}
+
+priv fn m4_on(mut s: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Key(ev) => {
+            let intent = s.desk.key(ev)
+            s.plan(intent)
+        }
+        .Paste(text) => {
+            let span = std.bytes.Span { off: 0, len: text.len().to_u32() }
+            let intent = s.desk.input(.Paste { span }, text)
+            s.plan(intent)
+        }
+        .Size(size) => s.size = size,
+        _ => {}
+    }
+    m4_layout(mut s)
+    cmds.focus(ui.key("kea"))
+    move cmds
+}
+
+priv fn m4_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, m4_draw)
+}
+
+priv fn m4_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, m4_draw, m4_on)
+}
+
+priv fn m4_key(mut w: ui.Scene<Msg>, mut s: RoomView, code: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    m4_input(mut w, mut s, .Key { key: code, mods })
+}
+
+priv fn m4_find(w: ui.Scene<Msg>, text: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.bytes.eq(decl.bytes[start..end], text) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn m4_has(w: ui.Scene<Msg>, needle: str) -> bool {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        let piece = std.text.from_utf8_lossy(decl.bytes[start..end])
+        if piece.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn m4_color_of(w: ui.Scene<Msg>, text: str) -> Option<ui.Color> {
+    let .Some(i) = m4_find(w, text) else { return .None }
+    w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()].color
+}
+
+priv fn m4_click(mut w: ui.Scene<Msg>, mut s: RoomView, text: str) {
+    let .Some(i) = m4_find(w, text) else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + 4.0
+    let y = rect.y + 4.0
+    m4_input(mut w, mut s, .Down { x, y })
+    m4_input(mut w, mut s, .Up { x, y })
+}
+
+test "M4 Slots: 2-pane cockpit, scope tabs, Form, Diff, Confirm and painted safety invariant" {
+    let s = m4_room()
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    let _ = s.desk.open_slots()
+    m4_layout(mut s)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m4_paint(mut w, s, mut sh)
+    m4_input(mut w, mut s, .Focus { id: ui.key("kea") })
+    let c = s.desk.cfg.active_theme_colors()
+
+    assert m4_has(w, "Slots") && m4_has(w, "[Room]") && m4_has(w, "All")
+    assert m4_has(w, "1 dirty") && m4_has(w, "1 leased") && m4_has(w, "1 ready") && m4_has(w, "1 idle") && m4_has(w, "r7")
+    assert m4_has(w, "/workspace/demo") && !m4_has(w, "/workspace/other")
+    assert m4_has(w, "leased +2") && m4_has(w, "@fern") && m4_has(w, "+ to enroll") && m4_has(w, "missing folder")
+    assert m4_has(w, "3 · build/cache, …") && m4_has(w, "o overlays")
+
+    // Click All tab -> toggles scope via KEY_TAB.
+    m4_click(mut w, mut s, "All")
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.pool.all && m4_has(w, "[All]") && m4_has(w, "/workspace/other") && !m4_has(w, "+ to enroll")
+    m4_click(mut w, mut s, "Room")
+    m4_paint(mut w, s, mut sh)
+    assert !s.desk.pool.all
+
+    // Select slot-1 and inspect detail, Diff, and Edit Form.
+    m4_key(mut w, mut s, .Char { ch: 'j' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "v17 · slot-a") && m4_has(w, "First draft") && m4_has(w, "Review parser")
+
+    // Render syntax-tinted Diff sub-panel.
+    s.desk.pool.panel = .Diff {
+        title: "slot-a · main",
+        lines: ["src/demo.blood | 2 +-", "@@ -1,2 +1,2 @@", "+added line", "-removed line"],
+        truncated: true,
+    }
+    m4_layout(mut s)
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Truncated · Diff · slot-a · main")
+    assert m4_color_of(w, "+added line") == .Some(rgb(c.mint))
+    assert m4_color_of(w, "-removed line") == .Some(rgb(c.rose))
+    assert m4_color_of(w, "@@ -1,2 +1,2 @@") == .Some(rgb(c.sky))
+    m4_key(mut w, mut s, .Escape)
+    m4_paint(mut w, s, mut sh)
+
+    // Open Edit Slot Form and type into focused text_box_view.
+    m4_key(mut w, mut s, .Char { ch: 'E' }, ui.Mods { shift: true })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Edit slot task") && m4_has(w, "Review parser")
+    m4_key(mut w, mut s, .Char { ch: '!' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Review parser!")
+    m4_key(mut w, mut s, .Escape)
+    m4_paint(mut w, s, mut sh)
+
+    // Return to repo row, arm RemoveRepo confirm, toggle prune, and verify disarm on room change.
+    m4_key(mut w, mut s, .Char { ch: 'k' })
+    m4_paint(mut w, s, mut sh)
+    m4_key(mut w, mut s, .Char { ch: 'X' }, ui.Mods { shift: true })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Remove repository · keep disk?") && m4_has(w, "p toggle prune")
+    m4_click(mut w, mut s, "p toggle prune")
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Remove repository · PRUNE disk?")
+
+    // Removing the mounted repo must disarm the confirmation in slots_layout.
+    s.desk.room = .Some(kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/other" }], messages: [],
+    })
+    m4_layout(mut s)
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.pool.panel is .List && m4_has(w, "Selection changed") && !m4_has(w, "y confirm")
+}
+
+test "M4 Slots: Overlays editor modes ([seed]/[copy]/[symlink]/[?]) and inline add input" {
+    let s = m4_room()
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    let _ = s.desk.open_slots()
+    m4_layout(mut s)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m4_paint(mut w, s, mut sh)
+    m4_input(mut w, mut s, .Focus { id: ui.key("kea") })
+    let c = s.desk.cfg.active_theme_colors()
+
+    // Open Overlays editor on /workspace/demo (typed overlay_entries).
+    m4_key(mut w, mut s, .Char { ch: 'o' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Overlays") && m4_has(w, "seed: mutable artifact")
+    assert m4_color_of(w, "[seed]") == .Some(rgb(c.mint))
+    assert m4_color_of(w, "[copy]") == .Some(rgb(c.amber))
+    assert m4_color_of(w, "[symlink]") == .Some(rgb(c.sky))
+
+    // Add a new overlay path via inline + [seed] text_box_view.
+    m4_key(mut w, mut s, .Char { ch: 'a' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Relative path") && m4_has(w, "Enter add path  Esc cancel")
+    m4_input(mut w, mut s, .Commit { text: "dist/gen", composed: false })
+    m4_key(mut w, mut s, .Enter)
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "dist/gen")
+    m4_key(mut w, mut s, .Escape)
+    m4_paint(mut w, s, mut sh)
+
+    // Switch to All and open Overlays on /workspace/other (legacy untyped overlay -> [?] rose).
+    m4_key(mut w, mut s, .Tab)
+    m4_key(mut w, mut s, .Char { ch: 'G' }, ui.Mods { shift: true })
+    // Move up from warning/etc. until /workspace/other repo is selected.
+    let rows = s.desk.pool_rows()
+    for i in 0..rows.len() {
+        if rows[i] is .Repo(r) && s.desk.pool.snapshot.repos[r].repo == "/workspace/other" {
+            s.desk.pool.cursor = i
+            s.desk.pool.painted = .None
+            break
+        }
+    }
+    m4_layout(mut s)
+    m4_paint(mut w, s, mut sh)
+    m4_key(mut w, mut s, .Char { ch: 'o' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "legacy.cfg") && m4_color_of(w, "[?]") == .Some(rgb(c.rose))
+}
+
+test "M4 Board: Overview, Ledger split/detail, Frictions grid and Add modal" {
+    let s = m4_room()
+    let _ = s.desk.open_board(.Overview)
+    s.desk.board.loaded = true
+    s.desk.board.book = kea.BoardBook {
+        rev: 42,
+        goal: "Ship M4 native GUI panels",
+        verify: "blood test 100%",
+        decisions: ["Reuse widgets.blood primitives"],
+        questions: ["Check narrow viewport stacking?"],
+        peers: [kea.BoardPeer { handle: "oak", status: "blocked", progress: "Waiting on fixture" }],
+        frictions: [
+            kea.BoardFriction {
+                id: "F1", summary: "Modal scrim ate keys", area: "gui", impact: "Blocks typing",
+                goal: "Parity", by: "fern", seen_by: ["fern", "oak"], urgency: .High, hits: 4,
+            },
+            kea.BoardFriction {
+                id: "F2", summary: "Resolved alignment drift", area: "ui", urgency: .Low, hits: 1, fixed: true,
+            },
+        ],
+        receipts: [
+            kea.BoardReceipt {
+                id: "R42", summary: "Ported M4 views", verdict: "ready", by: "fern", commit: "abc123",
+                checks: ["blood check ok", "blood test ok"],
+            },
+        ],
+    }
+    m4_layout(mut s)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m4_paint(mut w, s, mut sh)
+    m4_input(mut w, mut s, .Focus { id: ui.key("kea") })
+
+    // Overview tab.
+    assert m4_has(w, "Board") && m4_has(w, "#orchard") && m4_has(w, "r42")
+    assert m4_has(w, "Ship M4 native GUI panels") && m4_has(w, "blood test 100%")
+    assert m4_has(w, "@oak") && m4_has(w, "Reuse widgets.blood primitives") && m4_has(w, "Check narrow viewport stacking?")
+    assert m4_has(w, "Modal scrim ate keys") && m4_has(w, "R42")
+
+    // Click 4 Ledger tab -> split view + Enter full detail.
+    m4_click(mut w, mut s, "4 Ledger")
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.board.tab is .Ledger && m4_has(w, "Ported M4 views") && m4_has(w, "CHECKS") && m4_has(w, "blood check ok")
+    m4_key(mut w, mut s, .Enter)
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.board.detail && m4_has(w, "blood test ok")
+    m4_key(mut w, mut s, .Escape)
+    m4_paint(mut w, s, mut sh)
+    assert !s.desk.board.detail
+
+    // Click 3 Frictions tab -> cards + Enter detail + a Add modal.
+    m4_click(mut w, mut s, "3 Frictions")
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.board.tab is .Frictions && m4_has(w, "F1") && m4_has(w, "×4") && !m4_has(w, "F2")
+    m4_key(mut w, mut s, .Char { ch: 'd' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "F2") && m4_has(w, "fixed")
+    m4_key(mut w, mut s, .Char { ch: 'a' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Add friction") && m4_has(w, "● medium")
+    m4_key(mut w, mut s, .Tab)
+    m4_input(mut w, mut s, .Commit { text: "Scroll jitter", composed: false })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "● high") && m4_has(w, "Scroll jitter")
+    m4_key(mut w, mut s, .Escape)
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.board.friction.mode is .Cards
+}
+
+test "M4 Notes: split list + rich preview, voice notes banner, Queue marks and inline editor" {
+    let s = m4_room()
+    s.desk.mode = .Notes
+    s.desk.notes.loaded = true
+    s.desk.notes.book.items = [
+        kea.NoteCard {
+            id: "N1", text: "Check **rich** markdown preview", title: "Preview",
+            details: "Verify narrow and wide layouts.", owner: "fern",
+            status: .Assigned, tone: .Mint, tags: ["ui", "gui"],
+        },
+        kea.NoteCard { id: "N2", text: "Queue follow-up item", status: .Queued, tone: .Amber },
+        kea.NoteCard { id: "N3", text: "Done card", status: .Done, tone: .Sky },
+    ]
+    s.desk.voice_notes.push(kea.VoiceNote { room: "h", text: "Voice memo", state: .Saving(1) })
+    m4_layout(mut s)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m4_paint(mut w, s, mut sh)
+    m4_input(mut w, mut s, .Focus { id: ui.key("kea") })
+
+    // Split cards + rich preview + voice notes banner + shared tabs.
+    assert m4_has(w, "Notes") && m4_has(w, "#orchard") && m4_has(w, "1 Overview") && m4_has(w, "3 Frictions")
+    assert m4_has(w, "› N1") && m4_has(w, "Preview") && m4_has(w, "DETAILS") && m4_has(w, "#ui")
+    assert m4_has(w, "rich") && m4_has(w, "Voice notes: 1 saving…") && !m4_has(w, "N3")
+
+    // Switch to Queue mode and mark an item.
+    m4_key(mut w, mut s, .Char { ch: 'N' }, ui.Mods { shift: true })
+    m4_paint(mut w, s, mut sh)
+    assert s.desk.notes.mode is .Queue && m4_has(w, "0 marked")
+    m4_key(mut w, mut s, .Space)
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "1 marked") && m4_has(w, "✓")
+    m4_key(mut w, mut s, .Escape)
+    m4_paint(mut w, s, mut sh)
+
+    // Open inline Add note editor, type text, cycle tone, and verify stale banner.
+    m4_key(mut w, mut s, .Char { ch: 'a' })
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Add note") && m4_has(w, "Write a note…")
+    m4_input(mut w, mut s, .Commit { text: "Fresh GUI note", composed: false })
+    m4_key(mut w, mut s, .Tab)
+    s.desk.notes.stale = true
+    m4_paint(mut w, s, mut sh)
+    assert m4_has(w, "Fresh GUI note")
+    assert m4_has(w, "Sky")
+    assert m4_has(w, "Notes may be stale")
+    assert m4_has(w, "Ctrl+R keep as new")
+}

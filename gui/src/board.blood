@@ -1,0 +1,563 @@
+namespace kea_gui
+
+const BOARD_TAB_BAR: f32 = 34.0
+const BOARD_FOOTER: f32 = 26.0
+const BOARD_WIDE: f32 = 760.0
+const BRIEF_DEPTH: u64 = 8
+
+priv fn board_body_rows(s: RoomView) -> u64 {
+    let notice = if s.desk.board.notice.is_empty() { 0.0f32 } else { 24.0f32 }
+    let used = HEADER + BOARD_TAB_BAR + BOARD_FOOTER + notice + 28.0
+    std.num.max(1.0f32, (s.size.h - used) / LINE).to_u64()
+}
+
+priv fn board_body_cols(s: RoomView) -> u64 {
+    std.num.max(20.0f32, (s.size.w - 40.0) / s.cell).to_u64()
+}
+
+priv fn overview_line_count(s: RoomView, width: u64) -> u64 {
+    let d = s.desk
+    let book = d.board.book
+    let expanded = d.board.expanded
+    let intro = if expanded { BRIEF_DEPTH } else { 2u64 }
+    let count = 0u64
+    if !book.goal.is_empty() { count += kea.brief_wrap(book.goal, width.saturating_sub(12), intro).len() }
+    if !book.verify.is_empty() { count += kea.brief_wrap(book.verify, width.saturating_sub(10), intro).len() }
+    let slots = d.room_slot_summary()
+    if !slots.is_empty() { count += kea.brief_wrap(slots, width.saturating_sub(9), 2).len() }
+    let work = overview_work(d, s.now)
+    if !work.is_empty() {
+        let limit = if expanded { work.len() } else { std.num.min(4u64, work.len()) }
+        count += 2 + limit
+    }
+    if !book.decisions.is_empty() || !book.questions.is_empty() {
+        let dl = if expanded { book.decisions.len() } else { std.num.min(2u64, book.decisions.len()) }
+        let ql = if expanded { book.questions.len() } else { std.num.min(2u64, book.questions.len()) }
+        let pair = !expanded && width >= 78 && dl > 0 && ql > 0
+        count += 1 + (if pair { 1 + std.num.max(dl, ql) } else { (if dl > 0 { 1 + dl } else { 0 }) + (if ql > 0 { 1 + ql } else { 0 }) })
+    }
+    let open = book.friction_count()
+    if open > 0 {
+        let limit = if expanded { open } else { std.num.min(2u64, open) }
+        count += 2 + limit * (if expanded { 3u64 } else { 1u64 })
+    }
+    if !book.receipts.is_empty() {
+        count += 2 + std.num.min(3u64, book.receipts.len())
+    }
+    std.num.max(1u64, count)
+}
+
+priv fn receipt_detail_text(receipt: kea.BoardReceipt) -> str {
+    let meta = kea.clean_one_line(receipt.verdict)
+    if !receipt.by.is_empty() { meta.push("  @${kea.clean_one_line(receipt.by)}") }
+    if !receipt.commit.is_empty() { meta.push("  ${kea.clean_one_line(receipt.commit)}") }
+    let text = if meta.trim().is_empty() { "" } else { "${meta.trim()}\n\n" }
+    text.push(kea.clean_one_line(receipt.summary))
+    if !receipt.checks.is_empty() {
+        text.push("\n\nCHECKS")
+        for check in receipt.checks { text.push("\n· ${kea.clean_one_line(check)}") }
+    }
+    move text
+}
+
+priv fn friction_detail_text(card: kea.BoardFriction) -> str {
+    let text = "${card.summary}\n\nImpact  ${card.impact}\nArea    ${card.area}\nGoal    ${card.goal}\n"
+    text.push("By      ${card.by}\nSeen by ${std.text.join(card.seen_by, ", ")}\nRef     ${card.ref}")
+    move text
+}
+
+fn board_layout(mut s: RoomView) {
+    if s.desk.cols == 0 { s.desk.cols = (s.size.w / s.cell).to_u16() }
+    if s.desk.rows == 0 { s.desk.rows = (s.size.h / LINE).to_u16() }
+    let height = board_body_rows(s)
+    let width = board_body_cols(s)
+    s.desk.board.page = height
+    if !s.desk.board.loaded { return }
+    match s.desk.board.tab {
+        .Overview => {
+            let total = overview_line_count(s, width)
+            s.desk.board.max_scroll = total.saturating_sub(height)
+            s.desk.board.scroll = std.num.min(s.desk.board.scroll, s.desk.board.max_scroll)
+        }
+        .Frictions => {
+            let n = s.desk.board.book.friction_count(s.desk.board.friction.show_fixed)
+            if n > 0 { s.desk.board.friction.cursor = std.num.min(s.desk.board.friction.cursor, n - 1) }
+            if s.desk.board.detail && n > 0 {
+                let text = friction_detail_text(s.desk.board.book.frictions[s.desk.board.friction.cursor])
+                let lines = kea.wrap_editor_lines(text, width.saturating_sub(4))
+                s.desk.board.page = std.num.max(1u64, height.saturating_sub(2))
+                s.desk.board.max_scroll = lines.len().saturating_sub(s.desk.board.page)
+                s.desk.board.scroll = std.num.min(s.desk.board.scroll, s.desk.board.max_scroll)
+            }
+        }
+        .Ledger => {
+            let count = s.desk.board.book.receipts.len()
+            if count == 0 { return }
+            s.desk.board.cursor = std.num.min(s.desk.board.cursor, count - 1)
+            if s.desk.board.detail {
+                let text = receipt_detail_text(s.desk.board.book.receipts[s.desk.board.cursor])
+                let lines = kea.wrap_editor_lines(text, width.saturating_sub(4))
+                s.desk.board.page = std.num.max(1u64, height.saturating_sub(2))
+                s.desk.board.max_scroll = lines.len().saturating_sub(s.desk.board.page)
+                s.desk.board.scroll = std.num.min(s.desk.board.scroll, s.desk.board.max_scroll)
+            } else {
+                s.desk.board.page = std.num.max(1u64, ((s.size.h - HEADER - BOARD_TAB_BAR - BOARD_FOOTER - 32.0) / 50.0).to_u64())
+            }
+        }
+    }
+}
+
+// Shared navigation strip between Board (Overview, Frictions, Ledger) and Notes.
+fn board_tabs(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+    let selected = if d.mode is .Notes { 1u64 } else if d.board.tab is .Frictions { 2u64 }
+        else if d.board.tab is .Ledger { 3u64 } else { 0u64 }
+    let labels = ["1 Overview", "2 Notes", "3 Frictions", "4 Ledger"]
+    let keys: [u32; 4] = ['1', '2', '3', '4']
+    v.row("board-tabs", ui.Box { h: .Fixed { pt: BOARD_TAB_BAR }, align: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
+        for i in 0..labels.len() {
+            let active = selected == i
+            let fg = if i == 2 { c.rose } else if active { c.mint } else { c.soft }
+            let bg = if active { c.base } else { c.panel }
+            let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(c.highlight)), radius: 8.0 })
+            v.row("tab$i", ui.Box { w: .Hug, pad: ui.Insets.xy(10.0, 4.0), style }) { mut v =>
+                label(mut v, "text", labels[i], fg, 13.0, if active { FONT_BOLD } else { FONT_REGULAR })
+            }
+            v.on_click(stroke(keys[i]))
+        }
+    }
+}
+
+priv struct OverviewWork { who: str, detail: str, tone: ui.tokens.PackedColor }
+
+priv fn overview_work(d: kea.Desk, now: u64) -> Vec<OverviewWork> {
+    let c = d.cfg.active_theme_colors()
+    let live = Set.new<str>()
+    let attention = Vec.new<OverviewWork>()
+    let running = Vec.new<OverviewWork>()
+    for i in d.ctx.room_agents(d.live, d.id()) {
+        let a = d.live.agents[i]
+        let sess = a.session
+        let name = kea.agent_handle(sess)
+        let _ = live.insert(std.text.lower(name))
+        let who = "@$name"
+        if sess.status == "waiting_permission" {
+            attention.push(OverviewWork { who, detail: "Waiting for permission", tone: c.amber })
+        } else if sess.status == "error" || (sess.status == "idle" && sess.last_error.is_some()) {
+            attention.push(OverviewWork { who, detail: "Error", tone: c.rose })
+        } else if sess.status == "interrupted" || (sess.status == "idle" && sess.interrupted_turn_seq.is_some()) {
+            attention.push(OverviewWork { who, detail: "Interrupted", tone: c.amber })
+        } else if kea.busy_status(sess.status) {
+            let text = if a.replying { "Replying" } else if !a.activity.is_empty() { a.activity.clone() }
+                else if sess.status == "starting" { "Starting" } else { "Running" }
+            running.push(OverviewWork { who, detail: "$text${kea.elapsed_label(now, a.started_ns)}", tone: c.mint })
+        }
+    }
+    for peer in d.board.book.peers {
+        let who = "@${peer.handle}"
+        let status = peer.status
+        let detail = if peer.progress.is_empty() { status.clone() } else { "$status · ${peer.progress}" }
+        if status == "blocked" || status == "question" || status == "proposal" {
+            attention.push(OverviewWork { who, detail, tone: if status == "blocked" { c.rose } else { c.amber } })
+        } else if status == "active" && !live.contains(std.text.lower(peer.handle)) {
+            running.push(OverviewWork { who, detail, tone: c.sky })
+        }
+    }
+    for item in running { attention.push(item.clone()) }
+    move attention
+}
+
+priv fn overview_field(mut v: ui.View<Msg>, key: str, tag: str, text: str, tone: ui.tokens.PackedColor,
+                       width: u64, limit: u64, c: kea.ThemeColors) {
+    let parts = kea.brief_wrap(text, width.saturating_sub(14), limit)
+    v.row(key, ui.Box { gap: 10.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+        v.row("tag", ui.Box { w: .Fixed { pt: 104.0 } }) { mut v =>
+            label(mut v, "text", tag, tone, 13.0, FONT_BOLD)
+        }
+        v.col("lines", ui.Box { gap: 2.0 }) { mut v =>
+            for i in 0..parts.len() {
+                label(mut v, "l$i", parts[i], c.ink, 13.0, FONT_REGULAR, .Fill)
+            }
+        }
+    }
+}
+
+priv fn overview_card(mut v: ui.View<Msg>, key: str, title: str, items: Vec<str>, tone: ui.tokens.PackedColor,
+                      cols: u64, expanded: bool, c: kea.ThemeColors) {
+    let limit = if expanded { items.len() } else { std.num.min(2u64, items.len()) }
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel.tint(tone, 22))), border: .Some(rgb(tone.tint(c.base, 120))), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col(key, ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, "title", title, tone, 13.0, FONT_BOLD)
+            label(mut v, "count", kea.brief_count(items.len(), limit), c.soft, 12.0)
+        }
+        for i in 0..limit {
+            let parts = kea.brief_wrap(items[i], cols.saturating_sub(6), if expanded { BRIEF_DEPTH } else { 2u64 })
+            v.col("item$i", ui.Box { gap: 1.0 }) { mut v =>
+                for j in 0..parts.len() {
+                    let prefix = if j == 0 { "· " } else { "  " }
+                    label(mut v, "p$j", "$prefix${parts[j]}", c.ink, 13.0, FONT_REGULAR, .Fill)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    let book = d.board.book
+    let expanded = d.board.expanded
+    let width = board_body_cols(s)
+    let intro = if expanded { BRIEF_DEPTH } else { 2u64 }
+    let work = overview_work(d, s.now)
+    let slots = d.room_slot_summary()
+    let open = book.friction_count()
+    let empty = book.goal.is_empty() && book.verify.is_empty() && slots.is_empty()
+        && work.is_empty() && book.decisions.is_empty() && book.questions.is_empty()
+        && open == 0 && book.receipts.is_empty()
+    let skip = d.board.scroll
+    let line_pos = 0u64
+    v.scroll("overview", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+        v.col("content", ui.Box { gap: 10.0 }) { mut v =>
+            if empty {
+                label(mut v, "empty", "No board updates yet", c.soft, 14.0)
+            }
+            if !book.goal.is_empty() || !book.verify.is_empty() || !slots.is_empty() {
+                let sec_lines = 4u64
+                if line_pos + sec_lines > skip {
+                    let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+                    v.col("summary", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style: card }) { mut v =>
+                        if !book.goal.is_empty() { overview_field(mut v, "goal", "Direction", book.goal, c.mint, width, intro, c) }
+                        if !book.verify.is_empty() { overview_field(mut v, "verify", "Verify", book.verify, c.lavender, width, intro, c) }
+                        if !slots.is_empty() {
+                            overview_field(mut v, "slots", "Slots", slots, c.sky, width, 2, c)
+                            v.on_click(stroke('w'))
+                        }
+                    }
+                }
+                line_pos += sec_lines
+            }
+            if !work.is_empty() {
+                let limit = if expanded { work.len() } else { std.num.min(4u64, work.len()) }
+                let sec_lines = 2 + limit
+                if line_pos + sec_lines > skip {
+                    let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+                    v.col("focus", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style: card }) { mut v =>
+                        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            label(mut v, "title", "In focus", c.mint, 13.0, FONT_BOLD)
+                            label(mut v, "count", kea.brief_count(work.len(), limit), c.soft, 12.0)
+                        }
+                        for i in 0..limit {
+                            overview_field(mut v, "w$i", work[i].who, work[i].detail, work[i].tone, width, if expanded { BRIEF_DEPTH } else { 1u64 }, c)
+                        }
+                    }
+                }
+                line_pos += sec_lines
+            }
+            if !book.decisions.is_empty() || !book.questions.is_empty() {
+                let sec_lines = 4u64
+                if line_pos + sec_lines > skip {
+                    let pair = !expanded && s.size.w >= BOARD_WIDE && !book.decisions.is_empty() && !book.questions.is_empty()
+                    if pair {
+                        let half = width / 2
+                        let left_px = (s.size.w - 44.0) * 0.5
+                        v.row("cards-pair", ui.Box { gap: 10.0 }) { mut v =>
+                            v.col("dec-wrap", ui.Box { w: .Fixed { pt: left_px } }) { mut v =>
+                                overview_card(mut v, "decisions", "Decisions", book.decisions, c.sky, half, false, c)
+                            }
+                            v.col("q-wrap", ui.Box {}) { mut v =>
+                                overview_card(mut v, "questions", "Open questions", book.questions, c.amber, half, false, c)
+                            }
+                        }
+                    } else {
+                        if !book.decisions.is_empty() { overview_card(mut v, "decisions", "Decisions", book.decisions, c.sky, width, expanded, c) }
+                        if !book.questions.is_empty() { overview_card(mut v, "questions", "Open questions", book.questions, c.amber, width, expanded, c) }
+                    }
+                }
+                line_pos += sec_lines
+            }
+            if open > 0 {
+                let limit = if expanded { open } else { std.num.min(2u64, open) }
+                let sec_lines = 2 + limit
+                if line_pos + sec_lines > skip {
+                    let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+                    v.col("frictions-preview", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style: card }) { mut v =>
+                        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            label(mut v, "title", "Open frictions", c.rose, 13.0, FONT_BOLD)
+                            label(mut v, "count", "${kea.brief_count(open, limit)}  → 3 Frictions", c.soft, 12.0)
+                        }
+                        v.on_click(stroke('3'))
+                        for i in 0..limit {
+                            let f = book.frictions[i]
+                            let tone = provide { kea.ActiveTheme.With(c) } { if f.hits >= kea.HOT_HITS { c.rose } else { f.tone() } }
+                            let tag = "${f.id} ${f.urgency.label()} ×${f.hits}"
+                            overview_field(mut v, "f$i", tag, f.summary, tone, width, if expanded { BRIEF_DEPTH } else { 1u64 }, c)
+                            if expanded && !f.area.is_empty() { overview_field(mut v, "fa$i", "Area", f.area, c.soft, width, BRIEF_DEPTH, c) }
+                            if expanded && !f.impact.is_empty() { overview_field(mut v, "fi$i", "Impact", f.impact, c.amber, width, BRIEF_DEPTH, c) }
+                        }
+                    }
+                }
+                line_pos += sec_lines
+            }
+            if !book.receipts.is_empty() {
+                let limit = std.num.min(3u64, book.receipts.len())
+                let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+                v.col("receipts-preview", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style: card }) { mut v =>
+                    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        label(mut v, "title", "Receipts", c.lavender, 13.0, FONT_BOLD)
+                        label(mut v, "count", "${kea.brief_count(book.receipts.len(), 3)}  → Ledger", c.soft, 12.0)
+                    }
+                    v.on_click(stroke('4'))
+                    for i in 0..limit {
+                        let r = book.receipts[i]
+                        overview_field(mut v, "r$i", r.id, r.summary, c.sky, width, 1, c)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_friction_badges(mut v: ui.View<Msg>, f: kea.BoardFriction, selected: bool, c: kea.ThemeColors) {
+    let tone = provide { kea.ActiveTheme.With(c) } { f.tone() }
+    let hits_tone = if !f.fixed && f.hits >= kea.HOT_HITS { c.rose } else { tone }
+    let id = if selected { "› ${f.id}" } else { f.id.clone() }
+    let status = if f.fixed { "fixed · " } else { "" }
+    v.row("badges", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        label(mut v, "id", id, tone, 13.0, FONT_BOLD, .Fill)
+        label(mut v, "urgency", "● $status${f.urgency.label()}", tone, 12.0, FONT_BOLD)
+        badge(mut v, "hits", "×${f.hits}", hits_tone, c.base.tint(hits_tone, 38))
+    }
+}
+
+priv fn draw_friction_card(mut v: ui.View<Msg>, key: str, f: kea.BoardFriction, selected: bool,
+                           card_w: f32, cols: u64, c: kea.ThemeColors) {
+    let tone = provide { kea.ActiveTheme.With(c) } { f.tone() }
+    let border = if selected { tone } else { tone.tint(c.base, 115) }
+    let bg = c.panel.tint(tone, if selected { 45u8 } else { 20u8 })
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let context = f.area.clone()
+    if !f.goal.is_empty() {
+        if !context.is_empty() { context.push(" · ") }
+        context.push(f.goal)
+    }
+    let peers = if f.by.is_empty() { "" } else { "by ${f.by}  " }
+    if !f.seen_by.is_empty() { peers.push("seen: ${std.text.join(f.seen_by, ", ")}") }
+    let lines = kea.wrap_editor_lines(f.summary, std.num.max(12u64, cols))
+    v.col(key, ui.Box { w: .Fixed { pt: card_w }, pad: ui.Insets.all(10.0), gap: 4.0, style }) { mut v =>
+        draw_friction_badges(mut v, f, selected, c)
+        for i in 0..std.num.min(3u64, lines.len()) {
+            label(mut v, "sum$i", f.summary[lines[i].start..lines[i].end], if f.fixed { c.soft } else { c.ink }, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+        }
+        if !context.is_empty() { label(mut v, "ctx", kea.make_preview(context, cols), tone, 12.0, FONT_REGULAR, .Fill) }
+        if !peers.is_empty() { label(mut v, "peers", kea.make_preview(peers, cols), c.soft, 12.0, FONT_REGULAR, .Fill) }
+    }
+}
+
+priv fn draw_friction_detail(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let b = s.desk.board
+    let card = b.book.frictions[b.friction.cursor]
+    let width = board_body_cols(s).saturating_sub(4)
+    let text = friction_detail_text(card)
+    let lines = kea.wrap_editor_lines(text, width)
+    let page = std.num.max(1u64, b.page)
+    let top = std.num.min(b.scroll, lines.len().saturating_sub(page))
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+    v.col("friction-detail", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style }) { mut v =>
+        draw_friction_badges(mut v, card, false, c)
+        v.col("lines", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in top..std.num.min(lines.len(), top + page) {
+                label(mut v, "l$i", text[lines[i].start..lines[i].end], c.ink, 13.0, FONT_REGULAR, .Fill)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+    }
+}
+
+priv fn draw_frictions_body(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let b = s.desk.board
+    let n = b.book.friction_count(b.friction.show_fixed)
+    if n == 0 {
+        v.col("empty-frictions", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            label(mut v, "empty", "No open frictions · a add · d show fixed", c.soft, 14.0)
+        }
+        return
+    }
+    if b.detail { draw_friction_detail(mut v, s, c); return }
+    let cols = kea.note_columns(s.desk.cols)
+    let total = (n + cols - 1) / cols
+    let visible_rows = std.num.max(1u64, ((s.size.h - HEADER - BOARD_TAB_BAR - BOARD_FOOTER - 36.0) / 146.0).to_u64())
+    let count = std.num.min(total, visible_rows)
+    let top = page_start(b.friction.cursor / cols, total, count)
+    let card_w = (s.size.w - 32.0 - (cols - 1).to_f32() * 10.0) / cols.to_f32()
+    let text_cols = std.num.max(14.0f32, (card_w - 24.0) / s.cell).to_u64()
+    v.col("frictions-grid", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 10.0 }) { mut v =>
+        for row in top..std.num.min(total, top + count) {
+            v.row("frow$row", ui.Box { gap: 10.0 }) { mut v =>
+                for i in row * cols..std.num.min(n, (row + 1) * cols) {
+                    draw_friction_card(mut v, "fcard$i", b.book.frictions[i], b.friction.cursor == i, card_w, text_cols, c)
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+    }
+}
+
+priv fn draw_friction_modal(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let f = s.desk.board.friction
+    let width = board_body_cols(s)
+    if f.mode is .Pick {
+        modal_frame(mut v, "friction-pick", "Send to another room", 560.0, 380.0, c) { mut v =>
+            let page = 10u64
+            let start = page_start(f.pick, f.targets.len(), page)
+            v.col("targets", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                for i in start..std.num.min(f.targets.len(), start + page) {
+                    let ch = f.targets[i]
+                    list_row(mut v, "target$i", f.pick == i, 30.0, c) { mut v =>
+                        label(mut v, "vis", ch.visibility, c.soft, 12.0)
+                        label(mut v, "name", "#${ch.name}", if f.pick == i { c.rose } else { c.ink }, 13.0, if f.pick == i { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                        label(mut v, "id", ch.id, c.soft, 12.0)
+                    }
+                }
+            }
+            footer_bar(mut v, s.desk.board.notice, kea.friction_help(s.desk.board, width), c)
+        }
+    } else if f.mode is .Draft(origin) {
+        let ch = f.targets[f.pick]
+        let title = "Post to ${ch.visibility} #${ch.name} (${ch.id}) · from #${origin.name}"
+        let cols = std.num.max(20.0f32, (std.num.min(640.0f32, s.size.w - 24.0) - 56.0) / s.cell).to_u64()
+        modal_frame(mut v, "friction-draft", title, 640.0, 360.0, c) { mut v =>
+            text_box_view(mut v, "draft", f.draft, "Review message…", !f.busy, true, c, cols, 10)
+            footer_bar(mut v, s.desk.board.notice, kea.friction_help(s.desk.board, width), c)
+        }
+    } else {
+        let title = if f.mode is .Add { "Add friction" } else { "Edit friction" }
+        let labels = ["Summary", "Area", "Impact", "Goal", "Ref"]
+        let cols = std.num.max(20.0f32, (std.num.min(620.0f32, s.size.w - 24.0) - 160.0) / s.cell).to_u64()
+        let urgency_tone = match f.urgency { .Low => c.soft, .Medium => c.amber, .High => c.rose }
+        modal_frame(mut v, "friction-form", title, 620.0, 420.0, c) { mut v =>
+            v.row("urgency-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "u-lbl", "Urgency", c.soft, 12.0)
+                badge(mut v, "u-val", "● ${f.urgency.label()}", urgency_tone, c.base)
+                v.on_click(stroke(terminal.KEY_TAB))
+                label(mut v, "u-hint", "Tab to cycle", c.soft, 12.0)
+            }
+            v.col("fields", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0..labels.len() {
+                    let active = i == f.field && !f.busy
+                    v.row("ff$i", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.row("lbl", ui.Box { w: .Fixed { pt: 80.0 } }) { mut v =>
+                            label(mut v, "text", labels[i], if i == f.field { c.rose } else { c.soft }, 13.0, if i == f.field { FONT_BOLD } else { FONT_REGULAR })
+                        }
+                        v.col("box", ui.Box {}) { mut v =>
+                            text_box_view(mut v, "input$i", f.fields[i], if i == 0 { "Required" } else { "Optional" }, active, false, c, cols)
+                        }
+                    }
+                }
+            }
+            footer_bar(mut v, s.desk.board.notice, kea.friction_help(s.desk.board, width), c)
+        }
+    }
+}
+
+priv fn draw_receipt_detail(mut v: ui.View<Msg>, receipt: kea.BoardReceipt, cols: u64, page: u64, offset: u64, c: kea.ThemeColors) {
+    let title = kea.clean_one_line(receipt.id)
+    let text = receipt_detail_text(receipt)
+    let lines = kea.wrap_editor_lines(text, std.num.max(16u64, cols))
+    let limit = lines.len().saturating_sub(page)
+    let scroll = std.num.min(offset, limit)
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+    v.col("receipt-detail", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 4.0, style }) { mut v =>
+        label(mut v, "title", title, c.mint, 15.0, FONT_BOLD, .Fill)
+        for i in scroll..std.num.min(lines.len(), scroll + page) {
+            let line = lines[i]
+            let part = text[line.start..line.end]
+            let heading = part == "CHECKS"
+            let tone = if heading { c.lavender } else if i == 0 { c.sky } else { c.ink }
+            label(mut v, "rl$i", part, tone, 13.0, if heading { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+        }
+    }
+}
+
+priv fn draw_ledger(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let b = s.desk.board
+    let count = b.book.receipts.len()
+    if count == 0 {
+        v.col("empty-ledger", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+            label(mut v, "empty", "No receipts yet", c.soft, 14.0)
+        }
+        return
+    }
+    let cursor = std.num.min(b.cursor, count - 1)
+    let cols = board_body_cols(s)
+    let rows = board_body_rows(s)
+    if b.detail {
+        v.col("ledger-full", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            draw_receipt_detail(mut v, b.book.receipts[cursor], cols.saturating_sub(4), std.num.max(1u64, b.page), b.scroll, c)
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+        }
+        return
+    }
+    let split = s.size.w >= BOARD_WIDE
+    let left_w = if split { std.num.min(380.0f32, (s.size.w - 32.0) * 0.40) } else { s.size.w - 32.0 }
+    let left_cols = std.num.max(16.0f32, (left_w - 28.0) / s.cell).to_u64()
+    let page = std.num.max(1u64, b.page)
+    let start = page_start(cursor, count, page)
+    v.row("ledger-split", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 12.0 }) { mut v =>
+        v.col("receipt-list", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, gap: 4.0 }) { mut v =>
+            for i in start..std.num.min(count, start + page) {
+                let item = b.book.receipts[i]
+                let selected = i == cursor
+                list_row(mut v, "rcpt$i", selected, 46.0, c) { mut v =>
+                    v.col("body", ui.Box { gap: 2.0 }) { mut v =>
+                        label(mut v, "id", kea.make_preview(item.id, left_cols), if selected { c.mint } else { c.ink }, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                        label(mut v, "sum", kea.make_preview(item.summary, left_cols), c.soft, 12.0, FONT_REGULAR, .Fill)
+                    }
+                }
+            }
+        }
+        if split {
+            let right_cols = std.num.max(20.0f32, (s.size.w - left_w - 72.0) / s.cell).to_u64()
+            draw_receipt_detail(mut v, b.book.receipts[cursor], right_cols, rows.saturating_sub(2), 0, c)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+    }
+}
+
+fn draw_board(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    let b = d.board
+    let count = b.book.receipts.len()
+    let rev = if b.loaded { "r${b.book.rev}" } else { "" }
+    let status = if b.loading { "Refreshing…" } else if !d.online { "Offline  $rev" }
+        else if b.tab is .Ledger && count > 0 { "${b.cursor + 1}/$count  $rev" } else { rev.clone() }
+    let room_name = if d.room is .Some(room) { "#${kea.clean_one_line(room.name)}" } else { "" }
+    let width = board_body_cols(s)
+    v.stack("board-root", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        v.col("board-page", ui.Box { h: .Fill }) { mut v =>
+            panel_header(mut v, "Board", room_name, status, if d.online { c.sky } else { c.amber }, c)
+            board_tabs(mut v, d, c)
+            v.col("board-body", ui.Box { h: .Fill }) { mut v =>
+                if !b.loaded {
+                    v.col("loading", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+                        let msg = if b.loading { "Loading board…" } else { "Board unavailable · r retry" }
+                        label(mut v, "msg", msg, c.soft, 14.0)
+                    }
+                } else if b.tab is .Overview { draw_overview(mut v, s, c) }
+                else if b.tab is .Frictions { draw_frictions_body(mut v, s, c) }
+                else { draw_ledger(mut v, s, c) }
+            }
+            footer_bar(mut v, kea.clean_one_line(b.notice), kea.board_help(b, width), c)
+        }
+        if b.loaded && b.tab is .Frictions && !(b.friction.mode is .Cards) {
+            draw_friction_modal(mut v, s, c)
+        }
+    }
+}

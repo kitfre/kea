@@ -15,11 +15,11 @@ priv fn brief_line(label: str, text: str, tone: ui.tokens.PackedColor, width: u6
     move line
 }
 
-priv fn brief_count(count: u64, limit: u64) -> str {
+fn brief_count(count: u64, limit: u64) -> str {
     if count > limit { "$limit of $count" } else { "$count" }
 }
 
-priv fn brief_wrap(text: str, width: u64, limit: u64) -> Vec<str> {
+fn brief_wrap(text: str, width: u64, limit: u64) -> Vec<str> {
     let safe = clean_one_line(text)
     let lines = wrap_editor_lines(safe, width)
     let parts = Vec.new<str>()
@@ -188,7 +188,7 @@ fn board_overview(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u64)
     }
 }
 
-priv fn Desk.room_slot_summary(d: Desk) -> str {
+fn Desk.room_slot_summary(d: Desk) -> str {
     let .Some(room) = d.room else { return "" }
     let leased = 0u64
     let ready = 0u64

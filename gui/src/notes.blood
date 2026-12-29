@@ -1,0 +1,255 @@
+namespace kea_gui
+
+const NOTES_PREVIEW_MIN_W: f32 = 960.0
+
+fn notes_layout(mut s: RoomView) {
+    if s.desk.cols == 0 { s.desk.cols = (s.size.w / s.cell).to_u16() }
+    if s.desk.rows == 0 { s.desk.rows = (s.size.h / LINE).to_u16() }
+    s.desk.notes.clamp()
+}
+
+priv fn note_status_label(status: kea.NoteStatus) -> str {
+    match status { .Queued => "queued", .Pending => "pending", .Assigned => "assigned", .Done => "done" }
+}
+
+priv fn draw_note_card(mut v: ui.View<Msg>, key: str, card: kea.NoteCard, selected: bool,
+                       card_w: f32, text_cols: u64, c: kea.ThemeColors) {
+    let tone = provide { kea.ActiveTheme.With(c) } { card.tone.ink() }
+    let status = note_status_label(card.status)
+    let has_title = !card.title.is_empty() && card.title != card.text
+    let border = if selected { tone } else { tone.tint(c.base, 115) }
+    let bg = c.panel.tint(tone, if selected { 45u8 } else { 20u8 })
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let tags = ""
+    for tag in card.tags {
+        if !tags.is_empty() { tags.push(" ") }
+        tags.push("#$tag")
+    }
+    let lines = kea.wrap_editor_lines(card.text, std.num.max(12u64, text_cols))
+    v.col(key, ui.Box { w: .Fixed { pt: card_w }, pad: ui.Insets.all(10.0), gap: 4.0, style }) { mut v =>
+        v.row("head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            let id = if selected { "› ${card.id}" } else { card.id.clone() }
+            label(mut v, "id", id, tone, 13.0, FONT_BOLD)
+            if !card.owner.is_empty() { label(mut v, "owner", "@${card.owner}", c.lavender, 12.0) }
+            label(mut v, "spacer", "", c.soft, 12.0, FONT_REGULAR, .Fill)
+            badge(mut v, "status", status, if selected { tone } else { c.soft }, c.base)
+        }
+        if has_title { label(mut v, "title", card.title, tone, 13.0, FONT_BOLD, .Fill) }
+        for i in 0..std.num.min(3u64, lines.len()) {
+            let line = card.text[lines[i].start..lines[i].end]
+            let more = i == 2 && lines.len() > 3
+            label(mut v, "body$i", if more { "$line…" } else { line.clone() },
+                  if card.status is .Done { c.soft } else { c.ink }, 13.0, FONT_REGULAR, .Fill)
+        }
+        if !card.details.is_empty() {
+            label(mut v, "details", kea.make_preview(card.details, text_cols), c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
+        if !tags.is_empty() { label(mut v, "tags", kea.make_preview(tags, text_cols), tone, 12.0, FONT_REGULAR, .Fill) }
+    }
+}
+
+priv fn draw_note_preview(mut v: ui.View<Msg>, card: kea.NoteCard, cols: u64, c: kea.ThemeColors) {
+    let tone = provide { kea.ActiveTheme.With(c) } { card.tone.ink() }
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 10.0, clip_children: true })
+    let body_rows = Vec.new<kea.Row>()
+    provide { kea.ActiveTheme.With(c) } {
+        kea.markdown_body(mut body_rows, 0, card.text, std.num.max(16u64, cols))
+    }
+    v.col("note-preview", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, "id", card.id, tone, 15.0, FONT_BOLD)
+            badge(mut v, "tone", card.tone.label(), tone, c.base)
+            badge(mut v, "status", note_status_label(card.status), c.sky, c.base)
+        }
+        if !card.owner.is_empty() { label(mut v, "owner", "Owner   @${card.owner}", c.lavender, 12.0) }
+        if !card.title.is_empty() && card.title != card.text {
+            label(mut v, "title", card.title, tone, 15.0, FONT_BOLD, .Fill)
+        }
+        v.scroll("md", ui.Box { h: .Fill }) { mut v =>
+            v.col("lines", ui.Box { gap: 2.0 }) { mut v =>
+                for i in 0..body_rows.len() {
+                    if body_rows[i].content is .Body(line) {
+                        v.row("md$i", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                            rich(mut v, line, c)
+                        }
+                    }
+                }
+                if !card.details.is_empty() {
+                    label(mut v, "details-head", "DETAILS", c.soft, 11.0, FONT_BOLD)
+                    let dlines = kea.wrap_editor_lines(card.details, std.num.max(16u64, cols))
+                    for i in 0..dlines.len() {
+                        label(mut v, "dl$i", card.details[dlines[i].start..dlines[i].end], c.soft, 13.0, FONT_REGULAR, .Fill)
+                    }
+                }
+            }
+        }
+        if !card.tags.is_empty() {
+            v.row("tags", ui.Box { gap: 6.0 }) { mut v =>
+                for i in 0..card.tags.len() {
+                    badge(mut v, "tag$i", "#${card.tags[i]}", tone, c.base)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_voice_notes_banner(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+    let room_id = d.id()
+    let pending = 0u64
+    let failed = 0u64
+    for note in d.voice_notes {
+        if note.room != room_id { continue }
+        if note.state is .Failed(_) { failed += 1 } else { pending += 1 }
+    }
+    if pending == 0 && failed == 0 { return }
+    let text = if failed > 0 { "Voice notes: $failed unconfirmed · $pending saving" } else { "Voice notes: $pending saving…" }
+    let tone = if failed > 0 { c.amber } else { c.sky }
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel.tint(tone, 24))), radius: 6.0 })
+    v.row("voice-notes", ui.Box { h: .Fixed { pt: 28.0 }, pad: ui.Insets.xy(10.0, 0.0), align: .Center, style }) { mut v =>
+        label(mut v, "text", text, tone, 12.0, FONT_BOLD, .Fill)
+    }
+}
+
+priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea.ThemeColors) {
+    let n = s.desk.notes
+    let queue = n.mode is .Queue
+    if rows.is_empty() {
+        let text = if !n.loaded { "" } else if queue { "No queued notes." }
+            else if n.book.items.is_empty() { "No notes yet. Press a to add one." } else { "All done." }
+        if !text.is_empty() { label(mut v, "empty", text, c.soft, 14.0) }
+        return
+    }
+    let show_preview = s.size.w >= NOTES_PREVIEW_MIN_W && n.cursor < n.book.items.len()
+    let list_w = if show_preview { (s.size.w - 44.0) * 0.64 } else { s.size.w - 32.0 }
+    let list_cols = std.num.max(20.0f32, (list_w - 24.0) / s.cell).to_u64()
+    v.row("notes-split", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("list-pane", ui.Box { w: .Fixed { pt: list_w }, h: .Fill, gap: 8.0 }) { mut v =>
+            if queue {
+                let count = std.num.max(1u64, ((s.size.h - 170.0) / 36.0).to_u64())
+                let focus = rows.index_of(n.cursor) ?? 0
+                let top = page_start(focus, rows.len(), count)
+                for row in top..std.num.min(rows.len(), top + count) {
+                    let idx = rows[row]
+                    let card = n.book.items[idx]
+                    let selected = n.cursor == idx
+                    let marked = n.marked.contains(idx)
+                    let tone = provide { kea.ActiveTheme.With(c) } { card.tone.ink() }
+                    let text = if card.title.is_empty() || card.title == card.text { card.text.clone() } else { "${card.title} · ${card.text}" }
+                    list_row(mut v, "q$idx", selected, 34.0, c) { mut v =>
+                        label(mut v, "mark", if marked { "✓" } else { "·" }, if marked { c.mint } else { c.soft }, 14.0, FONT_BOLD)
+                        badge(mut v, "id", card.id, tone, c.base)
+                        label(mut v, "text", kea.make_preview(text, list_cols.saturating_sub(14)), c.ink, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                    }
+                }
+            } else {
+                let cols = kea.note_columns(s.desk.cols)
+                let total = (rows.len() + cols - 1) / cols
+                let visible_rows = std.num.max(1u64, ((s.size.h - 180.0) / 150.0).to_u64())
+                let count = std.num.min(total, visible_rows)
+                let focus = (rows.index_of(n.cursor) ?? 0) / cols
+                let top = page_start(focus, total, count)
+                let card_w = (list_w - (cols - 1).to_f32() * 10.0) / cols.to_f32()
+                let card_cols = std.num.max(14.0f32, (card_w - 24.0) / s.cell).to_u64()
+                for row in top..std.num.min(total, top + count) {
+                    v.row("nrow$row", ui.Box { gap: 10.0 }) { mut v =>
+                        for pos in row * cols..std.num.min(rows.len(), (row + 1) * cols) {
+                            let idx = rows[pos]
+                            draw_note_card(mut v, "card$idx", n.book.items[idx], n.cursor == idx, card_w, card_cols, c)
+                        }
+                    }
+                }
+            }
+        }
+        if show_preview {
+            let prev_cols = std.num.max(16.0f32, (s.size.w - list_w - 84.0) / s.cell).to_u64()
+            draw_note_preview(mut v, n.book.items[n.cursor], prev_cols, c)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+    }
+}
+
+priv fn draw_note_editor(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let n = s.desk.notes
+    let draft = n.mode is .Draft
+    let tone = provide { kea.ActiveTheme.With(c) } { if draft { c.sky } else { n.tone.ink() } }
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel.tint(tone, 20))), border: .Some(rgb(tone)), border_w: 1.0, radius: 10.0, clip_children: true })
+    let cols = std.num.max(20.0f32, (s.size.w - 80.0) / s.cell).to_u64()
+    let max_rows = std.num.max(4.0f32, (s.size.h - 240.0) / LINE).to_u64()
+    let placeholder = if draft { "Review your message…" } else { "Write a note…" }
+    v.col("note-editor-card", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0, style }) { mut v =>
+        v.row("editor-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let heading = match n.mode {
+                .Add => "Add note", .Edit => "Edit note",
+                .Draft => if n.target is .Some(t) { "Draft to @${t.handle}" } else { "Draft" },
+                _ => "Note",
+            }
+            label(mut v, "heading", heading, tone, 15.0, FONT_BOLD, .Fill)
+            if !draft {
+                badge(mut v, "tone", n.tone.label(), tone, c.base)
+                v.on_click(stroke(terminal.KEY_TAB))
+            }
+        }
+        text_box_view(mut v, "editor", n.editor, placeholder, n.work is .Idle, true, c, cols, max_rows)
+    }
+}
+
+fn draw_notes(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    let n = d.notes
+    let spin = n.mode is .Spinoff
+    let visible = if n.editing() && !spin { Vec.new<u64>() } else { n.visible() }
+    let width = std.num.max(20.0f32, (s.size.w - 32.0) / s.cell).to_u64()
+    let room_name = if d.room is .Some(r) { "#${kea.clean_one_line(r.name)}" } else { "" }
+    let title = match n.mode {
+        .Cards => "Notes", .Spinoff => "New public subchannel", .Queue => "Queue", .Add => "Add note", .Edit => "Edit note",
+        .Draft => if n.target is .Some(target) { "Draft to @${target.handle}" } else { "Draft" },
+    }
+    let badge_text = match n.mode {
+        .Cards => kea.cards_badge(n, visible, width),
+        .Queue => "${n.marked.len()} marked",
+        .Add | .Edit => n.tone.label(),
+        .Draft | .Spinoff => "",
+    }
+    let badge_tone = provide { kea.ActiveTheme.With(c) } { if n.mode is .Add | .Edit { n.tone.ink() } else { c.sky } }
+    let status = match n.work {
+        .Loading => "Loading notes…", .Saving => "Saving…", .Sending => "Sending…",
+        .Labeling => n.notice.clone(),
+        .Idle => if n.stale && n.notice.is_empty() { "Notes may be stale" } else { n.notice.clone() },
+    }
+    let public_room = d.room is .Some(active) && active.visibility == "public" && !active.ephemeral
+    let hints = kea.note_hints(n, visible, width, public_room)
+    let hint_text = std.text.join(hints, "   ")
+    let tabs = n.can_switch_tabs() && d.room is .Some(room) && !room.ephemeral
+    v.col("notes-page", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        panel_header(mut v, title, room_name, badge_text, badge_tone, c)
+        if tabs { board_tabs(mut v, d, c) }
+        v.col("notes-body", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 10.0 }) { mut v =>
+            draw_voice_notes_banner(mut v, d, c)
+            if spin && d.nav.new_parent is .Some(parent) {
+                let lead = "#${kea.make_preview(parent.label, width / 2)} / "
+                let box_cols = width.saturating_sub(lead.str_width() + 4)
+                let bar = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.mint)), border_w: 1.0, radius: 8.0 })
+                v.row("spinoff-bar", ui.Box { pad: ui.Insets.xy(10.0, 6.0), gap: 8.0, align: .Center, style: bar }) { mut v =>
+                    label(mut v, "lead", lead, c.mint, 14.0, FONT_BOLD)
+                    v.col("input", ui.Box {}) { mut v =>
+                        text_box_view(mut v, "sub-name", n.editor, "name", true, false, c, box_cols)
+                    }
+                }
+                draw_notes_list(mut v, s, visible, c)
+            } else if n.editing() {
+                draw_note_editor(mut v, s, c)
+            } else {
+                draw_notes_list(mut v, s, visible, c)
+            }
+        }
+        if !status.is_empty() {
+            let banner = v.style(ui.Style { bg: .Some(rgb(c.panel.tint(c.amber, 26))), clip_children: true })
+            v.row("notes-status", ui.Box { h: .Fixed { pt: 26.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center, style: banner }) { mut v =>
+                label(mut v, "text", kea.clean_one_line(status), c.amber, 12.0, FONT_BOLD, .Fill)
+            }
+        }
+        footer_bar(mut v, if n.stale { hint_text } else { "" }, hint_text, c)
+    }
+}

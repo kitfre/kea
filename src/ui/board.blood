@@ -30,7 +30,7 @@ priv fn board_header(mut v: tui.View<Intent>, d: Desk, width: u64) needs { Activ
     }
 }
 
-priv fn board_help(b: Board, width: u64) -> str {
+fn board_help(b: Board, width: u64) -> str {
     if b.tab is .Frictions { return friction_help(b, width) }
     if b.detail { return if width < 42 { "j/k scroll  Esc list" } else { "j/k scroll  PgUp/Dn  r refresh  Esc list" } }
     if b.tab is .Overview {

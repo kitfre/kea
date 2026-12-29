@@ -1,14 +1,14 @@
 namespace kea
 
-priv fn NoteTone.ink(t: NoteTone) -> ui.tokens.PackedColor needs { ActiveTheme } {
+fn NoteTone.ink(t: NoteTone) -> ui.tokens.PackedColor needs { ActiveTheme } {
     match t { .Amber => amber(), .Lavender => lavender(), .Mint => mint(), .Sky => sky(), .Soft => soft() }
 }
 
-priv fn NoteTone.label(t: NoteTone) -> str {
+fn NoteTone.label(t: NoteTone) -> str {
     match t { .Amber => "Amber", .Lavender => "Lavender", .Mint => "Mint", .Sky => "Sky", .Soft => "Soft" }
 }
 
-priv fn cards_badge(n: Notes, visible: Vec<u64>, cols: u64) -> str {
+fn cards_badge(n: Notes, visible: Vec<u64>, cols: u64) -> str {
     let queued = 0u64
     let done = 0u64
     for card in n.book.items {
@@ -151,7 +151,7 @@ priv fn note_editor(mut v: tui.View<Intent>, n: Notes, width: u64, height: u64) 
 }
 
 // Never wrap a key away from its label.
-priv fn note_hints(n: Notes, visible: Vec<u64>, width: u64, public_room: bool) -> Vec<str> {
+fn note_hints(n: Notes, visible: Vec<u64>, width: u64, public_room: bool) -> Vec<str> {
     let actions = if n.work is .Saving | .Sending { "" }
         else if n.work is .Labeling { "Esc cancel|hjkl move" }
         else if n.work is .Loading { if n.editing() { "" } else { "Esc back" } }
