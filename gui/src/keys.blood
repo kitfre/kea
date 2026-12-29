@@ -67,18 +67,118 @@ fn RoomView.paste(mut s: RoomView, text: str) {
     s.plan(intent)
 }
 
+@derive(Copy, Eq)
+enum CopyTarget { Peek, SlotsDiff, Note, Repl, Book, BookScratch }
+
+priv fn join_lines(lines: view Vec<str>) -> str {
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("
+") }
+        out.push(lines[i])
+    }
+    move out
+}
+
+fn RoomView.copy_surface(mut s: RoomView, target: CopyTarget) needs { Clipboard } {
+    match target {
+        .Peek => {
+            if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty()
+                && !s.desk.peek.loading && s.desk.peek.error.is_empty() && !s.desk.peek.binary) {
+                return
+            }
+            let text = join_lines(s.desk.peek.visible_lines())
+            if text.is_empty() { s.desk.peek_notice = "Nothing to copy" }
+            else if Clipboard.write(s.host, text) { s.desk.peek_notice = "Copied file" }
+            else { s.desk.peek_notice = "Clipboard unavailable" }
+        }
+        .SlotsDiff => {
+            if !(s.desk.mode is .Slots) { return }
+            let .Diff { lines, .. } = s.desk.pool.panel else { return }
+            let text = join_lines(lines)
+            if text.is_empty() { s.desk.pool.notice = "Nothing to copy" }
+            else if Clipboard.write(s.host, text) { s.desk.pool.notice = "Copied diff" }
+            else { s.desk.pool.notice = "Clipboard unavailable" }
+        }
+        .Note => {
+            if !(s.desk.mode is .Notes) || s.desk.notes.editing() { return }
+            let i = s.desk.notes.cursor
+            if i >= s.desk.notes.book.items.len() { return }
+            let card = s.desk.notes.book.items[i]
+            let text = if card.text.is_empty() { card.title.clone() } else { card.text.clone() }
+            if text.is_empty() { s.desk.notes.notice = "Nothing to copy" }
+            else if Clipboard.write(s.host, text) { s.desk.notes.notice = "Copied note ${card.id}" }
+            else { s.desk.notes.notice = "Clipboard unavailable" }
+        }
+        .Repl => {
+            if !(s.desk.mode is .Repl) || s.desk.repl.history.is_empty() { return }
+            let latest = s.desk.repl.history.len().saturating_sub(1)
+            let idx = std.num.min(s.desk.repl.cursor ?? latest, latest)
+            let text = if s.desk.repl.history[idx].reply is .Some(reply) { reply.text.clone() } else { "" }
+            if text.is_empty() { s.desk.repl.notice = "Nothing to copy" }
+            else if Clipboard.write(s.host, text) { s.desk.repl.notice = "Copied REPL output" }
+            else { s.desk.repl.notice = "Clipboard unavailable" }
+        }
+        .Book => {
+            if !(s.desk.mode is .Book) || s.desk.book.chapter >= s.desk.book.chapters.len() { return }
+            let text = s.desk.book.chapters[s.desk.book.chapter].render(s.desk.book.guest)
+            if text.is_empty() { s.desk.status = "Nothing to copy" }
+            else if Clipboard.write(s.host, text) { s.desk.status = "Copied chapter" }
+            else { s.desk.status = "Clipboard unavailable" }
+        }
+        .BookScratch => {
+            if !(s.desk.mode is .Book) || s.desk.book.repl.history.is_empty() { return }
+            let latest = s.desk.book.repl.history.len().saturating_sub(1)
+            let idx = std.num.min(s.desk.book.repl.cursor ?? latest, latest)
+            let text = if s.desk.book.repl.history[idx].reply is .Some(reply) { reply.text.clone() } else { "" }
+            if text.is_empty() { s.desk.book.repl.notice = "Nothing to copy" }
+            else if Clipboard.write(s.host, text) { s.desk.book.repl.notice = "Copied REPL output" }
+            else { s.desk.book.repl.notice = "Clipboard unavailable" }
+        }
+    }
+}
+
+priv fn ctrl_c_copy_target(d: kea.Desk) -> Option<CopyTarget> {
+    if d.confirm_quit || d.approval.is_some() || d.reset.is_some()
+        || d.compaction.inspector.is_some() || d.colon.is_some() || d.line.is_some() {
+        return .None
+    }
+    if d.peek_visible() && d.peek.picker.is_empty() && !d.peek.searching
+        && (!d.peek_split(d.cols) || d.peek.focused) {
+        return .Some(.Peek)
+    }
+    if d.peek_visible() { return .None }
+    match d.mode {
+        .Slots => if d.pool.panel is .Diff { .. } { .Some(.SlotsDiff) } else { .None },
+        .Notes => if !d.notes.editing() { .Some(.Note) } else { .None },
+        .Repl => if d.repl.phase is .Idle && d.repl.editor.is_empty() { .Some(.Repl) } else { .None },
+        .Book => if d.book.searching { .None }
+            else if d.book.repl_focus {
+                if d.book.repl.phase is .Idle && d.book.repl.editor.is_empty() { .Some(.BookScratch) } else { .None }
+            } else { .Some(.Book) },
+        _ => .None,
+    }
+}
+
 fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
     let copy = s.desk.stream.pick.selected()
     let chat = s.desk.mode is .Read | .Write
     let ext_close = !(s.desk.runner.phase is .Closed) && !s.desk.confirm_quit
         && s.desk.approval.is_none() && s.desk.reset.is_none()
     // Terminal Ctrl+C quits. In the GUI keep q for quit, let voice/ext_runner
-    // or a copy selection handle Ctrl+C first, otherwise interrupt without quitting.
+    // or a copy selection handle Ctrl+C first, then copy non-chat readable surfaces,
+    // otherwise interrupt without quitting.
     let cancel = key.code == 'c' && key.mods == terminal.MOD_CTRL
     if cancel && !s.desk.voice.recording() && !ext_close && !(chat && copy && !covered(s.desk)) {
-        if key.kind == terminal.KEY_PRESS && !covered(s.desk) {
-            if chat { s.plan(.Interrupt) }
-            else if s.desk.mode is .Context { s.plan(.CancelAgent) }
+        if key.kind == terminal.KEY_PRESS {
+            if ctrl_c_copy_target(s.desk) is .Some(target) {
+                s.copy_surface(target)
+                return
+            }
+            if !covered(s.desk) {
+                if chat { s.plan(.Interrupt) }
+                else if s.desk.mode is .Context { s.plan(.CancelAgent) }
+            }
         }
         return
     }

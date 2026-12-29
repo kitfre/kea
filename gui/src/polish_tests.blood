@@ -409,3 +409,444 @@ test "polish: File Peek hides e edit hint and ignores plain e without error noti
     polish_input(mut w, mut s, .Key { key: .Char { ch: 'e' } })
     assert s.desk.draft.text() == "e"
 }
+
+layer Clipboard.Capture(copied: std.sync.Channel<str>): Clipboard {
+    fn read(_host: u64) -> Option<str> { .None }
+    fn write(_host: u64, text: str) -> bool {
+        let _ = copied.try_send(text.clone())
+        true
+    }
+}
+
+priv fn polish_input_clip(mut w: ui.Scene<Msg>, mut s: RoomView, clip_ch: std.sync.Channel<str>, ev: ui.Input) {
+    w.input_with(mut s, ev, polish_draw) { mut st, move msg, move cmds =>
+        provide { Clipboard.Capture(clip_ch), FontMetrics.Headless, ThemePersist.Noop } {
+            on(mut st, move msg, mut cmds)
+        }
+        move cmds
+    }
+}
+
+priv fn polish_click_clip(mut w: ui.Scene<Msg>, mut s: RoomView, clip_ch: std.sync.Channel<str>, text: str) {
+    let .Some(i) = find(w, text) else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    polish_input_clip(mut w, mut s, clip_ch, .Down { x, y })
+    polish_input_clip(mut w, mut s, clip_ch, .Up { x, y })
+}
+
+priv fn polish_find_contains(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        let piece = std.text.from_utf8_lossy(decl.bytes[start..end])
+        if piece.contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn polish_click_exact(mut w: ui.Scene<Msg>, mut s: RoomView, text: str) {
+    let .Some(i) = find(w, text) else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    polish_input(mut w, mut s, .Down { x, y })
+    polish_input(mut w, mut s, .Up { x, y })
+}
+
+priv fn polish_click_contains(mut w: ui.Scene<Msg>, mut s: RoomView, needle: str) {
+    let .Some(i) = polish_find_contains(w, needle) else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + 4.0
+    let y = rect.y + 4.0
+    polish_input(mut w, mut s, .Down { x, y })
+    polish_input(mut w, mut s, .Up { x, y })
+}
+
+test "polish2: Slots row clicks, action pills, Overlays row/mode cycling, and Confirm guard" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    let _ = s.desk.open_slots()
+    s.desk.pool.all = true
+    s.desk.pool.cursor = 0
+    s.desk.pool.painted = .None
+    s.layout()
+    polish_start(mut w, mut s, mut sh)
+
+    // Initially on repo row 0; click a slot row to move cursor & update painted cleanly
+    assert s.desk.pool.cursor == 0
+    assert s.desk.pool.painted is .Some(.Repo(_))
+    polish_click_contains(mut w, mut s, "slot-1")
+    assert s.desk.pool.cursor == 1
+    assert s.desk.pool.painted is .Some(.Slot { .. })
+
+    // Click back to repo row 0
+    polish_paint(mut w, s, mut sh)
+    polish_click_contains(mut w, mut s, "/workspace/demo")
+    assert s.desk.pool.cursor == 0
+    assert s.desk.pool.painted is .Some(.Repo(_))
+
+    // Click 'o overlays' action pill in detail card -> opens Overlays editor
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, " overlays")
+    assert s.desk.pool.panel is .Overlays(_)
+    // Seed two overlay rows to test row select + mode pill cycling
+    if s.desk.pool.panel is .Overlays(_) {
+        let .Overlays(e) = std.mem.replace(mut s.desk.pool.panel, .List) else { assert false; return }
+        e.rows = [
+            kea.OverlayRow { path: "target", mode: .Some(.Seed) },
+            kea.OverlayRow { path: ".env.local", mode: .Some(.Copy) },
+        ]
+        e.cursor = 0
+        s.desk.pool.panel = .Overlays(move e)
+    }
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+
+    // Click row 1 path to select it without changing its mode
+    polish_click_contains(mut w, mut s, ".env.local")
+    if s.desk.pool.panel is .Overlays(e) {
+        assert e.cursor == 1
+        assert e.rows[1].mode == .Some(.Copy)
+    } else { assert false }
+
+    // Click row 0's [seed] mode pill -> selects row 0 AND cycles mode to Copy
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "[seed]")
+    if s.desk.pool.panel is .Overlays(e) {
+        assert e.cursor == 0
+        assert e.rows[0].mode == .Some(.Copy)
+    } else { assert false }
+
+    // Click 'a add' pill -> enters adding mode, then 'Esc cancel' exits adding, then 'Esc back' returns to list
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "a add")
+    if s.desk.pool.panel is .Overlays(e) { assert e.adding } else { assert false }
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Esc cancel")
+    if s.desk.pool.panel is .Overlays(e) { assert !e.adding } else { assert false }
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Esc back")
+    assert s.desk.pool.panel is .List
+
+    // Click 'X remove repo' pill -> enters .Confirm, toggle prune, cancel cleanly
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, " remove repo")
+    assert s.desk.pool.panel is .Confirm { .. }
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "p toggle prune")
+    if s.desk.pool.panel is .Confirm { request: .RemoveRepo { prune_disk, .. }, .. } {
+        assert prune_disk
+    } else { assert false }
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Esc cancel")
+    assert s.desk.pool.panel is .List
+}
+
+test "polish2: Config tabs/themes/extensions, File Picker, Book chapters, Board, Notes, and Usage clicks" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    // 1. Config: click Theme tab -> click theme row to preview -> click Save theme to persist
+    s.desk.mode = .Config
+    s.desk.cfg.tab = .Room
+    s.layout()
+    polish_start(mut w, mut s, mut sh)
+
+    polish_click_exact(mut w, mut s, "6  Theme")
+    assert s.desk.cfg.tab is .Theme
+    assert s.desk.cfg.theme.entries.len() >= 2
+    let target_idx = if s.desk.cfg.theme_cursor == 0 { 1u64 } else { 0u64 }
+    let target_name = s.desk.cfg.theme.entries[target_idx].name.clone()
+    polish_paint(mut w, s, mut sh)
+
+    // First click previews target theme without saving yet
+    polish_click_exact(mut w, mut s, target_name)
+    assert s.desk.cfg.theme_cursor == target_idx
+    assert s.desk.cfg.theme_action.is_none()
+
+    // Clicking 'Save theme' triggers Save action via Enter
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Save theme")
+    assert s.desk.cfg.theme_action == .Some(.Save)
+
+    // Reset theme_action and verify clicking an already-selected theme row also saves
+    s.desk.cfg.theme_action = .None
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, target_name)
+    assert s.desk.cfg.theme_action == .Some(.Save)
+
+    // Click '5  Extensions' tab and click 'Voice' row
+    polish_click_exact(mut w, mut s, "5  Extensions")
+    assert s.desk.cfg.tab is .Extensions
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Voice")
+    assert s.desk.cfg.extension is .Voice
+
+    // 2. File Picker: click match (even index >= 9!) selects & opens it directly
+    s.desk.mode = .Read
+    let targets = Vec.new<kea.FileTarget>()
+    for i in 0..12u64 {
+        targets.push(kea.FileTarget { path: "/workspace/demo/file_$i.blood", label: "file_$i.blood", start_line: 1, end_line: 1 })
+    }
+    s.desk.peek.open_picker(move targets)
+    s.desk.peek.picker_cursor = 10
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_click_contains(mut w, mut s, "file_11.blood")
+    assert s.desk.peek.picker.is_empty()
+    assert s.desk.peek.target is .Some(t) && t.path == "/workspace/demo/file_11.blood"
+    s.desk.peek.close()
+
+    // 3. Book: click a chapter in TOC sidebar to jump straight to it
+    let _ = s.desk.open_book(0)
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    assert s.desk.book.chapters.len() >= 3
+    let jump_title = s.desk.book.chapters[2].title.clone()
+    polish_click_exact(mut w, mut s, jump_title)
+    assert s.desk.book.chapter == 2 && s.desk.book.top == 0
+
+    // 4. Board: click Friction card, click 'a add', click Ledger receipt row
+    let _ = s.desk.open_board(.Frictions)
+    s.desk.board.loaded = true
+    s.desk.board.book = kea.BoardBook {
+        frictions: [
+            kea.BoardFriction { id: "F1", summary: "First friction", urgency: .High, hits: 2 },
+            kea.BoardFriction { id: "F2", summary: "Second friction", urgency: .Medium, hits: 1 },
+        ],
+        receipts: [
+            kea.BoardReceipt { id: "R1", summary: "Receipt one" },
+            kea.BoardReceipt { id: "R2", summary: "Receipt two" },
+        ],
+    }
+    s.desk.board.friction.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_click_contains(mut w, mut s, "Second friction")
+    assert s.desk.board.friction.cursor == 1
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "a add")
+    assert s.desk.board.friction.mode is .Add
+    polish_input(mut w, mut s, .Key { key: .Escape })
+    assert s.desk.board.friction.mode is .Cards
+
+    s.desk.board.show(.Ledger)
+    s.desk.board.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_click_contains(mut w, mut s, "Receipt two")
+    assert s.desk.board.cursor == 1
+
+    // 5. Notes: click note card to select it, click 'a add' to open editor
+    s.desk.mode = .Notes
+    s.desk.notes.loaded = true
+    s.desk.notes.book.items = [
+        kea.NoteCard { id: "N1", text: "Alpha note body", status: .Assigned, tone: .Mint },
+        kea.NoteCard { id: "N2", text: "Beta note body", status: .Queued, tone: .Amber },
+    ]
+    s.desk.notes.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_click_contains(mut w, mut s, "Beta note body")
+    assert s.desk.notes.cursor == 1
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "a add")
+    assert s.desk.notes.mode is .Add
+
+    // 6. Usage: click '3 Sessions' tab (queues UsageEvent) and click session row
+    s.desk.mode = .Usage
+    s.intents.clear()
+    s.desk.live.seed([
+        kea.Session { id: "a1", handle: .Some("alpha"), driver: "pi", status: "idle", channel: .Some("h") },
+        kea.Session { id: "b2", handle: .Some("beta"), driver: "pi", status: "idle", channel: .Some("h") },
+    ], 2)
+    s.desk.usage.dashboard.page = .Overview
+    s.desk.usage.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "3 Sessions")
+    assert s.intents.len() == 1 && s.intents[0] is .UsageEvent(.Select(.Sessions))
+
+    s.intents.clear()
+    s.desk.usage.dashboard.page = .Sessions
+    s.desk.usage.dashboard.panels = [.Context]
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    let order = kea.usage_session_order(s.desk.live)
+    let second_handle = "@${kea.agent_handle(s.desk.live.agents[order[1]].session)}"
+    polish_click_contains(mut w, mut s, second_handle)
+    assert s.desk.usage.cursor == 1
+    // Clicking the already-selected session row activates it via Enter
+    polish_paint(mut w, s, mut sh)
+    polish_click_contains(mut w, mut s, second_handle)
+    assert s.intents.len() == 1 && s.intents[0] is .UsageEvent(.Activate)
+}
+
+test "polish2: Quick Ask corner drag-resize and title-bar Full/Restore/Reset/Esc controls" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    s.desk.mode = .Ask
+    s.desk.ask.origin = .Some(.Read)
+    s.desk.ask.size = kea.AskSize {}
+    s.layout()
+    polish_start(mut w, mut s, mut sh)
+
+    assert s.desk.ask_resizable()
+    let before = s.desk.ask_frame()
+    let .Some(grip_ix) = find(w, "⌟") else { assert false; return }
+    let rect = w.slab.shown.presented[grip_ix]
+    let gx = rect.x + rect.w * 0.5
+    let gy = rect.y + rect.h * 0.5
+
+    // Drag grip down-right -> floating Quick Ask grows cleanly in both cols and rows
+    polish_input(mut w, mut s, .Down { x: gx, y: gy })
+    polish_input(mut w, mut s, .Move { x: gx + 96.0, y: gy + 72.0 })
+    polish_input(mut w, mut s, .Up { x: gx + 96.0, y: gy + 72.0 })
+    let after = s.desk.ask_frame()
+    assert after.w > before.w && after.h > before.h
+    assert s.ask_drag_base.is_none()
+    assert s.desk.mode is .Ask
+
+    // Click 'Full' pill -> maximizes
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Full")
+    assert s.desk.ask.size.maximized
+
+    // Click 'Restore' pill -> restores floating frame
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Restore")
+    assert !s.desk.ask.size.maximized
+
+    // Click 'Reset' pill -> resets size offsets to default
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Reset")
+    assert s.desk.ask.size.cols == 0 && s.desk.ask.size.rows == 0
+
+    // Click 'Esc' pill -> closes Quick Ask back to Read
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Esc")
+    assert s.desk.mode is .Read
+}
+
+test "polish2: Ctrl+C and Copy pills copy Peek, Slots Diff, Notes, REPL, and Book via Clipboard without touching Chat/Voice/Ext" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip_ch = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip_ch)
+    let ctrl = ui.Mods { ctrl: true }
+
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Focus { id: ui.key("kea") })
+
+    // 1. File Peek (Ctrl+C + Copy pill)
+    let target = kea.FileTarget { path: "/workspace/demo/sample.blood", label: "sample.blood", start_line: 1, end_line: 1 }
+    let _ = s.desk.peek.open_target(target)
+    s.desk.peek.loading = false
+    s.desk.peek.lines = ["fn alpha() {}", "let x = 42"]
+    s.desk.peek.focused = true
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv() == .Ok("fn alpha() {}\nlet x = 42")
+    assert s.desk.peek_notice == "Copied file"
+
+    s.desk.peek_notice = ""
+    polish_paint(mut w, s, mut sh)
+    polish_click_clip(mut w, mut s, clip_ch, "Copy")
+    assert clip_ch.try_recv() == .Ok("fn alpha() {}\nlet x = 42")
+    assert s.desk.peek_notice == "Copied file"
+    s.desk.peek.close()
+
+    // 2. Slots Diff (Ctrl+C + Copy pill + visible footer notice)
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    let _ = s.desk.open_slots()
+    s.desk.pool.panel = .Diff { title: "slot-1", lines: ["diff --git a/a b/a", "+added line", "-old line"], truncated: false }
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv() == .Ok("diff --git a/a b/a\n+added line\n-old line")
+    assert s.desk.pool.notice == "Copied diff"
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Copied diff")
+    polish_click_clip(mut w, mut s, clip_ch, "Copy")
+    assert clip_ch.try_recv() == .Ok("diff --git a/a b/a\n+added line\n-old line")
+
+    // 3. Notes preview (Ctrl+C + Copy pill; NOT while editing)
+    s.desk.mode = .Notes
+    s.desk.notes.loaded = true
+    s.desk.notes.book.items = [kea.NoteCard { id: "N7", text: "Ship Wave 2 cleanly", status: .Assigned, tone: .Mint }]
+    s.desk.notes.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv() == .Ok("Ship Wave 2 cleanly")
+    assert s.desk.notes.notice == "Copied note N7"
+
+    s.desk.notes.mode = .Edit
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv().is_err()
+    s.desk.notes.mode = .Cards
+
+    // 4. REPL (Ctrl+C when idle+empty, header Copy pill even while typing!)
+    s.desk.mode = .Repl
+    s.desk.repl = kea.RoomRepl.new()
+    s.desk.repl.target = .Some(kea.ReplTarget { room: "h", epoch: "e1", cwd: "/workspace/demo", guest: .Monty })
+    s.desk.repl.history = [
+        kea.ReplEntry { code: "1 + 2", reply: .Some(kea.ReplReply { text: "3", is_error: false }) },
+        kea.ReplEntry { code: "6 * 7", reply: .Some(kea.ReplReply { text: "42", is_error: false }) },
+    ]
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv() == .Ok("42")
+    assert s.desk.repl.notice == "Copied REPL output"
+
+    // While typing in REPL editor, Ctrl+C does NOT copy, but header Copy button still copies!
+    s.desk.repl.editor.set_text("unfinished")
+    s.desk.repl.notice = ""
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv().is_err()
+    polish_click_clip(mut w, mut s, clip_ch, "Copy")
+    assert clip_ch.try_recv() == .Ok("42")
+    assert s.desk.repl.notice == "Copied REPL output"
+
+    // 5. Book chapter (Ctrl+C + header Copy pill)
+    let _ = s.desk.open_book(0)
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    let expected_chapter = s.desk.book.chapters[0].render(s.desk.book.guest)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv() == .Ok(expected_chapter.clone())
+    assert s.desk.status == "Copied chapter"
+    s.desk.status = ""
+    polish_paint(mut w, s, mut sh)
+    polish_click_clip(mut w, mut s, clip_ch, "Copy")
+    assert clip_ch.try_recv() == .Ok(expected_chapter)
+
+    // 6. Chat regression: Ctrl+C without selection interrupts without copying
+    s.desk.mode = .Read
+    s.commands.clear()
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input_clip(mut w, mut s, clip_ch, .Key { key: .Char { ch: 'c' }, mods: ctrl })
+    assert clip_ch.try_recv().is_err()
+}
+

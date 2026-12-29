@@ -53,6 +53,10 @@ priv fn draw_repl_reset_gui(mut v: ui.View<Msg>, room_name: str, guest: str, c: 
         v.col("card", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 8.0, style: fill(mut v, c.panel) }) { mut v =>
             label(mut v, "l1", "Clears $guest bindings, results, history and REPL pins.", c.ink, 14.0)
             label(mut v, "l2", "Keeps messages and notes.", c.mint, 14.0, FONT_BOLD)
+            v.row("reset-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action_pill(mut v, "do-reset", "y reset", c.rose, c.base, stroke('y'))
+                action_pill(mut v, "no-reset", "Esc cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
+            }
         }
         footer_bar(mut v, "y reset   Esc cancel", "", c)
     }
@@ -90,8 +94,12 @@ fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: 
         else { "" }
     let status_tone = if r.busy() { c.amber } else if preview.is_some() { c.amber } else { c.sky }
 
+    let has_reply = !r.history.is_empty() && r.history[index].reply is .Some(rep) && !rep.text.is_empty()
+    let copy: Option<CopyTarget> = if has_reply {
+        .Some(if scratch.is_some() { CopyTarget.BookScratch } else { .Repl })
+    } else { .None }
     v.col(key, ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
-        panel_header(mut v, title, subtitle, status, status_tone, c)
+        panel_header(mut v, title, subtitle, status, status_tone, c, copy)
         v.col("history", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 2.0, style: fill(mut v, c.base) }) { mut v =>
             if r.history.is_empty() {
                 if !enabled {

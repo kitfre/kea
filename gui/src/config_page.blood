@@ -109,7 +109,10 @@ priv fn draw_hooks_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) nee
 
     v.col("hooks", ui.Box { gap: 10.0 }) { mut v =>
         v.col("head", ui.Box { gap: 2.0 }) { mut v =>
-            label(mut v, "title", "HOOKS · ${terminal.sanitize_visible(name)}", c.mint, 15.0, FONT_BOLD)
+            v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "title", "HOOKS · ${terminal.sanitize_visible(name)}", c.mint, 15.0, FONT_BOLD, .Fill)
+                action_pill(mut v, "hooks-back", "Esc back", c.soft, c.panel, stroke(terminal.KEY_ESCAPE))
+            }
             label(mut v, "path", terminal.sanitize_visible(target.path), c.soft, 12.0, FONT_REGULAR, .Fill)
         }
         v.col("controls", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
@@ -196,7 +199,11 @@ priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.Proje
 
     v.col("project", ui.Box { gap: 10.0 }) { mut v =>
         v.col("head", ui.Box { gap: 2.0 }) { mut v =>
-            label(mut v, "title", "PROJECT · ${terminal.sanitize_visible(name)}", c.mint, 15.0, FONT_BOLD)
+            v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "title", "PROJECT · ${terminal.sanitize_visible(name)}", c.mint, 15.0, FONT_BOLD, .Fill)
+                action_pill(mut v, "proj-hooks", "h hooks", c.sky, c.panel, stroke('h'))
+                action_pill(mut v, "proj-back", "Esc back", c.soft, c.panel, stroke(terminal.KEY_ESCAPE))
+            }
             label(mut v, "path", terminal.sanitize_visible(detail.path), c.soft, 12.0, FONT_REGULAR, .Fill)
         }
         if detail.offer is .Some(offer) {
@@ -220,7 +227,7 @@ priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.Proje
                             label(mut v, "cmd", action.command(), c.soft, 12.0, FONT_REGULAR, .Fill)
                             badge(mut v, "kind", kind, if selected { c.mint } else { c.sky }, c.base)
                         }
-                        if selected { v.on_click(stroke(terminal.KEY_ENTER)) }
+                        v.on_click(.ProjectAction(i))
                     }
                     v.col("selected", ui.Box { pad: ui.Insets { top: 8.0 }, gap: 3.0 }) { mut v =>
                         section_heading(mut v, "sec-sel", "SELECTED", plan.title, c)
@@ -494,13 +501,22 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
             let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0 })
             v.col("backup-edit", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0, style: card_style }) { mut v =>
                 label(mut v, "title", title, c.sky, 14.0, FONT_BOLD)
-                label(mut v, "drv", "Driver   ← $drv_label →", c.mint, 14.0, FONT_BOLD)
+                v.row("drv-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    label(mut v, "drv-lbl", "Driver", c.soft, 13.0)
+                    action_pill(mut v, "drv-prev", "←", c.sky, c.base, stroke(terminal.KEY_LEFT))
+                    label(mut v, "drv", drv_label, c.mint, 14.0, FONT_BOLD)
+                    action_pill(mut v, "drv-next", "→", c.sky, c.base, stroke(terminal.KEY_RIGHT))
+                }
                 if driver.is_none() {
                     label(mut v, "off", "Enter disables this backup globally", c.amber, 13.0)
                 } else {
                     let hint = if cfg.agent_row is .Backup(.Small) { "Blank: driver default" } else { "Backup model ID" }
                     text_box_view(mut v, "editor", cfg.editor, hint, TextBoxOpts { active: true, cols: width.saturating_sub(8), max_rows: 1 }, c)
                     label(mut v, "complete", cfg.models.hint(width), c.sky, 12.0, FONT_REGULAR, .Fill)
+                }
+                v.row("bk-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_pill(mut v, "bk-save", "Enter save", c.mint, c.base, stroke(terminal.KEY_ENTER))
+                    action_pill(mut v, "bk-esc", "Esc cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
                 }
             }
             return
@@ -511,7 +527,9 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
             .Failed(reason) => label(mut v, "st", reason, c.amber, 13.0, FONT_REGULAR, .Fill),
             .Ready(saved) => {
                 draw_backup_row_gui(mut v, "bk-main", "Main agents", saved.main, cfg.agent_row is .Backup(.Main), c)
+                v.on_click(.AgentRowPick(.Backup(.Main)))
                 draw_backup_row_gui(mut v, "bk-small", "Small agents", saved.small, cfg.agent_row is .Backup(.Small), c)
+                v.on_click(.AgentRowPick(.Backup(.Small)))
             },
         }
         section_heading(mut v, "sec-def", "DEFAULTS", "", c)
@@ -536,6 +554,7 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
                         label(mut v, "val", val, c.ink, 13.0, FONT_REGULAR, .Fill)
                     }
                 }
+                v.on_click(.AgentRowPick(row))
             }
         }
     }
@@ -573,6 +592,10 @@ priv fn draw_voice_setup_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.Them
         label(mut v, "loc", "Location: $$XDG_DATA_HOME/kea/voice (default ~/.local/share/kea/voice)", c.soft, 12.0, FONT_REGULAR, .Fill)
         label(mut v, "keep", "The Voice switch and existing speech service stay unchanged.", c.soft, 12.0, FONT_REGULAR, .Fill)
         label(mut v, "ask", if remove { "Remove managed Voice?" } else { "Download and install?" }, c.amber, 14.0, FONT_BOLD)
+        v.row("vs-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action_pill(mut v, "vs-confirm", "y confirm", c.mint, c.base, stroke('y'))
+            action_pill(mut v, "vs-cancel", "Esc cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
+        }
     }
 }
 
@@ -591,6 +614,12 @@ priv fn draw_voice_config_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.The
         label(mut v, "mic", "Microphone permission needed for dictation. Audio stays on this machine.", c.ink, 13.0, FONT_REGULAR, .Fill)
         label(mut v, "pref", "Preferred · pw-record ($recorder) + ws://127.0.0.1:6006 ($server)", c.soft, 12.0, FONT_REGULAR, .Fill)
         label(mut v, "mng", "Managed · sherpa-onnx-microphone + Nemotron 3.5 0.6B int8 ($managed). Runs on demand, no service.", c.soft, 12.0, FONT_REGULAR, .Fill)
+        v.row("v-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            action_pill(mut v, "v-toggle", "Space toggle", c.mint, c.base, stroke(' '))
+            action_pill(mut v, "v-check", "t check", c.sky, c.base, stroke('t'))
+            if s.managed { action_pill(mut v, "v-rm", "d remove", c.rose, c.base, stroke('d')) }
+            else { action_pill(mut v, "v-inst", "i install", c.amber, c.base, stroke('i')) }
+        }
     }
 }
 
@@ -600,7 +629,8 @@ priv fn extension_row_gui(mut v: ui.View<Msg>, key: str, name: str, shortcut: st
     list_row(mut v, key, active, 32.0, c) { mut v =>
         label(mut v, "name", name, if active { c.ink } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR }, .Fill)
         label(mut v, "sc", shortcut, c.sky, 12.0)
-        badge(mut v, "st", state, tint, c.base)
+        if active { action_pill(mut v, "st", state, tint, c.base, stroke(' ')) }
+        else { badge(mut v, "st", state, tint, c.base) }
     }
 }
 
@@ -614,8 +644,11 @@ priv fn draw_config_extensions_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.Them
     v.col("ext-cfg", ui.Box { gap: 8.0 }) { mut v =>
         section_heading(mut v, "sec-wasm", "BUNDLED · WASM", "", c)
         extension_row_gui(mut v, "ext-usage", "Usage", "u", selected is .Usage, e.enabled, failed, c)
+        v.on_click(.ExtPick(.Usage))
         extension_row_gui(mut v, "ext-voice", "Voice", "v", selected is .Voice, e.voice, false, c)
+        v.on_click(.ExtPick(.Voice))
         extension_row_gui(mut v, "ext-comp", "Compaction", ":checkpoint", selected is .Compaction, e.compaction, !e.compaction_error.is_empty(), c)
+        v.on_click(.ExtPick(.Compaction))
         if !e.notice.is_empty() { label(mut v, "notice", e.notice, c.amber, 12.0, FONT_REGULAR, .Fill) }
 
         if e.external.is_empty() {
@@ -632,6 +665,7 @@ priv fn draw_config_extensions_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.Them
                     if e.shortcut_for(name) is .Some(key) { badge(mut v, "key", "key: $key", c.mint, c.base) }
                     if e.policy_for(name) { badge(mut v, "pol", "language picker", c.mint, c.base) }
                 }
+                v.on_click(.ExtPick(.External(i)))
             }
         }
 
@@ -649,6 +683,10 @@ priv fn draw_config_extensions_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.Them
             v.col("ext-det", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
                 label(mut v, "st", ":ext $name · $status", if enabled { c.mint } else { c.sky }, 13.0, FONT_BOLD, .Fill)
                 label(mut v, "det", detail, c.soft, 12.0, FONT_REGULAR, .Fill)
+                v.row("x-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    action_pill(mut v, "x-open", "Enter open", c.mint, c.base, stroke(terminal.KEY_ENTER))
+                    action_pill(mut v, "x-pol", if enabled { "g disable picker" } else { "g language picker" }, c.sky, c.base, stroke('g'))
+                }
             }
         } else if selected is .Voice {
             draw_voice_config_gui(mut v, d.voice, c)
@@ -690,13 +728,15 @@ priv fn theme_swatches(mut v: ui.View<Msg>, key: str, tc: kea.ThemeColors) {
     }
 }
 
-priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry) needs { GuiScale } {
+priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry, is_saved: bool) needs { GuiScale } {
     let tc = entry.colors
     let card_style = v.style(ui.Style { bg: .Some(rgb(tc.base)), border: .Some(rgb(tc.highlight)), border_w: 1.0, radius: 10.0, clip_children: true })
     v.col("theme-preview", ui.Box { w: .Fill, style: card_style }) { mut v =>
-        v.row("p-head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, tc.panel) }) { mut v =>
+        v.row("p-head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, tc.panel) }) { mut v =>
             label(mut v, "title", "PREVIEW · ${entry.name}", tc.ink, 13.0, FONT_BOLD, .Fill)
             if tc.light { badge(mut v, "mode", "light", tc.ink, tc.base) }
+            if is_saved { badge(mut v, "saved", "Saved", tc.mint, tc.base) }
+            else { action_pill(mut v, "save-theme", "Save theme", tc.mint, tc.base, stroke(terminal.KEY_ENTER)) }
         }
         v.col("p-body", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0, style: fill(mut v, tc.base) }) { mut v =>
             let mine_style = v.style(ui.Style { bg: .Some(rgb(tc.mine_bg())), radius: 6.0 })
@@ -762,10 +802,11 @@ priv fn draw_config_theme_gui(mut v: ui.View<Msg>, s: RoomView, height: u64, wid
                             label(mut v, "tag", tag, c.soft, 11.0, FONT_REGULAR, .Fill)
                             theme_swatches(mut v, "sw", entry.colors)
                         }
+                        v.on_click(.ThemePick(i))
                     }
                 }
                 v.col("theme-prev-col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    theme_preview_card(mut v, selected)
+                    theme_preview_card(mut v, selected, cursor == cfg.theme.saved)
                 }
             }
         } else {
@@ -785,9 +826,10 @@ priv fn draw_config_theme_gui(mut v: ui.View<Msg>, s: RoomView, height: u64, wid
                             label(mut v, "tag", tag, c.soft, 11.0, FONT_REGULAR, .Fill)
                             theme_swatches(mut v, "sw", entry.colors)
                         }
+                        v.on_click(.ThemePick(i))
                     }
                 }
-                theme_preview_card(mut v, selected)
+                theme_preview_card(mut v, selected, cursor == cfg.theme.saved)
             }
         }
     }

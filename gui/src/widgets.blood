@@ -51,11 +51,21 @@ fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg
     }
 }
 
-fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors) needs { GuiScale } {
+fn action_pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor, move msg: Msg) needs { GuiScale } {
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(bg.tint(fg, 44))), radius: 8.0 })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 3.0), style }) { mut v =>
+        label(mut v, "lbl", text, fg, 12.0, FONT_BOLD)
+    }
+    v.on_click(move msg)
+}
+
+fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors,
+                copy: Option<CopyTarget> = .None) needs { GuiScale } {
     let h = std.num.max(HEADER, line_h() + 24.0)
     v.row("header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "title", title, c.ink, 16.0, FONT_BOLD, .Fill)
         if !subtitle.is_empty() { label(mut v, "subtitle", subtitle, c.sky, 13.0) }
+        if copy is .Some(target) { action_pill(mut v, "copy-btn", "Copy", c.mint, c.base, .Copy(target)) }
         if !status.is_empty() { badge(mut v, "status", status, status_tone, c.base) }
     }
 }

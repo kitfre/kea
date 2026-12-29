@@ -1,5 +1,30 @@
 namespace kea_gui
 
+priv fn ask_window_controls(mut v: ui.View<Msg>, d: kea.Desk, pill_bg: ui.tokens.PackedColor, c: kea.ThemeColors) needs { GuiScale } {
+    if d.ask_resizable() {
+        action_pill(mut v, "ask-full", if d.ask.size.maximized { "Restore" } else { "Full" }, c.sky, pill_bg,
+            .Key(tui.KeyEvent { code: 'm', mods: terminal.MOD_ALT }))
+        action_pill(mut v, "ask-reset", "Reset", c.soft, pill_bg,
+            .Key(tui.KeyEvent { code: '0', mods: terminal.MOD_ALT }))
+    }
+    action_pill(mut v, "ask-close", "Esc", c.soft, pill_bg, stroke(terminal.KEY_ESCAPE))
+}
+
+priv fn ask_footer_bar(mut v: ui.View<Msg>, d: kea.Desk, notice: str, keys_hint: str, c: kea.ThemeColors) needs { GuiScale } {
+    let h = std.num.max(26.0f32, line_h() + 4.0)
+    let resizable = d.ask_resizable() && !d.ask.size.maximized
+    v.row("footer", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+        label(mut v, "hint", if notice.is_empty() { keys_hint } else { notice }, if notice.is_empty() { c.soft } else { c.amber }, 12.0, FONT_REGULAR, .Fill)
+        if resizable {
+            let grip_style = v.style(ui.Style { bg: .Some(rgb(c.base)), hover_bg: .Some(rgb(c.highlight)), radius: 5.0 })
+            v.row("ask-resize-grip", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: grip_style }) { mut v =>
+                label(mut v, "grip", "⌟", c.sky, 14.0, FONT_BOLD)
+            }
+            v.on_drag { ev => .Some(.AskDrag(ev.kind, ev.dx, ev.dy)) }
+        }
+    }
+}
+
 priv fn ask_size_hint_text(d: kea.Desk, spare: u64) -> str {
     if !d.ask_resizable() { return "" }
     let hint = if d.ask.size.maximized && spare < 30 { "Fullscreen" }
@@ -101,8 +126,9 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
         if !size_hint.is_empty() { label(mut v, "size_hint", size_hint, c.soft, 12.0) }
         badge(mut v, "scope", scope, if room.visibility == "private" { c.soft } else { c.amber }, c.base)
         badge(mut v, "status", status, if d.online && !paused { c.mint } else { c.amber }, c.base)
+        v.on_click(.Tail)
+        ask_window_controls(mut v, d, c.base, c)
     }
-    v.on_click(.Tail)
     v.stack("timeline", ui.Box { h: .Fill, align: .End, style: fill(mut v, c.base) }) { mut v =>
         v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
             let first = d.stream.painted_top
@@ -144,7 +170,7 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
         else if d.stream.pick.selected() { "Ctrl+C copy selection   Esc clear" }
         else if d.mode is .Write { "Enter send   Shift+Enter newline   Ctrl+C interrupt   Esc keep draft" }
         else { kea.hints(d, d.stream.width < 60, d.stream.width) }
-    footer_bar(mut v, if d.mode is .Promote { d.ask.notice } else { d.status }, hint, c)
+    ask_footer_bar(mut v, d, if d.mode is .Promote { d.ask.notice } else { d.status }, hint, c)
 }
 
 priv fn ask_recent(mut v: ui.View<Msg>, a: kea.Ask, cols: u64, max_rows: u64, tint: ui.tokens.PackedColor, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
@@ -214,6 +240,7 @@ priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32,
                 label(mut v, "title", title, tint, 16.0, FONT_BOLD, .Fill)
                 if !size_hint.is_empty() { label(mut v, "size_hint", size_hint, c.soft, 12.0) }
                 badge(mut v, "scope", scope, c.soft, c.panel)
+                ask_window_controls(mut v, d, c.panel, c)
             }
         }
         text_box_view(mut v, "ask_editor", a.editor, "Ask a question…", TextBoxOpts { active: focus, multiline: true, cols: cols.saturating_sub(2), max_rows: editor_rows }, c)
@@ -232,7 +259,7 @@ priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32,
             else if review { "Edit first  $back" }
             else if cols < 54 { "Enter ask  $back" }
             else { "Enter ask   Alt+Enter newline   $back" }
-        footer_bar(mut v, notice, help, c)
+        ask_footer_bar(mut v, d, notice, help, c)
     }
 }
 

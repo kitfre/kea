@@ -44,6 +44,7 @@ struct RoomView {
     mention: u64 = 0
     commands: Vec<kea.Command> = []
     intents: Vec<kea.Intent> = []
+    ask_drag_base: Option<(i64, i64)> = .None
     resume_feed: bool = false
     replies_ready: bool = false
     quit: bool = false
@@ -51,9 +52,16 @@ struct RoomView {
 
 enum Msg {
     Size(ui.Size), Theme, Zoom(f32), ZoomReset, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
-    Key(tui.KeyEvent), Paste(str), Clipboard, Ignore, Pulse, Tail, Compose, Mention(u64),
+    Key(tui.KeyEvent), Paste(str), Clipboard, Copy(CopyTarget), Ignore, Pulse, Tail, Compose, Mention(u64),
     Wheel(f32), CancelPick, Pick(u8, f32, f32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
-    Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64), ResumeFeed, Replies,
+    Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64),
+    SlotRow(u64), SlotFormField(u64), OverlayRow(u64, bool),
+    FrictionSelect(u64), FrictionField(u64), FrictionPick(u64), LedgerSelect(u64),
+    NoteSelect(u64),
+    ThemePick(u64), ProjectAction(u64), AgentRowPick(kea.AgentRow), ExtPick(kea.ConfigExtension),
+    PeekPick(u64), BookChapter(u64), UsageSession(u64),
+    AskDrag(ui.DragKind, f32, f32),
+    ResumeFeed, Replies,
 }
 
 fn window_title(d: kea.Desk) -> str {
@@ -266,6 +274,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 if Clipboard.read(s.host) is .Some(text) { s.paste(text) }
                 else { s.desk.status = "Clipboard unavailable" }
             }
+            .Copy(target) => s.copy_surface(target)
             .Zoom(delta) => s.set_font_size(s.font_size + delta)
             .ZoomReset => s.set_font_size(FONT_SIZE)
             .Theme => {
@@ -349,6 +358,14 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 if i < 2 { s.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
             }
             .Settings(tab, i) => {
+                if s.desk.voice_setup_open() { return }
+                if s.desk.cfg.edit is .Backup(_) { s.desk.cfg.models = kea.BackupModels {} }
+                s.desk.cfg.edit = .None
+                s.desk.cfg.skill_doc = .None
+                s.desk.cfg.hook_panel = .None
+                s.desk.cfg.hook_shown = .None
+                s.desk.projects.detail = .None
+                s.desk.cfg.project_shown = .None
                 s.desk.mode = .Config
                 let intent = s.desk.cfg.select_tab(tab)
                 s.plan(intent)
@@ -359,6 +376,197 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .Prompt(i) => { s.desk.cfg.prompt_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
             .Skill(i) => { s.desk.cfg.skill_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+            .SlotRow(i) => {
+                if s.desk.mode is .Slots && s.desk.pool.panel is .List | .Confirm { .. } {
+                    let rows = s.desk.pool_rows()
+                    if i < rows.len() {
+                        if s.desk.pool.panel is .Confirm { .. } { s.desk.pool.disarm() }
+                        s.desk.pool.cursor = i
+                        s.desk.pool.painted = .None
+                        s.desk.pool.notice = ""
+                    }
+                }
+            }
+            .SlotFormField(i) => {
+                if s.desk.mode is .Slots && s.desk.pool.panel is .Form(_) {
+                    let .Form(f) = std.mem.replace(mut s.desk.pool.panel, .List) else { return }
+                    let first = if f.editor is .Repo(_) { 1u64 } else { 0u64 }
+                    if i >= first && i < f.fields.len() { f.focus = i }
+                    s.desk.pool.panel = .Form(move f)
+                }
+            }
+            .OverlayRow(i, cycle) => {
+                if s.desk.mode is .Slots && s.desk.pool.panel is .Overlays(_) {
+                    let .Overlays(e) = std.mem.replace(mut s.desk.pool.panel, .List) else { return }
+                    let hit = !e.adding && i < e.rows.len()
+                    if hit {
+                        e.cursor = i
+                        s.desk.pool.notice = ""
+                    }
+                    s.desk.pool.panel = .Overlays(move e)
+                    if hit && cycle { s.key(tui.KeyEvent { code: 'm' }) }
+                }
+            }
+            .FrictionSelect(i) => {
+                if s.desk.mode is .Board && s.desk.board.tab is .Frictions && !s.desk.board.detail
+                    && s.desk.board.friction.mode is .Cards && !s.desk.board.friction.busy {
+                    let count = s.desk.board.book.friction_count(s.desk.board.friction.show_fixed)
+                    if i < count {
+                        if s.desk.board.friction.cursor == i {
+                            s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                        } else {
+                            s.desk.board.friction.cursor = i
+                            s.desk.board.notice = ""
+                        }
+                    }
+                }
+            }
+            .FrictionField(i) => {
+                if s.desk.mode is .Board && s.desk.board.tab is .Frictions
+                    && s.desk.board.friction.mode is .Add | .Edit && !s.desk.board.friction.busy
+                    && i < s.desk.board.friction.fields.len() {
+                    s.desk.board.friction.field = i
+                }
+            }
+            .FrictionPick(i) => {
+                if s.desk.mode is .Board && s.desk.board.tab is .Frictions
+                    && s.desk.board.friction.mode is .Pick && !s.desk.board.friction.busy
+                    && i < s.desk.board.friction.targets.len() {
+                    if s.desk.board.friction.pick == i {
+                        s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                    } else {
+                        s.desk.board.friction.pick = i
+                    }
+                }
+            }
+            .LedgerSelect(i) => {
+                if s.desk.mode is .Board && s.desk.board.tab is .Ledger && !s.desk.board.detail
+                    && i < s.desk.board.book.receipts.len() {
+                    if s.desk.board.cursor == i && s.size.w < BOARD_WIDE {
+                        s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                    } else {
+                        s.desk.board.cursor = i
+                        s.desk.board.scroll = 0
+                    }
+                }
+            }
+            .NoteSelect(idx) => {
+                if s.desk.mode is .Notes && !s.desk.notes.editing()
+                    && s.desk.notes.visible().contains(idx) {
+                    s.desk.notes.cursor = idx
+                    s.desk.notes.notice = ""
+                }
+            }
+            .ThemePick(i) => {
+                if s.desk.mode is .Config && s.desk.cfg.tab is .Theme && s.desk.cfg.edit is .None
+                    && i < s.desk.cfg.theme.entries.len() {
+                    s.desk.cfg.scroll.follow = true
+                    s.desk.cfg.scroll.selection_hidden = false
+                    if s.desk.cfg.theme_cursor == i {
+                        s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                    } else {
+                        s.desk.cfg.theme_cursor = i
+                        s.desk.cfg.notice = ""
+                    }
+                }
+            }
+            .ProjectAction(i) => {
+                if s.desk.mode is .Config && s.desk.cfg.tab is .Room && !s.desk.projects.busy()
+                    && s.desk.projects.detail is .Some(detail) && detail.offer is .Some(offer)
+                    && i < offer.actions.len() {
+                    let chosen = offer.actions[i].id
+                    if detail.action_id == chosen {
+                        s.desk.cfg.scroll.follow = true
+                        s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                    } else {
+                        let next = detail.clone()
+                        next.action_id = chosen.clone()
+                        next.fresh = true
+                        s.desk.projects.detail = .Some(move next)
+                        s.desk.cfg.scroll.follow = true
+                        s.desk.cfg.project_shown = .None
+                    }
+                }
+            }
+            .AgentRowPick(row) => {
+                if s.desk.mode is .Config && s.desk.cfg.tab is .Agents && s.desk.cfg.edit is .None {
+                    s.desk.cfg.scroll.follow = true
+                    s.desk.cfg.scroll.selection_hidden = false
+                    if s.desk.cfg.agent_row == row {
+                        s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                    } else {
+                        s.desk.cfg.agent_row = row
+                        s.desk.cfg.notice = ""
+                    }
+                }
+            }
+            .ExtPick(item) => {
+                if s.desk.mode is .Config && s.desk.cfg.tab is .Extensions && !s.desk.voice_setup_open() {
+                    let valid = match item {
+                        .Usage | .Voice | .Compaction => true,
+                        .External(i) => i < s.desk.extensions.external.len(),
+                    }
+                    if valid {
+                        let prev = s.desk.cfg.extension
+                        s.desk.cfg.extension = item
+                        s.desk.cfg.scroll = kea.ConfigScroll {}
+                        s.desk.cfg.notice = ""
+                        if prev != item && item is .Voice && !s.desk.voice.checked {
+                            s.plan(.Lifecycle(.Check))
+                        }
+                    }
+                }
+            }
+            .PeekPick(i) => {
+                if s.desk.peek_visible() && !s.desk.peek.picker.is_empty() && i < s.desk.peek.picker.len() {
+                    s.desk.peek.searching = false
+                    s.desk.peek.picker_cursor = i
+                    s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                }
+            }
+            .BookChapter(i) => {
+                if s.desk.mode is .Book && i < s.desk.book.chapters.len() {
+                    s.desk.book.searching = false
+                    s.desk.book.repl_focus = false
+                    s.desk.status = ""
+                    s.desk.book.show(i)
+                }
+            }
+            .UsageSession(i) => {
+                if s.desk.mode is .Usage && s.desk.usage.dashboard.page is .Sessions
+                    && i < s.desk.live.agents.len() {
+                    s.desk.usage.scroll.follow = true
+                    if s.desk.usage.cursor == i {
+                        s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                    } else {
+                        s.desk.usage.cursor = i
+                    }
+                }
+            }
+            .AskDrag(kind, dx, dy) => {
+                if !s.desk.ask_resizable() || s.desk.ask.size.maximized {
+                    s.ask_drag_base = .None
+                    return
+                }
+                match kind {
+                    .Start => {
+                        let frame = s.desk.ask_frame()
+                        s.ask_drag_base = .Some((frame.w.to_i64(), frame.h.to_i64()))
+                    }
+                    .Move => {
+                        let cur = s.desk.ask_frame()
+                        let (w0, h0) = s.ask_drag_base ?? (cur.w.to_i64(), cur.h.to_i64())
+                        let dcols = ((dx * 2.0) / s.cell).round().to_i64()
+                        let drows = ((dy * 2.0) / line_h()).round().to_i64()
+                        let step_x = (w0 + dcols) - cur.w.to_i64()
+                        let step_y = (h0 + drows) - cur.h.to_i64()
+                        if step_x != 0 || step_y != 0 {
+                            s.desk.resize_ask(step_x, step_y)
+                        }
+                    }
+                    .End | .Cancel => { s.ask_drag_base = .None }
+                }
+            }
         }
     }
     if s.quit { cmds.quit(); return }

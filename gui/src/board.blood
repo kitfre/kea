@@ -291,6 +291,7 @@ priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) need
                             let tone = provide { kea.ActiveTheme.With(c) } { if f.hits >= kea.HOT_HITS { c.rose } else { f.tone() } }
                             let tag = "${f.id} ${f.urgency.label()} ×${f.hits}"
                             overview_field(mut v, "f$i", tag, f.summary, tone, width, if expanded { BRIEF_DEPTH } else { 1u64 }, c)
+                            v.on_click(stroke('3'))
                             if expanded && !f.area.is_empty() { overview_field(mut v, "fa$i", "Area", f.area, c.soft, width, BRIEF_DEPTH, c) }
                             if expanded && !f.impact.is_empty() { overview_field(mut v, "fi$i", "Impact", f.impact, c.amber, width, BRIEF_DEPTH, c) }
                         }
@@ -310,6 +311,7 @@ priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) need
                     for i in 0..limit {
                         let r = book.receipts[i]
                         overview_field(mut v, "r$i", r.id, r.summary, c.sky, width, 1, c)
+                        v.on_click(stroke('4'))
                     }
                 }
             }
@@ -334,7 +336,7 @@ priv fn draw_friction_card(mut v: ui.View<Msg>, key: str, f: kea.BoardFriction, 
     let tone = provide { kea.ActiveTheme.With(c) } { f.tone() }
     let border = if selected { tone } else { tone.tint(c.base, 115) }
     let bg = c.panel.tint(tone, if selected { 45u8 } else { 20u8 })
-    let style = v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(c.panel.tint(tone, 55u8))), border: .Some(rgb(border)), border_w: 1.0, radius: 8.0, clip_children: true })
     let context = f.area.clone()
     if !f.goal.is_empty() {
         if !context.is_empty() { context.push(" · ") }
@@ -363,7 +365,10 @@ priv fn draw_friction_detail(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColor
     let top = std.num.min(b.scroll, lines.len().saturating_sub(page))
     let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
     v.col("friction-detail", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 8.0, style }) { mut v =>
-        draw_friction_badges(mut v, card, false, c)
+        v.row("fdet-top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.row("badges-wrap", ui.Box { w: .Fill }) { mut v => draw_friction_badges(mut v, card, false, c) }
+            action_pill(mut v, "fdet-back", "Esc back", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
+        }
         v.col("lines", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
             for i in top..std.num.min(lines.len(), top + page) {
                 label(mut v, "l$i", text[lines[i].start..lines[i].end], c.ink, 13.0, FONT_REGULAR, .Fill)
@@ -376,24 +381,39 @@ priv fn draw_frictions_body(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors
     let b = s.desk.board
     let n = b.book.friction_count(b.friction.show_fixed)
     if n == 0 {
-        v.col("empty-frictions", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.col("empty-frictions", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
             label(mut v, "empty", "No open frictions · a add · d show fixed", c.soft, 14.0)
+            v.row("f-empty-acts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if !b.friction.stale { action_pill(mut v, "f-add", "a add friction", c.mint, c.panel, stroke('a')) }
+                action_pill(mut v, "f-fixed", if b.friction.show_fixed { "d hide fixed" } else { "d show fixed" }, c.sky, c.panel, stroke('d'))
+            }
         }
         return
     }
     if b.detail { draw_friction_detail(mut v, s, c); return }
     let cols = kea.note_columns(s.desk.cols)
     let total = (n + cols - 1) / cols
-    let visible_rows = std.num.max(1u64, ((s.size.h - HEADER - BOARD_TAB_BAR - BOARD_FOOTER - 36.0) / 146.0).to_u64())
+    let visible_rows = std.num.max(1u64, ((s.size.h - HEADER - BOARD_TAB_BAR - BOARD_FOOTER - 68.0) / 146.0).to_u64())
     let count = std.num.min(total, visible_rows)
     let top = page_start(b.friction.cursor / cols, total, count)
     let card_w = (s.size.w - 32.0 - (cols - 1).to_f32() * 10.0) / cols.to_f32()
     let text_cols = std.num.max(14.0f32, (card_w - 24.0) / s.cell).to_u64()
     v.col("frictions-grid", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 10.0 }) { mut v =>
+        v.row("f-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if !b.friction.stale {
+                action_pill(mut v, "f-add", "a add", c.mint, c.panel, stroke('a'))
+                action_pill(mut v, "f-bump", "+ bump", c.sky, c.panel, stroke('+'))
+                action_pill(mut v, "f-edit", "e edit", c.ink, c.panel, stroke('e'))
+                action_pill(mut v, "f-urg", "u urgency", c.amber, c.panel, stroke('u'))
+                action_pill(mut v, "f-fix", "x fix/reopen", c.rose, c.panel, stroke('x'))
+            }
+            action_pill(mut v, "f-fixed", if b.friction.show_fixed { "d hide fixed" } else { "d show fixed" }, c.soft, c.panel, stroke('d'))
+        }
         for row in top..std.num.min(total, top + count) {
             v.row("frow$row", ui.Box { gap: 10.0 }) { mut v =>
                 for i in row * cols..std.num.min(n, (row + 1) * cols) {
                     draw_friction_card(mut v, "fcard$i", b.book.frictions[i], b.friction.cursor == i, card_w, text_cols, c)
+                    v.on_click(.FrictionSelect(i))
                 }
             }
         }
@@ -415,6 +435,7 @@ priv fn draw_friction_modal(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors
                         label(mut v, "name", "#${ch.name}", if f.pick == i { c.rose } else { c.ink }, 13.0, if f.pick == i { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                         label(mut v, "id", ch.id, c.soft, 12.0)
                     }
+                    v.on_click(.FrictionPick(i))
                 }
             }
             footer_bar(mut v, s.desk.board.notice, kea.friction_help(s.desk.board, width), c)
@@ -450,6 +471,7 @@ priv fn draw_friction_modal(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors
                             text_box_view(mut v, "input$i", f.fields[i], if i == 0 { "Required" } else { "Optional" }, TextBoxOpts { active, cols }, c)
                         }
                     }
+                    v.on_click(.FrictionField(i))
                 }
             }
             footer_bar(mut v, s.desk.board.notice, kea.friction_help(s.desk.board, width), c)
@@ -510,6 +532,7 @@ priv fn draw_ledger(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                         label(mut v, "sum", kea.make_preview(item.summary, left_cols), c.soft, 12.0, FONT_REGULAR, .Fill)
                     }
                 }
+                v.on_click(.LedgerSelect(i))
             }
         }
         if split {

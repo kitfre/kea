@@ -19,7 +19,7 @@ priv fn draw_note_card(mut v: ui.View<Msg>, key: str, card: kea.NoteCard, select
     let has_title = !card.title.is_empty() && card.title != card.text
     let border = if selected { tone } else { tone.tint(c.base, 115) }
     let bg = c.panel.tint(tone, if selected { 45u8 } else { 20u8 })
-    let style = v.style(ui.Style { bg: .Some(rgb(bg)), border: .Some(rgb(border)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(c.panel.tint(tone, 55u8))), border: .Some(rgb(border)), border_w: 1.0, radius: 8.0, clip_children: true })
     let tags = ""
     for tag in card.tags {
         if !tags.is_empty() { tags.push(" ") }
@@ -60,6 +60,8 @@ priv fn draw_note_preview(mut v: ui.View<Msg>, card: kea.NoteCard, cols: u64, c:
             label(mut v, "id", card.id, tone, 15.0, FONT_BOLD)
             badge(mut v, "tone", card.tone.label(), tone, c.base)
             badge(mut v, "status", note_status_label(card.status), c.sky, c.base)
+            label(mut v, "fill", "", c.soft, 12.0, FONT_REGULAR, .Fill)
+            action_pill(mut v, "copy-note", "Copy", c.mint, c.base, .Copy(.Note))
         }
         if !card.owner.is_empty() { label(mut v, "owner", "Owner   @${card.owner}", c.lavender, 12.0) }
         if !card.title.is_empty() && card.title != card.text {
@@ -140,6 +142,7 @@ priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea
                         badge(mut v, "id", card.id, tone, c.base)
                         label(mut v, "text", kea.make_preview(text, list_cols.saturating_sub(14)), c.ink, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                     }
+                    v.on_click(.NoteSelect(idx))
                 }
             } else {
                 let cols = kea.note_columns(s.desk.cols)
@@ -155,6 +158,7 @@ priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea
                         for pos in row * cols..std.num.min(rows.len(), (row + 1) * cols) {
                             let idx = rows[pos]
                             draw_note_card(mut v, "card$idx", n.book.items[idx], n.cursor == idx, card_w, card_cols, c)
+                            v.on_click(.NoteSelect(idx))
                         }
                     }
                 }
@@ -238,6 +242,25 @@ fn draw_notes(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiS
             } else if n.editing() {
                 draw_note_editor(mut v, s, c)
             } else {
+                v.row("notes-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if n.mode is .Queue {
+                        if !visible.is_empty() {
+                            action_pill(mut v, "n-mark", "Space mark", c.mint, c.panel, stroke(' '))
+                            action_pill(mut v, "n-draft", "Enter draft", c.sky, c.panel, stroke(terminal.KEY_ENTER))
+                            action_pill(mut v, "n-copy", "Copy", c.mint, c.panel, .Copy(.Note))
+                        }
+                        action_pill(mut v, "n-cards", "n cards", c.soft, c.panel, stroke('n'))
+                    } else {
+                        if n.loaded && !n.stale { action_pill(mut v, "n-add", "a add", c.mint, c.panel, stroke('a')) }
+                        if !visible.is_empty() {
+                            if !n.stale { action_pill(mut v, "n-edit", "e edit", c.ink, c.panel, stroke('e')) }
+                            action_pill(mut v, "n-done", "d done", c.amber, c.panel, stroke('d'))
+                            action_pill(mut v, "n-color", "c color", c.lavender, c.panel, stroke('c'))
+                            action_pill(mut v, "n-copy", "Copy", c.mint, c.panel, .Copy(.Note))
+                        }
+                        action_pill(mut v, "n-queue", "N queue", c.sky, c.panel, stroke('N'))
+                    }
+                }
                 draw_notes_list(mut v, s, visible, c)
             }
         }

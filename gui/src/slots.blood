@@ -127,6 +127,7 @@ priv fn draw_pool_row(mut v: ui.View<Msg>, idx: u64, d: kea.Desk, row: kea.PoolR
             }
         }
     }
+    v.on_click(.SlotRow(idx))
 }
 
 priv fn draw_pool_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<kea.PoolRow>, cols: u64, c: kea.ThemeColors) needs { GuiScale } {
@@ -277,6 +278,7 @@ priv fn draw_slot_form(mut v: ui.View<Msg>, s: RoomView, f: kea.SlotForm, c: kea
     v.col("slot-form-wrap", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), align: .Center }) { mut v =>
         v.col("slot-form", ui.Box { w: .Fixed { pt: card_w }, pad: ui.Insets.all(16.0), gap: 10.0, style: card }) { mut v =>
             label(mut v, "title", title, c.mint, 16.0, FONT_BOLD)
+            let first = if f.editor is .Repo(_) { 1u64 } else { 0u64 }
             for i in 0..f.fields.len() {
                 let active = i == f.focus
                 v.row("sf$i", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -287,9 +289,14 @@ priv fn draw_slot_form(mut v: ui.View<Msg>, s: RoomView, f: kea.SlotForm, c: kea
                         text_box_view(mut v, "field$i", f.fields[i].input, f.fields[i].label, TextBoxOpts { active, cols: field_cols }, c)
                     }
                 }
+                if i >= first { v.on_click(.SlotFormField(i)) }
             }
             if f.editor is .Enroll | .Repo(_) {
                 label(mut v, "hint", "sccache: auto/off · Run JSON: [\"tool\",\"arg\"]", c.soft, 12.0)
+            }
+            v.row("form-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                action_pill(mut v, "submit", "Enter submit", c.mint, c.base, stroke(terminal.KEY_ENTER))
+                action_pill(mut v, "cancel", "Esc cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
             }
         }
     }
@@ -323,9 +330,10 @@ priv fn draw_overlays(mut v: ui.View<Msg>, s: RoomView, e: kea.OverlayEditor, c:
                     let mode_label = if row.mode is .Some(mode) { kea.pool_label(mode) } else { "?" }
                     let path = ui.tokens.fit(kea.clean_one_line(row.path), cols.saturating_sub(14), .Middle)
                     list_row(mut v, "ov$i", selected, 32.0, c) { mut v =>
-                        badge(mut v, "mode", "[$mode_label]", tone, c.base)
+                        action_pill(mut v, "mode", "[$mode_label]", tone, c.base, .OverlayRow(i, true))
                         label(mut v, "path", path, c.ink, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                     }
+                    v.on_click(.OverlayRow(i, false))
                 }
                 if e.adding {
                     let add_style = v.style(ui.Style { bg: .Some(rgb(c.highlight)), radius: 8.0 })
@@ -340,6 +348,17 @@ priv fn draw_overlays(mut v: ui.View<Msg>, s: RoomView, e: kea.OverlayEditor, c:
                     label(mut v, "empty", "No overlays · a add path", c.soft, 13.0)
                 }
             }
+            v.row("ov-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if e.adding {
+                    action_pill(mut v, "ov-ok", "Enter add", c.mint, c.base, stroke(terminal.KEY_ENTER))
+                    action_pill(mut v, "ov-cancel", "Esc cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
+                } else {
+                    action_pill(mut v, "ov-add", "a add", c.mint, c.base, stroke('a'))
+                    if count > 0 { action_pill(mut v, "ov-rm", "d remove", c.rose, c.base, stroke('d')) }
+                    action_pill(mut v, "ov-save", "s save", c.sky, c.base, stroke('s'))
+                    action_pill(mut v, "ov-back", "Esc back", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
+                }
+            }
         }
     }
 }
@@ -350,7 +369,11 @@ priv fn draw_slot_diff(mut v: ui.View<Msg>, s: RoomView, title: str, lines: Vec<
     let flag = if truncated { "Truncated · " } else { "" }
     let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
     v.col("diff-wrap", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 8.0 }) { mut v =>
-        label(mut v, "diff-title", "${flag}Diff · ${kea.clean_one_line(title)}", if truncated { c.amber } else { c.sky }, 13.0, FONT_BOLD)
+        v.row("diff-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "diff-title", "${flag}Diff · ${kea.clean_one_line(title)}", if truncated { c.amber } else { c.sky }, 13.0, FONT_BOLD, .Fill)
+            action_pill(mut v, "copy-diff", "Copy", c.mint, c.panel, .Copy(.SlotsDiff))
+            action_pill(mut v, "diff-back", "Esc back", c.soft, c.panel, stroke(terminal.KEY_ESCAPE))
+        }
         v.col("diff-lines", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), gap: 2.0, style: card }) { mut v =>
             for i in scroll..std.num.min(lines.len(), scroll + page) {
                 let text = lines[i]
@@ -383,13 +406,10 @@ priv fn draw_slots_footer(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
             }
             v.row("keys-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 if request is .RemoveRepo { .. } {
-                    badge(mut v, "prune", "p toggle prune", c.amber, c.base)
-                    v.on_click(stroke('p'))
+                    action_pill(mut v, "prune", "p toggle prune", c.amber, c.base, stroke('p'))
                 }
-                badge(mut v, "confirm", "y confirm", c.mint, c.base)
-                v.on_click(stroke('y'))
-                badge(mut v, "cancel", "Esc cancel", c.soft, c.base)
-                v.on_click(stroke(terminal.KEY_ESCAPE))
+                action_pill(mut v, "confirm", "y confirm", c.mint, c.base, stroke('y'))
+                action_pill(mut v, "cancel", "Esc cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
             }
         }
         return
@@ -398,11 +418,11 @@ priv fn draw_slots_footer(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
         .Form(_) => "Tab next  Enter submit  Esc cancel",
         .Overlays(e) => if e.adding { "Enter add path  Esc cancel" }
             else { "j/k move  m/Space mode  a add  d remove  s/Enter save  Esc back" },
-        .Diff { .. } => "j/k scroll  PgUp/Dn  g/G top/bottom  Esc back",
+        .Diff { .. } => "j/k scroll  PgUp/Dn  g/G top/bottom  Ctrl+C copy  Esc back",
         .List if p.painted is .Some(.Repo(_)) => "Tab Room/All  j/k move  o overlays  r refresh  + enroll  Esc back",
         _ => "Tab Room/All  j/k move  r refresh  + enroll  Esc back",
     }
-    let notice = if p.panel is .Diff { .. } { "" } else { kea.clean_one_line(p.notice) }
+    let notice = kea.clean_one_line(p.notice)
     footer_bar(mut v, notice, keys, c)
 }
 

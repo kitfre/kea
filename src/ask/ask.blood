@@ -60,7 +60,7 @@ fn Desk.ask_frame(d: Desk, dx: i64 = 0, dy: i64 = 0) -> ui.tokens.Area {
     ui.tokens.Area.new((d.cols - width) / 2, (d.rows - height) / 2, width, height)
 }
 
-priv fn Desk.resize_ask(mut d: Desk, dx: i64, dy: i64) {
+fn Desk.resize_ask(mut d: Desk, dx: i64, dy: i64) {
     let frame = d.ask_frame(dx, dy)
     if dx != 0 { d.ask.size.cols = frame.w.to_i64() - d.cols.to_i64() * 2 / 3 }
     if dy != 0 { d.ask.size.rows = frame.h.to_i64() - d.rows.to_i64() * 2 / 3 }

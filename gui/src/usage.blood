@@ -300,6 +300,7 @@ priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c:
                 progress_bar(mut v, "bar", pct, 100, 110.0, 8.0, tone, c.base)
                 label(mut v, "pct", kea.context_value(sess, false), c.ink, 13.0, FONT_BOLD)
             }
+            v.on_click(stroke('3'))
         }
     }
 }
@@ -350,6 +351,7 @@ priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
                     label(mut v, "ctx", kea.context_value(sess, true), c.ink, 12.0, FONT_BOLD)
                     if !metric.is_empty() { label(mut v, "metric", metric, c.soft, 11.0) }
                 }
+                v.on_click(.UsageSession(i))
             }
         }
         let rollups = kea.build_model_rollups(d.live)
@@ -401,6 +403,7 @@ fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.
             usage_tab_btn(mut v, "tab-2", '2', "2 Models", page is .Models, c)
             usage_tab_btn(mut v, "tab-3", '3', "3 Sessions", page is .Sessions, c)
             if d.usage.loading { badge(mut v, "loading", "Refreshing…", c.amber, c.base) }
+            else { action_pill(mut v, "refresh", "r Refresh", c.sky, c.base, stroke('r')) }
         }
         v.col("body", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0, style: fill(mut v, c.base) }) { mut v =>
             if !d.extensions.error.is_empty() {
