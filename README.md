@@ -52,7 +52,8 @@ renderer with the terminal workbench. Build it separately:
 ```sh
 cd gui
 blood build -o kea-gui
-./kea-gui attach garden
+# Launch directly, or via the single `kea gui` command once `kea-gui` is next to `kea` or on PATH:
+kea gui attach garden
 ```
 
 On Linux, opening a window requires the [Blood desktop dependencies](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/README.md),

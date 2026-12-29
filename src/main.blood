@@ -20,7 +20,8 @@ fn main() -> u8 {
     } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "claude-statusline" { return claude_statusline() }
-        let usage = "usage: kea [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id]] | claude-statusline"
+        if gui_subcommand_args(args) is .Some(gui_args) { return run_gui(move gui_args) }
+        let usage = "usage: kea [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id] | gui [...]] | claude-statusline"
         if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(usage); return 0u8 }
         let client = local_client()
         let target = attach_args(mut client, args, std.sys.Env.var("CANT_URL") ?? "") ?? {
@@ -51,6 +52,67 @@ pub fn Client.attach(client: Client, target: str) -> Desk needs { Cant, std.sys.
     desk.ask.profile = move prefs.steward
     desk.nav.quick = move prefs.quick
     move desk
+}
+
+// Match `kea gui ...` or `kea [--url X | --socket X] gui ...`, while leaving `kea attach gui` for the TUI.
+fn gui_subcommand_args(args: Vec<str>) -> Option<Vec<str>> {
+    let forwarded = Vec.new<str>()
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "gui" {
+            for j in (i + 1)..args.len() { forwarded.push(args[j].clone()) }
+            return .Some(move forwarded)
+        }
+        if arg == "--url" || arg == "--socket" {
+            if i + 1 >= args.len() { return .None }
+            forwarded.push(arg.clone())
+            forwarded.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+fn resolve_gui_binary(self_path: str) -> str needs { std.sys.Fs } {
+    if (try std.path.parent(self_path)) is .Ok(dir) && !dir.is_empty() {
+        for rel in ["kea-gui", "gui/kea-gui", "gui/kea_gui"] {
+            let candidate = std.path.join(dir, rel)
+            if std.sys.Fs.exists(candidate) ?? false { return move candidate }
+        }
+    }
+    "kea-gui"
+}
+
+priv fn run_gui(move args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+    let program = resolve_gui_binary(exe)
+    let cmd = std.sys.Command {
+        program: program.clone(), args: move args, cwd: "",
+        stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+    }
+    try {
+        match std.sys.Process.run_status(cmd)?.status {
+            .Code { code } => code,
+            .Signal { number } => 128u8.wrapping_add(number),
+            .Unknown => 1u8,
+        }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            std.sys.Stdio.eprintln("kea-gui is not installed. Build it from gui/ with: cd gui && blood build -o kea-gui")
+            1u8
+        },
+        std.sys.IoError { kind: .Denied, .. } => {
+            std.sys.Stdio.eprintln("Cannot launch ${terminal.sanitize(program)}: permission denied")
+            1u8
+        },
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Cannot launch ${terminal.sanitize(program)}")
+            1u8
+        },
+    }
 }
 
 // An explicit endpoint overrides the environment, including --socket over CANT_URL.

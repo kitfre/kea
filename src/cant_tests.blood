@@ -164,6 +164,28 @@ test "Cant v2: endpoint flags override CANT_URL and Unix fallback" {
     assert attach_args(mut client, [], "https://localhost").is_none()
 }
 
+test "CLI: kea gui subcommand forwards args and leaves attach gui to the TUI" {
+    assert gui_subcommand_args(["gui"]) == .Some([])
+    assert gui_subcommand_args(["gui", "attach", "garden"]) == .Some(["attach", "garden"])
+    assert gui_subcommand_args(["--socket", "/tmp/local", "gui", "attach", "garden"]) == .Some(["--socket", "/tmp/local", "attach", "garden"])
+    assert gui_subcommand_args(["--url", "http://127.0.0.1:8000", "gui"]) == .Some(["--url", "http://127.0.0.1:8000"])
+    assert gui_subcommand_args(["attach", "gui"]).is_none()
+    assert gui_subcommand_args(["--socket", "/tmp/local", "attach", "gui"]).is_none()
+    assert gui_subcommand_args(["claude-statusline"]).is_none()
+    assert gui_subcommand_args(["--socket"]).is_none()
+}
+
+test "CLI: resolve_gui_binary prefers sibling kea-gui, then checkout gui/, then PATH" {
+    provide { std.sys.MemFs } {
+        assert resolve_gui_binary("/workspace/bin/kea") == "kea-gui"
+        std.sys.Fs.make_dir_all("/workspace/repo/gui")?
+        std.sys.write_text("/workspace/repo/gui/kea_gui", "")?
+        assert resolve_gui_binary("/workspace/repo/kea") == "/workspace/repo/gui/kea_gui"
+        std.sys.write_text("/workspace/repo/kea-gui", "")?
+        assert resolve_gui_binary("/workspace/repo/kea") == "/workspace/repo/kea-gui"
+    }
+}
+
 test "Cant v2: cold sync, warm replay, split resync and ephemeral deltas preserve the durable frontier" {
     let d = Desk.new(.Some(eval_room_fixture()))
     let cold = Changes {}
