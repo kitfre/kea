@@ -18,3 +18,66 @@ test "file peek: syntax aliases, Janet atoms and byte-exact UTF-8 runs" {
     }
     assert joined == line && spans[0][spans[0].len() - 1].tone is .Comment
 }
+
+test "syntax: fences and file extensions share the dialect registry" {
+    assert normalize_lang_tag(" \t.JANET\r\n") == "janet"
+    assert normalize_lang_tag("python title=\"demo.py\"") == "python"
+    for (info, lang) in [("rust,ignore", syntax.Lang.Rust), ("PS", .WebScript), ("psychoscript", .WebScript),
+        (".monty", .Python), ("wit", .Generic), ("wgsl", .Generic), ("unknown", .Plain)] {
+        assert CodeLexer.new(info).native.language == lang
+    }
+    provide { ActiveTheme.Default } {
+        for (info, word) in [("psychoscript", "const"), ("monty", "def"), ("rust,ignore", "fn"), ("wit", "let"),
+            ("scheme", "define"), ("clojure", "defn"), ("janet", "``start")] {
+            let lines = formatted("```$info\n$word\n#end``\n```", 40)
+            if info == "janet" { assert lines[2].runs[0].style.foreground == mint() }
+            else { assert lines[1].runs[0].style.foreground == lavender() }
+        }
+    }
+    for (ext, word) in [("scm", "define"), ("clj", ":tag"), ("monty", "def"), ("wit", "let")] {
+        let spans = highlight_file("demo.$ext", [word.clone()])
+        assert spans[0][0].tone is .Keyword
+    }
+    let scheme = highlight_file("demo.scm", ["(", "show #t) ; yes"])
+    assert scheme[1][0].tone is .Function && scheme[1][2].tone is .Keyword && scheme[1][4].tone is .Comment
+    let janet = highlight_file("demo.janet", ["``a", "# ` b", "`` \"start", "#end\" # comment"])
+    assert janet[1][0].tone is .StringLit && janet[3][0].tone is .StringLit && janet[3][2].tone is .Comment
+}
+
+test "syntax: native guest tones include interpolations, calls, numbers, constants and comments" {
+    let js = r#"const n = run(42, "hi", `value ${read()}`); /* note */ // end"#
+    let py = "def show(): print(42, True, None, \"\"\"text\"\"\") # end"
+    for (language, code, tokens) in [
+        ("psychoscript", js, [("const", syntax.Tone.Keyword), ("run", .Function), ("42", .Number),
+            ("hi", .StringLit), ("value", .StringLit), ("read", .StringLit), ("note", .Comment), ("end", .Comment)]),
+        ("monty", py, [("def", .Keyword), ("show", .Function), ("print", .Function), ("42", .Number), ("True", .Constant),
+            ("None", .Constant), ("text", .StringLit), ("end", .Comment)]),
+    ] {
+        let doc = highlight_text(language, code)
+        for (token, tone) in tokens {
+            let at = std.text.find(code, token)?
+            let seen = syntax.Tone.Plain
+            doc.emit_range(at, at + token.len()) { span => seen = span.tone }
+            assert seen == tone
+        }
+    }
+}
+
+test "syntax: wrapped slices clip multiline state at UTF-8 byte boundaries" {
+    for (language, open, close, tone) in [
+        ("janet", "``", "``", syntax.Tone.StringLit), ("psychoscript", "/*", "*/", .Comment),
+        ("ps", "`", "`", .StringLit), ("monty", "\"\"\"", "\"\"\"", .StringLit), ("unknown", "`", "`", .Plain),
+    ] {
+        let text = "${open}start\nabc界def${close}"
+        let doc = highlight_text(language, text)
+        if language == "unknown" { assert doc.spans.is_empty() }
+        let joined = ""
+        for line in wrap_editor_lines(text, 3) {
+            doc.emit_range(line.start, line.end) { span =>
+                assert span.tone == tone
+                joined.push(text[span.start..span.end])
+            }
+        }
+        assert joined == "${open}startabc界def${close}"
+    }
+}

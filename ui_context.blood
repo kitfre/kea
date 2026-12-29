@@ -102,16 +102,15 @@ priv fn call_heading(mut v: tui.View<Intent>, item: ActivityItem, selected: bool
     }
 }
 
-priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, line: WrapLine, code: bool, value: bool = false) needs { ActiveTheme } {
+priv fn call_detail(mut v: tui.View<Intent>, item: ActivityItem, doc: HighlightedDoc, line: WrapLine, code: bool, value: bool = false) needs { ActiveTheme } {
     let text = if code { item.code } else { item.output }
-    let janet = std.text.eq_ignore_ascii_case(item.language, "janet") || (item.language.is_empty() && item.tool_name.starts_with("repl"))
     // Cant's managed REPL already labels its value, unlike plain tool output.
     let managed = !code && text.starts_with("repl · ")
     let arrow = !code && line.start == 0 && !managed && !value
     let tint = if !code && item.is_error { rose() } else if managed && line.start == 0 { soft() } else { ink() }
     v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.text(if arrow { "  ⇒ " } else { "    " }, tui.TextOptions { foreground: if item.is_error { rose() } else { mint() } })
-        if janet && (code || (value && !item.is_error)) { repl_code_line(mut v, text, line.start, line.end) }
+        if code || (value && !item.is_error) { doc.draw(mut v, text, line.start, line.end) }
         else { v.text_untrusted(text[line.start..line.end].clone(), tui.TextOptions { width: .Fill, foreground: tint }) }
     }
 }
@@ -142,6 +141,8 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
     let open = ctx.expanded == activity_key(current, focus)
     let content = width.saturating_sub(4)
     let lines = Vec.new<ActivityRow>()
+    let code = HighlightedDoc {}
+    let output = HighlightedDoc {}
     let head = 0u64
     let detail = 0u64
     let msg = 0u64
@@ -150,18 +151,24 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
         if i == focus { head = lines.len() }
         lines.push(.Call(i))
         if i == focus && open {
+            // Only pre-language REPL calls implicitly used Janet.
+            let language = if item.language.is_empty() && item.tool_name.starts_with("repl") { "janet" } else { item.language }
             if !item.code.is_empty() {
+                code = highlight_text(language, item.code)
                 for line in wrap_editor_lines(item.code, content) { lines.push(.Code(line)) }
             }
             if !item.output.is_empty() {
                 if !item.code.is_empty() && height >= 8 { lines.push(.Gap) }
                 let value = false
+                let has_value = false
                 for line in wrap_editor_lines(item.output, content) {
                     if line.start == 0 || item.output.byte(line.start - 1) == '\n' {
-                        value = item.output[line.start..line.end].starts_with("⇒ ")
+                        value = item.output[line.start..].starts_with("⇒ ")
+                        has_value = has_value || value
                     }
                     lines.push(.Output { line, value })
                 }
+                if has_value && !item.is_error { output = highlight_text(language, item.output) }
             }
             detail = lines.len() - head - 1
         }
@@ -191,8 +198,8 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
         let at = if row > head { row + ctx.reader.offset } else { row }
         match lines[at] {
             .Call(i) => call_heading(mut v, a.items[i], i == focus, i == focus && open, width, ctx.reader),
-            .Code(line) => call_detail(mut v, current, line, true),
-            .Output { line, value } => call_detail(mut v, current, line, false, value),
+            .Code(line) => call_detail(mut v, current, code, line, true),
+            .Output { line, value } => call_detail(mut v, current, output, line, false, value),
             .Gap => context_line(mut v, "", soft()),
             .Message(i) => context_line(mut v, "  ${make_preview(room.messages[i].body, content)}", ink()),
             .Reply(i) => context_line(mut v, "  ${make_preview(replies[i].text, content)}", lavender()),

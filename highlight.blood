@@ -1,6 +1,6 @@
 namespace kea
 
-// Spans always index the sanitized display line. Only the painter needs a theme.
+// Spans always index the original display bytes. Only the painter needs a theme.
 fn code_style(tone: syntax.Tone) -> tui.Style needs { ActiveTheme } {
     tinted(match tone {
         .Keyword | .Info => lavender(),
@@ -13,22 +13,162 @@ fn code_style(tone: syntax.Tone) -> tui.Style needs { ActiveTheme } {
     })
 }
 
-struct CodeLexer {
-    native: syntax.Lexer,
-    janet: bool,
+// One resolver for fence info strings, extensions and guest/tool language IDs.
+priv fn tag_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+fn normalize_lang_tag(info: str) -> str {
+    let start = 0u64
+    while start < info.len() && tag_space(info.byte(start)) { start += 1 }
+    while start < info.len() && info.byte(start) == '.' { start += 1 }
+    let end = start
+    while end < info.len() && info.byte(end) != ',' && !tag_space(info.byte(end)) { end += 1 }
+    std.text.ascii_lower_str(info[start..end].clone())
 }
 
-fn CodeLexer.new(info: str) -> CodeLexer {
-    let end = std.bytes.find_byte2(info, 0, info.len(), ' ', '\t')
-    let tag = info[0..end].clone()
-    CodeLexer { native: syntax.start(tag), janet: std.text.ascii_lower_str(tag) == "janet" }
+@derive(Copy)
+struct LispSpec {
+    comment: u8 = ';',
+    long_strings: bool = false,
+    keywords: bool = true,
+    special: fn(view str) -> bool,
+}
+
+@derive(Copy)
+enum LispState { Normal, Head, Quoted, Long(u64) }
+
+struct CodeLexer {
+    native: syntax.Lexer = syntax.start(""),
+    lisp: Option<LispSpec> = .None,
+    state: LispState = .Normal,
+}
+
+priv fn resolve_syntax(tag: str) -> CodeLexer {
+    let name = match tag {
+        "psychoscript" | "ps" => "js",
+        "monty" => "py",
+        "wit" | "wgsl" | "go" | "zig" | "lua" | "rb" | "ruby" => "generic",
+        "janet" => return CodeLexer { lisp: .Some(LispSpec {
+            comment: '#', long_strings: true, special: janet_special,
+        }) },
+        "scheme" | "scm" | "steel" => return CodeLexer { lisp: .Some(LispSpec { keywords: false, special: lisp_special }) },
+        "lisp" | "clojure" | "clj" | "edn" | "elisp" | "el" => return CodeLexer { lisp: .Some(LispSpec { special: lisp_special }) },
+        _ => tag,
+    }
+    CodeLexer { native: syntax.start(name) }
+}
+
+fn CodeLexer.new(info: str) -> CodeLexer { resolve_syntax(normalize_lang_tag(info)) }
+
+priv fn janet_special(word: view str) -> bool {
+    match word {
+        "def" | "defn" | "defmacro" | "var" | "set" | "fn" | "let" | "do" | "if" | "when" | "unless" | "cond" |
+        "case" | "match" | "loop" | "for" | "each" | "while" | "break" | "try" | "true" | "false" | "nil" |
+        "quote" | "quasiquote" | "unquote" | "splice" | "import" | "use" => true,
+        _ => false,
+    }
+}
+
+priv fn lisp_special(word: view str) -> bool {
+    match word {
+        "define" | "define-syntax" | "lambda" | "begin" | "set!" | "let" | "let*" | "letrec" | "if" | "cond" |
+        "case" | "do" | "when" | "unless" | "and" | "or" | "quote" | "quasiquote" | "unquote" | "def" | "defn" |
+        "defun" | "defmacro" | "defvar" | "fn" | "ns" | "require" | "loop" | "recur" | "try" | "catch" | "throw" |
+        "progn" | "setq" | "nil" | "true" | "false" | "#t" | "#f" => true,
+        _ => false,
+    }
+}
+
+priv fn lisp_separator(spec: LispSpec, b: u8) -> bool {
+    match b {
+        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | ',' | ';' | '\'' | '~' | '|' => true,
+        _ => b <= ' ' || b == spec.comment,
+    }
+}
+
+// Janet long strings close only on a run of exactly the opening width.
+fn long_string_end(text: str, from: u64, end: u64, width: u64) -> Option<u64> {
+    let i = from
+    while i < end {
+        let tick = std.bytes.find_byte(text, i, end, '`')
+        i = tick
+        while i < end && text.byte(i) == '`' { i += 1 }
+        if i - tick == width { return .Some(i) }
+    }
+    .None
+}
+
+priv fn CodeLexer.lisp_string(mut lexer: CodeLexer, line: str, start: u64) -> u64 {
+    let i = start
+    if lexer.state is .Normal | .Head {
+        if line.byte(i) == '`' {
+            while i < line.len() && line.byte(i) == '`' { i += 1 }
+            lexer.state = .Long(i - start)
+        } else {
+            i += 1
+            lexer.state = .Quoted
+        }
+    }
+    if lexer.state is .Long(width) {
+        let .Some(end) = long_string_end(line, i, line.len(), width) else { return line.len() }
+        lexer.state = .Normal
+        return end
+    }
+    while i < line.len() {
+        i = std.bytes.find_byte2(line, i, line.len(), '"', '\\')
+        if i == line.len() { break }
+        if line.byte(i) == '"' { lexer.state = .Normal; return i + 1 }
+        i += 2
+    }
+    line.len()
+}
+
+priv fn CodeLexer.lex_lisp(mut lexer: CodeLexer, spec: LispSpec, line: str, mut spans: Vec<syntax.Span>) {
+    let special = spec.special
+    let i = 0u64
+    let plain = i
+    while i < line.len() {
+        let at = i
+        let b = line.byte(i)
+        let tone: syntax.Tone = if lexer.state is .Quoted | .Long(_) || b == '"' || (spec.long_strings && b == '`') {
+            i = lexer.lisp_string(line, i)
+            .StringLit
+        } else if b == spec.comment {
+            i = line.len()
+            .Comment
+        } else if lisp_separator(spec, b) {
+            if b > ' ' { lexer.state = if b == '(' { .Head } else { .Normal } }
+            i += 1
+            continue
+        } else {
+            while i < line.len() && !lisp_separator(spec, line.byte(i)) { i += 1 }
+            if (spec.keywords && b == ':') || special(line[at..i]) { .Keyword }
+            else if lexer.state is .Head { .Function } else { .Plain }
+        }
+        if lexer.state is .Head { lexer.state = .Normal }
+        if tone is .Plain { continue }
+        if plain < at { spans.push(syntax.Span { start: plain, end: at, tone: .Plain }) }
+        spans.push(syntax.Span { start: at, end: i, tone })
+        plain = i
+    }
+    if plain < line.len() { spans.push(syntax.Span { start: plain, end: line.len(), tone: .Plain }) }
+}
+
+priv fn CodeLexer.is_plain(lexer: CodeLexer) -> bool { lexer.lisp.is_none() && lexer.native.language is .Plain }
+
+priv fn CodeLexer.lex_into(mut lexer: CodeLexer, line: str, mut spans: Vec<syntax.Span>) {
+    if lexer.lisp is .Some(spec) {
+        spans.clear()
+        lexer.lex_lisp(spec, line, mut spans)
+    } else if lexer.is_plain() {
+        spans.clear()
+        // Peek and Markdown expect complete coverage even for unstyled lines.
+        if !line.is_empty() { spans.push(syntax.Span { start: 0, end: line.len(), tone: .Plain }) }
+    } else { syntax.lex_line(mut lexer.native, line, mut spans) }
 }
 
 fn CodeLexer.lex(mut lexer: CodeLexer, line: str) -> Vec<syntax.Span> {
     let spans = Vec.new<syntax.Span>()
-    if lexer.janet {
-        repl_spans(.Janet, line, 0, line.len()) { span => spans.push(span) }
-    } else { syntax.lex_line(mut lexer.native, line, mut spans) }
+    lexer.lex_into(line, mut spans)
     move spans
 }
 
@@ -37,4 +177,53 @@ fn highlight_file(path: str, lines: Vec<str>) -> Vec<Vec<syntax.Span>> {
     let result = Vec.with_capacity<Vec<syntax.Span>>(lines.len())
     for line in lines { result.push(lexer.lex(line)) }
     move result
+}
+
+// Spans index the original text, not a wrapped row. An empty index means plain text.
+struct HighlightedDoc { spans: Vec<syntax.Span> = [] }
+
+fn highlight_text(language: str, text: str) -> HighlightedDoc {
+    let lexer = CodeLexer.new(language)
+    let doc = HighlightedDoc {}
+    if lexer.is_plain() { return move doc }
+    let spans = Vec.new<syntax.Span>()
+    let start = 0u64
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        lexer.lex_into(text[start..end], mut spans)
+        for span in spans {
+            doc.spans.push(syntax.Span { start: start + span.start, end: start + span.end, tone: span.tone })
+        }
+        if end < text.len() { doc.spans.push(syntax.Span { start: end, end: end + 1, tone: .Plain }) }
+        start = end + 1
+    }
+    move doc
+}
+
+fn HighlightedDoc.emit_range(doc: HighlightedDoc, start: u64, end: u64, emit: syntax.Span -> ()) {
+    if start >= end { return }
+    if doc.spans.is_empty() { emit(syntax.Span { start, end, tone: .Plain }); return }
+    // Seek directly to the first overlap, even after scrolling deep into a value.
+    let lo = 0u64
+    let hi = doc.spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if doc.spans[mid].end <= start { lo = mid + 1 } else { hi = mid }
+    }
+    for i in lo..doc.spans.len() {
+        let span = doc.spans[i]
+        if span.start >= end { break }
+        emit(syntax.Span { start: std.num.max(span.start, start), end: std.num.min(span.end, end), tone: span.tone })
+    }
+}
+
+@derive(Copy)
+enum CodePalette { Standard, Repl }
+
+fn HighlightedDoc.draw(doc: HighlightedDoc, mut v: tui.View<Intent>, text: str, start: u64, end: u64, palette: CodePalette = .Standard) needs { ActiveTheme } {
+    doc.emit_range(start, end) { span =>
+        // REPL constants (e.g. True and None) retain the editor's keyword color.
+        let color = if palette is .Repl && span.tone is .Constant { lavender() } else { code_style(span.tone).foreground }
+        v.text_untrusted(text[span.start..span.end], tui.TextOptions { foreground: color })
+    }
 }

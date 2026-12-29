@@ -4,8 +4,14 @@ fn ReplGuest.label(guest: ReplGuest) -> str {
     match guest { .Janet => "Janet", .Monty => "Monty", .PsychoScript => "PsychoScript" }
 }
 
+priv fn repl_source(language: Option<ReplGuest>, text: str) -> HighlightedDoc {
+    let .Some(guest) = language else { return HighlightedDoc {} }
+    highlight_text(guest.id(), text)
+}
+
 priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: Vec<WrapLine>, width: u64, height: u64, language: Option<ReplGuest>, focused: bool) needs { ActiveTheme } {
     let text = input.text()
+    let doc = repl_source(language, text)
     let caret = input.caret()
     let focus = caret_visual_row(lines, caret, width)
     let start = (focus + 1).saturating_sub(height)
@@ -16,11 +22,11 @@ priv fn repl_prompt(mut v: tui.View<Intent>, input: tui.TextInputState, lines: V
             if focused && language.is_some() && i == focus {
                 let at = std.num.clamp(caret, line.start, line.end)
                 let next = if at < line.end { std.text.cluster_bounded(text, at, line.end).end } else { at }
-                repl_source(mut v, language, text, line.start, at)
+                doc.draw(mut v, text, line.start, at, .Repl)
                 v.text_untrusted(if at < next { text[at..next].clone() } else { " " },
                     tui.TextOptions { foreground: base(), background: mint() })
-                repl_source(mut v, language, text, next, line.end)
-            } else { repl_source(mut v, language, text, line.start, line.end) }
+                doc.draw(mut v, text, next, line.end, .Repl)
+            } else { doc.draw(mut v, text, line.start, line.end, .Repl) }
         }
     }
 }
@@ -43,12 +49,13 @@ priv fn repl_entry(mut v: tui.View<Intent>, mut r: RoomRepl, index: u64, width: 
     let count = code.len() + result.len()
     r.max_scroll = count.saturating_sub(r.page)
     r.scroll = std.num.min(r.scroll, r.max_scroll)
+    let doc = if r.scroll < code.len() { repl_source(language, entry.code) } else { HighlightedDoc {} }
     for i in r.scroll..std.num.min(count, r.scroll + r.page) {
         v.row(tui.Box { width: .Fill, height: .Fixed(1), clip: true }) { mut v =>
             if i < code.len() {
                 let line = code[i]
                 v.text(if i == 0 { " › " } else { "   " }, tui.TextOptions { foreground: sky() })
-                repl_source(mut v, language, entry.code, line.start, line.end)
+                doc.draw(mut v, entry.code, line.start, line.end, .Repl)
             } else {
                 let line = result[i - code.len()]
                 let tint = if failed { rose() } else if entry.reply.is_none() { amber() } else { ink() }

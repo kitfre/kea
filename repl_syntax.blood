@@ -1,20 +1,13 @@
 namespace kea
 
-// Shared by rendering and Tab. Treat templates and f-strings as strings,
+// Tab deliberately differs from display: treat templates and f-strings as strings,
 // never as an invitation to complete an embedded expression.
 priv fn repl_string_end(guest: ReplGuest, text: str, at: u64, end: u64) -> u64 {
     let quote = text.byte(at)
     let i = at + 1
     if guest is .Janet && quote == '`' {
         while i < end && text.byte(i) == '`' { i += 1 }
-        let width = i - at
-        while i < end {
-            let tick = std.bytes.find_byte(text, i, end, '`')
-            i = tick
-            while i < end && text.byte(i) == '`' { i += 1 }
-            if i - tick == width { return i }
-        }
-        return end
+        return long_string_end(text, i, end, i - at) ?? end
     }
     let triple = guest is .Monty && i + 1 < end && text.byte(i) == quote && text.byte(i + 1) == quote
     if triple { i += 2 }
@@ -29,10 +22,7 @@ priv fn repl_string_end(guest: ReplGuest, text: str, at: u64, end: u64) -> u64 {
     end
 }
 
-@derive(Copy)
-priv struct ReplLiteral { start: u64, end: u64, comment: bool }
-
-priv fn repl_literal(guest: ReplGuest, text: str, from: u64, end: u64) -> Option<ReplLiteral> {
+priv fn repl_literal_end(guest: ReplGuest, text: str, from: u64, end: u64) -> Option<u64> {
     let i = from
     while i < end {
         i = match guest {
@@ -60,137 +50,37 @@ priv fn repl_literal(guest: ReplGuest, text: str, from: u64, end: u64) -> Option
                     i += 1
                     if text.byte(i) == '/' { i += 1; break }
                 }
-                return .Some(ReplLiteral { start, end: i, comment: true })
+                return .Some(i)
             }
             if text.byte(i) != '/' { continue }
         }
-        let comment = b == '#' || b == '/'
-        let stop = if comment { std.bytes.find_byte(text, i, end, '\n') }
-            else { repl_string_end(guest, text, start, end) }
-        return .Some(ReplLiteral { start, end: stop, comment })
-    }
-    .None
-}
-
-// Find the first string/comment intersecting a wrapped row or a completion.
-priv fn repl_first_literal(guest: ReplGuest, text: str, start: u64, end: u64) -> Option<ReplLiteral> {
-    let i = 0u64
-    while i < end {
-        let .Some(span) = repl_literal(guest, text, i, end) else { break }
-        if span.end > start { return .Some(move span) }
-        i = span.end
+        if b == '#' || b == '/' { return .Some(std.bytes.find_byte(text, i, end, '\n')) }
+        return .Some(repl_string_end(guest, text, start, end))
     }
     .None
 }
 
 fn repl_in_literal(guest: ReplGuest, text: str, start: u64, end: u64) -> bool {
-    repl_first_literal(guest, text, start, end).is_some()
+    let i = 0u64
+    while i < end {
+        let .Some(stop) = repl_literal_end(guest, text, i, end) else { break }
+        if stop > start { return true }
+        i = stop
+    }
+    false
 }
 
 fn repl_identifier(guest: ReplGuest, b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == '_' || b >= 128 || (guest is .PsychoScript && b == '$')
 }
 
-priv fn repl_separator(b: u8) -> bool {
-    match b {
-        '(' | ')' | '[' | ']' | '{' | '}' | '"' | '`' | '#' | ',' | ';' | '\'' | '~' | '|' => true,
-        _ => b <= ' ',
-    }
-}
-
-priv fn repl_word(text: str, at: u64, end: u64) -> syntax.Tone {
-    if text.byte(at) == ':' { return .Keyword }
-    if end == text.len() || repl_separator(text.byte(end)) {
-        match text[at..end] {
-            "def" | "defn" | "var" | "set" | "fn" | "let" | "do" | "if" | "when" | "unless" | "cond" |
-            "case" | "match" | "loop" | "for" | "each" | "while" | "break" | "try" | "true" | "false" | "nil" => return .Keyword,
-            _ => {},
-        }
-    }
-    let before = at
-    while before > 0 && text.byte(before - 1) <= ' ' { before -= 1 }
-    if before > 0 && text.byte(before - 1) == '(' { .Function } else { .Plain }
-}
-
-priv fn native_word(guest: ReplGuest, text: str, at: u64, end: u64) -> syntax.Tone {
-    let last = end
-    while last < text.len() && repl_identifier(guest, text.byte(last)) { last += 1 }
-    if at == 0 || text.byte(at - 1) != '.' {
-        let keyword = match guest {
-            .PsychoScript => match text[at..last] {
-                "let" | "const" | "var" | "function" | "return" | "if" | "else" | "for" | "while" | "of" |
-                "in" | "break" | "continue" | "try" | "catch" | "throw" | "new" | "typeof" | "true" | "false" |
-                "null" | "undefined" => true, _ => false,
-            },
-            .Monty => match text[at..last] {
-                "def" | "return" | "if" | "elif" | "else" | "for" | "while" | "in" | "not" | "and" | "or" |
-                "is" | "break" | "continue" | "try" | "except" | "raise" | "from" | "import" | "as" | "lambda" |
-                "True" | "False" | "None" => true, _ => false,
-            },
-            .Janet => false,
-        }
-        if keyword { return .Keyword }
-    }
-    if last < text.len() && text.byte(last) == '(' { .Function } else { .Plain }
-}
-
-// Context cards call this only for Janet code and Janet result values.
-fn repl_code_line(mut v: tui.View<Intent>, text: str, start: u64, end: u64) needs { ActiveTheme } {
-    repl_source(mut v, .Some(.Janet), text, start, end)
-}
-
-fn repl_source(mut v: tui.View<Intent>, language: Option<ReplGuest>, text: str, start: u64, end: u64) needs { ActiveTheme } {
-    if start >= end { return }
-    let .Some(guest) = language else {
-        v.text_untrusted(text[start..end], tui.TextOptions { foreground: ink() })
-        return
-    }
-    repl_spans(guest, text, start, end) { span =>
-        v.text_untrusted(text[span.start..span.end], tui.TextOptions { foreground: code_style(span.tone).foreground })
-    }
-}
-
-// Emit complete, byte-indexed runs for both wrapped REPL rows and file lines.
-fn repl_spans(guest: ReplGuest, text: str, start: u64, end: u64, emit: syntax.Span -> ()) {
-    let plain = start
-    let i = start
-    let literal = repl_first_literal(guest, text, start, end)
-    while i < end {
-        let at = i
-        let tone: syntax.Tone = if literal is .Some(span) && span.start <= i {
-            i = span.end
-            let tint: syntax.Tone = if span.comment { .Comment } else { .StringLit }
-            literal = repl_literal(guest, text, i, end)
-            tint
-        } else if guest is .Janet {
-            if repl_separator(text.byte(i)) { i += 1; continue }
-            let first = at
-            if at == start {
-                while first > 0 && !repl_separator(text.byte(first - 1)) { first -= 1 }
-            }
-            while i < end && !repl_separator(text.byte(i)) { i += 1 }
-            repl_word(text, first, i)
-        } else {
-            if !repl_identifier(guest, text.byte(i)) { i += 1; continue }
-            let first = at
-            while first > 0 && repl_identifier(guest, text.byte(first - 1)) { first -= 1 }
-            while i < end && repl_identifier(guest, text.byte(i)) { i += 1 }
-            native_word(guest, text, first, i)
-        }
-        if tone is .Plain { continue }
-        if plain < at { emit(syntax.Span { start: plain, end: at, tone: .Plain }) }
-        emit(syntax.Span { start: at, end: i, tone })
-        plain = i
-    }
-    if plain < end { emit(syntax.Span { start: plain, end, tone: .Plain }) }
-}
-
 test "REPL syntax preserves exact code cells and colors only Janet tokens" {
     provide { ActiveTheme.Default } {
         let code = r#"  (files/read :path "文") # ok"#
+        let doc = highlight_text("janet", code)
         let app = tui.TestApp.new<Intent>(30, 1)
         let _ = app.draw { mut v =>
-            v.row(tui.Box { width: .Fill }) { mut v => repl_code_line(mut v, code, 0, code.len()) }
+            v.row(tui.Box { width: .Fill }) { mut v => doc.draw(mut v, code, 0, code.len()) }
         }
         assert app.row(0) == code
         assert terminal.cell_style(app.rt.grid, 2, 0).fg == ink().to_term()
@@ -204,14 +94,15 @@ test "REPL syntax preserves exact code cells and colors only Janet tokens" {
 test "REPL syntax recovers quotes, long strings and comments across row boundaries" {
     provide { ActiveTheme.Default } {
         let code = "(print \"a \\\"#ok\")\n``a `\n#界`` (if x) # \"\n(files/read x)"
+        let doc = highlight_text("janet", code)
         let app = tui.TestApp.new<Intent>(24, 3)
         let tail = std.text.find(code, "#ok")?
         let lines = wrap_editor_lines(code, 24)
         let _ = app.draw { mut v =>
             v.col(tui.Box { width: .Fill }) { mut v =>
-                v.row(tui.Box {}) { mut v => repl_code_line(mut v, code, tail, lines[0].end) }
+                v.row(tui.Box {}) { mut v => doc.draw(mut v, code, tail, lines[0].end) }
                 for i in 2..4 {
-                    v.row(tui.Box {}) { mut v => repl_code_line(mut v, code, lines[i].start, lines[i].end) }
+                    v.row(tui.Box {}) { mut v => doc.draw(mut v, code, lines[i].start, lines[i].end) }
                 }
             }
         }

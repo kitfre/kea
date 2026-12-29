@@ -189,3 +189,32 @@ test "Agents: fold stopped peers, reconcile focus and keep the summary on narrow
         assert d.ctx.agent_id.is_empty() && app.contains("▸ 2 stopped") && !app.contains("No agents yet")
     }
 }
+
+test "Activity uses the call language for source and values, not headers or errors" {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
+        for (tool, language, code) in [
+            ("repl", "psychoscript", "const n = 1"), ("repl", "monty", "def run(): pass"),
+            ("repl", "janet", ":fruit"), ("repl.eval", "", ":fruit"), ("read", "rust", "fn run() {}"),
+            ("repl", "unknown", ":fruit"), ("read", "", ":fruit"),
+        ] {
+            let d = Desk.new(.Some(fixture(1)))
+            d.live.seed([Session { id: "s", channel: .Some("ch-7"), status: "running" }], 1)
+            let _ = d.live.push_activity("s", ActivityItem {
+                call_id: "one", tool_name: tool.clone(), language: language.clone(), code: code.clone(),
+                output: "repl · demo\n⇒ \"梨\"",
+            }, 2)
+            let _ = d.key(tui.KeyEvent { code: 'a' })
+            let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+            let app = tui.TestApp.new<Intent>(34, 8)
+            let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+            let plain = language == "unknown" || (language.is_empty() && tool == "read")
+            assert app.row(2) == "    $code" && app.row(4) == "    ⇒ \"梨\""
+            assert terminal.cell_style(app.rt.grid, 4, 2).fg == (if plain { ink() } else { lavender() }).to_term()
+            assert terminal.cell_style(app.rt.grid, 4, 3).fg == soft().to_term()
+            assert terminal.cell_style(app.rt.grid, 6, 4).fg == (if plain { ink() } else { mint() }).to_term()
+            d.live.agents[0].items[0].is_error = true
+            let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
+            assert terminal.cell_style(app.rt.grid, 6, 4).fg == rose().to_term()
+        }
+    }
+}

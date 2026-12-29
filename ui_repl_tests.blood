@@ -105,3 +105,28 @@ test "Monty REPL preserves multiline strings, caret and hints at 47 columns" {
         assert terminal.cell_style(app.rt.grid, 3, 10).fg == ink().to_term()
     }
 }
+
+test "guest REPL clips a call around the caret and keeps interpolation opaque to Tab" {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
+        for (guest, literal) in [(ReplGuest.PsychoScript, r#"`value ${name}`"#), (.Monty, "f'{name}'")] {
+            let room = fixture(1)
+            room.repl_epoch = .Some("mixed:v1:${guest.id()}:demo:1")
+            let d = Desk.new(.Some(move room), "/workspace/demo")
+            d.open_repl()
+            let code = "run(\"梨\",42)"
+            d.repl.paste(code)
+            let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_HOME })
+            let _ = d.repl_key(tui.KeyEvent { code: terminal.KEY_RIGHT })
+            let app = tui.TestApp.new<Intent>(90, 10)
+            let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+            assert app.row(8) == " › $code"
+            assert terminal.cell_style(app.rt.grid, 3, 8).fg == sky().to_term()
+            assert terminal.cell_style(app.rt.grid, 4, 8).bg == mint().to_term()
+            assert terminal.cell_style(app.rt.grid, 5, 8).fg == sky().to_term()
+            assert terminal.cell_style(app.rt.grid, 8, 8).fg == mint().to_term()
+            assert terminal.cell_style(app.rt.grid, 12, 8).fg == amber().to_term()
+            let at = std.text.find(literal, "name")?
+            assert repl_in_literal(guest, literal, at, at + 4)
+        }
+    }
+}
