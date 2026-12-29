@@ -43,6 +43,26 @@ room with `j` and `k` and press `Enter`. To open an existing room directly:
 Type `:book` and press `Enter` for the built-in guide. Its examples run in
 a scratch REPL. You can also read the [chapters](book/src/) on disk.
 
+### Native Room View (experimental)
+
+The optional [GUI](gui/) shares the room state, Cant connection code and
+markdown renderer with the terminal workbench. Build it separately:
+
+```sh
+cd gui
+blood build -o kea_gui
+./kea_gui attach garden
+```
+
+On Linux, opening a window requires the [Blood desktop dependencies](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/README.md),
+including wgpu-native v29 **at build time**. Headless tests and the terminal
+binary don't require a GPU or wgpu-native.
+
+Click a room to open it or its disclosure arrow to fold a hub. Click the
+palette name to preview the next theme. Press `i` to compose, `Enter` to send,
+and `Esc` to read. Scroll with the wheel, `j`/`k` or Page Up/Down and press `t`
+to follow live messages. Use the terminal for the rest of the workbench.
+
 ## Connecting to Cant
 
 Kea uses a Unix domain socket by default. It checks `--socket PATH`,

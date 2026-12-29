@@ -99,19 +99,24 @@ priv fn ChannelBadges.include(mut b: ChannelBadges, d: Desk, ch: Channel) {
     b.running = b.running || d.projects.visible_run(ch.id, ch.workspaces_rev).is_some()
 }
 
-priv fn child_label(label: str, parent: str) -> str {
+pub fn child_label(label: str, parent: str) -> str {
     let pair = label.split_once("/") ?? return label.clone()
     if std.text.lower(pair.before) == std.text.lower(parent) { pair.after.clone() } else { label.clone() }
 }
 
-priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, branch: Branch, width: u64, selected: bool, wide: bool) needs { ActiveTheme } {
-    let active = !(d.ask.surface is .Channel { .. }) && d.room is .Some(room) && room.id == ch.id
+pub fn Desk.channel_badges(d: Desk, ch: Channel, branch: Branch) -> (ChannelBadges, u64) {
     let badges = ChannelBadges {}
     if branch is .Hub { children, folded } && folded {
         for i in children { badges.include(d, d.nav.channels[i]) }
     }
     let rolled = badges.unread
     badges.include(d, ch)
+    (badges, rolled)
+}
+
+priv fn channel_row(mut v: tui.View<Intent>, d: Desk, ch: Channel, branch: Branch, width: u64, selected: bool, wide: bool) needs { ActiveTheme } {
+    let active = !(d.ask.surface is .Channel { .. }) && d.room is .Some(room) && room.id == ch.id
+    let (badges, rolled) = d.channel_badges(ch, branch)
     let unread = badges.unread - rolled
     let total = if unread > 0 { "$unread" } else { "" }
     if rolled > 0 { total.push("+$rolled") }

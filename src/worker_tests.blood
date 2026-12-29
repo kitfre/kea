@@ -1,5 +1,10 @@
 namespace kea
 
+fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
+    needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    execute(client, move cmd) { move outcome => emit_outcome(sink, waker, move outcome) }
+}
+
 layer LocalRpc.Unexpected: LocalRpc {
     fn request(socket: str, call: kea_ext.LocalRpcCall) -> kea_ext.LocalRpcReply {
         assert false
@@ -144,7 +149,7 @@ test "guest policy: Desk answers immediately, voting only with a ready counter a
                 runtime.policy_name = "counter"
             }
             if id == "expired" {
-                let job = LoadExternalExt { ticket: runtime.policy_ticket, name: "counter", config: ".", policy: true }
+                let job = LoadExternalExt { ticket: runtime.policy_ticket, name: "counter", config: extension_fixture_root()?, policy: true }
                 d.loaded_external(mut runtime, job.load(), 80, 24)
                 assert runtime.policy.is_some()
             }

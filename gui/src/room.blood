@@ -1,0 +1,87 @@
+namespace kea_gui
+
+const LEFT: f32 = 224.0
+const RIGHT: f32 = 248.0
+const LINE: f32 = 22.0
+const HEADER: f32 = 54.0
+const FOOTER: f32 = 80.0
+const CELL: f32 = 9.0
+
+// Shell state only. Desk owns the draft (including pending acknowledgements),
+// active room, history, viewport anchor and theme catalog.
+struct RoomView {
+    desk: kea.Desk
+    size: ui.Size = ui.Size { w: 1280.0, h: 820.0 }
+    context: bool = false
+    wheel: f32 = 0.0
+    commands: Vec<kea.Command> = []
+    resume_feed: bool = false
+    replies_ready: bool = false
+}
+
+enum Msg {
+    Size(ui.Size), Theme, Open(str), Fold(str), Draft(str), Send, Focus(ui.Id), Blur,
+    Wheel(f32), Page(bool), Jump(bool), Tail, ResumeFeed, Replies,
+}
+
+fn RoomView.layout(mut s: RoomView) {
+    let cols = (s.size.w / CELL).to_u16()
+    s.context = s.desk.stage(cols) is .ThreeCol
+    let width = s.size.w - LEFT - (if s.context { RIGHT } else { 0.0 }) - 52.0
+    let height = s.size.h - HEADER - FOOTER - 20.0
+    let session = s.desk.local_session.clone()
+    s.desk.layout(std.num.max(8.0f32, width / CELL).to_u64(), std.num.max(1.0f32, height / LINE).to_u64(), session)
+    s.desk.mark_following_seen()
+}
+
+fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
+    if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
+}
+
+fn scroll(mut stream: kea.Stream, down: bool, rows: u64) {
+    let top = stream.top()
+    stream.seek(if down { top + rows } else { top.saturating_sub(rows) })
+}
+
+fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Jump(false) | .Page(false) && s.desk.stream.top() == 0 && s.desk.has_older() {
+        s.plan(.LoadOlder)
+        return
+    }
+    match move msg {
+        .ResumeFeed => { s.resume_feed = true; return }
+        .Replies => { s.replies_ready = true; return }
+        .Size(size) => s.size = size
+        .Theme => s.desk.cfg.theme_cursor = (s.desk.cfg.theme_cursor + 1) % s.desk.cfg.theme.entries.len()
+        .Open(id) => {
+            for i in 0..s.desk.nav.channels.len() {
+                if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
+            }
+        }
+        .Fold(id) => {
+            for row in 0..s.desk.nav.visible.len() {
+                if s.desk.nav.visible[row] is .Room(i, .Hub { folded, .. }) && s.desk.nav.channels[i].id == id {
+                    s.desk.nav.cursor = row
+                    s.desk.nav.fold(!folded)
+                    break
+                }
+            }
+        }
+        .Draft(text) => { s.desk.draft.set_text(text); s.desk.status = ""; return }
+        .Send => { if !s.desk.draft.text().trim().is_empty() { s.plan(.Send) } }
+        .Focus(id) => { s.desk.stream.acknowledge(); cmds.focus(id); return }
+        .Blur => { cmds.focus(ui.Id.none()); return }
+        .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
+        .Jump(down) => s.desk.stream.jump(down)
+        .Page(down) => scroll(mut s.desk.stream, down, std.num.max(1u64, s.desk.stream.height.saturating_sub(1)))
+        .Wheel(dy) => {
+            s.wheel += dy
+            let rows = (std.f32.abs(s.wheel) / LINE).to_u64()
+            if rows == 0 { return }
+            let down = s.wheel > 0.0
+            s.wheel -= rows.to_f32() * (if down { LINE } else { -LINE })
+            scroll(mut s.desk.stream, down, rows)
+        }
+    }
+    s.layout()
+}

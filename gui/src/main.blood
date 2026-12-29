@@ -1,0 +1,125 @@
+namespace kea_gui
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost,
+        kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
+    } {
+        let usage = "usage: kea_gui [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id]]"
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--help" { std.sys.Stdio.eprintln(usage); return 0u8 }
+        let client = kea.local_client()
+        let target = kea.attach_args(mut client, args, std.sys.Env.var("CANT_URL") ?? "") ?? {
+            std.sys.Stdio.eprintln(usage)
+            return 2u8
+        }
+        try {
+            let desk = client.attach(target)?
+            let cant = kea.cant_data_dir(client.home)
+            provide { kea.UsageSources.Live(cant) } { run(client, move desk)? }
+        } catch {
+            kea.Problem { reason } => { std.sys.Stdio.eprintln(kea.clean_one_line(reason)); 1u8 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("Cannot open worker wake socket"); 1u8 }
+        }
+    }
+}
+
+// A byte signals readiness, not a message count. A full socket already
+// guarantees a wake; always drain it BEFORE reading the outcome channel.
+fn worker(client: kea.Client, commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>, wake: std.os.Fd)
+    needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
+            std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    kea.run_worker(client, commands) { move result =>
+        let _ = replies.try_send(move result)
+        let _ = std.os.send(wake, "!") ?? 0
+    }
+}
+
+fn run(client: kea.Client, move desk: kea.Desk) -> u8
+    needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
+            std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
+            std.tasks.Tasks, ui.WindowHost } fails { std.os.Errno, kea.Problem } {
+    let (rx, tx) = std.os.unix_pair_nonblocking()?
+    defer std.os.close_quiet(move rx)
+    defer std.os.close_quiet(move tx)
+    let commands = std.sync.Channel.unbounded<kea.Command>()
+    defer std.sync.Channel.release(move commands)
+    let replies = std.sync.Channel.unbounded<kea.Outcome>()
+    defer std.sync.Channel.release(move replies)
+    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer runner.close()
+    runner.font(BOLD, "monospace", 3)
+    runner.font(ITALIC, "DejaVuSansMono-Oblique")
+    runner.font(BOLD_ITALIC, "DejaVuSansMono-BoldOblique")
+    let state = RoomView { desk: move desk }
+    scope {
+        let first = fork { worker(client, commands, replies, tx) }
+        let second = fork { worker(client, commands, replies, tx) }
+        listen(mut runner, mut state, client, commands, replies, rx)
+        std.sync.Channel.close(commands)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+    }
+    if runner.open_error_count() != 0 { fail kea.Problem { reason: "Cannot open native Kea window" } }
+    0u8
+}
+
+fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: kea.Client,
+          commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>, rx: std.os.Fd)
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    let cursor = kea.FeedCursor {}
+    loop {
+        try {
+            let (feed, bytes) = client.subscribe(cursor.epoch, cursor.seq)?
+            defer std.os.close_quiet(move feed)
+            loop {
+                let changes = cursor.read(feed, mut bytes, mut s.desk, client.session, commands)
+                if changes.disconnected { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
+                if !pump(mut runner, mut s, commands, replies, rx, .Feed(feed.borrow())) { return }
+            }
+        } catch { std.sys.IoError { .. } => s.desk.feed_lost() }
+        if !pump(mut runner, mut s, commands, replies, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
+    }
+}
+
+// Keep the window alive across disconnects. Only the socket watches and
+// scheduled retry deadlines can wake an idle window for network work.
+fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: std.sync.Channel<kea.Command>,
+        replies: std.sync.Channel<kea.Outcome>, rx: std.os.Fd, until: kea.Until) -> bool
+    needs { std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    s.layout()
+    runner.invalidate_all()
+    let wake = rx.borrow().raw_fd()
+    loop {
+        let deadline = if until is .Retry(at) { at } else { 0u64 }
+        if s.desk.online {
+            for at in [s.desk.snapshot_read.retry_ns, s.desk.history_read.retry_ns] {
+                if at != 0 && (deadline == 0 || deadline > at) { deadline = at }
+            }
+        }
+        if !runner.next(mut s, |state, mut sh| {
+            sh.window_with(ui.app.MAIN, "Kea", ui.app.WindowSpec {
+                theme: if state.desk.cfg.active_theme_colors().light { .Light } else { .Dark },
+                kind: .Standard { initial_size: state.size, min: .Some(ui.Size { w: 660.0, h: 380.0 }) },
+            })
+            sh.on_change { info => .Size(ui.Size { w: info.w, h: info.h }) }
+            sh.fd(wake, .Replies)
+            if until is .Feed(feed) { sh.fd(feed.raw_fd(), .ResumeFeed) }
+            if deadline != 0 { sh.at("retry", deadline, .ResumeFeed) }
+        }, |_id, state, mut v| { draw(state, mut v) }, on) || runner.open_error_count() > 0 { return false }
+        if !s.commands.is_empty() {
+            for command in move std.mem.replace(mut s.commands, []) { kea.dispatch(commands, move command) }
+        }
+        if s.replies_ready {
+            s.replies_ready = false
+            let buf: [u8; 256] = [0; 256]
+            while (std.os.recv(rx, mut buf) ?? 0) > 0 {}
+            while replies.try_recv() is .Ok(result) {
+                if s.desk.apply(move result, std.sys.Clock.now()) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+            }
+            s.layout()
+            runner.invalidate_all()
+        }
+        if s.resume_feed { s.resume_feed = false; return true }
+    }
+}

@@ -28,17 +28,7 @@ fn main() -> u8 {
             return 2u8
         }
         try {
-            let room: Option<Room> = if target.is_empty() { .None } else { .Some(client.read(target)?) }
-
-            let desk = Desk.new(move room, client.cwd)
-            desk.home = client.home.clone()
-            desk.local_session = client.session.clone()
-            desk.cfg.load_theme()
-            // A live REPL needs the daemon's primary, not the default for local desks.
-            desk.guest = ""
-            let prefs = WorkbenchPrefs.load() ?? WorkbenchPrefs {}
-            desk.ask.profile = move prefs.steward
-            desk.nav.quick = move prefs.quick
+            let desk = client.attach(target)?
             let cant = cant_data_dir(client.home)
             provide { UsageSources.Live(cant) } { run(client, mut desk)? }
             0u8
@@ -46,6 +36,21 @@ fn main() -> u8 {
             Problem { reason } => { std.sys.Stdio.eprintln(terminal.sanitize(reason)); 1u8 },
         }
     }
+}
+
+pub fn Client.attach(client: Client, target: str) -> Desk needs { Cant, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let room: Option<Room> = if target.is_empty() { .None } else { .Some(client.read(target)?) }
+
+    let desk = Desk.new(move room, client.cwd)
+    desk.home = client.home.clone()
+    desk.local_session = client.session.clone()
+    desk.cfg.load_theme()
+    // A live REPL needs the daemon's primary, not the default for local desks.
+    desk.guest = ""
+    let prefs = WorkbenchPrefs.load() ?? WorkbenchPrefs {}
+    desk.ask.profile = move prefs.steward
+    desk.nav.quick = move prefs.quick
+    move desk
 }
 
 // An explicit endpoint overrides the environment, including --socket over CANT_URL.
@@ -81,9 +86,14 @@ fn attach_args(mut client: Client, args: Vec<str>, env_url: str) -> Option<str> 
 
 fn worker_loop(client: Client, cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>, waker: terminal.Waker)
     needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    run_worker(client, cmd_ch) { move outcome => emit_outcome(out_ch, waker, move outcome) }
+}
+
+pub fn run_worker(client: Client, cmd_ch: std.sync.Channel<Command>, emit: |move Outcome| -> ())
+    needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock } {
     loop {
         let cmd = try { cmd_ch.recv()? } catch { std.sync.ChannelClosed => break }
-        execute_command(client, move cmd, out_ch, waker)
+        execute(client, move cmd, emit)
     }
 }
 
@@ -174,6 +184,25 @@ fn Changes.drain(mut changes: Changes, fd: std.os.Fd, mut pending: std.bytes.Byt
     }
 }
 
+// The replay cursor outlives the subscription socket. Both shells must commit
+// a final valid batch even when its read also observes a disconnect.
+pub struct FeedCursor { epoch: Option<str> = .None, seq: Option<u64> = .None }
+
+pub fn FeedCursor.read(mut cursor: FeedCursor, feed: std.os.Fd, mut pending: std.bytes.Bytes,
+                       mut desk: Desk, session: str, commands: std.sync.Channel<Command>) -> Changes
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let changes = Changes { feed_epoch: std.mem.replace(mut cursor.epoch, .None), feed_seq: cursor.seq }
+    changes.drain(feed, mut pending, mut desk, session)
+    // Wait for synced before snapshotting: resync_required and synced
+    // can straddle reads, and live tailing must already have begun.
+    changes.resync = changes.resync && changes.synced
+    if changes.live { desk.stream.live_dirty = true }
+    if desk.feed_command(changes, std.sys.Clock.now()) is .Some(cmd) { dispatch(commands, move cmd) }
+    cursor.seq = changes.feed_seq
+    cursor.epoch = if changes.disconnected && cursor.seq.is_none() { .None } else { changes.feed_epoch.clone() }
+    move changes
+}
+
 priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeChannel,
                  mut desk: Desk, client: Client,
                  cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
@@ -185,21 +214,15 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
     defer Voice.shutdown()
     desk.reload_usage(mut runtime)
     desk.prepare_guest_policy(mut runtime, loader)
-    let feed_epoch: Option<str> = .None
-    let feed_seq: Option<u64> = .None
+    let cursor = FeedCursor {}
     loop {
         // Only the subscription is scoped to a connection. Keep the same
         // terminal, scroll anchor, and draft through any number of disconnects.
         try {
-            let (feed, pending) = client.subscribe(feed_epoch, feed_seq)?
+            let (feed, pending) = client.subscribe(cursor.epoch, cursor.seq)?
             defer std.os.close_quiet(move feed)
             loop {
-                let changes = Changes { feed_epoch: feed_epoch.clone(), feed_seq }
-                changes.drain(feed, mut pending, mut desk, client.session)
-                // Wait for synced before snapshotting: resync_required and synced
-                // can straddle reads, and live tailing must already have begun.
-                changes.resync = changes.resync && changes.synced
-                if desk.feed_command(changes, std.sys.Clock.now()) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
+                let changes = cursor.read(feed, mut pending, mut desk, client.session, cmd_ch)
                 // Don't replace a revision underneath a marked queue or editor.
                 if desk.mode is .Notes && (changes.notes || changes.resync) && desk.notes.work is .Idle {
                     if !desk.notes.editing() && desk.notes.marked.is_empty() {
@@ -208,16 +231,12 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
                 }
                 if changes.synced && desk.pool.refresh() is .Some(cmd) { dispatch(cmd_ch, move cmd) }
                 if changes.refresh_board(mut desk) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
-                if changes.live { desk.stream.live_dirty = true }
                 desk.check_approval()
                 desk.check_colon()
                 if changes.history || changes.rail || changes.live || changes.synced || changes.notes || changes.board || !desk.online {
                     screen.rt.mark_dirty()
                 }
-                feed_epoch = move changes.feed_epoch
-                feed_seq = changes.feed_seq
                 if changes.disconnected {
-                    if feed_seq.is_none() { feed_epoch = .None }
                     fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" }
                 }
                 if !screen.pump(mut host, wake, mut desk, mut runtime, client, cmd_ch, out_ch, answers, loader, .Feed(feed.borrow())) { return }

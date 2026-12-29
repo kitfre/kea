@@ -193,7 +193,7 @@ fn Navigator.reveal(mut n: Navigator, room: Room) {
     }
 }
 
-priv fn Navigator.fold(mut n: Navigator, close: bool) {
+pub fn Navigator.fold(mut n: Navigator, close: bool) {
     if n.visible.is_empty() { return }
     let .Room(i, branch) = n.visible[n.cursor] else { return }
     if branch is .Child { parent, .. } && close { n.filter(n.channels[parent].id); return }

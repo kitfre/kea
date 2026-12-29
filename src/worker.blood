@@ -362,43 +362,43 @@ priv fn Client.load_room(client: Client, id: str, open: bool, started_ns: u64) -
 }
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
-fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Outcome>, waker: terminal.Waker)
-    needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+fn execute(client: Client, move cmd: Command, emit: |move Outcome| -> ())
+    needs { Cant, LocalRpc, UsageSources, ProjectRunner, HookRunner, PeekVcs, std.sys.Fs, std.sys.Clock } {
     // A room reset can overtake reads on the other workers. A reply that
     // started before the reset must not repopulate chat or search results.
     let started_ns = std.sys.Clock.now()
     match cmd {
         .ExtLocalRpc { ticket, socket, call } => {
             let reply = LocalRpc.request(socket, call)
-            emit_outcome(sink, waker, .ExtLocalRpc { ticket, reply: move reply })
+            emit(.ExtLocalRpc { ticket, reply: move reply })
         },
         .LoadPeek { ticket, target, pinned_rev } => {
             let data = read_file_peek(target, pinned_rev)
-            emit_outcome(sink, waker, .PeekLoaded { ticket, data: move data })
+            emit(.PeekLoaded { ticket, data: move data })
         },
         .BookRepl { ticket, guest, cwd, request } => {
             let reply = client.repl_scratch(guest, cwd, move request)
-            emit_outcome(sink, waker, .BookRepl { ticket, guest, reply: move reply })
+            emit(.BookRepl { ticket, guest, reply: move reply })
         },
         .Repl { ticket, target, request } => {
             let reply = client.repl_room(move target, move request)
-            emit_outcome(sink, waker, .Evaluated { ticket, reply: move reply })
+            emit(.Evaluated { ticket, reply: move reply })
         },
         .Hook { ticket, job } => {
             let reply = try run_hook(move job, client.tool_path)
-            emit_outcome(sink, waker, .Hook { ticket, reply: move reply })
+            emit(.Hook { ticket, reply: move reply })
         },
         .PreviewHooks { ticket, path, config } => {
             let preview = try { inspect_hooks(path, config, client.tool_path)? } catch {
                 Problem { reason } => HookPreview { error: move reason },
             }
-            emit_outcome(sink, waker, .HooksPreviewed { ticket, preview })
+            emit(.HooksPreviewed { ticket, preview })
         },
         .InspectProject { ticket, path } => {
             let response: Result<ProjectActions, Problem> = try { .Ok(inspect_project(path, client.tool_path)?) } catch {
                 Problem { reason } => .Err(Problem { reason: move reason }),
             }
-            emit_outcome(sink, waker, .ProjectInspected { ticket, response: move response })
+            emit(.ProjectInspected { ticket, response: move response })
         },
         .RunProject { plan, run_id, room, path, rev, caller, slot_of } => {
             let response: Result<ProjectReport, Problem> = try {
@@ -407,118 +407,118 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
             } catch {
                 Problem { reason } => .Err(Problem { reason: move reason }),
             }
-            emit_outcome(sink, waker, .ProjectFinished { run_id, response: move response })
+            emit(.ProjectFinished { run_id, response: move response })
         },
         .CompleteFolder { ticket, raw } => {
             let matches = complete_folders(raw, client.cwd, client.home)
-            emit_outcome(sink, waker, .FoldersCompleted { ticket, matches: move matches })
+            emit(.FoldersCompleted { ticket, matches: move matches })
         },
         .Ask { ticket, job } => {
             let reply = client.run_ask(move job)
-            emit_outcome(sink, waker, .Ask { ticket, reply: move reply })
+            emit(.Ask { ticket, reply: move reply })
         },
         .Notes { room, ticket, task } => {
             let reply = try { client.run_notes(room, move task)? } catch { Problem { reason } => .Failed(reason) }
-            emit_outcome(sink, waker, .Notes { room, ticket, reply: move reply })
+            emit(.Notes { room, ticket, reply: move reply })
         },
         .Pool { ticket, request } => {
             let reply = try client.pool_rpc(move request)
-            emit_outcome(sink, waker, .Pool { ticket, reply: move reply })
+            emit(.Pool { ticket, reply: move reply })
         },
         .Friction { room, ticket, task } => {
             let reply = try { client.run_friction(room, move task)? } catch { Problem { reason } => .Failed(reason) }
-            emit_outcome(sink, waker, .Board { room, ticket, reply: move reply })
+            emit(.Board { room, ticket, reply: move reply })
         },
         .LoadBoard { room, ticket } => {
             let reply: BoardReply = try { .Loaded(client.read_board(room)?) } catch { Problem { reason } => .Failed(reason) }
-            emit_outcome(sink, waker, .Board { room, ticket, reply: move reply })
+            emit(.Board { room, ticket, reply: move reply })
         },
         .Approval { ticket, task } => {
             let reply = try client.run_approval(move task)
-            emit_outcome(sink, waker, .Approval { ticket, reply: move reply })
+            emit(.Approval { ticket, reply: move reply })
         },
         .Colon { ticket, target, task } => {
             let reply = try client.run_colon(target, move task)
-            emit_outcome(sink, waker, .Colon { ticket, reply: move reply })
+            emit(.Colon { ticket, reply: move reply })
         },
         .Reset(request) => {
             let result = try client.reset(request)
-            emit_outcome(sink, waker, .Reset { request: move request, result: move result })
+            emit(.Reset { request: move request, result: move result })
         },
         .Sync { active_room } => {
             let channels = client.load_channels()
             let complete = channels is .ChannelsLoaded { .. }
-            emit_outcome(sink, waker, move channels)
+            emit(move channels)
             let roster_ns = std.sys.Clock.now()
             try {
                 let sessions = client.sessions()?
-                emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions, started_ns: roster_ns })
+                emit(.SessionsLoaded { sessions: move sessions, started_ns: roster_ns })
             } catch { Problem { .. } => complete = false }
             if !active_room.is_empty() {
-                emit_outcome(sink, waker, client.load_room(active_room, false, started_ns))
+                emit(client.load_room(active_room, false, started_ns))
             }
             try {
                 let primary = client.lang_primary()?
-                emit_outcome(sink, waker, .Primary { guest: move primary.guest, started_ns })
+                emit(.Primary { guest: move primary.guest, started_ns })
             } catch { Problem { .. } => complete = false }
-            emit_outcome(sink, waker, .SnapshotFinished { started_ns, complete })
+            emit(.SnapshotFinished { started_ns, complete })
         },
-        .ReloadChannels => emit_outcome(sink, waker, client.load_channels()),
-        .ReadRoom { id, open } => emit_outcome(sink, waker, client.load_room(id, open, started_ns)),
+        .ReloadChannels => emit(client.load_channels()),
+        .ReadRoom { id, open } => emit(client.load_room(id, open, started_ns)),
         .Send { room_id, body } => {
             try {
                 let sent = client.send(room_id, body.clone())?
-                emit_outcome(sink, waker, .SentOk { room_id, body, sent: move sent, interrupted: false })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SendFailed { room_id, reason }) }
+                emit(.SentOk { room_id, body, sent: move sent, interrupted: false })
+            } catch { Problem { reason } => emit(.SendFailed { room_id, reason }) }
         },
         .InterruptAndSend { room_id, body, targets } => {
             let interrupted = !targets.is_empty()
             if cancel_all(client, targets) is .Some(err) {
-                emit_outcome(sink, waker, .SendFailed { room_id, reason: err })
+                emit(.SendFailed { room_id, reason: err })
                 return
             }
             try {
                 let sent = client.send(room_id, body.clone())?
-                emit_outcome(sink, waker, .SentOk { room_id, body, sent: move sent, interrupted })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SendFailed { room_id, reason }) }
+                emit(.SentOk { room_id, body, sent: move sent, interrupted })
+            } catch { Problem { reason } => emit(.SendFailed { room_id, reason }) }
         },
         .CancelTargets { room_id, targets, for_queued, in_context } => {
             if cancel_all(client, targets) is .Some(err) {
-                emit_outcome(sink, waker, .CancelFailed { room_id, reason: err, in_context })
+                emit(.CancelFailed { room_id, reason: err, in_context })
                 return
             }
             let handles = format_handles(targets)
             let notice = if for_queued { "Interrupting $handles to run queued…" } else { "Interrupting $handles…" }
-            emit_outcome(sink, waker, .Cancelled { room_id, notice, in_context })
+            emit(.Cancelled { room_id, notice, in_context })
         },
         .CreateRoom { name, workspace, options } => {
             try {
-                emit_outcome(sink, waker, client.create_room(name, workspace, options)?)
-                emit_outcome(sink, waker, client.load_channels())
+                emit(client.create_room(name, workspace, options)?)
+                emit(client.load_channels())
                 let roster_ns = std.sys.Clock.now()
                 if (try client.sessions()) is .Ok(sessions) {
-                    emit_outcome(sink, waker, .SessionsLoaded { sessions: move sessions, started_ns: roster_ns })
+                    emit(.SessionsLoaded { sessions: move sessions, started_ns: roster_ns })
                 }
-            } catch { Problem { reason } => emit_outcome(sink, waker, .RoomCreateFailed { reason }) }
+            } catch { Problem { reason } => emit(.RoomCreateFailed { reason }) }
         },
         .SpawnAgent { room_id, spec } => {
             let driver = spec.driver.clone()
             try {
                 let session = client.start_session(spec)?
-                emit_outcome(sink, waker, .AgentSpawned { room_id, session: move session, driver })
-                emit_outcome(sink, waker, client.load_channels())
-            } catch { Problem { reason } => emit_outcome(sink, waker, .AgentSpawnFailed { room_id, reason }) }
+                emit(.AgentSpawned { room_id, session: move session, driver })
+                emit(client.load_channels())
+            } catch { Problem { reason } => emit(.AgentSpawnFailed { room_id, reason }) }
         },
         .ResumeAgent { room_id, session_id, handle, retry_interrupted } => {
             try {
                 let session = client.resume(session_id, retry_interrupted)?
                 let notice = if retry_interrupted { "Resuming @$handle & retrying turn…" } else { "Waking @$handle…" }
-                emit_outcome(sink, waker, .AgentResumed { room_id, session: move session, notice })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .AgentResumeFailed { room_id, reason: "Wake @$handle failed: $reason" }) }
+                emit(.AgentResumed { room_id, session: move session, notice })
+            } catch { Problem { reason } => emit(.AgentResumeFailed { room_id, reason: "Wake @$handle failed: $reason" }) }
         },
         .LoadModels { ticket } => {
             let reply = try client.model_catalog()
-            emit_outcome(sink, waker, .ModelsLoaded { ticket, reply: move reply })
+            emit(.ModelsLoaded { ticket, reply: move reply })
         },
         .SetModel { room_id, session_id, handle, driver, model_id, label } => {
             // The receipt acknowledges the request. Only the feed owns session state:
@@ -527,25 +527,25 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 let _ = client.set_model(session_id, driver, model_id)?
                 "Accepted: @$handle → $driver · $label"
             } catch { Problem { reason } => "@$handle: $reason" }
-            emit_outcome(sink, waker, .ModelNotice { room_id, notice })
+            emit(.ModelNotice { room_id, notice })
         },
         .LoadActivities { session_id, ticket, announce } => {
             try {
                 let records = client.activities(session_id, 20)?
-                emit_outcome(sink, waker, .ActivitiesLoaded { session_id, ticket, records: move records, announce })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .ActivitiesFailed { session_id, ticket, reason }) }
+                emit(.ActivitiesLoaded { session_id, ticket, records: move records, announce })
+            } catch { Problem { reason } => emit(.ActivitiesFailed { session_id, ticket, reason }) }
         },
         .LoadOlder { room_id, before_seq } => {
             try {
                 let page = client.history_page(room_id, .Some(before_seq), 80)?
-                emit_outcome(sink, waker, .OlderLoaded { room_id, page: move page, started_ns })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .OlderFailed { room_id, reason }) }
+                emit(.OlderLoaded { room_id, page: move page, started_ns })
+            } catch { Problem { reason } => emit(.OlderFailed { room_id, reason }) }
         },
         .RunSearch { room_id, query } => {
             try {
                 let hits = client.search(query, 40)?
-                emit_outcome(sink, waker, .SearchDone { room_id, query, hits: move hits, started_ns })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SearchFailed { reason }) }
+                emit(.SearchDone { room_id, query, hits: move hits, started_ns })
+            } catch { Problem { reason } => emit(.SearchFailed { reason }) }
         },
         .JumpHit { target_channel, current_channel, target_seq } => {
             try {
@@ -566,74 +566,74 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                     if has { break }
                     cursor = next_c
                 }
-                emit_outcome(sink, waker, .HitJumped {
+                emit(.HitJumped {
                     room: move opened, older_pages: move older_pages,
                     target_channel, target_seq, started_ns,
                 })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .HitJumpFailed { reason }) }
+            } catch { Problem { reason } => emit(.HitJumpFailed { reason }) }
         },
         .Backup(request) => {
             try {
                 let result = run_backup(client.config_path, move request)?
-                emit_outcome(sink, waker, .BackupLoaded(move result))
-            } catch { Problem { reason } => emit_outcome(sink, waker, .BackupFailed(reason)) }
+                emit(.BackupLoaded(move result))
+            } catch { Problem { reason } => emit(.BackupFailed(reason)) }
         },
         .LoadStatus => {
             try {
                 let status = client.status()?
-                emit_outcome(sink, waker, .StatusLoaded { status: move status })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .StatusFailed { reason }) }
+                emit(.StatusLoaded { status: move status })
+            } catch { Problem { reason } => emit(.StatusFailed { reason }) }
         },
         .Probe(revision, kind) => {
             let result = UsageSources.probe(kind)
             let quota = probe_quota(kind, move result, quota_now())
-            emit_outcome(sink, waker, .QuotaLoaded { revision, kind, quota: move quota })
+            emit(.QuotaLoaded { revision, kind, quota: move quota })
         },
         .RefreshUsage(revision) => {
             let claude = UsageSources.claude(client.home, quota_now())
-            emit_outcome(sink, waker, .UsageLoaded { revision, update: .Claude(move claude) })
+            emit(.UsageLoaded { revision, update: .Claude(move claude) })
             let roster_ns = std.sys.Clock.now()
             let sessions: UsageUpdate = try { .Sessions(client.sessions()?) } catch {
                 Problem { reason } => .Failed(reason),
             }
-            emit_outcome(sink, waker, .UsageLoaded { revision, update: move sessions, started_ns: roster_ns })
+            emit(.UsageLoaded { revision, update: move sessions, started_ns: roster_ns })
             let status: UsageUpdate = try { .Status(client.status()?) } catch {
                 Problem { reason } => .Failed(reason),
             }
-            emit_outcome(sink, waker, .UsageLoaded { revision, update: move status })
+            emit(.UsageLoaded { revision, update: move status })
             let history = UsageSources.history(client.home)
-            emit_outcome(sink, waker, .UsageLoaded { revision, update: .History(move history) })
+            emit(.UsageLoaded { revision, update: .History(move history) })
         },
         .UpdateRoom { room_id, topic, visibility } => {
             try {
                 let ch = client.update_channel(room_id, move topic, visibility)?
-                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Room updated" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
+                emit(.RoomMetaUpdated { channel: move ch, notice: "Room updated" })
+            } catch { Problem { reason } => emit(.RoomMetaFailed { reason }) }
         },
         .AddWorkspace { room_id, path } => {
             try {
                 let folder = project_path(path, client.cwd, client.home)
                 let ch = client.add_workspace(room_id, folder)?
-                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Project attached" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
+                emit(.RoomMetaUpdated { channel: move ch, notice: "Project attached" })
+            } catch { Problem { reason } => emit(.RoomMetaFailed { reason }) }
         },
         .RemoveWorkspace { room_id, path } => {
             try {
                 let ch = client.remove_workspace(room_id, path)?
-                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Project detached" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
+                emit(.RoomMetaUpdated { channel: move ch, notice: "Project detached" })
+            } catch { Problem { reason } => emit(.RoomMetaFailed { reason }) }
         },
         .SavePrompts { room_id, prompts } => {
             try {
                 let ch = client.set_prompts(room_id, move prompts)?
-                emit_outcome(sink, waker, .RoomMetaUpdated { channel: move ch, notice: "Prompt saved" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .RoomMetaFailed { reason }) }
+                emit(.RoomMetaUpdated { channel: move ch, notice: "Prompt saved" })
+            } catch { Problem { reason } => emit(.RoomMetaFailed { reason }) }
         },
         .LoadSkills { revision, scope, cwd } => {
             try {
                 let entries = client.list_skills(move scope, cwd)?
-                emit_outcome(sink, waker, .SkillsLoaded { revision, entries: move entries, notice: "" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillsFailed { revision, reason }) }
+                emit(.SkillsLoaded { revision, entries: move entries, notice: "" })
+            } catch { Problem { reason } => emit(.SkillsFailed { revision, reason }) }
         },
         .ToggleSkill { revision, scope, cwd, name, enabled } => {
             let scope_reload = scope.clone()
@@ -641,14 +641,14 @@ fn execute_command(client: Client, move cmd: Command, sink: std.sync.Channel<Out
                 client.set_skill_enabled(move scope, name.clone(), enabled)?
                 let entries = client.list_skills(move scope_reload, cwd)?
                 let state_lbl = if enabled == .Some(true) { "enabled" } else { "disabled" }
-                emit_outcome(sink, waker, .SkillsLoaded { revision, entries: move entries, notice: "$name $state_lbl" })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillsFailed { revision, reason }) }
+                emit(.SkillsLoaded { revision, entries: move entries, notice: "$name $state_lbl" })
+            } catch { Problem { reason } => emit(.SkillsFailed { revision, reason }) }
         },
         .ReadSkill { revision, scope, cwd, name, digest } => {
             try {
                 let doc = client.read_skill(move scope, name, cwd, digest)?
-                emit_outcome(sink, waker, .SkillDocLoaded { revision, doc: move doc })
-            } catch { Problem { reason } => emit_outcome(sink, waker, .SkillDocFailed { revision, reason }) }
+                emit(.SkillDocLoaded { revision, doc: move doc })
+            } catch { Problem { reason } => emit(.SkillDocFailed { revision, reason }) }
         },
     }
 }

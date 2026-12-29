@@ -219,6 +219,12 @@ fn Desk.known_refs(d: Desk) -> KnownRefs {
     KnownRefs.new(handles, channels)
 }
 
+pub fn Desk.mark_following_seen(mut d: Desk) {
+    if d.room is .Some(room) && d.stream.reading.is_none() && d.nav.unread(room.id, room.unread) > 0 {
+        d.nav.seen.insert(room.id.clone(), room.unread)
+    }
+}
+
 fn Desk.layout(mut d: Desk, width: u64, height: u64, session: str = "") {
     if d.room is .Some(room) {
         let known = d.known_refs()

@@ -1,5 +1,10 @@
 namespace kea
 
+// Workspace-wide tests keep the invoking package's working directory.
+fn extension_fixture_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("workspace.blood")? { "." } else { ".." }
+}
+
 test "Config 5 discovers only safe regular stems, sorted, and reload keeps the selected name" {
     provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
         let tmp = std.r#test.TempDir.with_prefix("kea-external")?
@@ -41,7 +46,7 @@ test "worker transfers a real counter to the modal, which follows its viewport a
         std.sys.Env.Test.set("XDG_CONFIG_HOME", tmp.path())
         let dir = tmp.join("kea/extensions")?
         std.sys.Fs.make_dir_all(dir)?
-        let _ = std.sys.Fs.copy_file("extensions/counter.wasm", "$dir/counter.wasm")?
+        let _ = std.sys.Fs.copy_file(std.path.join(extension_fixture_root()?, "extensions/counter.wasm"), "$dir/counter.wasm")?
         let d = Desk.new(.Some(fixture(1)))
         d.extensions = Extensions.load()
         let runtime = ExtensionRuntime { plugin: .None }
@@ -94,7 +99,7 @@ test "late loads are discarded after escape or replacement; an external Usage ca
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
-        let job = LoadExternalExt { ticket: 1, name: "counter", config: "." }
+        let job = LoadExternalExt { ticket: 1, name: "counter", config: extension_fixture_root()? }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
         d.loaded_external(mut runtime, job.load(), 60, 18)
@@ -102,7 +107,7 @@ test "late loads are discarded after escape or replacement; an external Usage ca
         d.runner = ExtRunner { ticket: 2, phase: .Loading }
         d.loaded_external(mut runtime, job.load(), 60, 18)
         assert d.runner.phase is .Loading && runtime.external.is_none()
-        let denied = LoadExternalExt { ticket: 2, name: "usage", config: "." }
+        let denied = LoadExternalExt { ticket: 2, name: "usage", config: extension_fixture_root()? }
         d.loaded_external(mut runtime, denied.load(), 60, 18)
         assert d.runner.phase is .Failed && d.runner.text == "Permission denied"
         assert runtime.external.is_none() && !d.usage.loading
@@ -114,7 +119,7 @@ test "a room switch releases the installed handle and shutdown drains any undeli
         let runtime = ExtensionRuntime { plugin: .None }
         defer ExtensionRuntime.close(move runtime)
         let d = Desk.new(.Some(fixture(1)))
-        let job = LoadExternalExt { ticket: 1, name: "counter", config: "." }
+        let job = LoadExternalExt { ticket: 1, name: "counter", config: extension_fixture_root()? }
         d.runner = ExtRunner { ticket: 1, phase: .Loading }
         d.loaded_external(mut runtime, job.load(), 80, 24)
         assert runtime.external.is_some()
@@ -175,7 +180,7 @@ test "guest policy is opt-in, shares authorized state with the runner and fences
         let dir = tmp.join("kea/extensions")?
         std.sys.Fs.make_dir_all(dir)?
         for name in ["counter", "second"] {
-            let _ = std.sys.Fs.copy_file("extensions/counter.wasm", "$dir/$name.wasm")?
+            let _ = std.sys.Fs.copy_file(std.path.join(extension_fixture_root()?, "extensions/counter.wasm"), "$dir/$name.wasm")?
         }
         let d = Desk.new(.Some(fixture(1)))
         d.extensions = Extensions.load()
@@ -227,7 +232,7 @@ test "guest policy rejects a linked extensions directory during discovery and af
         let dir = tmp.join("kea/extensions")?
         let target = tmp.join("elsewhere")?
         std.sys.Fs.make_dir_all(dir)?
-        let _ = std.sys.Fs.copy_file("extensions/counter.wasm", "$dir/counter.wasm")?
+        let _ = std.sys.Fs.copy_file(std.path.join(extension_fixture_root()?, "extensions/counter.wasm"), "$dir/counter.wasm")?
         let d = Desk.new(.Some(fixture(1)))
         d.extensions = Extensions.load()
         let runtime = ExtensionRuntime { plugin: .None }

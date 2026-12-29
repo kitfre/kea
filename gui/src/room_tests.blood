@@ -1,0 +1,164 @@
+namespace kea_gui
+
+priv fn demo() -> RoomView {
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        topic: "Picking season", workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [
+            kea.Message { seq: 1, sender: "me", author: "local", ms: 1, body: "**Ready**" },
+            kea.Message { seq: 2, sender: "bee", author: "bee", ms: 2,
+                origin: .Some(kea.MessageOrigin { channel_id: "p", channel_name: .Some("pears") }),
+                body: "**Harvest**\n\n```rust\nlet fruit = 42;\n```" },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard"), unread: 3 },
+        kea.Channel { id: "a", name: .Some("archive"), visibility: "private" },
+    ], "h")
+    d.live.seed([kea.Session { id: "bee", handle: .Some("bee"), status: "running", channel: .Some("h") }], 1)
+    d.live.replies.push(kea.LiveReply { session: "bee", channel: "h", author: "bee", text: "Checking" })
+    let s = RoomView { desk: move d }
+    s.layout()
+    move s
+}
+
+priv fn test_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed } { draw(state, mut v) }
+}
+
+priv fn paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, test_draw)
+}
+
+priv fn input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, test_draw, |mut state, move msg, move cmds| {
+        on(mut state, move msg, mut cmds)
+        move cmds
+    })
+}
+
+priv fn find(w: ui.Scene<Msg>, text: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.bytes.eq(decl.bytes[start..end], text) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: RoomView, text: str) {
+    let .Some(i) = find(w, text) else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + 4.0
+    let y = rect.y + 4.0
+    input(mut w, mut s, .Down { x, y })
+    input(mut w, mut s, .Up { x, y })
+}
+
+test "room scene paints themed markdown, visitor, live reply and peers" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    paint(mut w, s, mut sh)
+    assert sh.runs > 0 && find(w, " · from #pears").is_some() && find(w, "Checking").is_some()
+    assert find(w, "you").is_some() && find(w, "running").is_some() && find(w, "◆  demo").is_some()
+    let .Some(bold) = find(w, "Harvest") else { assert false; return }
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[bold].to_u64()].font.face == BOLD
+    let .Some(token) = find(w, "let") else { assert false; return }
+    let before = w.slab.v.decl.styles[w.slab.v.decl.style[token].to_u64()].color
+    assert before != .Some(rgb(s.desk.cfg.active_theme_colors().ink))
+    assert rgb(s.desk.cfg.active_theme_colors().mint) == ui.Color.srgb(129, 200, 190, 1.0)
+    click(mut w, mut s, "◐  Catppuccin Frappé")
+    paint(mut w, s, mut sh)
+    assert find(w, "◐  Catppuccin Mocha").is_some()
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[token].to_u64()].color != before
+}
+
+// The window owns one end of a nonblocking socket, not a terminal host.
+// Exercise the real worker notification and acknowledgement without a daemon.
+layer DemoCant: kea.Cant {
+    fn exchange(socket: str, body: str, timeout_ns: u64) -> std.bytes.Bytes {
+        assert body.contains("Ripej") && body.contains("channel_send")
+        std.text.into_bytes(r#"{"type":"channel_sent","channel_id":"p"}"#)
+    }
+}
+
+test "hub disclosure, child selection, compose and Enter route through Desk" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    paint(mut w, s, mut sh)
+    assert find(w, "    └").is_some() && find(w, "3").is_some() && find(w, "archive").is_some()
+    click(mut w, mut s, "▾ ◈")
+    paint(mut w, s, mut sh)
+    assert s.commands.is_empty() && find(w, "pears").is_none() && find(w, "3").is_some()
+    click(mut w, mut s, "▸ ◈")
+    paint(mut w, s, mut sh)
+    click(mut w, mut s, "pears")
+    assert s.commands.len() == 1 && s.commands[0] is .ReadRoom { id: "p", open: true }
+    let next = kea.Room { id: "p", name: "pears", visibility: "public", messages: [] }
+    let _ = s.desk.apply(.RoomOpened { room: move next, started_ns: 2 }, 3)
+    s.layout()
+    w.invalidate()
+    paint(mut w, s, mut sh)
+    input(mut w, mut s, .Key { key: .Char { ch: 'i' } })
+    input(mut w, mut s, .Commit { text: "Ripe", composed: false })
+    input(mut w, mut s, .Key { key: .Char { ch: 'j' } })
+    assert s.desk.draft.text() == "Ripej"
+    input(mut w, mut s, .Key { key: .Enter })
+    assert s.commands.len() == 2 && s.commands[1] is .Send { room_id: "p", body: "Ripej" }
+    input(mut w, mut s, .Key { key: .Escape })
+    input(mut w, mut s, .Key { key: .Char { ch: 't' } })
+    assert s.desk.draft.text() == "Ripej"
+    let commands = std.sync.Channel.unbounded<kea.Command>()
+    defer std.sync.Channel.release(move commands)
+    let replies = std.sync.Channel.unbounded<kea.Outcome>()
+    defer std.sync.Channel.release(move replies)
+    let send = s.commands.pop()?
+    kea.dispatch(commands, move send)
+    std.sync.Channel.close(commands)
+    let data = "/workspace/demo"
+    provide {
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, DemoCant, kea.LocalRpc.Live,
+        kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live, kea.UsageSources.Live(data),
+    } {
+        let (rx, tx) = std.os.unix_pair_nonblocking()?
+        defer std.os.close_quiet(move rx)
+        defer std.os.close_quiet(move tx)
+        let client = kea.Client { socket: "fixture", handle: "local", session: "me" }
+        scope {
+            let task = fork { worker(client, commands, replies, tx) }
+            std.tasks.Task.join_ok(move task)
+        }
+        let buf: [u8; 1] = [0]
+        assert std.os.recv(rx, mut buf)? == 1
+        let .Ok(result) = replies.try_recv() else { assert false; return }
+        assert result is .SentOk { room_id: "p", .. }
+        let _ = s.desk.apply(move result, 4)
+        assert !s.desk.sending && s.desk.draft.is_empty()
+    }
+}
+
+test "wheel pauses at a shared stream anchor and t resumes following" {
+    let s = demo()
+    let room = kea.Room { id: "h", name: "orchard", visibility: "public", messages: [] }
+    for i in 0..40 { room.messages.push(kea.Message { seq: i+1, sender: "me", author: "local", ms: i, body: "Note $i" }) }
+    s.desk.refresh(move room)
+    s.size = ui.Size { w: 900.0, h: 420.0 }
+    s.layout()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    paint(mut w, s, mut sh)
+    assert !s.context && s.desk.stream.bottom() > 3
+    input(mut w, mut s, .Wheel { x: 380.0, y: 160.0, dy: -66.0 })
+    assert s.desk.stream.top() == s.desk.stream.bottom() - 3
+    input(mut w, mut s, .Key { key: .Char { ch: 't' } })
+    assert s.desk.stream.reading.is_none()
+}

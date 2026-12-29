@@ -1,0 +1,111 @@
+namespace kea_gui
+
+const BOLD: u8 = ui.FACE_USER
+const ITALIC: u8 = ui.FACE_USER + 1
+const BOLD_ITALIC: u8 = ui.FACE_USER + 2
+
+fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors) {
+    for run in line.runs {
+        let pen = run.style
+        let fg = if pen.foreground.is_default() { c.ink } else { pen.foreground }
+        let face = if pen.italic { if pen.bold { BOLD_ITALIC } else { ITALIC } }
+                   else if pen.bold { BOLD } else { ui.FACE_MONO }
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(14.0, face), color: .Some(rgb(fg)),
+            bg: if pen.background.is_default() { .None } else { .Some(rgb(pen.background)) },
+            opacity: if pen.dim { 0.65 } else { 1.0 },
+        })
+        v.col_ix(run.start, ui.Box { w: .Hug }) { mut v =>
+            v.text("span", line.text[run.start..run.end], style)
+            if pen.underline { v.rect("underline", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, fg) }) }
+        }
+    }
+}
+
+fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let mine = stream.mine(i)
+    let lead = stream.lead(i)
+    let fresh = !mine && lead is .Some(first) && first.tail && stream.is_new(room.messages[first.index].seq)
+    let bg = if mine { c.mine_bg() } else { c.base }
+    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, style: fill(mut v, bg) }) { mut v =>
+        let rail = if mine { c.mint } else if stream.visiting(i) { c.lavender } else { bg }
+        v.rect("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: fill(mut v, rail) })
+        v.rect("inset", ui.Box { w: .Fixed { pt: 9.0 } })
+        match stream.row(i).content {
+            .Gap => {}
+            .Byline(index) => {
+                let m = room.messages[index]
+                label(mut v, "author", if mine { "you" } else { "@${m.author}" }, if mine { c.mint } else { c.sky }, 14.0, ui.FACE_BOLD)
+                if m.origin is .Some(origin) { label(mut v, "via", " · from #${origin.label()}", c.lavender) }
+                label(mut v, "time", "   ${kea.clock_label(m.ms)}", c.soft, 12.0)
+                if fresh { label(mut v, "new", "  ● NEW", c.mint, 11.0, ui.FACE_BOLD) }
+            }
+            .LiveByline(author) => {
+                label(mut v, "author", "@$author", c.sky, 14.0, ui.FACE_BOLD)
+                label(mut v, "live", "   ◐ replying", c.lavender, 12.0)
+            }
+            .Body(line) => {
+                if mine {
+                    let first = lead is .Some(head) && head.kind is .You
+                    label(mut v, "you", if first { "you" } else { "" }, c.mint, 13.0, ui.FACE_BOLD, .Fixed { pt: 40.0 })
+                } else if lead is .Some(head) && head.kind is .Followup {
+                    label(mut v, "next", if fresh { "● " } else { "· " }, if fresh { c.mint } else { c.soft }, 12.0)
+                }
+                rich(mut v, line, c)
+            }
+        }
+    }
+}
+
+fn conversation(mut v: ui.View<Msg>, d: kea.Desk, room: kea.Room, c: kea.ThemeColors) needs { std.sys.Clock } {
+    v.row("header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+        label(mut v, "title", "#${room.name} · ${room.visibility}", c.ink, 16.0, ui.FACE_BOLD, .Fill)
+        if !room.workspaces.is_empty() && d.stream.width > 55 {
+            let more = if room.workspaces.len() > 1 { " +${room.workspaces.len() - 1}" } else { "" }
+            let project = kea.make_preview(room.workspaces[0].project_name(), 20)
+            label(mut v, "project", "◆ $project$more", c.sky, 13.0)
+        }
+        let paused = d.stream.reading.is_some()
+        let badge = if !d.online { "◌ reconnecting" } else if paused { "↓ paused · t" } else { "● live" }
+        label(mut v, "status", badge, if d.online && !paused { c.mint } else { c.amber }, 13.0, ui.FACE_MEDIUM)
+        v.on_click(.Tail)
+    }
+    v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), style: fill(mut v, c.base) }) { mut v =>
+        let first = d.stream.painted_top
+        let end = std.num.min(first + d.stream.height, d.stream.len())
+        if end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
+        for i in first..end { stream_row(mut v, d.stream, room, i, c) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move event =>
+        match event.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass }
+    }
+    v.col("compose", ui.Box { h: .Fixed { pt: FOOTER }, gap: 6.0, pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), color: .Some(rgb(c.ink)),
+            border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+        v.field(room.id, "Message #${room.name}", d.draft.text(), ui.FieldSpec { h: .Fixed { pt: 42.0 }, style }) { move value => .Draft(move value) }
+        v.key(.Char { ch: 'i' }, ui.Mods {}, .Focus(v.scope_id().child(room.id)))
+        v.on_key(.Enter, ui.Mods {}, .Send)
+        v.on_key(.Escape, ui.Mods {}, .Blur)
+        label(mut v, "hint", if d.status.is_empty() { "i write   ·   Enter send   ·   Esc read   ·   j / k jump   ·   t live" } else { d.status }, c.soft, 12.0, ui.FACE_REGULAR, .Fill)
+    }
+    if room.hub { v.key(.Char { ch: 'h' }, ui.Mods {}, .Fold(room.id.clone())) }
+    v.key(.Char { ch: 'j' }, ui.Mods {}, .Jump(true))
+    v.key(.Char { ch: 'k' }, ui.Mods {}, .Jump(false))
+    v.key(.PageUp, ui.Mods {}, .Page(false))
+    v.key(.PageDown, ui.Mods {}, .Page(true))
+    v.key(.Char { ch: 't' }, ui.Mods {}, .Tail)
+}
+
+fn draw(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let c = s.desk.cfg.active_theme_colors()
+    v.row("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        channels(mut v, s.desk, c)
+        v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+            if s.desk.room is .Some(room) { conversation(mut v, s.desk, room, c) }
+            else {
+                label(mut v, "welcome", if s.desk.online { "Select a room" } else { "Connecting to Cant…" }, c.soft)
+            }
+        }
+        if s.context && s.desk.room is .Some(room) { context(mut v, s.desk, room, c) }
+    }
+}
