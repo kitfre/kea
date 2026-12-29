@@ -1,0 +1,870 @@
+namespace kea_gui
+
+priv fn config_content_dims(s: RoomView) -> (u64, u64) {
+    let rail = if s.size.w >= 760.0 { 200.0f32 } else { 0.0f32 }
+    let w = std.num.max(20.0f32, (s.size.w - rail - 48.0) / s.cell).to_u64()
+    let extra = if s.size.w >= 760.0 { HEADER + 56.0 } else { HEADER + 94.0 }
+    let h = std.num.max(3.0f32, (s.size.h - extra) / LINE).to_u64()
+    (w, h)
+}
+
+fn config_full_layout(mut s: RoomView) {
+    s.settings_layout()
+    let (w, page) = config_content_dims(s)
+    s.desk.cfg.hook_shown = .None
+    s.desk.cfg.project_shown = .None
+    s.desk.cfg.review_shown = .None
+    s.desk.cfg.scroll.height = page
+
+    if s.desk.cfg.tab is .Skills && s.desk.cfg.skill_doc.is_some() {
+        s.desk.cfg.scroll.top = std.num.min(s.desk.cfg.scroll.top, s.desk.cfg.scroll.limit)
+        return
+    }
+    if s.desk.cfg.tab is .Room && s.desk.cfg.hook_panel.is_some() {
+        s.desk.cfg.scroll.follow = false
+        let rows = 10u64
+        if s.desk.hook_target() is .Some(target) {
+            if target.formatter.is_some() { rows += 1 }
+            rows += s.desk.hooks.rules.len() + s.desk.hooks.history.len()
+        }
+        s.desk.cfg.scroll.limit = rows.saturating_sub(page)
+        s.desk.cfg.scroll.top = std.num.min(s.desk.cfg.scroll.top, s.desk.cfg.scroll.limit)
+        s.desk.cfg.scroll.review_visible = page >= 3 && s.desk.cfg.scroll.top == 0
+        s.desk.cfg.scroll.selection_hidden = page < 6 || s.desk.cfg.scroll.top > 0
+        if w >= 21 && page >= 3 && s.desk.cfg.scroll.top == 0 && s.desk.cfg.scroll.review_visible {
+            s.desk.cfg.hook_shown = s.desk.hook_target()
+        }
+        return
+    }
+    if s.desk.cfg.tab is .Room && s.desk.projects.detail is .Some(detail) {
+        let rows = 6u64
+        let has_plan = detail.review_plan().is_some()
+        if detail.offer is .Some(offer) {
+            rows += offer.actions.len() + 6
+        }
+        if s.desk.projects.run_for(detail.room, detail.path, detail.rev) is .Some(run) {
+            rows += 4
+            if run.receipt.report is .Some(rep) {
+                rows += rep.failures.len() + rep.diagnostics.len() * 2
+            }
+        }
+        s.desk.cfg.scroll.limit = rows.saturating_sub(page)
+        s.desk.cfg.scroll.top = std.num.min(s.desk.cfg.scroll.top, s.desk.cfg.scroll.limit)
+        s.desk.cfg.scroll.review_visible = page >= 5 && s.desk.cfg.scroll.top == 0
+        s.desk.cfg.scroll.selection_hidden = !s.desk.cfg.scroll.review_visible
+        if has_plan && w >= 21 && s.desk.cfg.scroll.review_visible {
+            s.desk.cfg.project_shown = s.desk.project_review()
+        }
+        return
+    }
+    if s.desk.voice_setup_open() {
+        let rows = if s.desk.voice.stage is .Working { 6u64 } else { 9u64 }
+        s.desk.cfg.scroll.limit = rows.saturating_sub(page)
+        s.desk.cfg.scroll.top = std.num.min(s.desk.cfg.scroll.top, s.desk.cfg.scroll.limit)
+        s.desk.cfg.scroll.review_visible = s.desk.cfg.scroll.top == s.desk.cfg.scroll.limit
+        if !(s.desk.voice.stage is .Working) && w >= 18 && page >= 2 && s.desk.cfg.scroll.top == s.desk.cfg.scroll.limit {
+            s.desk.cfg.review_shown = .Some(s.desk.voice.stage)
+        }
+        return
+    }
+    let total = match s.desk.cfg.tab {
+        .Room => if s.desk.room is .Some(r) { 8 + r.workspaces.len() * 3 } else { 2 },
+        .Prompts => 10,
+        .Skills => 4 + s.desk.cfg.skill_order().len(),
+        .Agents => 12,
+        .Extensions => 14 + s.desk.extensions.external.len(),
+        .Theme => 2 + s.desk.cfg.theme.entries.len(),
+    }
+    s.desk.cfg.scroll.limit = total.saturating_sub(page)
+    s.desk.cfg.scroll.top = std.num.min(s.desk.cfg.scroll.top, s.desk.cfg.scroll.limit)
+    s.desk.cfg.scroll.selection_hidden = false
+    s.desk.cfg.scroll.review_visible = true
+}
+
+priv fn section_heading(mut v: ui.View<Msg>, key: str, title: str, hint: str, c: kea.ThemeColors) {
+    v.row(key, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 10.0 }) { mut v =>
+        label(mut v, "lbl", title, c.sky, 12.0, FONT_BOLD)
+        if !hint.is_empty() { label(mut v, "hint", hint, c.soft, 12.0, FONT_REGULAR, .Fill) }
+    }
+}
+
+priv fn draw_hooks_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+    let .Some(target) = d.hook_target() else {
+        label(mut v, "changed", "Attachment changed · Esc to return", c.amber, 14.0, FONT_BOLD, .Fill)
+        return
+    }
+    let name = std.path.file_name(target.path) ?? target.path
+    let h = d.hooks
+    let preview = target.stage is .Off | .Switch
+    let source = if target.builtin { "built-in" } else { "hooks.janet" }
+    let status = match target.stage {
+        .Off => "Off",
+        .Switch => "Off · replaces current watch",
+        .Loading => "Loading…",
+        .Paused => "Paused",
+        .Watching => "● Watching ($source)",
+    }
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+
+    v.col("hooks", ui.Box { gap: 10.0 }) { mut v =>
+        v.col("head", ui.Box { gap: 2.0 }) { mut v =>
+            label(mut v, "title", "HOOKS · ${terminal.sanitize_visible(name)}", c.mint, 15.0, FONT_BOLD)
+            label(mut v, "path", terminal.sanitize_visible(target.path), c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
+        v.col("controls", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
+            section_heading(mut v, "sec-ctrl", "CONTROLS", "", c)
+            v.row("watch", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                label(mut v, "name", "Watch", c.ink, 14.0, FONT_BOLD)
+                label(mut v, "state", status, if target.stage == .Watching { c.mint } else { c.amber }, 13.0, FONT_REGULAR, .Fill)
+                badge(mut v, "key", "Space", c.sky, c.base)
+            }
+            v.on_click(stroke(' '))
+            if target.formatter is .Some(fmt) {
+                let fmt_state = if !target.enabled { "Off" }
+                    else if target.check.is_empty() { fmt.title }
+                    else { "${fmt.title} → ${target.check}" }
+                v.row("fmt", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    label(mut v, "name", "Format on save", c.ink, 14.0, FONT_BOLD)
+                    label(mut v, "state", fmt_state, if target.enabled { c.mint } else { c.soft }, 13.0, FONT_REGULAR, .Fill)
+                    badge(mut v, "key", "f", c.sky, c.base)
+                }
+                v.on_click(stroke('f'))
+                label(mut v, "fmt-warn", "${fmt.title} rewrites files in place", c.amber, 12.0, FONT_REGULAR, .Fill)
+            } else {
+                let fmt_state = if preview && !d.cfg.hook_preview.error.is_empty() { "Unavailable" }
+                    else if target.stage is .Loading || (preview && d.cfg.hook_preview.offer.is_none()) { "Inspecting…" }
+                    else if !target.builtin { "Managed by hooks.janet" }
+                    else { "No formatter detected" }
+                v.row("fmt", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    label(mut v, "name", "Format on save", c.ink, 14.0, FONT_BOLD)
+                    label(mut v, "state", fmt_state, c.soft, 13.0, FONT_REGULAR, .Fill)
+                }
+            }
+            if preview || target.stage == .Paused {
+                if target.builtin {
+                    if !target.enabled && !target.check.is_empty() {
+                        label(mut v, "builtin", "Built-in · ${target.check} on save", c.soft, 12.0)
+                    }
+                } else if d.cfg.hook_preview.offer.is_some() || target.stage == .Paused {
+                    label(mut v, "custom-warn", "hooks.janet may run Test or rewrite files.", c.amber, 12.0)
+                }
+            }
+        }
+        v.col("rules", ui.Box { pad: ui.Insets.all(12.0), gap: 4.0, style: card_style }) { mut v =>
+            section_heading(mut v, "sec-rules", "ACTIVE RULES", "", c)
+            if target.stage != .Watching || h.rules.is_empty() {
+                label(mut v, "empty", "No active rules", c.soft, 13.0)
+            } else {
+                for i in 0..h.rules.len() {
+                    let rule = h.rules[i]
+                    let fired = h.disabled.contains(rule.id)
+                    let suffix = if fired { " · fired" } else if rule.once { " · once" } else { "" }
+                    label(mut v, "r$i", "· ${terminal.sanitize(rule.id)}   ${terminal.sanitize(rule.event)}$suffix",
+                        if fired { c.soft } else { c.ink }, 13.0, FONT_REGULAR, .Fill)
+                }
+            }
+        }
+        v.col("activity", ui.Box { pad: ui.Insets.all(12.0), gap: 4.0, style: card_style }) { mut v =>
+            section_heading(mut v, "sec-act", "RECENT ACTIVITY", "", c)
+            if preview {
+                if d.cfg.hook_preview.error.is_empty() { label(mut v, "empty", "No activity yet", c.soft, 13.0) }
+                else { label(mut v, "err", terminal.sanitize(d.cfg.hook_preview.error), c.rose, 13.0, FONT_REGULAR, .Fill) }
+            } else {
+                if !h.notice.is_empty() && (h.history.is_empty() || h.history[0] != h.notice) {
+                    label(mut v, "notice", terminal.sanitize(h.notice), c.amber, 13.0, FONT_REGULAR, .Fill)
+                }
+                if h.history.is_empty() {
+                    label(mut v, "empty", "No activity yet", c.soft, 13.0)
+                }
+                for i in 0..std.num.min(h.history.len(), 12u64) {
+                    let text = h.history[i]
+                    let tint = if text == h.notification || text.contains("failed") || text.contains("stopped") { c.rose }
+                        else if i == 0 { c.ink } else { c.soft }
+                    label(mut v, "h$i", terminal.sanitize(text), tint, 13.0, FONT_REGULAR, .Fill)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.ProjectDetail, c: kea.ThemeColors) {
+    let name = std.path.file_name(detail.path) ?? detail.path
+    let receipt = p.run_for(detail.room, detail.path, detail.rev)
+    let slot = receipt is .Some(r) && r.path != r.attachment
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+
+    v.col("project", ui.Box { gap: 10.0 }) { mut v =>
+        v.col("head", ui.Box { gap: 2.0 }) { mut v =>
+            label(mut v, "title", "PROJECT · ${terminal.sanitize_visible(name)}", c.mint, 15.0, FONT_BOLD)
+            label(mut v, "path", terminal.sanitize_visible(detail.path), c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
+        if detail.offer is .Some(offer) {
+            if !offer.evidence.is_empty() {
+                label(mut v, "evidence", "Detected: ${std.text.join(offer.evidence, " · ")}", c.soft, 12.0, FONT_REGULAR, .Fill)
+            }
+            if !offer.scope.is_empty() {
+                label(mut v, "scope", "Scope: ${offer.scope}", c.sky, 12.0, FONT_REGULAR, .Fill)
+            }
+            v.col("actions", ui.Box { pad: ui.Insets.all(12.0), gap: 4.0, style: card_style }) { mut v =>
+                let hint = if p.busy() { "Running…" } else { "↑↓ pick · Enter/r run · h hooks · Esc back" }
+                section_heading(mut v, "sec-act", "ACTIONS", hint, c)
+                if detail.review_plan() is .Some(plan) {
+                    for i in 0..offer.actions.len() {
+                        let action = offer.actions[i]
+                        let selected = action.id == plan.id
+                        let kind = std.text.lower(action.kind.title())
+                        list_row(mut v, "act$i", selected, 30.0, c) { mut v =>
+                            label(mut v, "title", action.title, if selected { c.ink } else { c.soft }, 13.0,
+                                if selected { FONT_BOLD } else { FONT_REGULAR })
+                            label(mut v, "cmd", action.command(), c.soft, 12.0, FONT_REGULAR, .Fill)
+                            badge(mut v, "kind", kind, if selected { c.mint } else { c.sky }, c.base)
+                        }
+                        if selected { v.on_click(stroke(terminal.KEY_ENTER)) }
+                    }
+                    v.col("selected", ui.Box { pad: ui.Insets { top: 8.0 }, gap: 3.0 }) { mut v =>
+                        section_heading(mut v, "sec-sel", "SELECTED", plan.title, c)
+                        label(mut v, "cmd", plan.command(), c.mint, 13.0, FONT_BOLD, .Fill)
+                        if slot { label(mut v, "cwd", "Local cwd: ${terminal.sanitize_visible(detail.path)}", c.lavender, 12.0, FONT_REGULAR, .Fill) }
+                        label(mut v, "eff", plan.effect(), c.amber, 12.0, FONT_REGULAR, .Fill)
+                    }
+                } else {
+                    label(mut v, "none", "No project actions available", c.soft, 13.0)
+                }
+            }
+        } else if detail.error.is_empty() {
+            label(mut v, "inspecting", "Inspecting folder…", c.soft, 13.0)
+        } else {
+            label(mut v, "err", terminal.sanitize(detail.error), c.rose, 13.0, FONT_REGULAR, .Fill)
+        }
+        if receipt is .Some(run) {
+            let status_txt = match run.receipt.status {
+                "running" => "● Running…",
+                "passed" => "✓ Passed",
+                "failed" => "✕ Failed",
+                "stale" => "! Stale",
+                _ => "✕ Error",
+            }
+            let who = if run.origin is .Agent(caller) { " · @${terminal.sanitize_visible(caller.handle)}" }
+                else if run.origin is .Hook { " · hook" } else { "" }
+            let run_tint = provide { kea.ActiveTheme.With(c) } { run.tint() }
+            v.col("result", ui.Box { pad: ui.Insets.all(12.0), gap: 4.0, style: card_style }) { mut v =>
+                section_heading(mut v, "sec-res", "RESULT", "Run ${terminal.sanitize_visible(run.receipt.run_id)}", c)
+                label(mut v, "status", "$status_txt · ${run.title}$who", run_tint, 14.0, FONT_BOLD, .Fill)
+                if run.path != run.attachment {
+                    label(mut v, "slot-cwd", "Slot cwd: ${terminal.sanitize_visible(run.path)}", c.lavender, 12.0, FONT_REGULAR, .Fill)
+                }
+                if run.receipt.report is .Some(report) {
+                    if report.exit_code is .Some(code) { label(mut v, "exit", "Exit $code", c.soft, 12.0) }
+                    if !report.message.is_empty() { label(mut v, "msg", terminal.sanitize(report.message), c.ink, 13.0, FONT_REGULAR, .Fill) }
+                    if report.status == "passed" && report.artifact is .Some(path) {
+                        label(mut v, "art", "Artifact · ${terminal.sanitize_visible(path)}", c.sky, 12.0, FONT_REGULAR, .Fill)
+                    }
+                    for fi in 0..report.failures.len() {
+                        label(mut v, "fail$fi", terminal.sanitize(report.failures[fi]), c.rose, 12.0, FONT_REGULAR, .Fill)
+                    }
+                    for di in 0..report.diagnostics.len() {
+                        let diag = report.diagnostics[di]
+                        if diag.file is .Some(file) && diag.line is .Some(ln) && diag.column is .Some(col) {
+                            label(mut v, "dloc$di", "${terminal.sanitize_visible(file)}:$ln:$col", c.amber, 12.0, FONT_BOLD, .Fill)
+                        }
+                        label(mut v, "diag$di", terminal.sanitize(diag.text), c.rose, 12.0, FONT_REGULAR, .Fill)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) {
+    let .Some(room) = d.room else {
+        label(mut v, "no-room", "No room open.", c.soft, 14.0)
+        return
+    }
+    if d.cfg.hook_panel.is_some() { draw_hooks_gui(mut v, d, c); return }
+    if d.projects.detail is .Some(detail) {
+        if detail.room == room.id { draw_project_gui(mut v, d.projects, detail, c) }
+        return
+    }
+    v.col("room-cfg", ui.Box { gap: 8.0 }) { mut v =>
+        section_heading(mut v, "sec-room", "ROOM SETTINGS", if d.cfg.edit is .None { "R reset room" } else { "" }, c)
+        let s0 = d.cfg.room_cursor == 0
+        list_row(mut v, "vis", s0, 32.0, c) { mut v =>
+            label(mut v, "lbl", "Visibility", if s0 { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+            label(mut v, "val", room.visibility, if room.visibility == "private" { c.amber } else { c.mint }, 13.0, FONT_BOLD)
+            label(mut v, "hint", if room.ephemeral { "(P to keep first)" } else { "(v / Enter toggle)" }, c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
+        v.on_click(stroke('v'))
+
+        let s1 = d.cfg.room_cursor == 1
+        if d.cfg.edit is .Topic {
+            v.col("topic-edit", ui.Box { gap: 4.0 }) { mut v =>
+                label(mut v, "lbl", "Topic", c.mint, 13.0, FONT_BOLD)
+                text_box_view(mut v, "editor", d.cfg.editor, "Room topic…", true, false, c, width, 1)
+            }
+        } else {
+            let topic_shown = if room.topic.trim().is_empty() { "(none · press Enter to set)" } else { room.topic }
+            list_row(mut v, "topic", s1, 32.0, c) { mut v =>
+                label(mut v, "lbl", "Topic", if s1 { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+                label(mut v, "val", topic_shown, if room.topic.trim().is_empty() { c.soft } else { c.ink }, 13.0, FONT_REGULAR, .Fill)
+            }
+            v.on_click(.Settings(.Room, 1))
+        }
+
+        let mount = match d.projects.mount { .Ready => "Ready", .Standby => "Standby", .Offline => "Offline" }
+        section_heading(mut v, "sec-proj", "PROJECTS (${room.workspaces.len()})", "REPL $mount", c)
+        if room.workspaces.is_empty() {
+            label(mut v, "no-proj", "No folders attached", c.soft, 13.0)
+        }
+        for i in 0..room.workspaces.len() {
+            let ws = room.workspaces[i]
+            let sel = d.cfg.room_cursor == 2 + i && d.cfg.edit is .None
+            let receipt = d.projects.run_for(room.id, ws.path, room.workspaces_rev)
+            let row_h = if receipt.is_some() || i == 0 { 54.0f32 } else { 42.0f32 }
+            list_row(mut v, "ws$i", sel, row_h, c) { mut v =>
+                v.col("meta", ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        let marker = if i == 0 { "◆ " } else { "" }
+                        let tag = if i == 0 { " · Primary" } else { "" }
+                        label(mut v, "name", "$marker${ws.project_name()}$tag", if i == 0 { c.sky } else { c.ink }, 13.0,
+                            if sel { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                        if receipt is .Some(run) {
+                            let tint = provide { kea.ActiveTheme.With(c) } { run.tint() }
+                            badge(mut v, "rcpt", run.label(), tint, c.base)
+                        }
+                    }
+                    label(mut v, "path", terminal.sanitize_visible(ws.path), c.soft, 12.0, FONT_REGULAR, .Fill)
+                    if i == 0 { label(mut v, "primary", "New agents start here", c.soft, 11.0) }
+                }
+            }
+            v.on_click(.Settings(.Room, 2 + i))
+        }
+
+        let attach = d.cfg.room_cursor == room.attach_row() && d.cfg.edit is .None
+        if d.cfg.edit is .AddWorkspace {
+            v.col("attach-edit", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "+ Attach folder", c.mint, 13.0, FONT_BOLD)
+                text_box_view(mut v, "editor", d.cfg.editor, "/path/to/folder", true, false, c, width, 1)
+                folders(mut v, d.folders, c)
+            }
+        } else {
+            list_row(mut v, "attach", attach, 30.0, c) { mut v =>
+                label(mut v, "lbl", "+ Attach folder", c.mint, 13.0, if attach { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                if attach { label(mut v, "enter", "Enter", c.soft, 12.0) }
+            }
+            v.on_click(.Settings(.Room, room.attach_row()))
+        }
+        if !room.workspaces.is_empty() {
+            label(mut v, "detach-hint", "d Detach · files stay on disk", c.soft, 12.0)
+        }
+
+        section_heading(mut v, "sec-daemon", "DAEMON", "", c)
+        if d.daemon is .Some(st) {
+            let rot = if st.auto_rotate_percent is .Some(p) { "${p}%" } else { "off" }
+            label(mut v, "daemon", "Cant v${st.version} · pid ${st.pid} · auto-rotate: $rot · ${st.workspaces.len()} REPLs", c.soft, 12.0, FONT_REGULAR, .Fill)
+        } else {
+            label(mut v, "daemon", "Press r to fetch daemon status", c.soft, 12.0)
+        }
+    }
+}
+
+priv fn draw_config_prompts_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) {
+    let .Some(room) = d.room else {
+        label(mut v, "no-room", "No room open.", c.soft, 14.0)
+        return
+    }
+    let slot_name = kea.prompt_slot_label(d.cfg.prompt_cursor)
+    if d.cfg.edit is .Prompt {
+        v.col("prompt-edit", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            label(mut v, "title", "EDITING $slot_name   (Ctrl+S save · Esc cancel)", c.mint, 14.0, FONT_BOLD)
+            text_box_view(mut v, "editor", d.cfg.editor, "Write system instructions for this room…", true, true, c,
+                width, std.num.max(4u64, height.saturating_sub(3)))
+        }
+        return
+    }
+    v.col("prompts", ui.Box { gap: 8.0 }) { mut v =>
+        section_heading(mut v, "sec-pr", "ROOM PROMPTS · #${room.name}", "", c)
+        for i in 0..3u64 {
+            let sel = d.cfg.prompt_cursor == i
+            let text = kea.prompt_slot_text(room.prompts, i)
+            let status = if text.trim().is_empty() { "default" } else { "${text.len()} B" }
+            list_row(mut v, "prompt$i", sel, 32.0, c) { mut v =>
+                label(mut v, "name", kea.prompt_slot_label(i), if sel { c.ink } else { c.soft }, 13.0,
+                    if sel { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                badge(mut v, "st", status, if text.trim().is_empty() { c.soft } else { c.mint }, c.base)
+            }
+            v.on_click(.Prompt(i))
+        }
+        section_heading(mut v, "sec-cur", "CURRENT · $slot_name", "Enter edit · c clear", c)
+        let current = kea.prompt_slot_text(room.prompts, d.cfg.prompt_cursor)
+        let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+        v.col("preview", ui.Box { pad: ui.Insets.all(10.0), gap: 2.0, style: card_style }) { mut v =>
+            if current.trim().is_empty() {
+                label(mut v, "empty", "(not set — agents use Cant's default room prompt)", c.soft, 13.0)
+            } else {
+                let lines = kea.wrap_editor_lines(current, std.num.max(20u64, width.saturating_sub(4)))
+                for i in 0..std.num.min(lines.len(), 14u64) {
+                    label(mut v, "l$i", current[lines[i].start..lines[i].end], c.ink, 13.0, FONT_REGULAR, .Fill)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_config_skills_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) {
+    if d.cfg.skill_doc is .Some(doc) {
+        let meta = if doc.path.is_empty() { doc.origin_label } else { "${doc.origin_label} · ${doc.path}" }
+        let md_rows = Vec.new<kea.Row>()
+        provide { kea.ActiveTheme.With(c) } {
+            kea.markdown_body(mut md_rows, 0, doc.markdown, std.num.max(20u64, width.saturating_sub(4)))
+        }
+        let top = std.num.min(d.cfg.scroll.top, md_rows.len().saturating_sub(height))
+        v.col("skill-doc", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            label(mut v, "title", "SKILL · ${doc.name}  ($meta)", c.mint, 14.0, FONT_BOLD, .Fill)
+            v.col("doc-body", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), style: fill(mut v, c.panel) }) { mut v =>
+                for i in top..std.num.min(md_rows.len(), top + height) {
+                    if md_rows[i].content is .Body(line) {
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => rich(mut v, line, c) }
+                    }
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+        }
+        return
+    }
+    let scope_lbl = if !d.cfg.skill_workspace_scope { "Room" }
+        else if d.room is .Some(room) && !room.workspaces.is_empty() { "Project" }
+        else { "Launch folder" }
+    let order = d.cfg.skill_order()
+    v.col("skills", ui.Box { gap: 6.0 }) { mut v =>
+        section_heading(mut v, "sec-sk", "SKILLS · Scope: [$scope_lbl]", "s switch scope · Space toggle · Enter inspect", c)
+        if d.cfg.skill_workspace_scope {
+            label(mut v, "dir", kea.clean_one_line(d.project_dir()), c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
+        if order.is_empty() {
+            label(mut v, "empty", if !d.cfg.skills_loaded { "Loading skills…" } else { "No skills found in this scope." }, c.soft, 13.0)
+            return
+        }
+        let cur = std.num.min(d.cfg.skill_cursor, order.len() - 1)
+        let count = std.num.max(4u64, height.saturating_sub(3))
+        let start = page_start(cur, order.len(), count)
+        let shown_harness = false
+        for pos in start..std.num.min(order.len(), start + count) {
+            let entry = d.cfg.skills[order[pos]]
+            if pos == start && !kea.harness_skill(entry.origin) {
+                label(mut v, "hdr-room", "SHARED & ROOM", c.sky, 11.0, FONT_BOLD)
+            }
+            if kea.harness_skill(entry.origin) && !shown_harness {
+                shown_harness = true
+                label(mut v, "hdr-harn", "HARNESS LIBRARIES", c.lavender, 11.0, FONT_BOLD)
+            }
+            let sel = pos == cur
+            let check = if entry.conflict { "⚠" } else if entry.effective_enabled { "✓" } else { "·" }
+            let check_col = if entry.conflict { c.amber } else if entry.effective_enabled { c.mint } else { c.soft }
+            let orig = kea.skill_origin_label(entry.origin)
+            list_row(mut v, "skill$pos", sel, 28.0, c) { mut v =>
+                label(mut v, "chk", "[$check]", check_col, 13.0, FONT_BOLD)
+                label(mut v, "name", entry.name, if sel || entry.effective_enabled { c.ink } else { c.soft }, 13.0,
+                    if sel { FONT_BOLD } else { FONT_REGULAR })
+                label(mut v, "desc", entry.description ?? "", c.soft, 12.0, FONT_REGULAR, .Fill)
+                badge(mut v, "orig", orig, c.soft, c.base)
+            }
+            v.on_click(.Skill(pos))
+        }
+    }
+}
+
+priv fn draw_backup_row_gui(mut v: ui.View<Msg>, key: str, label_text: str, backup: Option<kea.Backup>, selected: bool, c: kea.ThemeColors) {
+    let driver = if backup is .Some(fb) { fb.driver.label() } else { "Off" }
+    let model = if backup is .Some(fb) {
+        if fb.model.is_empty() { "Driver default" } else { fb.model }
+    } else { "" }
+    list_row(mut v, key, selected, 34.0, c) { mut v =>
+        label(mut v, "lbl", label_text, if selected { c.mint } else { c.sky }, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR })
+        badge(mut v, "drv", driver, if backup.is_some() { c.mint } else { c.soft }, c.base)
+        if !model.is_empty() { label(mut v, "model", model, c.ink, 13.0, FONT_REGULAR, .Fill) }
+    }
+}
+
+priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) {
+    let cfg = d.cfg
+    v.col("agents-cfg", ui.Box { gap: 8.0 }) { mut v =>
+        section_heading(mut v, "sec-roll", "QUOTA ROLLOVER · ALL ROOMS", "Cant retries once on quota exhaustion.", c)
+        if cfg.edit is .Backup(driver) {
+            let title = if cfg.agent_row is .Backup(.Main) { "Main agents" } else { "Small agents" }
+            let drv_label = if driver is .Some(kind) { kind.label() } else { "Off" }
+            let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0 })
+            v.col("backup-edit", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0, style: card_style }) { mut v =>
+                label(mut v, "title", title, c.sky, 14.0, FONT_BOLD)
+                label(mut v, "drv", "Driver   ← $drv_label →", c.mint, 14.0, FONT_BOLD)
+                if driver.is_none() {
+                    label(mut v, "off", "Enter disables this backup globally", c.amber, 13.0)
+                } else {
+                    let hint = if cfg.agent_row is .Backup(.Small) { "Blank: driver default" } else { "Backup model ID" }
+                    text_box_view(mut v, "editor", cfg.editor, hint, true, false, c, width.saturating_sub(8), 1)
+                    label(mut v, "complete", cfg.models.hint(width), c.sky, 12.0, FONT_REGULAR, .Fill)
+                }
+            }
+            return
+        }
+        match cfg.backup {
+            .Unloaded | .Loading => label(mut v, "st", "Loading Cant config…", c.soft, 13.0),
+            .Saving => label(mut v, "st", "Saving backup…", c.soft, 13.0),
+            .Failed(reason) => label(mut v, "st", reason, c.amber, 13.0, FONT_REGULAR, .Fill),
+            .Ready(saved) => {
+                draw_backup_row_gui(mut v, "bk-main", "Main agents", saved.main, cfg.agent_row is .Backup(.Main), c)
+                draw_backup_row_gui(mut v, "bk-small", "Small agents", saved.small, cfg.agent_row is .Backup(.Small), c)
+            },
+        }
+        section_heading(mut v, "sec-def", "DEFAULTS", "", c)
+        for row in [kea.AgentRow.Steward, .Name, .Color] {
+            let selected = cfg.agent_row == row
+            let lbl = if row is .Steward { "Default steward" } else if row is .Name { "Quick ask name" } else { "Quick ask color" }
+            let key = if row is .Steward { "def-steward" } else if row is .Name { "def-name" } else { "def-color" }
+            if selected && cfg.edit is .Default {
+                v.col("$key-edit", ui.Box { gap: 4.0 }) { mut v =>
+                    label(mut v, "lbl", lbl, c.mint, 13.0, FONT_BOLD)
+                    text_box_view(mut v, "editor", cfg.editor, lbl, true, false, c, width.saturating_sub(6), 1)
+                }
+            } else {
+                list_row(mut v, key, selected, 32.0, c) { mut v =>
+                    label(mut v, "lbl", lbl, if selected { c.mint } else { c.ink }, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR })
+                    if row is .Color {
+                        let color = d.nav.quick.color
+                        let tint = provide { kea.ActiveTheme.With(c) } { color.tint() }
+                        label(mut v, "val", "‹ ${color.label()} ›  ✦ ${d.nav.quick.name}", tint, 13.0, FONT_BOLD, .Fill)
+                    } else {
+                        let val = if row is .Steward { d.ask.profile.handle } else { d.nav.quick.name }
+                        label(mut v, "val", val, c.ink, 13.0, FONT_REGULAR, .Fill)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_voice_setup_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.ThemeColors) {
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0 })
+    v.col("voice-setup", ui.Box { pad: ui.Insets.all(14.0), gap: 8.0, style: card_style }) { mut v =>
+        if s.stage is .Working {
+            section_heading(mut v, "sec-v", "VOICE", "", c)
+            if s.job is .Some(.Remove) {
+                label(mut v, "rm", "Deleting the managed recognizer and model.", c.ink, 13.0)
+                return
+            }
+            if !s.title.is_empty() { label(mut v, "vt", s.title, c.sky, 13.0, FONT_BOLD) }
+            if !s.error.is_empty() { label(mut v, "ve", s.error, c.amber, 13.0) }
+            if !s.detail.is_empty() { label(mut v, "vd", s.detail, c.ink, 13.0) }
+            let pct = std.num.min(s.progress, 100u64)
+            v.row("prog", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                progress_bar(mut v, "bar", pct, 100, 280.0, 10.0, c.mint, c.base)
+                label(mut v, "pct", "$pct%", c.mint, 13.0, FONT_BOLD)
+            }
+            return
+        }
+        let remove = s.stage is .ReviewRemove
+        label(mut v, "head", if remove { "REMOVE VOICE" } else { "INSTALL VOICE" }, c.amber, 15.0, FONT_BOLD)
+        if remove {
+            label(mut v, "d1", "Delete only Kea's managed recognizer and model (~690 MiB). Removal cannot be cancelled once confirmed.", c.ink, 13.0, FONT_REGULAR, .Fill)
+        } else {
+            label(mut v, "d1", "Linux x86_64 · sherpa-onnx-microphone + Nemotron 3.5 0.6B int8", c.ink, 13.0, FONT_BOLD, .Fill)
+            label(mut v, "d2", "Uses your microphone on demand for local dictation. No system service.", c.ink, 13.0, FONT_REGULAR, .Fill)
+            label(mut v, "d3", "Download ~867 MiB from k2-fsa/sherpa-onnx on GitHub. Both archives are SHA-256 verified.", c.ink, 13.0, FONT_REGULAR, .Fill)
+            label(mut v, "d4", "Model license: NVIDIA Nemotron. Allow 1.3 GB free (~690 MiB installed).", c.ink, 13.0, FONT_REGULAR, .Fill)
+        }
+        label(mut v, "loc", "Location: $$XDG_DATA_HOME/kea/voice (default ~/.local/share/kea/voice)", c.soft, 12.0, FONT_REGULAR, .Fill)
+        label(mut v, "keep", "The Voice switch and existing speech service stay unchanged.", c.soft, 12.0, FONT_REGULAR, .Fill)
+        label(mut v, "ask", if remove { "Remove managed Voice?" } else { "Download and install?" }, c.amber, 14.0, FONT_BOLD)
+    }
+}
+
+priv fn draw_voice_config_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.ThemeColors) {
+    let recorder = if !s.checked { "unchecked" } else if s.recorder { "found" } else { "missing" }
+    let server = if !s.checked { "unchecked" } else if s.server { "online" } else { "offline" }
+    let managed = if s.managed { "installed" } else { "optional" }
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0 })
+    v.col("voice-detail", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
+        if !s.title.is_empty() { label(mut v, "title", s.title, c.sky, 14.0, FONT_BOLD) }
+        if !s.error.is_empty() { label(mut v, "err", s.error, c.amber, 13.0, FONT_REGULAR, .Fill) }
+        if !s.detail.is_empty() { label(mut v, "det", s.detail, c.ink, 13.0, FONT_REGULAR, .Fill) }
+        label(mut v, "ptt", "In Read, press v to dictate. Space/Enter to send, Tab to review, n for a room note, Esc to cancel.", c.ink, 13.0, FONT_REGULAR, .Fill)
+        label(mut v, "draft", "Already have a draft? Press Enter or Space to review the combined text instead.", c.ink, 13.0, FONT_REGULAR, .Fill)
+        section_heading(mut v, "sec-loc", "LOCAL ONLY", "", c)
+        label(mut v, "mic", "Microphone permission needed for dictation. Audio stays on this machine.", c.ink, 13.0, FONT_REGULAR, .Fill)
+        label(mut v, "pref", "Preferred · pw-record ($recorder) + ws://127.0.0.1:6006 ($server)", c.soft, 12.0, FONT_REGULAR, .Fill)
+        label(mut v, "mng", "Managed · sherpa-onnx-microphone + Nemotron 3.5 0.6B int8 ($managed). Runs on demand, no service.", c.soft, 12.0, FONT_REGULAR, .Fill)
+    }
+}
+
+priv fn extension_row_gui(mut v: ui.View<Msg>, key: str, name: str, shortcut: str, active: bool, enabled: bool, failed: bool, c: kea.ThemeColors) {
+    let state = if failed { "Error" } else if enabled { "Enabled" } else { "Disabled" }
+    let tint = if failed { c.amber } else if enabled { c.mint } else { c.soft }
+    list_row(mut v, key, active, 32.0, c) { mut v =>
+        label(mut v, "name", name, if active { c.ink } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+        label(mut v, "sc", shortcut, c.sky, 12.0)
+        badge(mut v, "st", state, tint, c.base)
+    }
+}
+
+priv fn draw_config_extensions_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+    if d.voice_setup_open() { draw_voice_setup_gui(mut v, d.voice, c); return }
+    let selected = d.cfg.extension
+    let e = d.extensions
+    let failed = !e.error.is_empty()
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0 })
+
+    v.col("ext-cfg", ui.Box { gap: 8.0 }) { mut v =>
+        section_heading(mut v, "sec-wasm", "BUNDLED · WASM", "", c)
+        extension_row_gui(mut v, "ext-usage", "Usage", "u", selected is .Usage, e.enabled, failed, c)
+        extension_row_gui(mut v, "ext-voice", "Voice", "v", selected is .Voice, e.voice, false, c)
+        extension_row_gui(mut v, "ext-comp", "Compaction", ":checkpoint", selected is .Compaction, e.compaction, !e.compaction_error.is_empty(), c)
+        if !e.notice.is_empty() { label(mut v, "notice", e.notice, c.amber, 12.0, FONT_REGULAR, .Fill) }
+
+        if e.external.is_empty() {
+            let dir = if e.dir.is_empty() { "~/.config/kea" } else { e.dir }
+            label(mut v, "ext-dir", "$dir/extensions/", c.soft, 12.0)
+        } else {
+            section_heading(mut v, "sec-ext", "EXTERNAL (.wasm)", "", c)
+            for i in 0..e.external.len() {
+                let name = e.external[i]
+                let active = selected == .External(i)
+                list_row(mut v, "xext$i", active, 30.0, c) { mut v =>
+                    label(mut v, "name", name, if active { c.ink } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                    if e.socket_for(name).is_some() { badge(mut v, "rpc", "local-rpc", c.mint, c.base) }
+                    if e.shortcut_for(name) is .Some(key) { badge(mut v, "key", "key: $key", c.mint, c.base) }
+                    if e.policy_for(name) { badge(mut v, "pol", "language picker", c.mint, c.base) }
+                }
+            }
+        }
+
+        if selected is .External(i) && i < e.external.len() {
+            let name = e.external[i]
+            let enabled = e.policy_for(name)
+            let status = if enabled { "Active REPL language picker" }
+                else if e.socket_for(name).is_some() { "Local socket allowed" }
+                else { "Sandboxed (status notices only)" }
+            let detail = if enabled {
+                "Can choose a REPL language for new agents across rooms. Press g to disable, Enter to open."
+            } else {
+                "Press g to enable as the REPL language picker across rooms, or Enter to open its panel."
+            }
+            v.col("ext-det", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
+                label(mut v, "st", ":ext $name · $status", if enabled { c.mint } else { c.sky }, 13.0, FONT_BOLD, .Fill)
+                label(mut v, "det", detail, c.soft, 12.0, FONT_REGULAR, .Fill)
+            }
+        } else if selected is .Voice {
+            draw_voice_config_gui(mut v, d.voice, c)
+        } else if selected is .Compaction {
+            v.col("comp-det", ui.Box { pad: ui.Insets.all(12.0), gap: 5.0, style: card_style }) { mut v =>
+                if !e.compaction_error.is_empty() { label(mut v, "err", e.compaction_error, c.amber, 13.0, FONT_REGULAR, .Fill) }
+                label(mut v, "cmd", ":checkpoint · room controls", c.sky, 13.0, FONT_BOLD)
+                label(mut v, "d1", "Warn when an agent's context fills up.", c.ink, 13.0)
+                label(mut v, "d2", "Opt in to earlier checkpoints in eligible public rooms. Driver limits and Off apply.", c.ink, 13.0, FONT_REGULAR, .Fill)
+                label(mut v, "d3", "Room caps clear on reload or disconnect.", c.soft, 12.0)
+                section_heading(mut v, "sec-p", "PERMISSIONS", "", c)
+                label(mut v, "p1", "Token counts, exactness and limits only.", c.ink, 12.0)
+                label(mut v, "p2", "No messages, file access or agent resets.", c.soft, 12.0)
+            }
+        } else {
+            let binding = if !e.enabled || failed { "inactive" } else { "no conflicts" }
+            v.col("usage-det", ui.Box { pad: ui.Insets.all(12.0), gap: 5.0, style: card_style }) { mut v =>
+                if failed { label(mut v, "err", e.error, c.amber, 13.0, FONT_REGULAR, .Fill) }
+                label(mut v, "sc", "Shortcut u · $binding", c.sky, 13.0, FONT_BOLD)
+                label(mut v, "desc", "Track quotas, tokens, costs and context. In Usage, r refreshes.", c.ink, 13.0, FONT_REGULAR, .Fill)
+                section_heading(mut v, "sec-p", "PERMISSIONS", "", c)
+                label(mut v, "p1", "Show aggregate local history and live session stats.", c.ink, 12.0)
+                label(mut v, "p2", "Check quotas via codex and agy on open or refresh (network).", c.ink, 12.0)
+                label(mut v, "p3", "Open the selected room on Enter.", c.ink, 12.0)
+                label(mut v, "p4", "The guest receives no messages, paths or file access.", c.soft, 12.0)
+            }
+        }
+    }
+}
+
+priv fn theme_swatches(mut v: ui.View<Msg>, key: str, tc: kea.ThemeColors) {
+    let pill = v.style(ui.Style { bg: .Some(rgb(tc.base)), border: .Some(rgb(tc.highlight)), border_w: 1.0, radius: 5.0 })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(5.0, 3.0), gap: 3.0, align: .Center, style: pill }) { mut v =>
+        let swatches = [tc.mint, tc.sky, tc.rose, tc.lavender, tc.amber]
+        for i in 0..swatches.len() {
+            let sw = v.style(ui.Style { bg: .Some(rgb(swatches[i])), radius: 2.0 })
+            v.rect("sw$i", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw })
+        }
+    }
+}
+
+priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry) {
+    let tc = entry.colors
+    let card_style = v.style(ui.Style { bg: .Some(rgb(tc.base)), border: .Some(rgb(tc.highlight)), border_w: 1.0, radius: 10.0, clip_children: true })
+    v.col("theme-preview", ui.Box { w: .Fill, style: card_style }) { mut v =>
+        v.row("p-head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, tc.panel) }) { mut v =>
+            label(mut v, "title", "PREVIEW · ${entry.name}", tc.ink, 13.0, FONT_BOLD, .Fill)
+            if tc.light { badge(mut v, "mode", "light", tc.ink, tc.base) }
+        }
+        v.col("p-body", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0, style: fill(mut v, tc.base) }) { mut v =>
+            let mine_style = v.style(ui.Style { bg: .Some(rgb(tc.mine_bg())), radius: 6.0 })
+            v.row("mine", ui.Box { pad: ui.Insets.xy(10.0, 6.0), gap: 10.0, align: .Center, style: mine_style }) { mut v =>
+                label(mut v, "you", "You", tc.mint, 13.0, FONT_BOLD)
+                label(mut v, "msg", "Ready for review?", tc.mint, 13.0, FONT_REGULAR, .Fill)
+            }
+            v.col("reply", ui.Box { pad: ui.Insets.xy(6.0, 2.0), gap: 2.0 }) { mut v =>
+                label(mut v, "byline", "◆ Sage   · just now", tc.soft, 12.0)
+                label(mut v, "body", "Yes, all tests pass.", tc.ink, 13.0)
+            }
+            let code_card = v.style(ui.Style { bg: .Some(rgb(tc.panel)), radius: 6.0, clip_children: true })
+            v.col("code", ui.Box { pad: ui.Insets.all(8.0), gap: 4.0, style: code_card }) { mut v =>
+                label(mut v, "file", "demo.blood", tc.sky, 12.0, FONT_BOLD)
+                v.row("hl", ui.Box { pad: ui.Insets.xy(6.0, 4.0), align: .Center, style: fill(mut v, tc.highlight) }) { mut v =>
+                    label(mut v, "kw", "let ", tc.lavender, 13.0, FONT_BOLD)
+                    label(mut v, "id", "tests ", tc.sky, 13.0)
+                    label(mut v, "op", "= ", tc.rose, 13.0)
+                    label(mut v, "num", "42", tc.amber, 13.0)
+                }
+                label(mut v, "cmt", "// ready to ship", tc.soft, 12.0)
+            }
+            theme_swatches(mut v, "preview-swatches", tc)
+        }
+    }
+}
+
+priv fn draw_config_theme_gui(mut v: ui.View<Msg>, cfg: kea.ConfigState, height: u64, wide: bool, c: kea.ThemeColors) {
+    let entries = cfg.theme.entries
+    if entries.is_empty() { return }
+    let cursor = std.num.min(cfg.theme_cursor, entries.len() - 1)
+    let selected = entries[cursor]
+    let warning = cfg.theme.warning
+    let show_warn = !warning.is_empty() || (entries[cfg.theme.saved].source is .Inline && cursor != cfg.theme.saved)
+
+    v.col("theme-cfg", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        if show_warn {
+            let note = if warning.is_empty() { "Save replaces your inline theme" } else { warning }
+            label(mut v, "warn", "! $note", c.amber, 13.0, FONT_BOLD, .Fill)
+        }
+        let rows = std.num.max(4u64, height.saturating_sub(if wide { 2u64 } else { 10u64 }))
+        let first = page_start(cursor, entries.len(), rows)
+        if wide {
+            v.row("theme-split", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                v.col("theme-list", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+                    section_heading(mut v, "sec-th", "THEMES", "${cursor + 1}/${entries.len()}", c)
+                    for i in first..std.num.min(entries.len(), first + rows) {
+                        let entry = entries[i]
+                        let is_cur = i == cursor
+                        let is_saved = i == cfg.theme.saved
+                        let src = match entry.source { .Builtin => "", .Inline => " [inline]", .Custom => " [custom]" }
+                        let tag = if entry.colors.light { "$src [light]" } else { src }
+                        list_row(mut v, "th$i", is_cur, 30.0, c) { mut v =>
+                            label(mut v, "dot", if is_saved { "●" } else { " " }, c.mint, 12.0, FONT_BOLD)
+                            label(mut v, "name", entry.name, if is_cur { c.mint } else { c.ink }, 13.0,
+                                if is_cur { FONT_BOLD } else { FONT_REGULAR })
+                            label(mut v, "tag", tag, c.soft, 11.0, FONT_REGULAR, .Fill)
+                            theme_swatches(mut v, "sw", entry.colors)
+                        }
+                    }
+                }
+                v.col("theme-prev-col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    theme_preview_card(mut v, selected)
+                }
+            }
+        } else {
+            v.col("theme-stack", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                v.col("theme-list", ui.Box { gap: 4.0 }) { mut v =>
+                    section_heading(mut v, "sec-th", "THEMES", "${cursor + 1}/${entries.len()}", c)
+                    for i in first..std.num.min(entries.len(), first + rows) {
+                        let entry = entries[i]
+                        let is_cur = i == cursor
+                        let is_saved = i == cfg.theme.saved
+                        let src = match entry.source { .Builtin => "", .Inline => " [inline]", .Custom => " [custom]" }
+                        let tag = if entry.colors.light { "$src [light]" } else { src }
+                        list_row(mut v, "th$i", is_cur, 28.0, c) { mut v =>
+                            label(mut v, "dot", if is_saved { "●" } else { " " }, c.mint, 12.0, FONT_BOLD)
+                            label(mut v, "name", entry.name, if is_cur { c.mint } else { c.ink }, 13.0,
+                                if is_cur { FONT_BOLD } else { FONT_REGULAR })
+                            label(mut v, "tag", tag, c.soft, 11.0, FONT_REGULAR, .Fill)
+                            theme_swatches(mut v, "sw", entry.colors)
+                        }
+                    }
+                }
+                theme_preview_card(mut v, selected)
+            }
+        }
+    }
+}
+
+priv fn config_tab_item(mut v: ui.View<Msg>, key: str, label_text: str, tab: kea.ConfigTab, active: bool, rail: bool, c: kea.ThemeColors) {
+    if rail {
+        list_row(mut v, key, active, 34.0, c) { mut v =>
+            label(mut v, "lbl", label_text, if active { c.mint } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+        }
+    } else {
+        let style = v.style(ui.Style { bg: .Some(rgb(if active { c.highlight } else { c.base })), hover_bg: .Some(rgb(c.highlight)), radius: 6.0 })
+        v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 4.0), style }) { mut v =>
+            label(mut v, "lbl", label_text, if active { c.mint } else { c.soft }, 12.0, if active { FONT_BOLD } else { FONT_REGULAR })
+        }
+    }
+    v.on_click(.Settings(tab, 0))
+}
+
+fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let _ = std.sys.Clock.wall()
+    let d = s.desk
+    let cfg = d.cfg
+    let (width, height) = config_content_dims(s)
+    let wide = s.size.w >= 760.0
+    let room_label = if cfg.tab is .Extensions | .Theme { "local" }
+        else if cfg.tab is .Agents { "all rooms" }
+        else if d.room is .Some(r) { "#${r.name}" }
+        else { "global" }
+    let status = if d.voice_setup_open() { kea.voice_setup_hint(d.voice) } else { "Esc back" }
+
+    v.col("config", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        panel_header(mut v, "kea / config", "· $room_label", status, c.mint, c)
+        if wide {
+            v.row("config-main", ui.Box { h: .Fill }) { mut v =>
+                v.col("rail", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fill, pad: ui.Insets.all(10.0), gap: 4.0, style: fill(mut v, c.panel) }) { mut v =>
+                    config_tab_item(mut v, "t-room", "1  Room", .Room, cfg.tab is .Room, true, c)
+                    config_tab_item(mut v, "t-prompts", "2  Prompts", .Prompts, cfg.tab is .Prompts, true, c)
+                    config_tab_item(mut v, "t-skills", "3  Skills", .Skills, cfg.tab is .Skills, true, c)
+                    config_tab_item(mut v, "t-agents", "4  Agents", .Agents, cfg.tab is .Agents, true, c)
+                    config_tab_item(mut v, "t-ext", "5  Extensions", .Extensions, cfg.tab is .Extensions, true, c)
+                    config_tab_item(mut v, "t-theme", "6  Theme", .Theme, cfg.tab is .Theme, true, c)
+                }
+                v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, c.highlight) })
+                v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), style: fill(mut v, c.base) }) { mut v =>
+                    match cfg.tab {
+                        .Room => draw_config_room_gui(mut v, d, width, c),
+                        .Prompts => draw_config_prompts_gui(mut v, d, width, height, c),
+                        .Skills => draw_config_skills_gui(mut v, d, width, height, c),
+                        .Agents => draw_config_agents_gui(mut v, d, width, c),
+                        .Extensions => draw_config_extensions_gui(mut v, d, c),
+                        .Theme => draw_config_theme_gui(mut v, cfg, height, true, c),
+                    }
+                }
+            }
+        } else {
+            v.row("tabs", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+                config_tab_item(mut v, "t-room", "1 Room", .Room, cfg.tab is .Room, false, c)
+                config_tab_item(mut v, "t-prompts", "2 Prompts", .Prompts, cfg.tab is .Prompts, false, c)
+                config_tab_item(mut v, "t-skills", "3 Skills", .Skills, cfg.tab is .Skills, false, c)
+                config_tab_item(mut v, "t-agents", "4 Agents", .Agents, cfg.tab is .Agents, false, c)
+                config_tab_item(mut v, "t-ext", "5 Extensions", .Extensions, cfg.tab is .Extensions, false, c)
+                config_tab_item(mut v, "t-theme", "6 Theme", .Theme, cfg.tab is .Theme, false, c)
+            }
+            v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), style: fill(mut v, c.base) }) { mut v =>
+                match cfg.tab {
+                    .Room => draw_config_room_gui(mut v, d, width, c),
+                    .Prompts => draw_config_prompts_gui(mut v, d, width, height, c),
+                    .Skills => draw_config_skills_gui(mut v, d, width, height, c),
+                    .Agents => draw_config_agents_gui(mut v, d, width, c),
+                    .Extensions => draw_config_extensions_gui(mut v, d, c),
+                    .Theme => draw_config_theme_gui(mut v, cfg, height, false, c),
+                }
+            }
+        }
+        let help = kea.config_footer(d, d.cols.to_u64())
+        if cfg.scroll.limit > 0 && d.projects.detail.is_none() && cfg.hook_panel.is_none() && !(cfg.tab is .Extensions) && cfg.edit is .None && cfg.notice.is_empty() {
+            if cfg.scroll.selection_hidden { help = "↕ PgUp/PgDn   Enter return to selection" }
+            else { help = "↕ PgUp/PgDn   $help" }
+        }
+        footer_bar(mut v, cfg.notice, help, c)
+    }
+}

@@ -239,7 +239,7 @@ priv fn backup_row(mut v: tui.View<Intent>, label: str, backup: Option<Backup>, 
     }
 }
 
-priv fn BackupModels.hint(m: BackupModels, width: u64) -> str {
+fn BackupModels.hint(m: BackupModels, width: u64) -> str {
     let n = m.hits.len()
     if m.ticket != 0 { return "Tab · loading models…" }
     if m.ids.is_empty() { return "No models listed · type an ID" }
@@ -410,7 +410,7 @@ priv fn draw_config_extensions(mut v: tui.View<Intent>, d: Desk, width: u64, hei
     extension_text(mut v, width, "The guest receives no messages, paths or file access.", soft())
 }
 
-priv fn config_footer(d: Desk, cols: u64) -> str {
+fn config_footer(d: Desk, cols: u64) -> str {
     if d.cfg.hook_panel.is_some() { return hook_help(d) }
     if d.projects.detail.is_some() { return project_help(d, cols) }
     if d.voice_setup_open() { return voice_setup_help(d, cols) }

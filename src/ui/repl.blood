@@ -4,7 +4,7 @@ fn ReplGuest.label(guest: ReplGuest) -> str {
     match guest { .Janet => "Janet", .Monty => "Monty", .PsychoScript => "PsychoScript" }
 }
 
-priv fn repl_source(language: Option<ReplGuest>, text: str) -> HighlightedDoc {
+fn repl_source(language: Option<ReplGuest>, text: str) -> HighlightedDoc {
     let .Some(guest) = language else { return HighlightedDoc {} }
     highlight_text(guest.id(), text)
 }

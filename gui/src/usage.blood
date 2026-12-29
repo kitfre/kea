@@ -1,0 +1,462 @@
+namespace kea_gui
+
+priv fn usage_now(d: kea.Desk) -> u64 needs { std.sys.Clock } {
+    if d.usage.now > 0 { return d.usage.now }
+    std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+priv fn usage_panel_rows(d: kea.Desk) -> (u64, u64) {
+    let dash = d.usage.dashboard
+    let chart = d.usage.chart
+    let overview = dash.page is .Overview
+    let ranks = if overview { std.num.min(5u64, chart.ranked.len()) } else { chart.ranked.len() }
+    let sessions = std.num.min(4u64, d.live.agents.len())
+    let total = 0u64
+    let focus_row = 0u64
+    for part in dash.panels {
+        if total > 0 { total += 1 }
+        match part {
+            .Quotas => {
+                total += 2
+                let q = d.usage.quotas
+                total += q.codex.windows.len() + q.claude.windows.len() + q.agy.windows.len() + 3
+            }
+            .Activity => total += 10,
+            .Rankings => total += 2 + std.num.max(1u64, ranks),
+            .Context => {
+                if dash.page is .Sessions {
+                    total += 4
+                    focus_row = total + d.usage.cursor
+                    total += std.num.max(1u64, d.live.agents.len()) + 6
+                } else {
+                    total += 2 + std.num.max(1u64, sessions)
+                }
+            }
+            .Summary => { if !chart.summary.is_empty() { total += 2 } }
+        }
+    }
+    (total, focus_row)
+}
+
+fn usage_layout(mut s: RoomView) {
+    let d = s.desk
+    s.desk.usage.cursor = std.num.min(d.usage.cursor, d.live.agents.len().saturating_sub(1))
+    s.desk.usage.viewport.columns = s.desk.cols.to_u64()
+    s.desk.usage.viewport.rows = s.desk.rows.to_u64()
+    let page = std.num.max(4u64, ((s.size.h - HEADER - 64.0) / LINE).to_u64())
+    let (total, focus_row) = usage_panel_rows(s.desk)
+    s.desk.usage.scroll.height = page
+    s.desk.usage.scroll.limit = total.saturating_sub(page)
+    s.desk.usage.scroll.top = std.num.min(s.desk.usage.scroll.top, s.desk.usage.scroll.limit)
+    if s.desk.usage.dashboard.page is .Sessions && !s.desk.live.agents.is_empty() {
+        if s.desk.usage.scroll.follow {
+            if focus_row < s.desk.usage.scroll.top { s.desk.usage.scroll.top = focus_row }
+            else if focus_row >= s.desk.usage.scroll.top + page {
+                s.desk.usage.scroll.top = std.num.min(s.desk.usage.scroll.limit, focus_row + 1 - page)
+            }
+        }
+        s.desk.usage.scroll.selection_hidden = focus_row < s.desk.usage.scroll.top || focus_row >= s.desk.usage.scroll.top + page
+    } else {
+        s.desk.usage.scroll.selection_hidden = false
+    }
+}
+
+priv fn progress_bar(mut v: ui.View<Msg>, key: str, value: u64, peak: u64, width_px: f32, height_px: f32,
+                     fg: ui.tokens.PackedColor, track: ui.tokens.PackedColor) {
+    let ratio = if peak == 0 || value == 0 { 0.0f32 }
+        else if value >= peak { 1.0f32 }
+        else { std.num.clamp(value.to_f32() / peak.to_f32(), 0.02f32, 1.0f32) }
+    let fill_w = width_px * ratio
+    let track_style = v.style(ui.Style { bg: .Some(rgb(track)), radius: height_px * 0.5, clip_children: true })
+    let fill_style = v.style(ui.Style { bg: .Some(rgb(fg)), radius: height_px * 0.5 })
+    v.row(key, ui.Box { w: .Fixed { pt: width_px }, h: .Fixed { pt: height_px }, style: track_style }) { mut v =>
+        if fill_w > 0.5 {
+            v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_style })
+        }
+    }
+}
+
+priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea.Quota, now: u64,
+                                bar_w: f32, c: kea.ThemeColors, mut missing: str) {
+    if q.windows.is_empty() {
+        let reason = match q.status {
+            .Checking => "checking…",
+            .Unavailable(message) => message.clone(),
+            _ => return,
+        }
+        if !missing.is_empty() { missing.push(" · ") }
+        missing.push("$name: $reason")
+        return
+    }
+    let age_badge = kea.quota_badge(q, now).trim()
+    let cached = q.status is .Cached
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), gap: 6.0, style: card_style }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "name", name, c.ink, 14.0, FONT_BOLD, .Fill)
+            if !age_badge.is_empty() {
+                badge(mut v, "age", age_badge, if cached { c.amber } else { c.soft }, c.base)
+            }
+        }
+        for i in 0..q.windows.len() {
+            let win = q.windows[i]
+            let expired = win.reset > 0 && win.reset <= now
+            let pct = std.num.min(100u64, win.remaining)
+            let tone = if pct <= 10 { c.rose } else if pct <= 25 { c.amber } else { c.mint }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 10.0 }) { mut v =>
+                label(mut v, "lbl", kea.clean_one_line(win.label), c.soft, 13.0, FONT_REGULAR, .Fill)
+                if expired {
+                    label(mut v, "expired", "reset passed", c.amber, 13.0, FONT_BOLD)
+                } else {
+                    progress_bar(mut v, "bar", pct, 100, bar_w, 8.0, tone, c.base)
+                    label(mut v, "pct", "$pct% left", tone, 13.0, FONT_BOLD)
+                    label(mut v, "reset", "↻ ${kea.quota_reset(win, now)}", c.soft, 12.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide: bool, c: kea.ThemeColors) {
+    v.col("quotas", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("q-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "title", "Remaining", c.ink, 15.0, FONT_BOLD)
+            label(mut v, "sub", "↻ resets", c.soft, 12.0)
+        }
+        let missing = ""
+        let bar_w = if wide { 120.0f32 } else { 96.0f32 }
+        if wide {
+            v.row("q-cards", ui.Box { gap: 10.0 }) { mut v =>
+                draw_quota_provider_gui(mut v, "codex", "Codex", quotas.codex, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, "claude", "Claude", quotas.claude, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, "agy", "Antigravity", quotas.agy, now, bar_w, c, mut missing)
+            }
+        } else {
+            v.col("q-cards", ui.Box { gap: 8.0 }) { mut v =>
+                draw_quota_provider_gui(mut v, "codex", "Codex", quotas.codex, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, "claude", "Claude", quotas.claude, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, "agy", "Antigravity", quotas.agy, now, bar_w, c, mut missing)
+            }
+        }
+        if !missing.is_empty() {
+            label(mut v, "missing", missing, c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
+    }
+}
+
+priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.UsageState, c: kea.ThemeColors) {
+    let d = dash.dashboard
+    let window = match d.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
+    let metric = match d.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
+    let group = match d.grouping {
+        .Harness => "harness", .Model => "model", .Language => "language", .Channel => "channel",
+    }
+    let colors = Vec.new<ui.tokens.PackedColor>()
+    provide { kea.ActiveTheme.With(c) } {
+        for i in 0..chart.series.len() {
+            colors.push(kea.usage_tint(chart.series[i].name, i, d.grouping))
+        }
+    }
+    let buckets = chart.labels.len()
+    let max_bars = std.num.min(buckets, 24u64)
+    let peak = 0u64
+    let totals = Vec.new<u64>()
+    let segs = Vec.new<Vec<u64>>()
+    for i in 0..max_bars {
+        let start = i * buckets / max_bars
+        let end = (i + 1) * buckets / max_bars
+        let col_vals = Vec.new<u64>()
+        let sum = 0u64
+        for s in chart.series {
+            let v_sum = 0u64
+            for b in start..end {
+                if b < s.values.len() { v_sum = v_sum.saturating_add(s.values[b]) }
+            }
+            sum = sum.saturating_add(v_sum)
+            col_vals.push(v_sum)
+        }
+        peak = std.num.max(peak, sum)
+        totals.push(sum)
+        segs.push(move col_vals)
+    }
+
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col("activity", ui.Box { pad: ui.Insets.all(12.0), gap: 8.0, style: card_style }) { mut v =>
+        v.row("act-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "title", "$metric by $group", c.ink, 15.0, FONT_BOLD)
+            badge(mut v, "win", window, c.sky, c.base)
+            if !chart.ranked.is_empty() || chart.total > 0 {
+                label(mut v, "total", kea.usage_value(chart.total, d.metric), c.mint, 14.0, FONT_BOLD)
+            }
+        }
+        if peak == 0 || max_bars == 0 {
+            label(mut v, "empty", "No chart data", c.soft, 13.0)
+            return
+        }
+        let plot_h = 128.0f32
+        v.row("plot-wrap", ui.Box { h: .Fixed { pt: plot_h + 12.0 }, gap: 8.0 }) { mut v =>
+            v.col("y-axis", ui.Box { w: .Fixed { pt: 54.0 }, h: .Fill, justify: .SpaceBetween, align: .End }) { mut v =>
+                label(mut v, "ymax", kea.usage_value(peak, d.metric), c.soft, 11.0)
+                label(mut v, "ymid", if peak > 1 { kea.usage_value(peak / 2, d.metric) } else { "" }, c.soft, 11.0)
+                label(mut v, "ymin", "0", c.soft, 11.0)
+            }
+            let plot_style = v.style(ui.Style { bg: .Some(rgb(c.base)), radius: 6.0, clip_children: true })
+            v.row("bars", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0, align: .End, style: plot_style }) { mut v =>
+                for i in 0..max_bars {
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+                        if totals[i] == 0 {
+                            v.rect("zero", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: fill(mut v, c.highlight) })
+                        } else {
+                            let s_count = segs[i].len()
+                            for k in 0..s_count {
+                                let idx = s_count - 1 - k
+                                let val = segs[i][idx]
+                                if val == 0 { continue }
+                                let seg_h = std.num.max(2.0f32, val.to_f32() / peak.to_f32() * plot_h)
+                                v.rect("s$idx", ui.Box { w: .Fill, h: .Fixed { pt: seg_h }, style: fill(mut v, colors[idx]) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let ticks = std.num.min(buckets, 6u64)
+        v.row("x-ticks", ui.Box { pad: ui.Insets { left: 62.0, right: 8.0 }, justify: .SpaceBetween }) { mut v =>
+            for i in 0..ticks {
+                let idx = if ticks == 1 { buckets - 1 } else { i * (buckets - 1) / (ticks - 1) }
+                label(mut v, "t$i", chart.labels[idx], c.soft, 11.0)
+            }
+        }
+        v.row("legend", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+            for i in 0..chart.series.len() {
+                v.row_ix(i, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    let sw = v.style(ui.Style { bg: .Some(rgb(colors[i])), radius: 2.0 })
+                    v.rect("swatch", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw })
+                    label(mut v, "name", kea.clean_one_line(chart.series[i].name), colors[i], 12.0, FONT_BOLD)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.UsageState, count: u64, c: kea.ThemeColors) {
+    let dash = u.dashboard
+    let title = match dash.grouping {
+        .Language => "Top languages", .Channel => "Top channels",
+        _ => if dash.page is .Overview { "Top models" } else { "Models · ${chart.ranked.len()}" },
+    }
+    let compare = count > 0 && dash.metric is .Tokens && dash.grouping is .Language | .Channel
+    let peak = if count > 0 { chart.ranked[0].value } else { 0u64 }
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col("rankings", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
+        if compare {
+            v.row("r-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "title", title, c.ink, 15.0, FONT_BOLD, .Fill)
+                label(mut v, "turns", "Turns", c.soft, 12.0)
+                label(mut v, "avg", "Avg/turn", c.soft, 12.0)
+                label(mut v, "tok", "Tokens", c.soft, 12.0)
+            }
+        } else {
+            label(mut v, "title", title, c.ink, 15.0, FONT_BOLD)
+        }
+        if count == 0 {
+            label(mut v, "empty", "No ranking data", c.soft, 13.0)
+            return
+        }
+        for i in 0..count {
+            let item = chart.ranked[i]
+            let color = provide { kea.ActiveTheme.With(c) } {
+                if i < 5 { kea.usage_tint(item.name, i, .Model) } else { c.soft }
+            }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "name", kea.clean_one_line(item.name), if i == 0 { c.ink } else { c.soft }, 13.0,
+                    if i == 0 { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                if compare {
+                    let avg = kea.token_label(item.value / std.num.max(item.turns, 1u64))
+                    label(mut v, "turns", "${item.turns}", c.soft, 12.0)
+                    label(mut v, "avg", avg, color, 12.0)
+                } else {
+                    progress_bar(mut v, "bar", item.value, peak, 110.0, 8.0, color, c.base)
+                }
+                label(mut v, "val", kea.usage_value(item.value, dash.metric), c.ink, 13.0, FONT_BOLD)
+            }
+        }
+    }
+}
+
+priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c: kea.ThemeColors) {
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    v.col("top-context", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
+        label(mut v, "title", "Live context · ${live.agents.len()} sessions", c.ink, 15.0, FONT_BOLD)
+        if count == 0 {
+            label(mut v, "empty", "No sessions reported by Cant.", c.soft, 13.0)
+            return
+        }
+        let order = kea.usage_session_order(live)
+        for i in 0..count {
+            let sess = live.agents[order[i]].session
+            let pct = kea.session_usage_pct(sess)
+            let tone = provide { kea.ActiveTheme.With(c) } { kea.occupancy_color(pct) }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "handle", "@${kea.agent_handle(sess)}", c.soft, 13.0, FONT_REGULAR, .Fill)
+                progress_bar(mut v, "bar", pct, 100, 110.0, 8.0, tone, c.base)
+                label(mut v, "pct", kea.context_value(sess, false), c.ink, 13.0, FONT_BOLD)
+            }
+        }
+    }
+}
+
+priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    let order = kea.usage_session_order(d.live)
+    let running = 0u64
+    let idle = 0u64
+    let total = 0u64
+    for a in d.live.agents {
+        if kea.busy_status(a.session.status) { running += 1 }
+        else if a.session.status == "idle" { idle += 1 }
+        if a.session.context_usage is .Some(u) { total = total.saturating_add(u.used_tokens) }
+    }
+    let n = order.len()
+    v.col("sessions", ui.Box { gap: 8.0 }) { mut v =>
+        label(mut v, "summary", "$n sessions · $running running · $idle idle · ${n - running - idle} other · ${kea.token_label(total)} active context", c.ink, 13.0, FONT_BOLD, .Fill)
+        if d.daemon is .Some(st) {
+            let rot = if st.auto_rotate_percent is .Some(p) { "auto-rotate ${p}%" } else { "auto-rotate off" }
+            label(mut v, "daemon", "Cant v${st.version} · $rot · ${st.workspaces.len()} REPLs · ${st.repl_restarts.total} restarts", c.sky, 12.0, FONT_REGULAR, .Fill)
+        } else {
+            label(mut v, "daemon", "Daemon status loading…", c.soft, 12.0)
+        }
+        label(mut v, "sec-sess", "Sessions by context occupancy", c.ink, 15.0, FONT_BOLD)
+        if n == 0 {
+            label(mut v, "empty", "No sessions reported by Cant.", c.soft, 13.0)
+        } else {
+            let cursor = std.num.min(d.usage.cursor, n - 1)
+            let visible = std.num.max(4u64, d.usage.scroll.height.saturating_sub(6))
+            let start = page_start(cursor, n, visible)
+            for i in start..std.num.min(n, start + visible) {
+                let sess = d.live.agents[order[i]].session
+                let busy = kea.busy_status(sess.status)
+                let icon = if busy { kea.pulse_glyph(s.now) } else if sess.status == "idle" { "●" } else if sess.status == "error" { "✗" } else { "◌" }
+                let tint = if busy { c.lavender } else if sess.status == "idle" { c.mint } else if sess.status == "error" { c.rose } else { c.soft }
+                let room = if sess.channel is .Some(cid) { "#${kea.channel_name_for(d, cid)}" } else { "(unbound)" }
+                let model = sess.model ?? sess.driver
+                let metric = kea.session_metrics(sess)
+                let pct = kea.session_usage_pct(sess)
+                let bar_tone = provide { kea.ActiveTheme.With(c) } { kea.occupancy_color(pct) }
+                list_row(mut v, "sess$i", i == cursor, 30.0, c) { mut v =>
+                    label(mut v, "icon", icon, tint, 13.0, FONT_BOLD)
+                    label(mut v, "who", "@${kea.agent_handle(sess)}  $room", if i == cursor { c.ink } else { c.soft }, 13.0,
+                        if i == cursor { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                    label(mut v, "model", model, c.soft, 12.0)
+                    progress_bar(mut v, "bar", pct, 100, 90.0, 8.0, bar_tone, c.base)
+                    label(mut v, "ctx", kea.context_value(sess, true), c.ink, 12.0, FONT_BOLD)
+                    if !metric.is_empty() { label(mut v, "metric", metric, c.soft, 11.0) }
+                }
+            }
+        }
+        let rollups = kea.build_model_rollups(d.live)
+        if !rollups.is_empty() {
+            label(mut v, "sec-roll", "Active context by model", c.ink, 15.0, FONT_BOLD)
+            let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+            v.col("rollups", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style: card_style }) { mut v =>
+                for i in 0..std.num.min(4u64, rollups.len()) {
+                    let row = rollups[i]
+                    let cnt = if row.sessions == 1 { "1 session" } else { "${row.sessions} sessions" }
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 10.0 }) { mut v =>
+                        label(mut v, "name", row.name, c.ink, 13.0, FONT_REGULAR, .Fill)
+                        label(mut v, "cnt", "$cnt · ${kea.token_label(row.tokens)} tokens", c.soft, 12.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn usage_tab_btn(mut v: ui.View<Msg>, key: str, shortcut: u32, label_text: str, active: bool, c: kea.ThemeColors) {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if active { c.highlight } else { c.base })),
+        hover_bg: .Some(rgb(c.highlight)),
+        radius: 6.0,
+    })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(10.0, 4.0), style }) { mut v =>
+        label(mut v, "lbl", label_text, if active { c.mint } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR })
+    }
+    v.on_click(stroke(shortcut))
+}
+
+fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    let dash = d.usage.dashboard
+    let chart = d.usage.chart
+    let page = dash.page
+    let now = usage_now(d)
+    let status = if d.usage.loading { "Refreshing…" } else { d.usage.notice }
+    let wide = s.size.w >= 860.0
+    let overview = page is .Overview
+    let ranks = if overview { std.num.min(5u64, chart.ranked.len()) } else { chart.ranked.len() }
+    let sessions = std.num.min(4u64, d.live.agents.len())
+
+    v.col("usage", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "title", "Usage & Quotas", c.ink, 16.0, FONT_BOLD, .Fill)
+            usage_tab_btn(mut v, "tab-1", '1', "1 Overview", page is .Overview, c)
+            usage_tab_btn(mut v, "tab-2", '2', "2 Models", page is .Models, c)
+            usage_tab_btn(mut v, "tab-3", '3', "3 Sessions", page is .Sessions, c)
+            if d.usage.loading { badge(mut v, "loading", "Refreshing…", c.amber, c.base) }
+        }
+        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0, style: fill(mut v, c.base) }) { mut v =>
+            if !d.extensions.error.is_empty() {
+                label(mut v, "ext-err", d.extensions.error, c.rose, 13.0, FONT_REGULAR, .Fill)
+            }
+            let scroll_skip = d.usage.scroll.top
+            let skipped = 0u64
+            let i = 0u64
+            while i < dash.panels.len() {
+                let part = dash.panels[i]
+                i += 1
+                let note = if part is .Activity && !d.usage.loading {
+                    if !chart.note.is_empty() { chart.note } else { d.usage.history.note }
+                } else { "" }
+                if !note.is_empty() { label(mut v, "note$i", note, c.amber, 12.0, FONT_REGULAR, .Fill) }
+                if dash.split && wide && part is .Activity && i < dash.panels.len() && dash.panels[i] is .Rankings {
+                    i += 1
+                    let with_ctx = overview && i < dash.panels.len() && dash.panels[i] is .Context
+                    if with_ctx { i += 1 }
+                    if skipped >= scroll_skip || i >= dash.panels.len() {
+                        v.row("split$i", ui.Box { gap: 12.0 }) { mut v =>
+                            v.col("left", ui.Box { w: .Fill }) { mut v =>
+                                draw_activity_gui(mut v, chart, d.usage, c)
+                            }
+                            v.col("right", ui.Box { w: .Fixed { pt: s.size.w * 0.40 }, gap: 10.0 }) { mut v =>
+                                draw_rankings_gui(mut v, chart, d.usage, ranks, c)
+                                if with_ctx { draw_top_context_gui(mut v, d.live, sessions, c) }
+                            }
+                        }
+                    }
+                    skipped += 10
+                    continue
+                }
+                let panel_h = match part { .Quotas => 6u64, .Activity => 10u64, .Rankings => 6u64, .Context => 8u64, .Summary => 2u64 }
+                if skipped + panel_h > scroll_skip || part is .Summary {
+                    match part {
+                        .Quotas => draw_quotas_gui(mut v, d.usage.quotas, now, wide, c),
+                        .Activity => draw_activity_gui(mut v, chart, d.usage, c),
+                        .Rankings => draw_rankings_gui(mut v, chart, d.usage, ranks, c),
+                        .Context => if page is .Sessions { draw_sessions_gui(mut v, s, c) }
+                                    else { draw_top_context_gui(mut v, d.live, sessions, c) },
+                        .Summary => if !chart.summary.is_empty() {
+                            v.row("summary", ui.Box { pad: ui.Insets.xy(12.0, 8.0), style: fill(mut v, c.panel) }) { mut v =>
+                                label(mut v, "totals", "Totals   ${chart.summary}", c.mint, 14.0, FONT_BOLD, .Fill)
+                            }
+                        },
+                    }
+                }
+                skipped += panel_h
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+        }
+        footer_bar(mut v, status, kea.usage_help(page, d.usage.scroll, d.cols.to_u64()), c)
+    }
+}

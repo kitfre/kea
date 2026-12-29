@@ -6,14 +6,14 @@ struct ModelRollup {
     tokens: u64 = 0,
 }
 
-priv fn channel_name_for(d: Desk, cid: str) -> str {
+fn channel_name_for(d: Desk, cid: str) -> str {
     for ch in d.nav.channels {
         if ch.id == cid { return ch.label().to_owned() }
     }
     cid.clone()
 }
 
-priv fn build_model_rollups(live: Live) -> Vec<ModelRollup> {
+fn build_model_rollups(live: Live) -> Vec<ModelRollup> {
     let out = Vec.new<ModelRollup>()
     for a in live.agents {
         let m = if a.session.model is .Some(s) { s.clone() } else { a.session.driver.clone() }
@@ -98,11 +98,11 @@ priv fn draw_rankings(mut v: tui.View<Intent>, chart: UsageChart, dash: kea_ext.
     }
 }
 
-priv fn occupancy_color(pct: u64) -> ui.tokens.PackedColor needs { ActiveTheme } {
+fn occupancy_color(pct: u64) -> ui.tokens.PackedColor needs { ActiveTheme } {
     if pct >= 85 { rose() } else if pct >= 60 { amber() } else { mint() }
 }
 
-priv fn context_value(sess: Session, detail: bool) -> str {
+fn context_value(sess: Session, detail: bool) -> str {
     let .Some(u) = sess.context_usage else { return "—" }
     let window = sess.effective_window()
     let pct = context_percent(sess)
@@ -129,7 +129,7 @@ priv fn draw_top_context(mut v: tui.View<Intent>, live: Live, width: u64, count:
     }
 }
 
-priv fn session_metrics(sess: Session) -> str {
+fn session_metrics(sess: Session) -> str {
     let .Some(tm) = sess.last_turn_metrics else { return "" }
     let ttft = if tm.ttft_ms is .Some(t) { "ttft ${duration_ms_label(t)} · " } else { "" }
     "${ttft}${duration_ms_label(tm.turn_total_ms)} · ${tm.tool_calls} tools"
@@ -272,7 +272,7 @@ priv fn usage_tab(mut v: tui.View<Intent>, key: str, label: str, active: bool, c
     v.text(text, tui.TextOptions { foreground: if active { mint() } else { soft() }, bold: active })
 }
 
-priv fn usage_help(page: kea_ext.Page, scroll: ConfigScroll, cols: u64) -> str {
+fn usage_help(page: kea_ext.Page, scroll: ConfigScroll, cols: u64) -> str {
     let keys = match page {
         .Overview => "t window  m metric  g group",
         .Models => "t window  m metric",

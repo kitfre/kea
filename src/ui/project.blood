@@ -4,7 +4,7 @@ namespace kea
 @derive(Eq)
 struct ProjectReview { ticket: u64, path: str, top: u64, plan: ProjectPlan }
 
-priv fn ProjectDetail.review_plan(detail: ProjectDetail) -> Option<ProjectPlan> {
+fn ProjectDetail.review_plan(detail: ProjectDetail) -> Option<ProjectPlan> {
     let .Some(offer) = detail.offer else { return .None }
     if offer.cwd != detail.path { return .None }
     offer.action(detail.action_id)
@@ -123,9 +123,9 @@ priv fn project_result(mut v: tui.View<Intent>, run: ProjectRun, width: u64) nee
     if run.receipt.report is .Some(report) { project_report(mut v, report, width) }
 }
 
-priv fn ProjectPlan.command(plan: ProjectPlan) -> str { terminal.sanitize_visible(std.text.join(plan.argv, " ")) }
+fn ProjectPlan.command(plan: ProjectPlan) -> str { terminal.sanitize_visible(std.text.join(plan.argv, " ")) }
 
-priv fn ProjectPlan.effect(plan: ProjectPlan) -> str {
+fn ProjectPlan.effect(plan: ProjectPlan) -> str {
     match plan.kind {
         .Check => "Runs code; may update state",
         .Test => "Runs test code; may write files",

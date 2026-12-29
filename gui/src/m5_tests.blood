@@ -1,0 +1,376 @@
+namespace kea_gui
+
+priv fn m5_demo() -> RoomView {
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", topic: "Harvest review",
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        workspaces_rev: 1,
+        prompts: kea.RoomPrompts { common: .Some("Keep changes lean.") },
+        messages: [],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public" },
+        kea.Channel { id: "p", name: .Some("pears"), visibility: "public" },
+    ], "h")
+    d.daemon = .Some(kea.DaemonStatus {
+        version: "0.9.0", pid: 4242, auto_rotate_percent: .Some(80),
+        workspaces: [kea.DaemonWorkspace { id: "w1", cwd: "/workspace/demo" }],
+        repl_restarts: kea.ReplRestarts { total: 1 },
+    })
+    let s = RoomView { desk: move d }
+    s.layout()
+    move s
+}
+
+priv fn m5_layout(mut s: RoomView) {
+    s.desk.cols = (s.size.w / s.cell).to_u16()
+    s.desk.rows = (s.size.h / LINE).to_u16()
+    match s.desk.mode {
+        .Config => config_full_layout(mut s),
+        .Usage => usage_layout(mut s),
+        .Repl => repl_layout(mut s),
+        .Book => book_layout(mut s),
+        _ => s.layout(),
+    }
+}
+
+priv fn m5_draw(state: RoomView, mut v: ui.View<Msg>) {
+    let c = state.desk.cfg.active_theme_colors()
+    provide { std.sys.Clock.Fixed } {
+        v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+            match state.desk.mode {
+                .Config => draw_config_full(mut v, state, c),
+                .Usage => draw_usage(mut v, state, c),
+                .Repl => draw_repl(mut v, state, c),
+                .Book => draw_book(mut v, state, c),
+                _ => draw(state, mut v),
+            }
+        }
+        bind_keyboard(mut v, state.desk)
+    }
+}
+
+priv fn m5_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Key(ev) => {
+            let intent = state.desk.key(ev)
+            state.plan(intent)
+        }
+        .Settings(tab, i) => {
+            state.desk.mode = .Config
+            let intent = state.desk.cfg.select_tab(tab)
+            state.plan(intent)
+            if tab is .Room { state.desk.cfg.room_cursor = i }
+        }
+        other => {
+            provide { Clipboard.Demo } { on(mut state, move other, mut cmds) }
+        }
+    }
+    m5_layout(mut state)
+    cmds.focus(ui.key("kea"))
+    move cmds
+}
+
+priv fn m5_paint(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    m5_layout(mut s)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, m5_draw)
+}
+
+priv fn m5_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, m5_draw, m5_on)
+}
+
+priv fn m5_focus(mut w: ui.Scene<Msg>, mut s: RoomView) {
+    m5_input(mut w, mut s, .Down { x: 4.0, y: 4.0 })
+    m5_input(mut w, mut s, .Up { x: 4.0, y: 4.0 })
+}
+
+priv fn m5_has(w: ui.Scene<Msg>, needle: str) -> bool {
+    let decl = w.slab.v.decl
+    let n = needle.len()
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let len = decl.text_len[i].to_u64()
+        if n == 0 || len < n { continue }
+        for k in 0..=(len - n) {
+            if std.bytes.eq(decl.bytes[start + k..start + k + n], needle) { return true }
+        }
+    }
+    false
+}
+
+priv fn m5_find_exact(w: ui.Scene<Msg>, text: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.bytes.eq(decl.bytes[start..end], text) { return .Some(i) }
+    }
+    .None
+}
+
+test "config theme tab renders swatches and live preview in highlighted theme colors" {
+    let s = m5_demo()
+    s.desk.mode = .Config
+    let _ = s.desk.cfg.select_tab(.Theme)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m5_paint(mut w, mut s, mut sh)
+    assert sh.runs > 0
+    assert m5_has(w, "THEMES") && m5_has(w, "●") && m5_has(w, "PREVIEW ·")
+    assert m5_has(w, "Ready for review?") && m5_has(w, "demo.blood") && m5_has(w, "// ready to ship")
+    let .Some(kw0) = m5_find_exact(w, "let ") else { assert false; return }
+    let col0 = w.slab.v.decl.styles[w.slab.v.decl.style[kw0].to_u64()].color
+    let first_entry = s.desk.cfg.theme.entries[s.desk.cfg.theme_cursor]
+    assert col0 == .Some(rgb(first_entry.colors.lavender))
+
+    // Move to next theme via keyboard and confirm live preview switches colors.
+    let before_cursor = s.desk.cfg.theme_cursor
+    m5_focus(mut w, mut s)
+    m5_input(mut w, mut s, .Key { key: .Char { ch: 'j' } })
+    assert s.desk.cfg.theme_cursor != before_cursor
+    m5_paint(mut w, mut s, mut sh)
+    let next_entry = s.desk.cfg.theme.entries[s.desk.cfg.theme_cursor]
+    assert m5_has(w, "PREVIEW · ${next_entry.name}")
+    let .Some(kw1) = m5_find_exact(w, "let ") else { assert false; return }
+    let col1 = w.slab.v.decl.styles[w.slab.v.decl.style[kw1].to_u64()].color
+    assert col1 == .Some(rgb(next_entry.colors.lavender))
+}
+
+test "config voice, extensions, agents, prompts, and skills tabs render cleanly" {
+    let s = m5_demo()
+    s.desk.mode = .Config
+    s.desk.extensions.enabled = true
+    s.desk.extensions.voice = true
+    s.desk.extensions.compaction = true
+    s.desk.extensions.external = ["lang-picker"]
+    s.desk.voice.checked = true
+    s.desk.voice.recorder = true
+    s.desk.voice.server = false
+    s.desk.voice.managed = true
+    s.desk.voice.title = "Voice ready"
+    s.desk.cfg.tab = .Extensions
+    s.desk.cfg.extension = .Voice
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "BUNDLED · WASM") && m5_has(w, "Voice ready")
+    assert m5_has(w, "pw-record (found)") && m5_has(w, "ws://127.0.0.1:6006 (offline)")
+    assert m5_has(w, "Nemotron 3.5 0.6B int8 (installed)") && m5_has(w, "lang-picker")
+
+    // Voice setup review arms review_shown when scrolled to bottom.
+    s.desk.voice.stage = .ReviewInstall
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "INSTALL VOICE") && m5_has(w, "Download and install?")
+    assert s.desk.cfg.review_shown == .Some(.ReviewInstall)
+
+    // Voice working progress bar.
+    s.desk.voice.stage = .Working
+    s.desk.voice.progress = 64
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "64%")
+
+    // Agents tab (Backup + Defaults).
+    s.desk.voice.stage = .Idle
+    s.desk.cfg.tab = .Agents
+    s.desk.cfg.backup = .Ready(kea.Backups {
+        main: .Some(kea.Backup { driver: .Codex, model: "example-fast" }),
+        small: .None,
+    })
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "QUOTA ROLLOVER · ALL ROOMS") && m5_has(w, "Main agents") && m5_has(w, "example-fast")
+    assert m5_has(w, "Default steward") && m5_has(w, "Quick ask color")
+
+    // Prompts tab.
+    s.desk.cfg.tab = .Prompts
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "ROOM PROMPTS · #orchard") && m5_has(w, "Common (all agents)") && m5_has(w, "Keep changes lean.")
+
+    // Skills tab.
+    s.desk.cfg.tab = .Skills
+    s.desk.cfg.skills_loaded = true
+    s.desk.cfg.skills = [kea.SkillEntry { name: "grafting", description: .Some("Orchard notes"), origin: .Workbench, effective_enabled: true }]
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "SHARED & ROOM") && m5_has(w, "grafting") && m5_has(w, "Orchard notes")
+}
+
+test "config project detail and hooks panel render receipts and arm keyboard guards" {
+    let s = m5_demo()
+    s.desk.mode = .Config
+    s.desk.cfg.tab = .Room
+    s.desk.cfg.room_cursor = 2
+    let check_plan = kea.ProjectPlan {
+        id: "blood-check", provider: .Blood, kind: .Check, title: "Blood check", argv: ["blood", "check"],
+    }
+    let fmt_plan = kea.ProjectPlan {
+        id: "blood-fmt", provider: .Blood, kind: .Format, title: "Blood format", argv: ["blood", "fmt"],
+    }
+    let offer = kea.ProjectActions {
+        project: "demo", cwd: "/workspace/demo", evidence: ["package.blood"],
+        actions: [move check_plan, move fmt_plan], scope: "workspace",
+    }
+    s.desk.projects.detail = .Some(kea.ProjectDetail {
+        room: "h", path: "/workspace/demo", action_id: "blood-check", offer: .Some(offer.clone()), rev: 1,
+    })
+    s.desk.projects.current = .Some(kea.ProjectRun {
+        room: "h", path: "/workspace/demo", attachment: "/workspace/demo",
+        origin: .Local, kind: .Check, title: "Blood check", rev: 1,
+        receipt: kea.ProjectReceipt {
+            run_id: "run-7", status: "passed", action: "blood-check",
+            report: .Some(kea.ProjectReport {
+                status: "passed", exit_code: .Some(0), message: "All checks clean",
+            }),
+        },
+    })
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "PROJECT · demo") && m5_has(w, "Detected: package.blood")
+    assert m5_has(w, "Blood check") && m5_has(w, "blood check") && m5_has(w, "✓ Passed · Blood check")
+    assert m5_has(w, "All checks clean") && s.desk.cfg.project_shown.is_some()
+    m5_focus(mut w, mut s)
+    m5_input(mut w, mut s, .Key { key: .Enter })
+    assert s.commands.len() == 1 && s.commands[0] is .RunProject { .. }
+    s.commands.clear()
+
+    // Switch to Hooks panel and verify rules, activity, and Space guard.
+    s.desk.projects.detail = .None
+    s.desk.cfg.hook_panel = .Some("/workspace/demo")
+    s.desk.hooks = kea.Hooks {
+        room: "h", path: "/workspace/demo", rev: 1, active: true, builtin: true,
+        format_on_save: true, offer: .Some(move offer),
+        rules: [kea.HookDecision { id: "check-on-save", event: "project/changed", once: false }],
+        history: ["Blood check passed (120ms)"],
+    }
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "HOOKS · demo") && m5_has(w, "● Watching (built-in)")
+    assert m5_has(w, "Blood format → Blood check") && m5_has(w, "check-on-save")
+    assert m5_has(w, "Blood check passed (120ms)") && s.desk.cfg.hook_shown.is_some()
+    m5_input(mut w, mut s, .Key { key: .Space })
+    assert !s.desk.hooks.active
+}
+
+test "usage workbench renders quota progress bars, stacked chart, rankings, and sessions" {
+    let s = m5_demo()
+    s.desk.mode = .Usage
+    s.desk.usage.now = 100000
+    s.desk.usage.dashboard.panels = [.Quotas, .Activity, .Rankings, .Context, .Summary]
+    s.desk.usage.dashboard.split = true
+    s.desk.usage.quotas = kea.Quotas {
+        codex: kea.Quota { windows: [
+            kea.QuotaWindow { label: "5h", remaining: 100, reset: 105400 },
+            kea.QuotaWindow { label: "Week", remaining: 8, reset: 194000 },
+        ] },
+        claude: kea.Quota { status: .Cached, at: 99640, windows: [
+            kea.QuotaWindow { label: "5h", remaining: 94, reset: 100000 },
+            kea.QuotaWindow { label: "Week", remaining: 64, reset: 210000 },
+        ] },
+        agy: kea.Quota { at: 99880, windows: [
+            kea.QuotaWindow { label: "Gemini 4 Neon · 5h", remaining: 55, reset: 103600 },
+        ] },
+    }
+    s.desk.usage.chart = kea.UsageChart {
+        labels: ["Mon", "Tue", "Wed"], total: 4200, summary: "4.2k tokens · 3 turns",
+        series: [
+            kea.UsageSeries { name: "Pi", values: [1200, 500, 0] },
+            kea.UsageSeries { name: "Antigravity", values: [1500, 1000, 0] },
+        ],
+        ranked: [kea.UsageRank { name: "example-model", value: 4200, turns: 3 }],
+    }
+    s.desk.live.seed([kea.Session {
+        id: "bee", handle: .Some("bee"), status: "idle", driver: "pi",
+        model: .Some("example-model"), channel: .Some("h"),
+        context_usage: .Some(kea.ContextUsage { source: "exact", used_tokens: 45000, context_window: 100000 }),
+        last_turn_metrics: .Some(kea.TurnMetrics { ttft_ms: .Some(320), turn_total_ms: 1400, tool_calls: 2 }),
+    }], 1)
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "Usage & Quotas") && m5_has(w, "100% left") && m5_has(w, "8% left") && m5_has(w, "1h30m")
+    assert m5_has(w, "cached 6m") && m5_has(w, "reset passed") && !m5_has(w, "94% left")
+    assert m5_has(w, "Gemini 4 Neon · 5h") && m5_has(w, "2m ago")
+    assert m5_has(w, "Tokens by harness") && m5_has(w, "Pi") && m5_has(w, "Antigravity")
+    assert m5_has(w, "Top models") && m5_has(w, "example-model") && m5_has(w, "Totals   4.2k tokens · 3 turns")
+
+    // Language compare mode renders tabular Turns / Avg/turn / Tokens columns.
+    s.desk.usage.dashboard.grouping = .Language
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "Top languages") && m5_has(w, "Turns") && m5_has(w, "Avg/turn")
+
+    // Sessions page renders occupancy list, daemon status, and model rollups.
+    s.desk.usage.dashboard.page = .Sessions
+    s.desk.usage.dashboard.panels = [.Context]
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "Sessions by context occupancy") && m5_has(w, "@bee")
+    assert m5_has(w, "Cant v0.9.0") && m5_has(w, "Active context by model")
+}
+
+test "repl workbench renders syntax-highlighted history, errors, input, and reset confirmation" {
+    let s = m5_demo()
+    s.desk.mode = .Repl
+    s.desk.repl.target = .Some(kea.ReplTarget { room: "h", epoch: "e1", cwd: "/workspace/demo", guest: .Janet })
+    s.desk.repl.history = [
+        kea.ReplEntry { code: "(def fruit 42)", reply: .Some(kea.ReplReply { text: "42", is_error: false }) },
+        kea.ReplEntry { code: "(error \"boom\")", reply: .Some(kea.ReplReply { text: "boom", is_error: true }) },
+    ]
+    s.desk.repl.cursor = .Some(0)
+    s.desk.repl.editor.set_text("(+ fruit 1)")
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "Janet REPL") && m5_has(w, "#orchard · /workspace/demo") && m5_has(w, "1/2")
+    assert m5_has(w, "42") && m5_has(w, "(+ fruit 1)")
+    let .Some(def_tok) = m5_find_exact(w, "def") else { assert false; return }
+    let def_col = w.slab.v.decl.styles[w.slab.v.decl.style[def_tok].to_u64()].color
+    assert def_col != .Some(rgb(s.desk.cfg.active_theme_colors().ink))
+
+    // Error entry shows error marker and text.
+    s.desk.repl.cursor = .Some(1)
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "2/2") && m5_has(w, "! ") && m5_has(w, "boom")
+
+    // ConfirmReset hides untrusted output behind reset card.
+    s.desk.repl.phase = .ConfirmReset
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "Reset REPL for #orchard?") && m5_has(w, "Keeps messages and notes.") && !m5_has(w, "boom")
+}
+
+test "book workbench renders chapter TOC, markdown content, and scratch REPL preview" {
+    let s = m5_demo()
+    s.desk.primary_guest = .Some(.Janet)
+    let _ = s.desk.open_book(0)
+    s.desk.book.repl_pane = true
+    s.desk.book.repl.history = [
+        kea.ReplEntry { code: "(+ 20 22)", reply: .Some(kea.ReplReply { text: "42", is_error: false }) },
+    ]
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "Kea Book ·") && m5_has(w, "Contents")
+    assert m5_has(w, "Janet scratch REPL") && m5_has(w, "42")
+
+    // Switching book guest away from daemon primary shows preview-only indicator.
+    s.desk.book.guest = .PsychoScript
+    m5_paint(mut w, mut s, mut sh)
+    assert m5_has(w, "PsychoScript · preview only") && m5_has(w, "PsychoScript preview")
+
+    // Retheme updates Book's cached colors cleanly.
+    s.desk.cfg.theme_cursor = (s.desk.cfg.theme_cursor + 1) % s.desk.cfg.theme.entries.len()
+    book_layout(mut s)
+    assert s.desk.book.colors == s.desk.cfg.active_theme_colors()
+}

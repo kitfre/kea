@@ -1,0 +1,156 @@
+namespace kea_gui
+
+fn book_layout(mut s: RoomView) {
+    let colors = s.desk.cfg.active_theme_colors()
+    s.desk.book.retheme(colors)
+    let layout = s.desk.book.layout(s.desk.cols, s.desk.rows)
+    if layout.scratch > 0 {
+        repl_pane_layout(mut s.desk.book.repl, layout.scratch.to_u64(), s.desk.rows.to_u64(), .Some(s.desk.book.guest))
+    } else if s.desk.book.repl_focus {
+        repl_pane_layout(mut s.desk.book.repl, s.desk.cols.to_u64(), s.desk.rows.to_u64(), .Some(s.desk.book.guest))
+    }
+}
+
+priv fn book_contents_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, c: kea.ThemeColors) {
+    let count = 0u64
+    let focus = 0u64
+    let cursor = if b.toc { b.cursor } else { b.chapter }
+    for i in 0..b.chapters.len() {
+        if i == 0 || b.chapters[i].section != b.chapters[i - 1].section { count += 1 }
+        if i == cursor { focus = count }
+        count += 1
+    }
+    let visible = std.num.max(1u64, b.page)
+    let first = std.num.min(focus.saturating_sub(visible / 2), count.saturating_sub(visible))
+    let pos = 0u64
+    v.col("toc", ui.Box { w: .Fixed { pt: width_px }, h: .Fill, pad: ui.Insets.all(10.0), gap: 2.0, style: fill(mut v, c.panel) }) { mut v =>
+        label(mut v, "toc-heading", "Contents", if b.toc { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+        for i in 0..b.chapters.len() {
+            let chapter = b.chapters[i]
+            if i == 0 || chapter.section != b.chapters[i - 1].section {
+                if pos >= first {
+                    v.row_ix(pos, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                        label(mut v, "sec", chapter.section, c.sky, 12.0, FONT_BOLD, .Fill)
+                    }
+                }
+                pos += 1
+            }
+            if pos >= first {
+                let selected = i == cursor
+                let lead = if selected && b.toc { "›" } else if i == b.chapter { "•" } else { " " }
+                list_row(mut v, "ch$i", selected, 26.0, c) { mut v =>
+                    label(mut v, "lead", lead, if selected { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+                    label(mut v, "title", chapter.title, if selected { c.mint } else { c.ink }, 13.0,
+                        if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                }
+            }
+            pos += 1
+            if pos >= first + visible { break }
+        }
+    }
+}
+
+priv fn book_page_gui(mut v: ui.View<Msg>, b: kea.Book, c: kea.ThemeColors) {
+    let mark = if !b.hits.is_empty() && b.hits[b.hit].seq == b.chapter { b.row_at(b.hits[b.hit]) } else { b.rows.len() }
+    let end = std.num.min(b.rows.len(), b.top + b.page)
+    v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), style: fill(mut v, c.base) }) { mut v =>
+        for i in b.top..end {
+            let .Body(line) = b.rows[i].content else { continue }
+            let bg = if i == mark { c.highlight } else { c.base }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 4.0, style: fill(mut v, bg) }) { mut v =>
+                label(mut v, "mark", if i == mark { "›" } else { " " }, c.amber, 13.0, FONT_BOLD)
+                rich(mut v, line, c)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+    }
+}
+
+priv fn book_footer_gui(mut v: ui.View<Msg>, b: kea.Book, cols: u64, c: kea.ThemeColors) {
+    if b.searching {
+        v.row("search-bar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "slash", "/", c.mint, 15.0, FONT_BOLD)
+            text_box_view(mut v, "book-search", b.editor, "Search all chapters · Enter to find", true, false, c,
+                cols.saturating_sub(6), 1)
+        }
+        return
+    }
+    let missed = !b.query.is_empty() && b.hits.is_empty()
+    let has_snippets = !b.chapters.is_empty() && !b.chapters[b.chapter].snippets.is_empty()
+    let load = if has_snippets { "s load  " } else { "" }
+    let text = if missed { "No matches · / search again  Esc back" }
+        else if b.toc { "j/k move  Enter open  Tab page  Esc back" }
+        else if !b.hits.is_empty() { "${b.hit + 1}/${b.hits.len()}  n/N next/prev  / search  Esc back" }
+        else if b.docked && cols >= 92 { "j/k scroll  [/] chapter  Tab TOC  t hide  / search  ${load}; REPL  | pane  l lang  Esc" }
+        else if cols >= 78 { "j/k scroll  [/] chapter  t TOC  / search  ${load}; REPL  | pane  l lang  Esc" }
+        else if cols >= 56 { "j/k  [/]  t TOC  /  ${load}; REPL  | pane  l lang  Esc" }
+        else if cols >= 39 { "t TOC  /  ; REPL  | pane  l lang  Esc" }
+        else { "t TOC  /  ; REPL  l lang  Esc" }
+    footer_bar(mut v, if missed { text } else { "" }, text, c)
+}
+
+priv fn book_scratch_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, height_px: f32, cell: f32, preview: Option<kea.ReplGuest>, c: kea.ThemeColors) {
+    let guest = b.guest
+    if b.repl.phase is .ConfirmReset {
+        v.col("scratch-reset", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 8.0, style: fill(mut v, c.base) }) { mut v =>
+            panel_header(mut v, "Reset ${guest.label()} scratch?", "", "Confirm", c.amber, c)
+            v.col("body", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 6.0, style: fill(mut v, c.panel) }) { mut v =>
+                label(mut v, "l1", "Clears scratch bindings and history.", c.ink)
+                label(mut v, "l2", "Room REPL unchanged.", c.mint, 14.0, FONT_BOLD)
+            }
+            footer_bar(mut v, "y reset   Esc cancel", "", c)
+        }
+        return
+    }
+    draw_repl_pane_gui(mut v, "book-scratch", b.repl, width_px, height_px, cell, "", .Some(guest), preview, b.repl_focus, c)
+}
+
+priv fn book_reader_gui(mut v: ui.View<Msg>, b: kea.Book, reader_px: f32, rail_px: f32, cell: f32, preview: Option<kea.ReplGuest>, c: kea.ThemeColors) {
+    let drawer = b.toc && !b.docked
+    let chapter_title = if b.chapters.is_empty() { "Kea Book" } else if drawer { "Contents" } else { b.chapters[b.chapter].title }
+    let badge_text = if preview.is_some() { "${b.guest.label()} preview" }
+        else if drawer || b.chapters.is_empty() { b.guest.label() }
+        else { "${b.guest.label()} · ${b.chapter + 1}/${b.chapters.len()}" }
+    let reader_cols = std.num.max(20u64, (reader_px / cell).to_u64())
+    v.col("reader", ui.Box { w: .Fill, h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        panel_header(mut v, "Kea Book · $chapter_title",
+            if b.chapters.is_empty() { "" } else { b.chapters[b.chapter].section },
+            badge_text, if preview.is_some() { c.amber } else { c.mint }, c)
+        v.row("content", ui.Box { h: .Fill }) { mut v =>
+            if b.docked || drawer {
+                book_contents_gui(mut v, b, if drawer { reader_px } else { rail_px }, c)
+                if !drawer {
+                    v.rect("toc-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, c.highlight) })
+                }
+            }
+            if !drawer { book_page_gui(mut v, b, c) }
+        }
+        book_footer_gui(mut v, b, reader_cols, c)
+    }
+}
+
+fn draw_book(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let b = s.desk.book
+    let preview = s.desk.book_preview()
+    let split = b.repl_pane && s.desk.cols >= kea.BOOK_DOCK
+    let rail_px = if !b.docked { 0.0 } else if split { 220.0 } else { 256.0 }
+    if !split {
+        if b.repl_focus {
+            book_scratch_gui(mut v, b, s.size.w, s.size.h, s.cell, preview, c)
+        } else {
+            book_reader_gui(mut v, b, s.size.w, rail_px, s.cell, preview, c)
+        }
+        return
+    }
+    let scratch_px = std.num.max(260.0f32, (s.size.w - rail_px) * 0.42)
+    let reader_px = std.num.max(240.0f32, s.size.w - scratch_px - 1.0)
+    v.row("book", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        book_reader_gui(mut v, b, reader_px, rail_px, s.cell, preview, c)
+        v.rect("split-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, if b.repl_focus { c.mint } else { c.highlight }) })
+        v.col("scratch-col", ui.Box { w: .Fixed { pt: scratch_px }, h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+            book_scratch_gui(mut v, b, scratch_px, s.size.h, s.cell, preview, c)
+        }
+    }
+}
