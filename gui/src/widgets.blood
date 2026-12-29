@@ -87,7 +87,7 @@ fn page_start(cursor: u64, total: u64, count: u64) -> u64 {
     std.num.min(cursor.saturating_sub(count / 2), total.saturating_sub(count))
 }
 
-priv fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, active: bool, multiline: bool,
+fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, active: bool, multiline: bool,
                  c: kea.ThemeColors, cols: u64 = 0, max_rows: u64 = 6) {
     let cell = v.measure_text("MMMMMMMMMM", ui.Font.sized(FONT_SIZE, FONT_REGULAR)) / 10.0
     let width = if cols > 0 { cols } else { std.num.max(1.0f32, (v.width() - 64.0) / cell).to_u64() }
