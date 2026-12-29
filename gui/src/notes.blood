@@ -191,7 +191,7 @@ priv fn draw_note_editor(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                 v.on_click(stroke(terminal.KEY_TAB))
             }
         }
-        text_box_view(mut v, "editor", n.editor, placeholder, n.work is .Idle, true, c, cols, max_rows)
+        text_box_view(mut v, "editor", n.editor, placeholder, TextBoxOpts { active: n.work is .Idle, multiline: true, cols, max_rows }, c)
     }
 }
 
@@ -234,7 +234,7 @@ fn draw_notes(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                 v.row("spinoff-bar", ui.Box { pad: ui.Insets.xy(10.0, 6.0), gap: 8.0, align: .Center, style: bar }) { mut v =>
                     label(mut v, "lead", lead, c.mint, 14.0, FONT_BOLD)
                     v.col("input", ui.Box {}) { mut v =>
-                        text_box_view(mut v, "sub-name", n.editor, "name", true, false, c, box_cols)
+                        text_box_view(mut v, "sub-name", n.editor, "name", TextBoxOpts { active: true, cols: box_cols }, c)
                     }
                 }
                 draw_notes_list(mut v, s, visible, c)

@@ -287,7 +287,7 @@ priv fn draw_slot_form(mut v: ui.View<Msg>, s: RoomView, f: kea.SlotForm, c: kea
                         label(mut v, "text", f.fields[i].label, if active { c.mint } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR })
                     }
                     v.col("input", ui.Box {}) { mut v =>
-                        text_box_view(mut v, "field$i", f.fields[i].input, f.fields[i].label, active, false, c, field_cols)
+                        text_box_view(mut v, "field$i", f.fields[i].input, f.fields[i].label, TextBoxOpts { active, cols: field_cols }, c)
                     }
                 }
             }
@@ -336,7 +336,7 @@ priv fn draw_overlays(mut v: ui.View<Msg>, s: RoomView, e: kea.OverlayEditor, c:
                         label(mut v, "plus", "+", c.mint, 14.0, FONT_BOLD)
                         badge(mut v, "seed", "[seed]", c.mint, c.base)
                         v.col("input", ui.Box {}) { mut v =>
-                            text_box_view(mut v, "overlay-path", e.input, "Relative path", true, false, c, cols.saturating_sub(16))
+                            text_box_view(mut v, "overlay-path", e.input, "Relative path", TextBoxOpts { active: true, cols: cols.saturating_sub(16) }, c)
                         }
                     }
                 } else if count == 0 {

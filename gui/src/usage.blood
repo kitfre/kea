@@ -41,8 +41,6 @@ priv fn usage_panel_rows(d: kea.Desk) -> (u64, u64) {
 fn usage_layout(mut s: RoomView) {
     let d = s.desk
     s.desk.usage.cursor = std.num.min(d.usage.cursor, d.live.agents.len().saturating_sub(1))
-    s.desk.usage.viewport.columns = s.desk.cols.to_u64()
-    s.desk.usage.viewport.rows = s.desk.rows.to_u64()
     let page = std.num.max(4u64, ((s.size.h - HEADER - 64.0) / LINE).to_u64())
     let (total, focus_row) = usage_panel_rows(s.desk)
     s.desk.usage.scroll.height = page

@@ -72,8 +72,7 @@ priv fn book_footer_gui(mut v: ui.View<Msg>, b: kea.Book, cols: u64, c: kea.Them
     if b.searching {
         v.row("search-bar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
             label(mut v, "slash", "/", c.mint, 15.0, FONT_BOLD)
-            text_box_view(mut v, "book-search", b.editor, "Search all chapters · Enter to find", true, false, c,
-                cols.saturating_sub(6), 1)
+            text_box_view(mut v, "book-search", b.editor, "Search all chapters · Enter to find", TextBoxOpts { active: true, cols: cols.saturating_sub(6), max_rows: 1 }, c)
         }
         return
     }

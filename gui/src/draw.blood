@@ -1,46 +1,60 @@
 namespace kea_gui
 
-// Don't dispatch an invisible confirmation while the remaining surfaces
-// are being ported. Each page/overlay joins this router with its renderer.
-fn pending(d: kea.Desk) -> bool {
-    if d.confirm_quit { return false }
-    if covered(d) && !d.voice.recording() { return true }
-    return match d.mode {
-        .Ask | .Usage | .Slots | .Notes | .Board | .Repl | .Book => true,
-        .Config => !(d.cfg.tab is .Room | .Prompts | .Skills) || d.projects.detail.is_some() || d.cfg.hook_panel.is_some(),
-        _ => false,
-    }
-}
-
 fn draw(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     let c = s.desk.cfg.active_theme_colors()
-    let stage = s.desk.stage(s.desk.cols)
+    let d = s.desk
+    let full_ext = d.runner.panel is .Some(content) && content.full_page && d.approval.is_none()
     v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
-        match stage {
-            .Channels => channels(mut v, s, true, c),
-            .ContextOnly => context(mut v, s, true, c),
-            .ConfigPage => room_settings(mut v, s, c),
-            .ThreeCol | .SplitLeft | .SplitRight | .Conversation => {
-                v.row("workspace", ui.Box.fill()) { mut v =>
-                    if s.left { channels(mut v, s, false, c) }
-                    v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
-                        if s.desk.room is .Some(room) { conversation(mut v, s, room, c) }
+        if !full_ext {
+            if d.approval.is_some() { draw_approval(mut v, s, c) }
+            else if d.compaction.inspector.is_some() { draw_checkpoint(mut v, s, c) }
+            else if d.colon.is_some() { draw_colon(mut v, s, c) }
+            else {
+                let stage = d.stage(d.cols)
+                match stage {
+                    .BookPage => draw_book(mut v, s, c),
+                    .ConfigPage => draw_config_full(mut v, s, c),
+                    .UsagePage => draw_usage(mut v, s, c),
+                    .ReplPage => draw_repl(mut v, s, c),
+                    .NotesPage => draw_notes(mut v, s, c),
+                    .BoardPage => draw_board(mut v, s, c),
+                    .SlotsPage => draw_slots(mut v, s, c),
+                    .AskPage => draw_ask(mut v, s, c),
+                    .Channels => channels(mut v, s, true, c),
+                    .ContextOnly => context(mut v, s, true, c),
+                    .ThreeCol | .SplitLeft | .SplitRight | .Conversation => {
+                        if d.quick_chat() {
+                            draw_ask(mut v, s, c)
+                        } else {
+                            v.row("workspace", ui.Box.fill()) { mut v =>
+                                if s.left { channels(mut v, s, false, c) }
+                                v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+                                    if d.room is .Some(room) { conversation(mut v, s, room, c) }
+                                }
+                                if d.peek_split(d.cols) { draw_peek_split(mut v, s, c) }
+                                if s.context { context(mut v, s, false, c) }
+                            }
+                        }
                     }
-                    if s.context { context(mut v, s, false, c) }
                 }
+                if d.peek_visible() && !d.peek_split(d.cols)
+                    && stage is .ThreeCol | .SplitLeft | .SplitRight | .Conversation {
+                    draw_peek_overlay(mut v, s, c)
+                }
+                if d.mode is .PickModel { model_picker(mut v, s, c) }
+                if d.mode is .SpawnAgent { spawn_form(mut v, s, c) }
             }
-            _ => {}
         }
-        if s.desk.mode is .PickModel { model_picker(mut v, s, c) }
-        if s.desk.mode is .SpawnAgent { spawn_form(mut v, s, c) }
-        if s.desk.confirm_quit {
+        if d.confirm_quit {
             modal_frame(mut v, "quit", "Discard drafts and quit?", 390.0, 115.0, c) { mut v =>
                 footer_bar(mut v, "", "y quit   n / Esc cancel", c)
             }
-        } else if pending(s.desk) {
-            modal_frame(mut v, "pending", "View not available yet", 390.0, 115.0, c) { mut v =>
-                footer_bar(mut v, "", "Esc back", c)
-            }
+        } else if d.reset.is_some() {
+            draw_reset(mut v, s, c)
+        } else if !(d.runner.phase is .Closed) && d.approval.is_none() {
+            draw_ext_runner(mut v, s, c)
+        } else if d.line.is_some() {
+            draw_command_line(mut v, s, c)
         }
     }
     bind_keyboard(mut v, s.desk)

@@ -46,7 +46,14 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
 }
 
 fn RoomView.pulsing(s: RoomView) -> bool {
-    if s.desk.voice.recording() { return true }
+    if s.desk.voice.recording() || s.desk.voice.job.is_some() { return true }
+    if !s.desk.online { return false }
+    if s.desk.projects.busy() { return true }
+    let stage = s.desk.stage(s.desk.cols)
+    if (s.left || stage is .UsagePage || (stage is .AskPage && s.desk.ask.surface is .Channel { .. } && s.desk.cols >= 100))
+        && (!s.desk.nav.working.is_empty() || s.desk.quick_busy()) {
+        return true
+    }
     let id = s.desk.id()
     for a in s.desk.live.agents {
         if a.session.channel is .Some(room) && room == id && (kea.busy_status(a.session.status) || s.now < a.finished_until) { return true }

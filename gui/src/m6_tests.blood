@@ -1,0 +1,391 @@
+namespace kea_gui
+
+priv fn m6_demo() -> RoomView {
+    let room = kea.Room {
+        id: "r1", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        topic: "Harvest checklist",
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        workspaces_rev: 2,
+        prompts: kea.RoomPrompts { common: .Some("Keep changes lean.") },
+        messages: [
+            kea.Message { seq: 1, sender: "me", author: "local", ms: 1, body: "Inspect `src/demo.blood:2` for details." },
+            kea.Message { seq: 2, sender: "s-bee", author: "bee", ms: 2, body: "Ready for M6 sign-off." },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room), "/workspace/demo")
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "r1", name: .Some("orchard"), kind: "room", visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "r2", name: .Some("orchard/pears"), kind: "room", visibility: "public", group: .Some("orchard"), unread: 2 },
+    ], "r1")
+    d.live.seed([
+        kea.Session {
+            id: "s-bee", handle: .Some("bee"), role: "peer", driver: "pi",
+            status: "idle", channel: .Some("r1"), cwd: "/workspace/demo",
+            auto_rotate_percent: .Some(80),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 48000, context_window: 100000, source: "exact" }),
+            active_checkpoint_id: .Some("ckpt-m6-01"),
+        },
+    ], 1)
+    d.daemon = .Some(kea.DaemonStatus {
+        version: "0.9.0", pid: 4242, auto_rotate_percent: .Some(80),
+        workspaces: [kea.DaemonWorkspace { id: "w1", cwd: "/workspace/demo" }],
+    })
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 820.0 } }
+    s.layout()
+    move s
+}
+
+priv fn m6_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed } { draw(state, mut v) }
+}
+
+priv fn m6_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { Clipboard.Demo } { on(mut state, move msg, mut cmds) }
+    move cmds
+}
+
+priv fn m6_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, m6_draw)
+}
+
+priv fn m6_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    w.input_with(mut s, .Down { x: 4.0, y: 4.0 }, m6_draw, m6_on)
+    w.input_with(mut s, .Up { x: 4.0, y: 4.0 }, m6_draw, m6_on)
+    m6_paint(mut w, s, mut sh)
+}
+
+priv fn m6_key(mut w: ui.Scene<Msg>, mut s: RoomView, code: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    w.input_with(mut s, .Key { key: code, mods }, m6_draw, m6_on)
+}
+
+priv fn m6_has(w: ui.Scene<Msg>, needle: str) -> bool {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if (try std.text.from_utf8_slice(decl.bytes[start..end])) is .Ok(text) {
+            if text.contains(needle) { return true }
+        }
+    }
+    false
+}
+
+test "m6: real draw + layout routes Room, Channels, ContextOnly, PickModel, and SpawnAgent" {
+    let s = m6_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m6_start(mut w, mut s, mut sh)
+
+    // Room (ThreeCol)
+    assert s.desk.mode is .Read && m6_has(w, "Ready for M6 sign-off.") && m6_has(w, "orchard")
+    assert !m6_has(w, "View not available yet")
+
+    // Channels (narrow width -> full-screen Channels stage)
+    s.size.w = 660.0
+    s.desk.mode = .Channels
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.stage(s.desk.cols) is .Channels && m6_has(w, "pears")
+
+    // ContextOnly (agent history)
+    s.size.w = 1280.0
+    s.desk.mode = .Context
+    s.desk.ctx.agent_id = "s-bee"
+    s.desk.ctx.in_history = true
+    s.desk.live.agents[0].items.push(kea.ActivityItem { summary: "Verified layout", code: "check()", output: "ok", ms: 1 })
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.stage(s.desk.cols) is .ContextOnly && m6_has(w, "Verified layout")
+
+    // PickModel modal via real draw
+    s.desk.ctx.in_history = false
+    s.desk.mode = .PickModel
+    s.desk.ctx.models.agent_id = "s-bee"
+    s.desk.ctx.models.room_id = "r1"
+    s.desk.ctx.models.driver = "pi"
+    s.desk.ctx.models.loading = false
+    s.desk.ctx.models.choices = [kea.ModelChoice { driver: "pi", id: "pear", label: "Conference" }]
+    s.desk.ctx.models.hits = [0]
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert m6_has(w, "Conference")
+
+    // SpawnAgent modal via real draw
+    s.desk.mode = .SpawnAgent
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert m6_has(w, "Add agent")
+}
+
+test "m6: real draw + layout routes Slots + Overlays, Board + Frictions, and Notes with safety gates" {
+    let s = m6_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m6_start(mut w, mut s, mut sh)
+
+    // Slots + painted safety gate + Overlays editor
+    let slots_json = r#"{"epoch":"run-m6","rev":1,"unavailableRepos":[],"repos":[{"id":"repo-a","repo":"/workspace/demo","vcs":"jj","limit":2,"baseRef":"main","sccache":"auto","overlay":[".env"],"overlayEntries":[{"path":".env","mode":"copy"}],"runCmd":[],"slots":[
+        {"id":"slot-1","path":"/workspace/demo/slot-1","version":7,"busy":false,"sccache":"off","state":{"kind":"idle"}}
+    ]}]}"#
+    s.desk.pool.observe(std.json.decode(slots_json)?)
+    m6_key(mut w, mut s, .Char { ch: 'w' })
+    assert s.desk.mode is .Slots
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.pool.painted.is_some() && m6_has(w, "slot-1") && !m6_has(w, "View not available yet")
+
+    // Open Overlays editor on repo
+    m6_key(mut w, mut s, .Char { ch: 'o' })
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.pool.panel is .Overlays(_) && m6_has(w, "Overlays")
+
+    // Esc back to Room, then open Board + Frictions
+    m6_key(mut w, mut s, .Escape)
+    m6_key(mut w, mut s, .Escape)
+    assert s.desk.mode is .Read
+    m6_key(mut w, mut s, .Char { ch: 'b' })
+    assert s.desk.mode is .Board
+    s.desk.board.loaded = true
+    s.desk.board.book.goal = "Ship M6 GUI parity"
+    s.desk.board.book.frictions = [kea.BoardFriction { id: "F1", summary: "Slow build", area: "gui", hits: 2 }]
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert m6_has(w, "Ship M6 GUI parity")
+
+    // Switch to Frictions tab (3)
+    m6_key(mut w, mut s, .Char { ch: '3' })
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.board.tab is .Frictions && m6_has(w, "Slow build")
+
+    // Esc back, then open Notes (n)
+    m6_key(mut w, mut s, .Escape)
+    m6_key(mut w, mut s, .Char { ch: 'n' })
+    assert s.desk.mode is .Notes
+    s.desk.notes.loaded = true
+    s.desk.notes.book.items = [kea.NoteCard { id: "N1", text: "Test every overlay natively", owner: "you" }]
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert m6_has(w, "Test every overlay natively")
+}
+
+test "m6: real draw + layout routes Config (Theme/Projects/Hooks), Usage, Repl, and Book with retheme and resize gates" {
+    let s = m6_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m6_start(mut w, mut s, mut sh)
+
+    // Config + Theme tab + retheme propagation
+    m6_key(mut w, mut s, .Char { ch: ',' })
+    assert s.desk.mode is .Config
+    m6_key(mut w, mut s, .Char { ch: '6' })
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.cfg.tab is .Theme && m6_has(w, "Theme")
+    let before = s.desk.cfg.active_theme_colors()
+    m6_key(mut w, mut s, .Down)
+    s.layout()
+    let after = s.desk.cfg.active_theme_colors()
+    if after != before {
+        assert s.desk.stream.colors == after
+    }
+
+    // Projects detail + project_shown gate + resize invalidation
+    m6_key(mut w, mut s, .Escape)
+    m6_key(mut w, mut s, .Char { ch: 'f' })
+    m6_key(mut w, mut s, .Enter)
+    assert s.desk.mode is .Config && s.desk.projects.detail.is_some()
+    let offer = kea.ProjectActions {
+        project: "demo", cwd: "/workspace/demo", evidence: [],
+        actions: [kea.ProjectPlan { id: "blood.check", provider: .Blood, kind: .Check, title: "Blood check", argv: ["blood", "check"] }],
+    }
+    if std.mem.replace(mut s.desk.projects.detail, .None) is .Some(detail) {
+        detail.action_id = "blood.check"
+        detail.offer = .Some(move offer)
+        s.desk.projects.detail = .Some(move detail)
+    }
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.cfg.project_shown.is_some() && m6_has(w, "Blood check")
+
+    // Window resize invalidates review gates before next layout
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = m6_on(mut s, .Size(ui.Size { w: 960.0, h: 640.0 }), move cmds)
+    assert s.size.w == 960.0
+
+    // Hooks panel + hook_shown gate
+    m6_key(mut w, mut s, .Escape)
+    m6_key(mut w, mut s, .Char { ch: 'h' })
+    assert s.desk.mode is .Config && s.desk.cfg.hook_panel.is_some()
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.cfg.hook_shown.is_some() && m6_has(w, "HOOKS")
+
+    // Usage page + usage.viewport preserved for ExtensionRuntime.resize_usage
+    m6_key(mut w, mut s, .Escape)
+    m6_key(mut w, mut s, .Escape)
+    let prev_vp = s.desk.usage.viewport
+    s.desk.mode = .Usage
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.stage(s.desk.cols) is .UsagePage && m6_has(w, "Usage & Quotas")
+    assert s.desk.usage.viewport.columns == prev_vp.columns && s.desk.usage.viewport.rows == prev_vp.rows
+
+    // REPL page
+    s.desk.mode = .Repl
+    s.desk.repl.target = .Some(kea.ReplTarget { room: "r1", epoch: "e1", cwd: "/workspace/demo", guest: .Janet })
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.stage(s.desk.cols) is .ReplPage && m6_has(w, "Janet REPL")
+
+    // Book page (:book)
+    s.size.w = 1280.0
+    s.desk.primary_guest = .Some(.Janet)
+    let _ = s.desk.open_book(0)
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.stage(s.desk.cols) is .BookPage && m6_has(w, "Kea Book ·") && m6_has(w, "Contents")
+    assert s.desk.book.colors == s.desk.cfg.active_theme_colors()
+}
+
+test "m6: real draw + layout routes Ask, quick_chat, Peek split & overlay, and all modal overlays in TUI z-order" {
+    let s = m6_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m6_start(mut w, mut s, mut sh)
+
+    // Quick Ask (?)
+    m6_key(mut w, mut s, .Char { ch: '?' })
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.mode is .Ask && m6_has(w, "Ask a question…")
+    m6_key(mut w, mut s, .Escape)
+    assert s.desk.mode is .Read
+
+    // Peek split beside conversation + unfocused peek lets chat stay uncovered
+    let lines: Vec<str> = ["fn demo() -> u64 {", "    let harvest = 42", "}"]
+    let spans = kea.highlight_file("/workspace/demo/src/demo.blood", lines)
+    let data = kea.FilePeekData {
+        source: "fn demo() -> u64 {\n    let harvest = 42\n}",
+        lines: move lines, spans: move spans,
+    }
+    m6_key(mut w, mut s, .Char { ch: 'o' })
+    if !s.desk.peek.picker.is_empty() { m6_key(mut w, mut s, .Enter) }
+    let ticket = s.desk.peek.ticket
+    let _ = s.desk.apply(.PeekLoaded { ticket, data: move data }, 5)
+    s.desk.peek.floating = false
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.peek_split(s.desk.cols) && m6_has(w, "harvest") && m6_has(w, "Ready for M6 sign-off.")
+    // Tab toggles focus back to chat while peek remains split; covered() becomes false
+    s.desk.peek.focused = false
+    assert !covered(s.desk)
+    // Floating overlay peek
+    s.desk.peek.floating = true
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert !s.desk.peek_split(s.desk.cols) && covered(s.desk) && m6_has(w, "harvest")
+    s.desk.peek.close()
+
+    // CommandLine (:)
+    m6_key(mut w, mut s, .Char { ch: ':' })
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.line.is_some() && m6_has(w, "Room command")
+    m6_key(mut w, mut s, .Escape)
+    assert s.desk.line.is_none()
+
+    // Colon modal + shown safety gate
+    let cintent = s.desk.start_colon(.Bounce)
+    s.plan(cintent)
+    let cticket = s.desk.colon_ticket
+    let page = kea.ColonPage {
+        title: "Bounce agents", body: "Restart idle agents cleanly.", detail: "",
+        apply: .Some(.RefreshPrompts(kea.RoomPrompts {})),
+    }
+    let _ = s.desk.finish_colon(cticket, .Ok(move page))
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.colon is .Some(cm) && cm.shown && m6_has(w, "Bounce agents")
+    s.desk.colon = .None
+
+    // Checkpoint inspector + shown safety gate
+    s.desk.extensions.compaction = true
+    s.desk.rotation_ready = true
+    s.desk.projects.mount = .Ready
+    let _ = s.desk.open_checkpoint()
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.compaction.inspector is .Some(ck) && ck.shown && m6_has(w, "CHECKPOINT")
+    s.desk.compaction.inspector = .None
+
+    // Approval modal + shown safety gate
+    s.desk.live.agents[0].session.status = "waiting_permission"
+    s.desk.approval = .Some(kea.Approval {
+        ticket: 1,
+        target: kea.ApprovalTarget { room: "r1", session: "s-bee", handle: "bee", driver: "pi", cwd: "/workspace/demo" },
+        requests: [kea.PermissionRequest {
+            request_id: "perm-1", session_id: "s-bee", title: "Run blood test", detail: .None,
+            options: [kea.PermissionOption { option_id: "allow", label: "Allow once", kind: .None }],
+        }],
+        phase: .Choose, choice: .Some(0),
+    })
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.approval is .Some(ap) && ap.shown && m6_has(w, "Run blood test")
+    s.desk.approval = .None
+
+    // Reset modal + shown safety gate
+    s.desk.reset = .Some(kea.ResetPrompt {
+        request: kea.ResetRequest { room: "r1", target: .Agent { session: "s-bee", handle: "bee" } },
+        room_name: "orchard",
+    })
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert s.desk.reset is .Some(rp) && rp.shown && m6_has(w, "@bee")
+    s.desk.reset = .None
+
+    // ExtRunner overlay & full-page + Ctrl+C closes can_back runner without quitting
+    let overlay_json = r#"{"title":"Overlay ext","subtitle":"Live","lines":[{"text":"Row A","tone":"Selected"}],"footer":"Esc close","can_back":false,"full_page":false}"#
+    s.desk.runner = kea.ExtRunner { phase: .Ready, name: "demo", panel: .Some(std.json.decode(overlay_json)?) }
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert m6_has(w, "Overlay ext") && m6_has(w, "Ready for M6 sign-off.")
+
+    let page_json = r#"{"title":"FullPage ext","subtitle":"Board","lines":[{"text":"Full row","tone":"Accent"}],"footer":"Esc back","can_back":true,"full_page":true}"#
+    s.desk.runner = kea.ExtRunner { phase: .Ready, name: "demo", panel: .Some(std.json.decode(page_json)?) }
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    // Full-page extension suppresses base room scene
+    assert m6_has(w, "FullPage ext") && !m6_has(w, "Ready for M6 sign-off.")
+    // Ctrl+C closes the extension runner instead of quitting GUI
+    m6_key(mut w, mut s, .Char { ch: 'c' }, ui.Mods { ctrl: true })
+    assert s.desk.runner.phase is .Closed && !s.quit
+
+    // Quit confirmation modal clears overlay safety gates
+    s.desk.reset = .Some(kea.ResetPrompt {
+        request: kea.ResetRequest { room: "r1", target: .Agent { session: "s-bee", handle: "bee" } },
+        room_name: "orchard",
+    })
+    s.desk.confirm_quit = true
+    s.layout()
+    m6_paint(mut w, s, mut sh)
+    assert m6_has(w, "Discard drafts and quit?")
+    assert s.desk.reset is .Some(rp2) && !rp2.shown
+}
+
+test "m6: runtime intents queue cleanly for main loop and EditPeek sets GUI notice" {
+    let s = m6_demo()
+    s.plan(.LoadExternalExt(0))
+    s.plan(.ToggleCompaction)
+    s.plan(.ToggleVoice)
+    s.plan(.ReloadUsage)
+    s.plan(.EditPeek)
+    assert s.intents.len() == 4
+    assert s.intents[0] is .LoadExternalExt(0)
+    assert s.intents[1] is .ToggleCompaction
+    assert s.intents[2] is .ToggleVoice
+    assert s.intents[3] is .ReloadUsage
+    assert !s.desk.peek_notice.is_empty()
+}

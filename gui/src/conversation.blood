@@ -91,7 +91,7 @@ fn search(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
     let count = q.visible.len()
     let scope = if q.room_only { "this room" } else { "all rooms" }
     v.row("query", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-        text_box_view(mut v, "search", q.query, "Search messages…", true, false, c, d.stream.width.saturating_sub(14))
+        text_box_view(mut v, "search", q.query, "Search messages…", TextBoxOpts { active: true, cols: d.stream.width.saturating_sub(14) }, c)
         label(mut v, "scope", "$count · $scope", c.sky, 12.0)
         v.on_click(stroke(terminal.KEY_TAB))
     }
@@ -147,10 +147,10 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
     if d.mode is .Search { search(mut v, d, c) }
     activity(mut v, s, c)
     v.col("compose", ui.Box { pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
-        if d.mode is .Promote { text_box_view(mut v, "promote", d.ask.name, "Private room name", true, false, c, d.stream.width) }
+        if d.mode is .Promote { text_box_view(mut v, "promote", d.ask.name, "Private room name", TextBoxOpts { active: true, cols: d.stream.width }, c) }
         else if d.voice.recording() { label(mut v, "voice", "● Voice · ${d.voice.preview}", c.rose) }
         else {
-            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", d.mode is .Write, true, c, d.stream.width + 1, s.input_rows)
+            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c)
             v.on_click(.Compose)
         }
     }

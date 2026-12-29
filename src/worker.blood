@@ -67,17 +67,22 @@ fn LoadExternalExt.load(job: LoadExternalExt) -> ExternalExtLoaded needs { std.s
     ExternalExtLoaded { ticket: job.ticket, policy: job.policy, reply: move reply }
 }
 
-fn external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.Channel<ExternalExtLoaded>, waker: terminal.Waker)
-    needs { std.sys.Fs, std.os.Libc, terminal.TermWakeSys, kea_host.Wasm } {
+pub fn run_external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.Channel<ExternalExtLoaded>, wake: || -> ())
+    needs { std.sys.Fs, std.os.Libc, kea_host.Wasm } {
     loop {
         let job = try { loads.recv()? } catch { std.sync.ChannelClosed => break }
         if loads.is_closed() { break }
         let result = job.load()
         match results.try_send(move result) {
-            .Ok(_) => { let _ = waker.wake() },
+            .Ok(_) => wake(),
             .Err(.Closed { item }) | .Err(.Full { item }) => ExternalExtLoaded.discard(move item),
         }
     }
+}
+
+fn external_worker(loads: std.sync.Channel<LoadExternalExt>, results: std.sync.Channel<ExternalExtLoaded>, waker: terminal.Waker)
+    needs { std.sys.Fs, std.os.Libc, terminal.TermWakeSys, kea_host.Wasm } {
+    run_external_worker(loads, results) { let _ = waker.wake() }
 }
 
 // The guest never supplies a destination. Only the worker can open the

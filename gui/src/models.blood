@@ -28,7 +28,7 @@ fn model_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
         if d.model_target() is .Some(idx) {
             let sess = d.live.agents[idx].session
             label(mut v, "target", "@${kea.agent_handle(sess)} · ${sess.driver}", c.sky)
-            if !p.confirm { text_box_view(mut v, "filter", p.query, "Model or harness…", true, false, c, ((MODEL_WIDTH - 64.0) / s.cell).to_u64()) }
+            if !p.confirm { text_box_view(mut v, "filter", p.query, "Model or harness…", TextBoxOpts { active: true, cols: ((MODEL_WIDTH - 64.0) / s.cell).to_u64() }, c) }
             if p.loading { label(mut v, "loading", "Loading model catalog…", c.soft) }
             else if p.hits.is_empty() { label(mut v, "empty", "No matching models", c.soft) }
             else if s.model_review() is .Some(review) {
@@ -79,10 +79,10 @@ fn spawn_form(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
         }
         v.on_click(.SpawnField(1))
         let hint = if role == "steward" { s.desk.ask.profile.handle } else { "Handle (optional)" }
-        text_box_view(mut v, "handle", ctx.spawn_handle, hint, ctx.spawn_field == 2, false, c, cols)
+        text_box_view(mut v, "handle", ctx.spawn_handle, hint, TextBoxOpts { active: ctx.spawn_field == 2, cols }, c)
         v.on_click(.SpawnField(2))
         let task = if ctx.spawn_repo.is_some() { "Slot task (required)" } else { "Slot task (blank: mounted)" }
-        text_box_view(mut v, "task", ctx.spawn_task, task, ctx.spawn_field == 3, false, c, cols)
+        text_box_view(mut v, "task", ctx.spawn_task, task, TextBoxOpts { active: ctx.spawn_field == 3, cols }, c)
         v.on_click(.SpawnField(3))
         label(mut v, "cwd", ui.tokens.fit(ctx.spawn_repo ?? s.desk.project_dir(), cols, .Middle), c.soft, 12.0)
         footer_bar(mut v, ctx.notice, "←→ pick   Tab next   Enter start   Esc back", c)

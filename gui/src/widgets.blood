@@ -87,23 +87,30 @@ fn page_start(cursor: u64, total: u64, count: u64) -> u64 {
     std.num.min(cursor.saturating_sub(count / 2), total.saturating_sub(count))
 }
 
-fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, active: bool, multiline: bool,
-                 c: kea.ThemeColors, cols: u64 = 0, max_rows: u64 = 6) {
+@derive(Copy)
+struct TextBoxOpts {
+    active: bool = false,
+    multiline: bool = false,
+    cols: u64 = 0,
+    max_rows: u64 = 6,
+}
+
+fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, opts: TextBoxOpts, c: kea.ThemeColors) {
     let cell = v.measure_text("MMMMMMMMMM", ui.Font.sized(FONT_SIZE, FONT_REGULAR)) / 10.0
-    let width = if cols > 0 { cols } else { std.num.max(1.0f32, (v.width() - 64.0) / cell).to_u64() }
+    let width = if opts.cols > 0 { opts.cols } else { std.num.max(1.0f32, (v.width() - 64.0) / cell).to_u64() }
     let text = input.text()
     let lines = kea.wrap_editor_lines(text, width)
     let caret = input.caret()
     let row = kea.caret_visual_row(lines, caret, width)
-    let count = if multiline { std.num.min(lines.len(), max_rows) } else { 1u64 }
+    let count = if opts.multiline { std.num.min(lines.len(), opts.max_rows) } else { 1u64 }
     let start = page_start(row, lines.len(), count)
-    let style = v.style(ui.Style { bg: .Some(rgb(c.base)), border: .Some(rgb(if active { c.mint } else { c.highlight })),
+    let style = v.style(ui.Style { bg: .Some(rgb(c.base)), border: .Some(rgb(if opts.active { c.mint } else { c.highlight })),
         border_w: 1.0, radius: 7.0, clip_children: true })
     v.col(key, ui.Box { pad: ui.Insets.xy(10.0, 7.0), style }) { mut v =>
         for i in start..start + count {
             let line = lines[i]
             v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
-                if active && i == row {
+                if opts.active && i == row {
                     label(mut v, "before", text[line.start..caret], c.ink)
                     v.rect("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: fill(mut v, c.mint) })
                     label(mut v, "after", text[caret..line.end], c.ink)

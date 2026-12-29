@@ -17,7 +17,7 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
         let remote = Client { socket: "http://localhost:7420", handle: "you", session: "kea-you" }
         project_loop(remote, sink, waker, answers)
         assert sink.try_recv() is .Err(.Empty)
-        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let adapter = ProjectAdapter { client, sink, answers }
         let (fd, peer) = std.sys.Unix.pair_nonblocking()?
         defer std.os.close_quiet(move fd)
         defer std.os.close_quiet(move peer)
@@ -36,16 +36,16 @@ test "project adapter: pipelined ack and calls keep their IDs; missing caller an
         std.sys.Net.send(peer, wire)?
         let ack = adapter.frame(fd, mut pending, true)?
         let mount = ProjectMount.Offline
-        let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
+        let .Some(ready) = adapter.attached(mut mount, "fixture", ack) { let _ = waker.wake() } else { assert false; return }
         assert !ready.rotation && !ready.guest && sink.try_recv() is .Ok(.ProjectMount(.Ready))
         let unnegotiated = adapter.response(.GuestPolicyV1 {
             call_id: "guest", role: .Peer, driver: "pi", available: [.Janet, .Psychoscript],
-        }, ready)?
+        }, ready) { let _ = waker.wake() }?
         let decline = std.json.Cursor.new(unnegotiated)
         assert decline.field("ok")?.as_bool()? && decline.field("value")?.field("guest")?.decode<Option<str>>()? is .None
         for expected in ["policy", "a", "b", "c", "d", "e", "f"] {
             let frame = adapter.frame(fd, mut pending, false)?
-            let response = adapter.response(move frame, ready)?
+            let response = adapter.response(move frame, ready) { let _ = waker.wake() }?
             let reply = std.json.Cursor.new(response)
             assert reply.field("kind")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == expected
             assert !reply.field("ok")?.as_bool()? && !reply.field("error")?.as_str()?.is_empty()
@@ -85,13 +85,13 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let adapter = ProjectAdapter { client, sink, answers }
         let mount = ProjectMount.Offline
         let ack = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"response","id":"attach-1","response":{"type":"adapter_attached","adapter_id":"fixture","rotation_policy_v1":true}}"#)?
         let unrelated = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"response","id":"other","response":{"type":"adapter_attached","adapter_id":"fixture"}}"#)?
-        assert adapter.attached(mut mount, "fixture", unrelated) is .None
-        assert adapter.attached(mut mount, "other", ack) is .None && sink.try_recv() is .Err(.Empty)
-        let .Some(ready) = adapter.attached(mut mount, "fixture", ack) else { assert false; return }
+        assert adapter.attached(mut mount, "fixture", unrelated) { let _ = waker.wake() } is .None
+        assert adapter.attached(mut mount, "other", ack) { let _ = waker.wake() } is .None && sink.try_recv() is .Err(.Empty)
+        let .Some(ready) = adapter.attached(mut mount, "fixture", ack) { let _ = waker.wake() } else { assert false; return }
         assert ready.rotation && !ready.guest && sink.try_recv() is .Ok(.ProjectMount(.Ready))
         assert sink.try_recv() is .Ok(.RotationReady(true))
 
@@ -101,7 +101,7 @@ test "rotation policy: only a negotiated callback reaches Desk; false is a decis
             assert answers.try_send(.Rotation { call_id: "p", rotate: expected }) is .Ok(_)
             let frame = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"rotation_policy_v1","call_id":"p","session_id":"agent",
                 "channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)?
-            let response = adapter.response(move frame, ready)?
+            let response = adapter.response(move frame, ready) { let _ = waker.wake() }?
             let reply = std.json.Cursor.new(response)
             assert reply.field("kind")?.as_str()? == "adapter_result" && reply.field("call_id")?.as_str()? == "p"
             assert reply.field("ok")?.as_bool()? == expected.is_some()
@@ -129,7 +129,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let adapter = ProjectAdapter { client, sink, answers }
         let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room" }
         room.members = ["agent"]
         room.workspaces = [ChannelWorkspace { path: "/code/api" }]
@@ -153,7 +153,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
             assert answers.try_send(.Project { call_id: id.clone(), reply: .Ok(move started) }) is .Ok(_)
             let result = adapter.response(.InvokeCapability {
                 call_id: id.clone(), tool_name: move tool, caller_session_id: .Some("agent"), args: .Str(move arg),
-            })?
+            }) { let _ = waker.wake() }?
             let receipt = std.json.Cursor.new(result).field("value")?
             assert receipt.field("run_id")?.as_str()? == id && receipt.field("status")?.as_str()? == "running"
             assert receipt.field("action")?.as_str()? == action
@@ -173,7 +173,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
             assert replies.try_send(metadata.clone()) is .Ok(_)
             let response = adapter.response(.InvokeCapability {
                 call_id: "wrong", tool_name: "project/test", caller_session_id: .Some("agent"), args: .Str(target.clone()),
-            })?
+            }) { let _ = waker.wake() }?
             assert !std.json.Cursor.new(response).field("ok")?.as_bool()? && sink.try_recv() is .Err(.Empty)
         }
         assert replies.try_send(adapter_session("codex")) is .Ok(_)
@@ -182,7 +182,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
         assert answers.try_send(.Project { call_id: "poll", reply: .Ok(move running) }) is .Ok(_)
         let poll = adapter.response(.InvokeCapability {
             call_id: "poll", tool_name: "project/result", caller_session_id: .Some("agent"), args: .Str("ask-Build"),
-        })?
+        }) { let _ = waker.wake() }?
         let value = std.json.Cursor.new(poll).field("value")?
         assert value.field("status")?.as_str()? == "running" && value.field("action")?.as_str()? == "blood.build"
         let .Ok(.ProjectCall { call_id: key, query: .Result { caller, run_id }, .. }) = sink.try_recv() else { assert false; return }
@@ -197,7 +197,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
             assert replies.try_send(move both) is .Ok(_)
             let collision = adapter.response(.InvokeCapability {
                 call_id: "collision", tool_name: tool.clone(), caller_session_id: .Some("agent"), args: .Str("api:cargo.format"),
-            })?
+            }) { let _ = waker.wake() }?
             let rejected = std.json.Cursor.new(collision)
             assert !rejected.field("ok")?.as_bool()? && rejected.field("error")?.as_str()? == "Ambiguous project selector"
             assert !collision.contains("run_id") && sink.try_recv() is .Err(.Empty)
@@ -207,7 +207,7 @@ test "project adapter: one start per named action; polling rechecks caller witho
         assert replies.try_send(std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })) is .Ok(_)
         let denied = adapter.response(.InvokeCapability {
             call_id: "again", tool_name: "project/result", caller_session_id: .Some("agent"), args: .Str("ask-Build"),
-        })?
+        }) { let _ = waker.wake() }?
         assert !std.json.Cursor.new(denied).field("ok")?.as_bool()?
         assert sink.try_recv() is .Err(.Empty) && replies.try_recv() is .Err(.Empty)
     }
@@ -237,7 +237,7 @@ test "project slots: adapter, worker and receipt keep the mounted name and run C
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let adapter = ProjectAdapter { client, sink, answers }
         let room = project_channel()
         std.sys.Fs.make_dir_all(PROJECT_SLOT)?
         std.sys.write_text("$PROJECT_SLOT/package.blood", "")?
@@ -252,7 +252,7 @@ test "project slots: adapter, worker and receipt keep the mounted name and run C
             }
             let response = adapter.response(.InvokeCapability {
                 call_id: "check", tool_name: tool.clone(), caller_session_id: .Some("agent"), args: .Str("kea"),
-            })?
+            }) { let _ = waker.wake() }?
             let value = std.json.Cursor.new(response).field("value")?
             if tool == "project/actions" {
                 assert value.field("project")?.as_str()? == "kea" && value.field("cwd")?.as_str()? == PROJECT_SLOT
@@ -319,11 +319,11 @@ test "Board adapter: fresh member can write without a project; no caller means n
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let adapter = ProjectAdapter { client, sink, answers }
         let input = std.json.Value.parse(r#"{"id":"r1","summary":"Verified"}"#)?
         let missing = adapter.response(.InvokeCapability {
             call_id: "missing", tool_name: "board/receipt", args: input.clone(),
-        })?
+        }) { let _ = waker.wake() }?
         assert !std.json.Cursor.new(missing).field("ok")?.as_bool()? && calls.try_recv() is .Err(.Empty)
         let room = Channel { id: "ch-7", name: .Some("fixture"), visibility: "private", kind: "room", members: ["agent"] }
         let metadata = std.json.encode(Reply.ChannelMessages { channel: move room, messages: [] })
@@ -335,7 +335,7 @@ test "Board adapter: fresh member can write without a project; no caller means n
         assert replies.try_send(r#"{"type":"room_env","snapshot":{"channelId":"ch-7","rev":1,"bindings":[{"key":"room/receipts","kind":"value","rev":1,"ownerSessionId":"agent","value":[{"id":"r1","by":"agent","summary":"Verified"}]}]}}"#) is .Ok(_)
         let result = adapter.response(.InvokeCapability {
             call_id: "write", tool_name: "board/receipt", caller_session_id: .Some("agent"), args: move input,
-        })?
+        }) { let _ = waker.wake() }?
         let reply = std.json.Cursor.new(result)
         assert reply.field("ok")?.as_bool()? && reply.field("call_id")?.as_str()? == "write"
         assert reply.field("value")?.field("key")?.as_str()? == "room/receipts"
@@ -366,7 +366,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         defer terminal.WakeChannel.close(move wake)
         let waker = wake.waker()
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let adapter = ProjectAdapter { client, sink, waker, answers }
+        let adapter = ProjectAdapter { client, sink, answers }
         let (fd, peer) = std.sys.Unix.pair_nonblocking()?
         defer std.sys.Net.close_quiet(move fd)
         defer std.sys.Net.close_quiet(move peer)
@@ -393,7 +393,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         assert answers.try_send(.Project { call_id: "poll", reply: .Ok(ProjectReceipt { run_id: "run", status: "running", action: "blood.check" }) }) is .Ok(_)
         assert answers.try_send(.Rotation { call_id: "rot", rotate: .Some(false) }) is .Ok(_)
         let mount = ProjectMount.Offline
-        try { adapter.listen(mut mount, fd, client.endpoint()?, "fixture")?; assert false } catch {
+        try { adapter.listen(mut mount, fd, client.endpoint()?, "fixture") { let _ = waker.wake() }?; assert false } catch {
             Problem { reason } => assert reason == "Cant project adapter disconnected",
             _ => ?,
         }

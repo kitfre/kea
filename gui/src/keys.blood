@@ -50,7 +50,7 @@ fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
 fn stroke(code: u32) -> Msg { .Key(tui.KeyEvent { code }) }
 
 fn RoomView.paste(mut s: RoomView, text: str) {
-    if text.is_empty() || pending(s.desk) { return }
+    if text.is_empty() { return }
     // Desk.input owns all paste filtering, modal guards and mode transitions.
     let span = std.bytes.Span { off: 0, len: text.len().to_u32() }
     let intent = s.desk.input(.Paste { span }, text)
@@ -58,13 +58,14 @@ fn RoomView.paste(mut s: RoomView, text: str) {
 }
 
 fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
-    if pending(s.desk) && key.code != terminal.KEY_ESCAPE { return }
     let copy = s.desk.stream.pick.selected()
     let chat = s.desk.mode is .Read | .Write
-    // Terminal Ctrl+C quits. In the GUI keep q for quit, copy a selection
-    // first, otherwise interrupt without sending an unfinished draft.
+    let ext_close = !(s.desk.runner.phase is .Closed) && !s.desk.confirm_quit
+        && s.desk.approval.is_none() && s.desk.reset.is_none()
+    // Terminal Ctrl+C quits. In the GUI keep q for quit, let voice/ext_runner
+    // or a copy selection handle Ctrl+C first, otherwise interrupt without quitting.
     let cancel = key.code == 'c' && key.mods == terminal.MOD_CTRL
-    if cancel && !(chat && copy && !covered(s.desk)) {
+    if cancel && !s.desk.voice.recording() && !ext_close && !(chat && copy && !covered(s.desk)) {
         if key.kind == terminal.KEY_PRESS && !covered(s.desk) {
             if chat { s.plan(.Interrupt) }
             else if s.desk.mode is .Context { s.plan(.CancelAgent) }

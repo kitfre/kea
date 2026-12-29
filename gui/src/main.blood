@@ -4,6 +4,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live,
         kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
+        kea_host.Wasm, kea.VoiceIO, kea.Voice.Live,
     } {
         let usage = "usage: kea_gui [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id]]"
         let args = std.os.args()
@@ -35,8 +36,21 @@ fn worker(client: kea.Client, commands: std.sync.Channel<kea.Command>, replies: 
     }
 }
 
+fn project_worker(client: kea.Client, replies: std.sync.Channel<kea.Outcome>,
+                  answers: std.sync.Channel<kea.ProjectAnswer>, wake: std.os.Fd)
+    needs { kea.Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    kea.run_project_loop(client, replies, answers) { let _ = std.os.send(wake, "!") ?? 0 }
+}
+
+fn compiler_worker(loads: std.sync.Channel<kea.LoadExternalExt>,
+                   results: std.sync.Channel<kea.ExternalExtLoaded>, wake: std.os.Fd)
+    needs { std.sys.Fs, std.os.Libc, kea_host.Wasm } {
+    kea.run_external_worker(loads, results) { let _ = std.os.send(wake, "!") ?? 0 }
+}
+
 fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
+            kea_host.Wasm, kea.Voice,
             std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
             std.tasks.Tasks, ui.WindowHost, Clipboard } fails { std.os.Errno, kea.Problem } {
     let (rx, tx) = std.os.unix_pair_nonblocking()?
@@ -46,25 +60,46 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     defer std.sync.Channel.release(move commands)
     let replies = std.sync.Channel.unbounded<kea.Outcome>()
     defer std.sync.Channel.release(move replies)
+    let loader = kea.ExternalLoader.new()
+    defer kea.ExternalLoader.close(move loader)
+    let answers = std.sync.Channel.unbounded<kea.ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     register_fonts(mut runner)
     let state = RoomView { desk: move desk }
     scope {
-        let first = fork { worker(client, commands, replies, tx) }
-        let second = fork { worker(client, commands, replies, tx) }
-        listen(mut runner, mut state, client, commands, replies, rx)
+        let t1 = fork { worker(client, commands, replies, tx) }
+        let t2 = fork { worker(client, commands, replies, tx) }
+        let t3 = fork { worker(client, commands, replies, tx) }
+        let adapter = fork { project_worker(client, replies, answers, tx) }
+        let loads = loader.loads
+        let results = loader.results
+        let compiler = fork { compiler_worker(loads, results, tx) }
+        listen(mut runner, mut state, client, commands, replies, answers, loader, rx)
+        std.sync.Channel.close(loader.loads)
+        std.sync.Channel.close(answers)
         std.sync.Channel.close(commands)
-        std.tasks.Task.join_ok(move first)
-        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move compiler)
+        std.tasks.Task.join_ok(move adapter)
+        std.tasks.Task.join_ok(move t1)
+        std.tasks.Task.join_ok(move t2)
+        std.tasks.Task.join_ok(move t3)
     }
     if runner.open_error_count() != 0 { fail kea.Problem { reason: "Cannot open native Kea window" } }
     0u8
 }
 
 fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: kea.Client,
-          commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>, rx: std.os.Fd)
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, ui.WindowHost, Clipboard } {
+          commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
+          answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard } {
+    let runtime = kea.ExtensionRuntime.new()
+    defer kea.ExtensionRuntime.close(move runtime)
+    defer kea.Voice.shutdown()
+    s.desk.reload_usage(mut runtime)
+    s.desk.prepare_guest_policy(mut runtime, loader)
     let cursor = kea.FeedCursor {}
     loop {
         try {
@@ -72,29 +107,151 @@ fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: 
             defer std.os.close_quiet(move feed)
             loop {
                 let changes = cursor.read(feed, mut bytes, mut s.desk, client.session, commands)
+                // Don't replace a revision underneath a marked queue or editor.
+                if s.desk.mode is .Notes && (changes.notes || changes.resync) && s.desk.notes.work is .Idle {
+                    if !s.desk.notes.editing() && s.desk.notes.marked.is_empty() {
+                        if s.desk.plan_notes(.Load) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                    }
+                }
+                if changes.synced && s.desk.pool.refresh() is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                if changes.refresh_board(mut s.desk) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                s.desk.check_approval()
+                s.desk.check_colon()
                 if changes.disconnected { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
-                if !pump(mut runner, mut s, commands, replies, rx, .Feed(feed.borrow())) { return }
+                if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, rx, .Feed(feed.borrow())) { return }
             }
         } catch { std.sys.IoError { .. } => s.desk.feed_lost() }
-        if !pump(mut runner, mut s, commands, replies, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
+        if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
     }
 }
 
+priv fn drain_outcomes(mut s: RoomView, mut runtime: kea.ExtensionRuntime,
+                       commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
+                       answers: std.sync.Channel<kea.ProjectAnswer>) -> bool
+    needs { std.sys.Clock, std.sys.Random, kea_host.Wasm } {
+    let dirty = false
+    loop {
+        match replies.try_recv() {
+            .Ok(.ExtLocalRpc { ticket, reply }) => {
+                s.desk.runner.pending_rpcs = s.desk.runner.pending_rpcs.saturating_sub(1)
+                if s.desk.runner.phase is .Ready && s.desk.runner.ticket == ticket {
+                    let size = s.desk.runner.layout(s.desk.cols, s.desk.rows).viewport
+                    s.desk.runner.dispatch(mut runtime, .LocalRpc(move reply), size)
+                    dirty = true
+                }
+            },
+            .Ok(.GuestPolicy(req)) => {
+                if std.sys.Clock.now() >= req.deadline || answers.is_closed() { continue }
+                let guest = s.desk.guest_decision(mut runtime, req)
+                let _ = answers.try_send(.GuestPolicy { call_id: req.call_id, guest })
+            },
+            .Ok(.RotationCall { call_id, request, deadline }) => {
+                if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
+                let rotate = s.desk.rotation_decision(mut runtime, request)
+                let _ = answers.try_send(.Rotation { call_id, rotate })
+                if !s.desk.compaction_ready() { dirty = true }
+            },
+            .Ok(.ProjectCall { call_id, query, deadline }) => {
+                if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
+                let reply: Result<kea.ProjectReceipt, kea.Problem> = match s.desk.projects.query(call_id, move query) {
+                    .Ok((receipt, command)) => {
+                        if move command is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                        .Ok(move receipt)
+                    },
+                    .Err(problem) => .Err(move problem),
+                }
+                let _ = answers.try_send(.Project { call_id, reply: move reply })
+                dirty = true
+            },
+            .Ok(outcome) => {
+                if !(outcome is .Hook { reply: .Ok(.Scanned(_)), .. }) { dirty = true }
+                if s.desk.apply(move outcome, std.sys.Clock.now()) is .Some(follow) {
+                    kea.dispatch(commands, move follow)
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    s.desk.runner.flush_rpcs(commands)
+    if s.desk.runner.phase is .Closed { runtime.set_external(.None) }
+    s.desk.check_approval()
+    s.desk.check_colon()
+    dirty
+}
+
+priv fn min_deadline(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else if a == 0 || b < a { b } else { a }
+}
+
 // Keep the window alive across disconnects. Only the socket watches and
-// scheduled retry deadlines can wake an idle window for network work.
-fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: std.sync.Channel<kea.Command>,
-        replies: std.sync.Channel<kea.Outcome>, rx: std.os.Fd, until: kea.Until) -> bool
-    needs { std.sys.Clock, std.os.Libc, ui.WindowHost, Clipboard } {
-    s.now = std.sys.Clock.now()
-    s.layout()
-    runner.invalidate_all()
+// scheduled retry/service deadlines can wake an idle window for network or
+// background extension/voice/hook work.
+fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtime: kea.ExtensionRuntime,
+        commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
+        answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd, until: kea.Until) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard } {
+    let dirty = true
     let wake = rx.borrow().raw_fd()
     loop {
-        let deadline = if until is .Retry(at) { at } else { 0u64 }
-        if s.desk.online {
-            for at in [s.desk.snapshot_read.retry_ns, s.desk.history_read.retry_ns] {
-                if at != 0 && (deadline == 0 || deadline > at) { deadline = at }
+        s.now = std.sys.Clock.now()
+        if drain_outcomes(mut s, mut runtime, commands, replies, answers) { dirty = true }
+        while loader.results.try_recv() is .Ok(result) {
+            s.desk.loaded_external(mut runtime, move result, s.desk.cols, s.desk.rows)
+            s.desk.runner.flush_rpcs(commands)
+            dirty = true
+        }
+        let retry_at = if until is .Retry(at) { at } else { 0u64 }
+        let service_at = 0u64
+        if s.desk.online && (s.desk.snapshot_read.retry_ns != 0 || s.desk.history_read.retry_ns != 0) {
+            if s.desk.feed_command(kea.Changes {}, s.now) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+            for retry in [s.desk.snapshot_read.retry_ns, s.desk.history_read.retry_ns] {
+                service_at = min_deadline(service_at, retry)
             }
+        }
+        if s.desk.hooks.active {
+            if s.desk.tick_hooks(s.now) is .Some(cmd) {
+                if cmd is .RunProject { .. } { dirty = true }
+                kea.dispatch(commands, move cmd)
+            }
+            if s.desk.hooks.active && s.desk.hooks.wait is .Idle && !s.desk.formatting() {
+                let poll_at = s.desk.hooks.scan_at
+                if !s.desk.projects.busy() && !s.desk.hooks.changed.is_empty() {
+                    poll_at = std.num.min(poll_at, s.desk.hooks.quiet_at)
+                }
+                service_at = min_deadline(service_at, poll_at)
+            }
+        }
+        if s.desk.voice.job.is_some() {
+            if s.desk.poll_voice(mut runtime) is .Some(intent) {
+                if s.desk.plan(intent) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                dirty = true
+            }
+            service_at = min_deadline(service_at, std.sys.Clock.now() + 50_000_000)
+        }
+        if s.desk.mode is .Usage && s.desk.usage.dashboard.page is .Overview {
+            service_at = min_deadline(service_at, s.now + 30_000_000_000)
+        }
+        if s.desk.runner.phase is .Ready {
+            let size = s.desk.runner.layout(s.desk.cols, s.desk.rows).viewport
+            if s.desk.runner.viewport.columns != size.columns || s.desk.runner.viewport.rows != size.rows {
+                s.desk.runner.resize(mut runtime, size)
+                dirty = true
+            }
+        }
+        s.desk.observe_compaction(mut runtime)
+        if s.desk.mode is .Usage {
+            s.desk.usage.tick_quotas(kea.quota_now())
+            let size = kea_ext.Viewport { columns: s.desk.cols.to_u64(), rows: s.desk.rows.to_u64() }
+            if s.desk.usage.viewport.columns != size.columns || s.desk.usage.viewport.rows != size.rows {
+                s.desk.resize_usage(runtime, size)
+                dirty = true
+            }
+        }
+        if dirty {
+            dirty = false
+            s.layout()
+            runner.invalidate_all()
         }
         if s.desk.card_history() is .Some(command) { kea.dispatch(commands, move command) }
         if !runner.next(mut s, |state, mut sh| {
@@ -109,7 +266,8 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: 
             }
             sh.fd(wake, .Replies)
             if until is .Feed(feed) { sh.fd(feed.raw_fd(), .ResumeFeed) }
-            if deadline != 0 { sh.at("retry", deadline, .ResumeFeed) }
+            if retry_at != 0 { sh.at("retry", retry_at, .ResumeFeed) }
+            if service_at != 0 { sh.at("service", service_at, .Pulse) }
         }, |_id, state, mut v| { draw(state, mut v) }, on) || runner.open_error_count() > 0 { return false }
         s.now = std.sys.Clock.now()
         let host = runner.window_handle(ui.app.MAIN)
@@ -118,6 +276,25 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: 
             s.cell = advance(host)
             let _ = runner.send(mut s, ui.app.MAIN, .Pulse, on)
         }
+        s.desk.cfg.resolve_theme()
+        s.desk.resolve_default()
+        if s.desk.runner.phase is .Closed && runtime.external.is_some() { runtime.set_external(.None) }
+        if !s.intents.is_empty() {
+            let size = kea_ext.Viewport { columns: s.desk.cols.to_u64(), rows: s.desk.rows.to_u64() }
+            for input in move std.mem.replace(mut s.intents, []) {
+                if input is .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_) || runtime.external.is_some() {
+                    s.desk.resolve_external(mut runtime, loader, input, s.desk.cols, s.desk.rows)
+                    s.desk.runner.flush_rpcs(commands)
+                }
+                let reload = input is .ReloadUsage
+                let resolved = s.desk.resolve_voice(mut runtime, input, size)
+                let intent = s.desk.resolve_usage(mut runtime, resolved, size)
+                if reload { s.desk.prepare_guest_policy(mut runtime, loader) }
+                if intent is .Quit { return false }
+                if s.desk.plan(intent) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+            }
+            dirty = true
+        }
         if !s.commands.is_empty() {
             for command in move std.mem.replace(mut s.commands, []) { kea.dispatch(commands, move command) }
         }
@@ -125,11 +302,6 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: 
             s.replies_ready = false
             let buf: [u8; 256] = [0; 256]
             while (std.os.recv(rx, mut buf) ?? 0) > 0 {}
-            while replies.try_recv() is .Ok(result) {
-                if s.desk.apply(move result, std.sys.Clock.now()) is .Some(cmd) { kea.dispatch(commands, move cmd) }
-            }
-            s.layout()
-            runner.invalidate_all()
         }
         if s.resume_feed { s.resume_feed = false; return true }
     }

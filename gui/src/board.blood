@@ -430,7 +430,7 @@ priv fn draw_friction_modal(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors
         let title = "Post to ${ch.visibility} #${ch.name} (${ch.id}) · from #${origin.name}"
         let cols = std.num.max(20.0f32, (std.num.min(640.0f32, s.size.w - 24.0) - 56.0) / s.cell).to_u64()
         modal_frame(mut v, "friction-draft", title, 640.0, 360.0, c) { mut v =>
-            text_box_view(mut v, "draft", f.draft, "Review message…", !f.busy, true, c, cols, 10)
+            text_box_view(mut v, "draft", f.draft, "Review message…", TextBoxOpts { active: !f.busy, multiline: true, cols, max_rows: 10 }, c)
             footer_bar(mut v, s.desk.board.notice, kea.friction_help(s.desk.board, width), c)
         }
     } else {
@@ -453,7 +453,7 @@ priv fn draw_friction_modal(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors
                             label(mut v, "text", labels[i], if i == f.field { c.rose } else { c.soft }, 13.0, if i == f.field { FONT_BOLD } else { FONT_REGULAR })
                         }
                         v.col("box", ui.Box {}) { mut v =>
-                            text_box_view(mut v, "input$i", f.fields[i], if i == 0 { "Required" } else { "Optional" }, active, false, c, cols)
+                            text_box_view(mut v, "input$i", f.fields[i], if i == 0 { "Required" } else { "Optional" }, TextBoxOpts { active, cols }, c)
                         }
                     }
                 }

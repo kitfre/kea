@@ -146,7 +146,7 @@ fn draw_command_line(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     modal_frame(mut v, "command_line", if room { "Command palette" } else { "Home commands" }, modal_w, modal_h, c) { mut v =>
         v.row("cmd_input_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             label(mut v, "colon_prefix", ":", c.mint, 16.0, FONT_BOLD)
-            text_box_view(mut v, "command", line.editor, if room { "Room command" } else { "Home command" }, true, false, c, input_cols)
+            text_box_view(mut v, "command", line.editor, if room { "Room command" } else { "Home command" }, TextBoxOpts { active: true, cols: input_cols }, c)
         }
         v.col("cmd_choices", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
             for i in first..std.num.min(first + visible, count) {
@@ -585,6 +585,9 @@ fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                         }
                     }
                 }
+                v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                    match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+                }
                 v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
                     label(mut v, "hint", footer, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)
                 }
@@ -620,6 +623,9 @@ fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                         }
                     }
                 }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
             }
             v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
                 label(mut v, "hint", footer, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)

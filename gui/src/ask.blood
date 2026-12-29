@@ -131,11 +131,11 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
             let notice = kea.clean_one_line(d.ask.notice)
             let heading = if notice.is_empty() { "Keep as a private room" } else { move notice }
             label(mut v, "promote_title", heading, if d.ask.notice.is_empty() { c.mint } else { c.amber }, 13.0, FONT_BOLD)
-            text_box_view(mut v, "promote", d.ask.name, "room-name", true, false, c, d.stream.width)
+            text_box_view(mut v, "promote", d.ask.name, "room-name", TextBoxOpts { active: true, cols: d.stream.width }, c)
         } else if d.voice.recording() {
             label(mut v, "voice", "● Voice · ${d.voice.preview}", c.rose)
         } else {
-            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", d.mode is .Write, true, c, d.stream.width + 1, s.input_rows)
+            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c)
             v.on_click(.Compose)
         }
     }
@@ -217,7 +217,7 @@ priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32,
                 badge(mut v, "scope", scope, c.soft, c.panel)
             }
         }
-        text_box_view(mut v, "ask_editor", a.editor, "Ask a question…", focus, true, c, cols.saturating_sub(2), editor_rows)
+        text_box_view(mut v, "ask_editor", a.editor, "Ask a question…", TextBoxOpts { active: focus, multiline: true, cols: cols.saturating_sub(2), max_rows: editor_rows }, c)
         v.row("project_toggle", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             label(mut v, "hotkey", "Ctrl+R", c.sky, 12.0, FONT_BOLD)
             label(mut v, "check", if included { "[x]" } else { "[ ]" }, if included { c.amber } else { c.soft }, 13.0, FONT_BOLD)

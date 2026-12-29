@@ -52,15 +52,15 @@ fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) {
         if d.mode is .NewRoom {
             let title = if nav.new_parent is .Some(parent) { "New subchannel · #${parent.label}" } else { "New room · public" }
             label(mut v, "new", title, c.mint, 13.0, FONT_BOLD)
-            text_box_view(mut v, "name", nav.new_name, "room-name", nav.new_field == 0, false, c, cols)
+            text_box_view(mut v, "name", nav.new_name, "room-name", TextBoxOpts { active: nav.new_field == 0, cols }, c)
             v.on_click(.NewField(0))
             if nav.new_parent.is_none() {
-                text_box_view(mut v, "folder", nav.new_ws, "Optional folder", nav.new_field == 1, false, c, cols)
+                text_box_view(mut v, "folder", nav.new_ws, "Optional folder", TextBoxOpts { active: nav.new_field == 1, cols }, c)
                 v.on_click(.NewField(1))
                 folders(mut v, d.folders, c)
             }
         } else if d.mode is .Filter {
-            text_box_view(mut v, "filter", nav.query, "Name or ID…", true, false, c, cols)
+            text_box_view(mut v, "filter", nav.query, "Name or ID…", TextBoxOpts { active: true, cols }, c)
         } else {
             label(mut v, "browse", if d.browsing() { " / Filter  n New  s Sub" } else { " c Browse   [] Cycle" }, c.soft, 12.0)
         }

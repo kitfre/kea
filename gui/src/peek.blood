@@ -175,7 +175,7 @@ priv fn peek_footer_view(mut v: ui.View<Msg>, d: kea.Desk, cols: u64, split: boo
     if p.searching {
         v.row("peek_search_bar", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
             label(mut v, "slash", "/", c.mint, 14.0, FONT_BOLD)
-            text_box_view(mut v, "peek_search", p.search_editor, "Find in file", true, false, c, cols.saturating_sub(4))
+            text_box_view(mut v, "peek_search", p.search_editor, "Find in file", TextBoxOpts { active: true, cols: cols.saturating_sub(4) }, c)
         }
         return
     }
@@ -246,7 +246,7 @@ priv fn draw_peek_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
 
     modal_frame(mut v, "file_picker", "File Peek", w, h, c) { mut v =>
         if p.searching {
-            text_box_view(mut v, "picker_search", p.search_editor, "Filter files…", true, false, c, cols)
+            text_box_view(mut v, "picker_search", p.search_editor, "Filter files…", TextBoxOpts { active: true, cols }, c)
         }
         v.col("matches", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
             for i in start..std.num.min(start + page, count) {

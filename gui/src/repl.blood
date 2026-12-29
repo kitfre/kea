@@ -141,7 +141,7 @@ fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: 
             v.row("input-row", ui.Box { align: .Start, gap: 6.0 }) { mut v =>
                 label(mut v, "prompt", "›", if focused { c.mint } else { c.soft }, 16.0, FONT_BOLD)
                 v.col("box", ui.Box { w: .Fill }) { mut v =>
-                    text_box_view(mut v, "editor", r.editor, placeholder, focused && enabled && !resetting, true, c, width, max_editor)
+                    text_box_view(mut v, "editor", r.editor, placeholder, TextBoxOpts { active: focused && enabled && !resetting, multiline: true, cols: width, max_rows: max_editor }, c)
                 }
             }
         }

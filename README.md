@@ -43,25 +43,29 @@ room with `j` and `k` and press `Enter`. To open an existing room directly:
 Type `:book` and press `Enter` for the built-in guide. Its examples run in
 a scratch REPL. You can also read the [chapters](book/src/) on disk.
 
-### Native Room View (experimental)
+### Native GUI Workbench
 
-The optional [GUI](gui/) shares the room state, Cant connection code and
-markdown renderer with the terminal workbench. Build it separately:
+The optional [GUI](gui/) shares the full workbench state, Cant connection,
+Wasm extension runtime, Projects/Hooks adapter, Voice capture, and markdown
+renderer with the terminal workbench. Build it separately:
 
 ```sh
 cd gui
-blood build -o kea_gui
-./kea_gui attach garden
+blood build -o kea-gui
+./kea-gui attach garden
 ```
 
 On Linux, opening a window requires the [Blood desktop dependencies](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/README.md),
 including wgpu-native v29 **at build time**. Headless tests and the terminal
 binary don't require a GPU or wgpu-native.
 
-Click a room to open it or its disclosure arrow to fold a hub. Click the
-palette name to preview the next theme. Press `i` to compose, `Enter` to send,
-and `Esc` to read. Scroll with the wheel, `j`/`k` or Page Up/Down and press `t`
-to follow live messages. Use the terminal for the rest of the workbench.
+All terminal workbench views and shortcuts work natively: Channels, Rooms,
+Agent activity/history, Model picker, Spawn agent, Quick Ask (`?`), File Peek
+(`o` / split & overlay), Slots & Overlays (`w`), Board & Frictions (`b` / `F`),
+Notes (`n`), Config / Projects / Hooks / Extensions / Theme (`,` / `f`),
+Usage (`u`), REPL (`;`), Book (`:book`), Command palette (`:`), Checkpoints
+(`:checkpoint`), Approvals, Resets, and Wasm extension panels. By default it
+loads `CaskaydiaCove Nerd Font Mono` (override with `KEA_GUI_FONT`).
 
 ## Connecting to Cant
 

@@ -47,31 +47,41 @@ priv const ATTACH_ID: str = "attach-1"
 // interrupts a retry or receipt wait and stops even an idle socket on the next poll.
 @derive(Copy)
 struct ProjectAdapter {
-    client: view Client, sink: view std.sync.Channel<Outcome>, waker: view terminal.Waker,
+    client: view Client, sink: view std.sync.Channel<Outcome>,
     answers: view std.sync.Channel<ProjectAnswer>,
 }
 
-fn project_loop(client: Client, sink: std.sync.Channel<Outcome>, waker: terminal.Waker,
-                answers: std.sync.Channel<ProjectAnswer>)
-    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+priv fn ProjectAdapter.emit(a: ProjectAdapter, move outcome: Outcome, wake: || -> ()) {
+    let _ = a.sink.try_send(move outcome)
+    wake()
+}
+
+pub fn run_project_loop(client: Client, sink: std.sync.Channel<Outcome>,
+                        answers: std.sync.Channel<ProjectAnswer>, wake: || -> ())
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random } {
     // Never advertise this machine's projects to a remote daemon or take a lock for a URL.
     let endpoint = client.endpoint() ?? return
     if endpoint is .Http { .. } { return }
-    let adapter = ProjectAdapter { client, sink, waker, answers }
+    let adapter = ProjectAdapter { client, sink, answers }
     let mount = ProjectMount.Offline
     while !answers.is_closed() {
-        let next = adapter.serve(mut mount, endpoint) ?? ProjectMount.Offline
-        adapter.publish(mut mount, next)
+        let next = adapter.serve(mut mount, endpoint, wake) ?? ProjectMount.Offline
+        adapter.publish(mut mount, next, wake)
         // A late receipt is obsolete after disconnect. Never retry a guest call.
         let _ = answers.recv_timeout(1_000_000_000)
     }
 }
 
-priv fn ProjectAdapter.publish(a: ProjectAdapter, mut mount: ProjectMount, next: ProjectMount)
-    needs { terminal.TermWakeSys } {
+fn project_loop(client: Client, sink: std.sync.Channel<Outcome>, waker: terminal.Waker,
+                answers: std.sync.Channel<ProjectAnswer>)
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } {
+    run_project_loop(client, sink, answers) { let _ = waker.wake() }
+}
+
+priv fn ProjectAdapter.publish(a: ProjectAdapter, mut mount: ProjectMount, next: ProjectMount, wake: || -> ()) {
     if mount == next { return }
     mount = next
-    emit_outcome(a.sink, a.waker, .ProjectMount(next))
+    a.emit(.ProjectMount(next), wake)
 }
 
 fn project_attach(id: str) -> Option<str> {
@@ -89,21 +99,20 @@ fn project_attach(id: str) -> Option<str> {
 @derive(Copy)
 struct AdapterPolicies { rotation: bool = false, guest: bool = false }
 
-fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, ack: cant_client.WsServerFrame) -> Option<AdapterPolicies>
-    needs { terminal.TermWakeSys } {
+fn ProjectAdapter.attached(a: ProjectAdapter, mut mount: ProjectMount, id: str, ack: cant_client.WsServerFrame, wake: || -> ()) -> Option<AdapterPolicies> {
     let .Response { id: request_id, response } = ack else { return .None }
     if request_id != ATTACH_ID { return .None }
     let .AdapterAttached { adapter_id, rejected_capabilities, rotation_policy_v1, guest_policy_v1 } = response else { return .None }
     if adapter_id != id || !rejected_capabilities.is_empty() { return .None }
-    a.publish(mut mount, .Ready)
-    if rotation_policy_v1 { emit_outcome(a.sink, a.waker, .RotationReady(true)) }
+    a.publish(mut mount, .Ready, wake)
+    if rotation_policy_v1 { a.emit(.RotationReady(true), wake) }
     .Some(AdapterPolicies { rotation: rotation_policy_v1, guest: guest_policy_v1 })
 }
 
 // One live connection. Cant replaces equal IDs and queues duplicate global names;
 // hold the resolved socket's lock until close and never unlink the lock inode.
-priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoint: cant_client.CantEndpoint) -> ProjectMount
-    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
+priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoint: cant_client.CantEndpoint, wake: || -> ()) -> ProjectMount
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Clock, std.sys.Random }
     fails { Problem, std.sys.IoError } {
     let socket = std.sys.Fs.resolve(a.client.socket)?
     let lock = try { std.os.lock_file("$socket.kea-projects.lock")? } catch {
@@ -115,23 +124,23 @@ priv fn ProjectAdapter.serve(a: ProjectAdapter, mut mount: ProjectMount, endpoin
     // Do not let a stalled writer block shutdown.
     std.sys.Net.set_nonblocking(fd, true)?
     let (pid, nonce) = std.sys.Fs.temp_seed(socket)
-    a.listen(mut mount, fd, endpoint, "kea-projects-$pid-$nonce")?
+    a.listen(mut mount, fd, endpoint, "kea-projects-$pid-$nonce", wake)?
     .Offline
 }
 
 // A dedicated socket binds the adapter with a request, never a feed sync.
-fn ProjectAdapter.listen(a: ProjectAdapter, mut mount: ProjectMount, fd: std.os.Fd, endpoint: cant_client.CantEndpoint, id: str)
-    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys }
+fn ProjectAdapter.listen(a: ProjectAdapter, mut mount: ProjectMount, fd: std.os.Fd, endpoint: cant_client.CantEndpoint, id: str, wake: || -> ())
+    needs { Cant, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Problem, std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     cant_client.v2_ws_handshake(fd, endpoint.host_header(), endpoint.path(cant_client.ENDPOINT_WS), mut pending, FAST_RPC_NS)?
     let attach = project_attach(id) ?? return
     cant_client.v2_ws_send_text(fd, attach)?
     let ack = a.frame(fd, mut pending, true)?
-    let policies = a.attached(mut mount, id, ack) ?? return
+    let policies = a.attached(mut mount, id, ack, wake) ?? return
     while !a.answers.is_closed() {
         let frame = a.frame(fd, mut pending, false)?
-        cant_client.v2_ws_send_text(fd, a.response(move frame, policies)?)?
+        cant_client.v2_ws_send_text(fd, a.response(move frame, policies, wake)?)?
     }
 }
 
@@ -162,11 +171,11 @@ priv fn ProjectAdapter.next_answer(a: ProjectAdapter, deadline: u64) -> Option<P
 
 // Desk owns launch and receipt visibility. Only wait for the
 // immediate routing answer; a late answer cannot satisfy a subsequent call.
-priv fn ProjectAdapter.query(a: ProjectAdapter, id: str, move query: ProjectQuery) -> ProjectReceipt
-    needs { std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
+priv fn ProjectAdapter.query(a: ProjectAdapter, id: str, move query: ProjectQuery, wake: || -> ()) -> ProjectReceipt
+    needs { std.sys.Clock } fails { Problem } {
     if a.answers.is_closed() { fail Problem { reason: "Kea closing" } }
     let deadline = std.sys.Clock.now() + 1_000_000_000
-    emit_outcome(a.sink, a.waker, .ProjectCall { call_id: id.clone(), query: move query, deadline })
+    a.emit(.ProjectCall { call_id: id.clone(), query: move query, deadline }, wake)
     while a.next_answer(deadline) is .Some(answer) {
         let .Project { call_id, reply } = move answer else { continue }
         if call_id != id { continue }
@@ -178,12 +187,12 @@ priv fn ProjectAdapter.query(a: ProjectAdapter, id: str, move query: ProjectQuer
     fail Problem { reason: "Kea did not confirm this request" }
 }
 
-priv fn ProjectAdapter.rotation(a: ProjectAdapter, id: str, move request: RotationRequest) -> Option<bool>
-    needs { std.sys.Clock, terminal.TermWakeSys } {
+priv fn ProjectAdapter.rotation(a: ProjectAdapter, id: str, move request: RotationRequest, wake: || -> ()) -> Option<bool>
+    needs { std.sys.Clock } {
     if a.answers.is_closed() { return .None }
     // Leave transport margin within Cant's 250 ms fallback budget.
     let deadline = std.sys.Clock.now() + 150_000_000
-    emit_outcome(a.sink, a.waker, .RotationCall { call_id: id.clone(), request: move request, deadline })
+    a.emit(.RotationCall { call_id: id.clone(), request: move request, deadline }, wake)
     while a.next_answer(deadline) is .Some(answer) {
         if answer is .Rotation { call_id, rotate } && call_id == id && std.sys.Clock.now() < deadline { return rotate }
     }
@@ -194,14 +203,14 @@ priv fn backend_id(b: cant_client.Backend) -> str {
     match b { .Janet => "janet", .Psychoscript => "psychoscript", .Monty => "monty" }
 }
 
-priv fn ProjectAdapter.guest_policy(a: ProjectAdapter, id: str, peer: bool, offered: Vec<cant_client.Backend>)
-    -> Option<cant_client.Backend> needs { std.sys.Clock, terminal.TermWakeSys } {
+priv fn ProjectAdapter.guest_policy(a: ProjectAdapter, id: str, peer: bool, offered: Vec<cant_client.Backend>, wake: || -> ())
+    -> Option<cant_client.Backend> needs { std.sys.Clock } {
     if a.answers.is_closed() || offered.is_empty() || offered.len() > 16 { return .None }
     // Leave transport margin within Cant's 500 ms fallback budget.
     let deadline = std.sys.Clock.now() + 400_000_000
     let available = Vec.new<str>()
     for backend in offered { available.push(backend_id(backend)) }
-    emit_outcome(a.sink, a.waker, .GuestPolicy(GuestPolicyRequest { call_id: id.clone(), peer, available, deadline }))
+    a.emit(.GuestPolicy(GuestPolicyRequest { call_id: id.clone(), peer, available, deadline }), wake)
     while a.next_answer(deadline) is .Some(answer) {
         let .GuestPolicy { call_id, guest } = move answer else { continue }
         if call_id != id { continue }
@@ -230,8 +239,8 @@ priv fn project_value<T: std.Json>(id: str, move value: T) -> str {
     std.json.encode(cant_client.WsClientFrame.AdapterResult { call_id: id.clone(), ok: true, value: .Some(move json) })
 }
 
-priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option<str>, args: std.json.Value)
-    -> str needs { Cant, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
+priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option<str>, args: std.json.Value, wake: || -> ())
+    -> str needs { Cant, std.sys.Fs, std.sys.Clock } fails { Problem } {
     let .Some(session) = sid else { fail Problem { reason: "Missing project caller" } }
     if tool == "board/digest" || tool == "board/receipt" || tool == "board/friction" {
         let caller = a.client.project_caller(session)?
@@ -240,7 +249,7 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
     let arg = args.as_str() ?? fail Problem { reason: "Expected one string" }
     if tool == "project/result" {
         let caller = a.client.project_caller(session)?
-        return project_value(id, a.query(id, .Result { caller, run_id: move arg })?)
+        return project_value(id, a.query(id, .Result { caller, run_id: move arg }, wake)?)
     }
     let request: Option<ProjectKind> = match tool {
         "project/actions" => .None,
@@ -269,7 +278,7 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
         return project_value(id, WireProjectActions { project, cwd, evidence, actions: wire })
     }
     let .Some(plan) = offer.plan(kind, action_id) else { fail Problem { reason: "${kind.title()} unavailable" } }
-    let receipt = a.query(id, .Request { caller, offer, kind, action_id: plan.id.clone() })?
+    let receipt = a.query(id, .Request { caller, offer, kind, action_id: plan.id.clone() }, wake)?
     if receipt.action != plan.id { fail Problem { reason: "Unexpected project action" } }
     project_value(id, move receipt)
 }
@@ -278,18 +287,19 @@ priv fn adapter_error(move id: str, move reason: str) -> str {
     std.json.encode(cant_client.WsClientFrame.AdapterResult { call_id: move id, ok: false, error: .Some(move reason) })
 }
 
-fn ProjectAdapter.response(a: ProjectAdapter, move frame: cant_client.WsServerFrame, policies: AdapterPolicies = AdapterPolicies {}) -> str
-    needs { Cant, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } fails { Problem } {
+fn ProjectAdapter.response(a: ProjectAdapter, move frame: cant_client.WsServerFrame,
+                           policies: AdapterPolicies = AdapterPolicies {}, wake: || -> ()) -> str
+    needs { Cant, std.sys.Fs, std.sys.Clock } fails { Problem } {
     match move frame {
         .InvokeCapability { call_id, tool_name, caller_session_id, args } => {
             if call_id.is_empty() { fail Problem { reason: "Missing Cant project call ID" } }
-            try { a.invoke(call_id, tool_name, caller_session_id, args)? } catch {
+            try { a.invoke(call_id, tool_name, caller_session_id, args, wake)? } catch {
                 Problem { reason } => adapter_error(move call_id, move reason),
             }
         },
         .GuestPolicyV1 { call_id, role, available, .. } => {
             let guest: Option<cant_client.Backend> = if policies.guest && !call_id.is_empty() {
-                a.guest_policy(call_id, role is .Peer, available)
+                a.guest_policy(call_id, role is .Peer, available, wake)
             } else { .None }
             project_value(call_id, WireGuest { guest })
         },
@@ -297,7 +307,7 @@ fn ProjectAdapter.response(a: ProjectAdapter, move frame: cant_client.WsServerFr
             if call_id.is_empty() { fail Problem { reason: "Missing Cant rotation call ID" } }
             if policies.rotation {
                 let request = RotationRequest { session_id, channel_id, driver, used_tokens, effective_window, threshold: threshold.to_u64() }
-                if a.rotation(call_id, move request) is .Some(rotate) { return project_value(call_id, WireRotation { rotate }) }
+                if a.rotation(call_id, move request, wake) is .Some(rotate) { return project_value(call_id, WireRotation { rotate }) }
             }
             adapter_error(move call_id, "Rotation policy declined")
         },

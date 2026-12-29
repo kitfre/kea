@@ -23,6 +23,8 @@ linear struct ExtensionRuntime {
     policy_name: str = "",
 }
 
+pub fn ExtensionRuntime.new() -> ExtensionRuntime { ExtensionRuntime { plugin: .None } }
+
 fn ExtensionRuntime.close(move runtime: ExtensionRuntime) needs { kea_host.Wasm } {
     let ExtensionRuntime { plugin, voice, compaction, external, policy, .. } = move runtime
     if move policy is .Some(p) { kea_host.Plugin.close(move p) }

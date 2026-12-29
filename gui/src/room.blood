@@ -23,6 +23,7 @@ struct RoomView {
     input_rows: u64 = 1
     mention: u64 = 0
     commands: Vec<kea.Command> = []
+    intents: Vec<kea.Intent> = []
     resume_feed: bool = false
     replies_ready: bool = false
     quit: bool = false
@@ -35,25 +36,57 @@ enum Msg {
     Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64), ResumeFeed, Replies,
 }
 
-fn covered(d: kea.Desk) -> bool {
-    d.confirm_quit || d.peek_visible() || d.line.is_some() || d.colon.is_some() || d.reset.is_some() || d.approval.is_some()
+fn modal_covered(d: kea.Desk) -> bool {
+    d.confirm_quit || (d.peek_visible() && !d.peek_split(d.cols))
+        || d.line.is_some() || d.colon.is_some() || d.reset.is_some() || d.approval.is_some()
         || d.compaction.inspector.is_some() || !(d.runner.phase is .Closed) || d.voice.recording()
+}
+
+fn covered(d: kea.Desk) -> bool {
+    modal_covered(d) || (d.peek_visible() && d.peek.focused)
 }
 
 fn RoomView.layout(mut s: RoomView) {
     let cols = (s.size.w / s.cell).to_u16()
     s.desk.cols = cols
     s.desk.rows = (s.size.h / LINE).to_u16()
+    let colors = s.desk.cfg.active_theme_colors()
+    // Refresh retained stream rows if the palette or file-ref set changed even while covered.
+    if s.desk.stream.width > 0 && (s.desk.stream.colors != colors || s.desk.stream.known_refs != s.desk.known_refs()) {
+        let session = s.desk.local_session.clone()
+        s.desk.layout(s.desk.stream.width, s.desk.stream.height, session)
+    }
+    s.desk.book.retheme(colors)
+    s.desk.peek.retheme(colors)
+    overlays_layout(mut s)
     let stage = s.desk.stage(cols)
     s.context = stage is .ThreeCol | .SplitRight | .ContextOnly
     s.left = stage is .ThreeCol | .SplitLeft | .Channels
     s.desk.ctx.next_history = .None
     if s.context { s.context_layout() }
     if !s.desk.ctx.in_history { s.history = kea.ActivityPage {} }
-    if stage is .ConfigPage { s.settings_layout() }
-    if !(stage is .ThreeCol | .SplitRight | .SplitLeft | .Conversation) {
-        s.agents.clear()
+    match stage {
+        .BookPage => { book_layout(mut s); s.agents.clear(); return }
+        .ConfigPage => { config_full_layout(mut s); s.agents.clear(); return }
+        .UsagePage => { usage_layout(mut s); s.agents.clear(); return }
+        .ReplPage => { repl_layout(mut s); s.agents.clear(); return }
+        .NotesPage => { notes_layout(mut s); s.agents.clear(); return }
+        .BoardPage => { board_layout(mut s); s.agents.clear(); return }
+        .SlotsPage => { slots_layout(mut s); s.agents.clear(); return }
+        .AskPage => { ask_layout(mut s); s.agents.clear(); return }
+        .Channels | .ContextOnly => { s.agents.clear(); return }
+        .ThreeCol | .SplitRight | .SplitLeft | .Conversation => {}
+    }
+    if s.desk.quick_chat() {
+        ask_layout(mut s)
         return
+    }
+    if s.desk.peek_visible() {
+        peek_layout(mut s)
+        if s.desk.peek_split(cols) {
+            s.desk.mark_following_seen()
+            return
+        }
     }
     let width = s.size.w - (if s.left { LEFT } else { 0.0 }) - (if s.context { RIGHT } else { 0.0 })
     let cells = std.num.max(8.0f32, (width - 32.0) / s.cell).to_u64()
@@ -71,11 +104,19 @@ fn RoomView.layout(mut s: RoomView) {
     // Stream subtracts the extra five cells for local messages itself.
     s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, rows.saturating_sub(s.activity)), session)
     s.desk.stream.pick_view(0, 0, cells)
-    s.desk.mark_following_seen()
+    if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty() && cols < 76) {
+        s.desk.mark_following_seen()
+    }
 }
 
 fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if intent is .Quit { s.quit = true; return }
+    if intent is .EditPeek { s.desk.peek_notice = "External editor unavailable in GUI"; return }
+    if intent is .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_)
+        | .ToggleVoice | .Lifecycle(_) | .ReloadUsage | .ToggleCompaction | .ToggleUsage | .UsageEvent(_) {
+        s.intents.push(move intent)
+        return
+    }
     if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
 }
 
@@ -96,7 +137,10 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard 
         .ResumeFeed => { s.resume_feed = true; return }
         .Replies => { s.replies_ready = true; return }
         .Pulse | .Ignore => {}
-        .Size(size) => s.size = size
+        .Size(size) => {
+            if size.w != s.size.w || size.h != s.size.h { s.desk.invalidate_review() }
+            s.size = size
+        }
         .Key(ev) => s.key(ev)
         .Paste(text) => s.paste(text)
         .Clipboard => {
@@ -135,7 +179,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard 
         .Mention(i) => { s.mention = i; s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
         .Hit(i) => { s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
         .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
-        .Wheel(dy) => { if !pending(s.desk) && !(s.desk.mode is .PickModel | .SpawnAgent) { s.scroll(dy) } }
+        .Wheel(dy) => { if !modal_covered(s.desk) && !(s.desk.mode is .PickModel | .SpawnAgent) { s.scroll(dy) } }
         .CancelPick => s.desk.stream.deselect()
         .Pick(kind, x, y) => {
             if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }

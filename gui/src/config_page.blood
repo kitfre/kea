@@ -9,14 +9,15 @@ priv fn config_content_dims(s: RoomView) -> (u64, u64) {
 }
 
 fn config_full_layout(mut s: RoomView) {
-    s.settings_layout()
     let (w, page) = config_content_dims(s)
     s.desk.cfg.hook_shown = .None
     s.desk.cfg.project_shown = .None
     s.desk.cfg.review_shown = .None
     s.desk.cfg.scroll.height = page
 
-    if s.desk.cfg.tab is .Skills && s.desk.cfg.skill_doc.is_some() {
+    if s.desk.cfg.tab is .Skills && s.desk.cfg.skill_doc is .Some(doc) {
+        let lines = kea.wrapped_line_count(doc.markdown, std.num.max(20u64, w.saturating_sub(4)))
+        s.desk.cfg.scroll.limit = lines.saturating_sub(page)
         s.desk.cfg.scroll.top = std.num.min(s.desk.cfg.scroll.top, s.desk.cfg.scroll.limit)
         return
     }
@@ -299,7 +300,7 @@ priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: ke
         if d.cfg.edit is .Topic {
             v.col("topic-edit", ui.Box { gap: 4.0 }) { mut v =>
                 label(mut v, "lbl", "Topic", c.mint, 13.0, FONT_BOLD)
-                text_box_view(mut v, "editor", d.cfg.editor, "Room topic…", true, false, c, width, 1)
+                text_box_view(mut v, "editor", d.cfg.editor, "Room topic…", TextBoxOpts { active: true, cols: width, max_rows: 1 }, c)
             }
         } else {
             let topic_shown = if room.topic.trim().is_empty() { "(none · press Enter to set)" } else { room.topic }
@@ -343,7 +344,7 @@ priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: ke
         if d.cfg.edit is .AddWorkspace {
             v.col("attach-edit", ui.Box { gap: 6.0 }) { mut v =>
                 label(mut v, "lbl", "+ Attach folder", c.mint, 13.0, FONT_BOLD)
-                text_box_view(mut v, "editor", d.cfg.editor, "/path/to/folder", true, false, c, width, 1)
+                text_box_view(mut v, "editor", d.cfg.editor, "/path/to/folder", TextBoxOpts { active: true, cols: width, max_rows: 1 }, c)
                 folders(mut v, d.folders, c)
             }
         } else {
@@ -376,8 +377,7 @@ priv fn draw_config_prompts_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, he
     if d.cfg.edit is .Prompt {
         v.col("prompt-edit", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             label(mut v, "title", "EDITING $slot_name   (Ctrl+S save · Esc cancel)", c.mint, 14.0, FONT_BOLD)
-            text_box_view(mut v, "editor", d.cfg.editor, "Write system instructions for this room…", true, true, c,
-                width, std.num.max(4u64, height.saturating_sub(3)))
+            text_box_view(mut v, "editor", d.cfg.editor, "Write system instructions for this room…", TextBoxOpts { active: true, multiline: true, cols: width, max_rows: std.num.max(4u64, height.saturating_sub(3)) }, c)
         }
         return
     }
@@ -502,7 +502,7 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
                     label(mut v, "off", "Enter disables this backup globally", c.amber, 13.0)
                 } else {
                     let hint = if cfg.agent_row is .Backup(.Small) { "Blank: driver default" } else { "Backup model ID" }
-                    text_box_view(mut v, "editor", cfg.editor, hint, true, false, c, width.saturating_sub(8), 1)
+                    text_box_view(mut v, "editor", cfg.editor, hint, TextBoxOpts { active: true, cols: width.saturating_sub(8), max_rows: 1 }, c)
                     label(mut v, "complete", cfg.models.hint(width), c.sky, 12.0, FONT_REGULAR, .Fill)
                 }
             }
@@ -525,7 +525,7 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
             if selected && cfg.edit is .Default {
                 v.col("$key-edit", ui.Box { gap: 4.0 }) { mut v =>
                     label(mut v, "lbl", lbl, c.mint, 13.0, FONT_BOLD)
-                    text_box_view(mut v, "editor", cfg.editor, lbl, true, false, c, width.saturating_sub(6), 1)
+                    text_box_view(mut v, "editor", cfg.editor, lbl, TextBoxOpts { active: true, cols: width.saturating_sub(6), max_rows: 1 }, c)
                 }
             } else {
                 list_row(mut v, key, selected, 32.0, c) { mut v =>
@@ -839,6 +839,11 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                         .Theme => draw_config_theme_gui(mut v, cfg, height, true, c),
                     }
                 }
+                v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                    if cfg.edit is .None {
+                        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+                    } else { .Pass }
+                }
             }
         } else {
             v.row("tabs", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
@@ -858,6 +863,11 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                     .Extensions => draw_config_extensions_gui(mut v, d, c),
                     .Theme => draw_config_theme_gui(mut v, cfg, height, false, c),
                 }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                if cfg.edit is .None {
+                    match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+                } else { .Pass }
             }
         }
         let help = kea.config_footer(d, d.cols.to_u64())
