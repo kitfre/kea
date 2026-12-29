@@ -129,7 +129,7 @@ The Projects adapter negotiates `rotation_policy_v1` on attach. Cant can then as
 
 The [trusted catalog](runtime/src/voice/catalog.rs) pins release URLs, byte lengths, SHA-256 digests and the files to keep. The shared [installer](runtime/src/setup.rs) checks each archive before unpacking, stages selected files under a private directory and publishes without replacement. A new recipe needs host review and a rebuild. Wasm cannot supply a URL, command, path or service unit. The [Voice worker](runtime/src/voice.rs) uses one replaceable progress snapshot, not a queue of audio frames. Drafts, audio and transcript text never go into Wasm. See [Voice setup and controls](../README.md#voice).
 
-The Blood app requests the typed `Voice` service. [Production](../main.blood) provides `Voice.Live`, the only [layer](../voice.blood) that calls the native worker. [Tests](../voice_tests.blood) provide `Voice.Scripted` instead, so they can drive the same keys, Wasm reducer and draft editor with a late transcript or a failed poll, without opening the microphone.
+The Blood app requests the typed `Voice` service. [Production](../src/main.blood) provides `Voice.Live`, the only [layer](../src/voice.blood) that calls the native worker. [Tests](../src/voice_tests.blood) provide `Voice.Scripted` instead, so they can drive the same keys, Wasm reducer and draft editor with a late transcript or a failed poll, without opening the microphone.
 
 ## Check changes
 

@@ -56,14 +56,14 @@ Non-Blood commands have a 120 s limit (Build: 180 s). Kea uses their exit status
 ## Ownership and lifetime
 
 ```text
-TUI: f → Enter → choose → Enter/r ─────────────────────┐
-Agent → Cant → project_adapter.blood → run / result ──┴→ Desk (project_state.blood)
-    actions → project.blood                                │ dispatch once
-                                                          ↓
-                          worker → validate_project → ProjectRunner → parse by action
+TUI: f → Enter → choose → Enter/r ────────────────────────┐
+Agent → Cant → src/project/adapter.blood → run / result ──┴→ Desk (src/project/state.blood)
+    actions → src/project/project.blood                       │ dispatch once
+                                                              ↓
+                              worker → validate_project → ProjectRunner → parse by action
 ```
 
-**Connection.** `ProjectAdapter` in `project_adapter.blood` runs only over a Unix socket. With `--url` or `CANT_URL` over TCP, Kea skips the local adapter. You can still run actions from the Projects panel.
+**Connection.** `ProjectAdapter` in `src/project/adapter.blood` runs only over a Unix socket. With `--url` or `CANT_URL` over TCP, Kea skips the local adapter. You can still run actions from the Projects panel.
 
 The dedicated socket uses `AttachAdapter` with global scope and a unique ID. One Kea owns a nonblocking lock next to the resolved Cant socket. Others wait in Standby and retry. The empty lock file can remain after exit; ownership is the open descriptor, not the file's presence. Shutdown closes the answer channel and joins the task. Reconnect registers fresh capabilities, never replays a request. Takeover doesn't migrate runs.
 
@@ -125,9 +125,9 @@ The second argument is a unique keyword ID (1–48 ASCII letters, digits, `-` or
 
 ### Execution and limits
 
-- `hook_files.blood` polls metadata about every 400 ms on a worker. Watches source and config files through four directory levels (4,096 entries total). Skips symlinks, hidden directories, `node_modules`, `vendor`, `target`, `build`, `dist`, `out` and `bazel-*`. `hook_state.blood` waits 500 ms after the last observed change, coalesces saves during a run and rescans before dispatch. A newer observed save cancels queued follow-ups. During Format, polling pauses. Kea takes a new baseline before delivering `:format/finished`, so formatter writes do not trigger another Format. Edits made during that interval also become part of the baseline. Check and Test allow a follow-up save during a run or on the first poll afterward. If the same paths change again during the next automated cycle, Kea pauses the watch to break a possible feedback loop. Check for generated reports in watched paths before resuming with `Space`. This is a mutable checkout, not a file snapshot.
+- `src/hooks/files.blood` polls metadata about every 400 ms on a worker. Watches source and config files through four directory levels (4,096 entries total). Skips symlinks, hidden directories, `node_modules`, `vendor`, `target`, `build`, `dist`, `out` and `bazel-*`. `src/hooks/state.blood` waits 500 ms after the last observed change, coalesces saves during a run and rescans before dispatch. A newer observed save cancels queued follow-ups. During Format, polling pauses. Kea takes a new baseline before delivering `:format/finished`, so formatter writes do not trigger another Format. Edits made during that interval also become part of the baseline. Check and Test allow a follow-up save during a run or on the first poll afterward. If the same paths change again during the next automated cycle, Kea pauses the watch to break a possible feedback loop. Check for generated reports in watched paths before resuming with `Space`. This is a mutable checkout, not a file snapshot.
 - One matching run per event, in rule order. Local, agent and hook completions for this folder can produce events. The scheduler uses the same single slot and fresh pre-spawn validation as Projects. Consecutive hook runs reuse one receipt slot so they don't immediately evict an agent's result. History (12 entries) and pending completions (8) are in memory only.
-- `hook_janet.blood` runs the user file (≤16 KiB, ≤16 rules) in a fresh Pure VM via `cant-janet-runner --room-compute`. No live REPL bindings, filesystem tools, shells, agent calls or daemon writes. State is JSON data, never evaluated as code. The runner limits state to 64 KiB; Kea bounds execution to one second and output to 512 KiB. Kea validates effects and owns command arguments. A bad reply or timeout stops the watch; inspect the panel, fix the file and resume.
+- `src/hooks/janet.blood` runs the user file (≤16 KiB, ≤16 rules) in a fresh Pure VM via `cant-janet-runner --room-compute`. No live REPL bindings, filesystem tools, shells, agent calls or daemon writes. State is JSON data, never evaluated as code. The runner limits state to 64 KiB; Kea bounds execution to one second and output to 512 KiB. Kea validates effects and owns command arguments. A bad reply or timeout stops the watch; inspect the panel, fix the file and resume.
 
 ## Verification
 

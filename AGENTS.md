@@ -27,7 +27,7 @@ Blood. We're here to work as architects and craftspeople.
   process and FFI access in the live layer. Prefer existing stdlib layers like
   `std.sys.Clock.Test` and `std.sys.MemFs` over new wrappers.
 - Keep the real parsing, state transitions and UI in the test path. See
-  `worker_tests.blood` for a real worker running with scripted Cant and Usage
+  `src/worker_tests.blood` for a real worker running with scripted Cant and Usage
   sources and a controllable clock. Keep focused integration tests for the
   live adapters. Don't add a service where a plain function will do.
 

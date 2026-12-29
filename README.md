@@ -169,7 +169,7 @@ blood test
 ```
 
 Edit the guide in [book/src/](book/src/). Use Python 3.9+ to regenerate
-`book_pages.blood` and check that it matches the chapters:
+`src/book/pages.blood` and check that it matches the chapters:
 
 ```sh
 python3 scripts/gen-book.py

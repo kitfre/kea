@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "book" / "src"
-OUTPUT = ROOT / "book_pages.blood"
+OUTPUT = ROOT / "src" / "book" / "pages.blood"
 
 
 def literal(text: str) -> str:
@@ -147,7 +147,7 @@ def main() -> None:
     data = generate().encode("utf-8")
     if args.check:
         if not OUTPUT.is_file() or OUTPUT.read_bytes() != data:
-            raise SystemExit("book_pages.blood is stale; run python3 scripts/gen-book.py")
+            raise SystemExit(f"{OUTPUT.relative_to(ROOT)} is stale; run python3 scripts/gen-book.py")
     else:
         OUTPUT.write_bytes(data)
 
