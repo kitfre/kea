@@ -35,6 +35,12 @@ priv fn slot_frame(theme: u64, width: u16) fails { std.json.Bad } {
     let _ = d.apply(.Pool { ticket, reply: .Ok(move reply) }, 1)
     d.test_frame(mut app)
     assert app.contains("Truncated") && app.contains("parser | 2 +-") && app.contains("-before") && app.contains("+after")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })
+    d.test_frame(mut app)
+    assert app.contains("end") && d.pool.page == 18
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_PAGE_UP })
+    d.test_frame(mut app)
+    assert app.contains("-before") && !app.contains("end")
     let _ = d.key(tui.KeyEvent { code: 'G' })
     d.test_frame(mut app)
     assert app.contains("end") && !app.contains("-before")
@@ -162,4 +168,63 @@ test "Slots: dismissed peek stays closed and an acquire refresh cannot roll back
     let stale = Outcome.Pool { ticket: d.pool.ticket, reply: .Ok(.Snapshot { snapshot: prior }) }
     let _ = d.apply(move stale, 3)
     assert d.pool.pending_epoch.is_none() && d.pool.snapshot.rev == 8
+}
+
+test "Slots: a wrapped inspector stacks below the list or sits beside it in both themes" {
+    let d = slot_desk()?
+    let id = "11111111-2222-4333-8444-555555555555"
+    let snap = SLOT_FIXTURE.replace("/workspace/a\"", "/workspace/demo/slot-1\"")
+        .replace("Review parser", "Review parser error messages and check the complete diagnostic summary against the expected output")
+    let pool = std.json.decode<cant_client.PoolSnapshot>(snap)?
+    pool.repos[0].slots[0].id = id.clone()
+    d.pool.observe(move pool)
+    let _ = d.open_slots()
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    let app = tui.TestApp.new<Intent>(56, 21)
+    for theme in [0u64, 2u64] {
+        d.cfg.theme_cursor = theme
+        let colors = d.cfg.theme.entries[theme].colors
+        for width in [56u16, 140u16] {
+            app.resize(width, 21)
+            d.test_frame(mut app)
+            let header = app.row(0)
+            assert header.contains("[Room] All") && header.contains("1 dirty 1 leased 1 ready 1 idle · r7")
+            assert terminal.cell_style(app.rt.grid, header.split("1 dirty")[0].str_width(), 0).fg == colors.rose.to_term()
+            let selected = app.row(2)
+            assert selected.contains("◉ slot-1") && !selected.contains("11111111") && selected.contains("leased +2")
+            assert terminal.cell_style(app.rt.grid, selected.split("@fern")[0].str_width(), 2).fg == colors.lavender.to_term()
+            assert terminal.cell_style(app.rt.grid, 4, 4).fg == colors.rose.to_term()
+            assert app.contains("v17 · $id") && app.contains("d diff  E edit  l land  L target")
+            let stacked = width == 56
+            assert (d.pool.page == 7) == stacked
+            assert app.row(1).contains("/workspace/demo") && app.row(1).contains("slot-1") != stacked
+            if stacked { assert app.row(8).starts_with("──") && app.row(9).contains("slot-1  leased +2") }
+            let task = if stacked { 14u64 } else { 7u64 }
+            assert app.row(task).contains("Review parser error messages and check the")
+            assert app.row(task + 1).contains("complete diagnostic summary against the")
+            assert app.row(task + 2).contains("expected output")
+        }
+    }
+}
+
+test "Slots: resizing keeps a reviewed confirmation but removing the mounted repo disarms on paint" {
+    let d = slot_desk()?
+    let _ = d.open_slots()
+    let app = tui.TestApp.new<Intent>(140, 21)
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'X' })
+    d.test_frame(mut app)
+    assert app.row(19).contains("Remove repository · keep disk? · p toggle prune · y confirm · Esc cancel")
+    let _ = d.key(tui.KeyEvent { code: 'p' })
+    app.resize(56, 21)
+    d.test_frame(mut app)
+    assert app.row(19).contains("PRUNE disk?") && app.row(20).contains("p toggle prune · y confirm · Esc cancel")
+    assert d.pool.painted is .Some(.Repo("/workspace/demo"))
+    let room = fixture(1)
+    room.workspaces = [ChannelWorkspace { path: "/workspace/other" }]
+    d.room = .Some(move room)
+    d.test_frame(mut app)
+    assert d.pool.panel is .List && d.pool.painted is .Some(.Repo("/workspace/other"))
+    assert app.contains("Selection changed") && !app.contains("y confirm")
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay && d.plan(.Pool).is_none()
 }

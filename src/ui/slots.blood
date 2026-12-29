@@ -1,83 +1,247 @@
 namespace kea
 
-priv fn slot_line(mut v: tui.View<Intent>, text: str, tone: tui.Color, selected: bool = false) needs { ActiveTheme } {
-    let mark = if selected { "›" } else { " " }
-    v.text_untrusted("$mark ${clean_one_line(text)}", tui.TextOptions {
-        width: .Fill, height: .Fixed(1), foreground: tone, bold: selected,
-        background: if selected { highlight() } else { base() },
-    })
+@derive(Copy)
+priv struct SlotCounts { dirty: u64 = 0, leased: u64 = 0, ready: u64 = 0, idle: u64 = 0 }
+
+priv fn SlotCounts.count(mut n: SlotCounts, repo: cant_client.RepoSummary) {
+    for s in repo.slots {
+        match s.state {
+            .Dirty { .. } => n.dirty += 1, .Leased { .. } => n.leased += 1,
+            .ReadyToLand { .. } => n.ready += 1, .Idle => n.idle += 1,
+        }
+    }
 }
 
-priv fn slot_caption(s: cant_client.SlotSummary) -> str {
-    let owner = match slot_owner(s.state) {
-        .Some(.Session { session_id, handle, .. }) => "@${handle ?? session_id}",
-        .Some(.External { client, .. }) => client.clone(),
+priv fn slot_counts(mut v: tui.View<Intent>, n: SlotCounts, compact: bool) needs { ActiveTheme } {
+    v.span(if compact { " ✗${n.dirty}" } else { " ${n.dirty} dirty" }, tinted(rose()))
+    v.span(if compact { " ◉${n.leased}" } else { " ${n.leased} leased" }, tinted(sky()))
+    v.span(if compact { " ✓${n.ready}" } else { " ${n.ready} ready" }, tinted(mint()))
+    v.span(if compact { " ○${n.idle}" } else { " ${n.idle} idle" }, tinted(soft()))
+}
+
+priv fn slots_header(mut v: tui.View<Intent>, d: Desk, rows: Vec<PoolRow>, width: u64) needs { ActiveTheme } {
+    let n = SlotCounts {}
+    for row in rows { if row is .Repo(i) { n.count(d.pool.snapshot.repos[i]) } }
+    let status = if !d.online { "Offline" } else if d.pool.pending_epoch.is_some() { "Working…" } else { "r${d.pool.snapshot.rev}" }
+    let all = d.pool.all
+    let digits = "${n.dirty}${n.leased}${n.ready}${n.idle}".len()
+    // Title and tabs take 18 cells; the status separator and inset take four.
+    let spare = width.saturating_sub(22 + digits + status.str_width())
+    v.row(tui.Box { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.span(" Slots  ", tui.Style { foreground: mint(), bold: true })
+            v.span(if all { "Room " } else { "[Room] " }, tui.Style { foreground: if all { soft() } else { ink() }, bold: !all })
+            v.span(if all { "[All]" } else { "All" }, tui.Style { foreground: if all { ink() } else { soft() }, bold: all })
+        }
+        if spare >= 8 {
+            v.rich(tui.TextOptions { height: .Fixed(1) }) { mut v => slot_counts(mut v, n, spare < 28) }
+        }
+        if width >= 22 + status.str_width() {
+            v.text(" · ", tui.TextOptions { foreground: soft() })
+            v.text("$status ", tui.TextOptions { foreground: if d.online { amber() } else { rose() } })
+        }
+    }
+}
+
+priv fn slot_name(s: cant_client.SlotSummary) -> str {
+    clean_one_line(std.path.file_name(s.path) ?? s.id.clone())
+}
+
+priv fn slot_who(s: cant_client.SlotSummary) -> str {
+    match slot_owner(s.state) {
+        .Some(.Session { session_id, handle, .. }) => "@${clean_one_line(handle ?? session_id)}",
+        .Some(.External { client, .. }) => clean_one_line(client),
         .None => "",
     }
-    let state = match s.state {
-        .Idle => "idle", .Dirty { reason, .. } => "dirty · ${pool_label(reason)}",
-        .Leased { .. } => "leased", .ReadyToLand { .. } => "ready",
+}
+
+priv struct SlotBadge { glyph: str, label: str, tone: tui.Color }
+
+priv fn slot_badge(s: cant_client.SlotSummary, detail: bool = false) -> SlotBadge needs { ActiveTheme } {
+    let badge = match s.state {
+        .Idle => SlotBadge { glyph: "○", label: "idle", tone: soft() },
+        .Dirty { reason, .. } => SlotBadge { glyph: "✗", label: if detail { "dirty · ${pool_label(reason)}" } else { "dirty" }, tone: rose() },
+        .Leased { .. } => SlotBadge { glyph: "◉", label: "leased", tone: sky() },
+        .ReadyToLand { .. } => SlotBadge { glyph: "✓", label: "ready", tone: mint() },
     }
-    let delta = if s.ahead is .Some(n) && n > 0 { " +$n" } else { "" }
-    let busy = if s.busy { "busy · " } else { "" }
-    "$busy$state$delta  $owner  ${slot_task(s.state)}"
+    if s.ahead is .Some(n) && n > 0 { badge.label.push(" +$n") }
+    if s.busy { badge.label = "busy · ${badge.label}" }
+    move badge
+}
+
+priv fn slot_row(mut v: tui.View<Intent>, s: cant_client.SlotSummary, selected: bool, width: u64) needs { ActiveTheme } {
+    let badge = slot_badge(s)
+    let tone = if s.state is .Idle && !selected { soft() } else { ink() }
+    let size = std.num.min(12u64, width / 6)
+    let name = ui.tokens.fit(slot_name(s), size, .Middle)
+    let pad = std.text.repeat(" ", size.saturating_sub(name.str_width()))
+    let state_pad = std.text.repeat(" ", 9u64.saturating_sub(badge.label.str_width()))
+    let left = width.saturating_sub(11 + size + badge.label.str_width() + state_pad.len())
+    let owner_width = std.num.min(left, std.num.min(14u64, width / 5))
+    let who = ui.tokens.fit(slot_who(s), owner_width, .Middle)
+    let gap = std.text.repeat(" ", owner_width.saturating_sub(who.str_width()))
+    let task = ui.tokens.fit(clean_one_line(slot_task(s.state)), left.saturating_sub(owner_width + 2), .Right)
+    v.span("  ${badge.glyph} ", tinted(badge.tone))
+    v.span("$name$pad", tui.Style { foreground: tone, bold: selected })
+    v.span("  ${badge.label}$state_pad", tinted(badge.tone))
+    v.span("  $who", tinted(lavender()))
+    v.span("$gap  $task", tinted(tone))
+}
+
+priv fn repo_row(mut v: tui.View<Intent>, r: cant_client.RepoSummary, selected: bool, width: u64) needs { ActiveTheme } {
+    let active = 0u64
+    for s in r.slots { if !(s.state is .Idle) { active += 1 } }
+    let pips = r.slots.len() <= 10 && width >= 44 && !r.slots.is_empty()
+    let used = if pips { std.text.repeat("●", active) } else { "" }
+    let free = if pips { std.text.repeat("○", r.slots.len() - active) } else { "" }
+    let cap = "$active/${r.limit}"
+    let room = width.saturating_sub(6 + cap.len() + used.str_width() + free.str_width())
+    let meta = if room >= 24 { ui.tokens.fit("  ${pool_label(r.vcs)} · ${clean_one_line(r.base_ref ?? "default")}", room / 2, .Right) } else { "" }
+    let path = ui.tokens.fit(clean_one_line(r.repo), room.saturating_sub(meta.str_width() + 1), .Middle)
+    let pad = std.text.repeat(" ", room.saturating_sub(meta.str_width() + path.str_width()))
+    v.span("◆ ", tinted(mint()))
+    v.span(path, tui.Style { foreground: if selected { ink() } else { mint() }, bold: true })
+    v.span("$meta$pad", tinted(soft()))
+    v.span(used, tinted(mint()))
+    v.span("$free $cap", tinted(soft()))
 }
 
 priv fn pool_row(mut v: tui.View<Intent>, d: Desk, row: PoolRow, selected: bool, width: u64) needs { ActiveTheme } {
     let snap = d.pool.snapshot
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
+        v.span(if selected { "› " } else { "  " }, tinted(mint()))
+        match row {
+            .Repo(i) => repo_row(mut v, snap.repos[i], selected, width),
+            .Slot { repo, slot } => slot_row(mut v, snap.repos[repo].slots[slot], selected, width),
+            .Folder(i) => {
+                if d.room is .Some(room) {
+                    let path = ui.tokens.fit(clean_one_line(room.workspaces[i].path), width.saturating_sub(18), .Middle)
+                    v.span("◇ $path", tinted(soft()))
+                    v.span("  + to enroll", tinted(mint()))
+                }
+            },
+            .Warning(i) => {
+                let r = snap.unavailable_repos[i]
+                let path = ui.tokens.fit(clean_one_line(r.repo), width / 3, .Middle)
+                v.span(make_preview("! $path · ${r.reason}", width.saturating_sub(3)), tinted(amber()))
+            },
+        }
+    }
+}
+
+priv fn slot_actions(mut v: tui.View<Intent>, keys: Vec<str>, width: u64) needs { ActiveTheme } {
+    let first = 0u64
+    while first < keys.len() {
+        let end = first
+        let used = 7u64
+        while end < keys.len() {
+            used += 2 + keys[end].len()
+            if end > first && used > width { break }
+            end += 1
+        }
+        v.rich(tui.TextOptions { height: .Fixed(1), width: .Fill }) { mut v =>
+            v.span(if first == 0 { "Actions" } else { "       " }, tinted(soft()))
+            for i in first..end {
+                let key = keys[i][0..1]
+                let tone = match key { "x" | "X" | "D" | "R" => rose(), "l" | "L" | "u" => amber(), _ => mint() }
+                v.span("  $key", tui.Style { foreground: tone, bold: true })
+                v.span(keys[i][1..keys[i].len()], tinted(ink()))
+            }
+        }
+        first = end
+    }
+}
+
+priv fn slot_keys(s: cant_client.SlotSummary) -> Vec<str> {
+    if s.busy { return ["d diff", "r refresh"] }
+    match s.state {
+        .Leased { owner: .External { .. }, .. } => ["d diff", "E edit", "u release"],
+        .Leased { .. } => ["d diff", "E edit", "l land", "L target"],
+        .ReadyToLand { .. } => ["d diff", "E edit", "l land", "L target", "x discard"],
+        .Dirty { .. } => ["d diff", "E edit", "x discard", "R reset"],
+        .Idle => ["d diff", "D prune"],
+    }
+}
+
+priv fn pool_field(mut v: tui.View<Intent>, label: str, value: str, tone: tui.Color, wrap: bool = false) needs { ActiveTheme } {
+    v.row(tui.Box { width: .Fill }) { mut v =>
+        v.text(label, tui.TextOptions { width: .Fixed(9), height: .Fixed(1), foreground: soft() })
+        v.text(clean_one_line(value), tui.TextOptions { width: .Fill, wrap, cut: .Middle, foreground: tone })
+    }
+}
+
+priv fn slot_detail(mut v: tui.View<Intent>, s: cant_client.SlotSummary, width: u64, height: u64) needs { ActiveTheme } {
+    let badge = slot_badge(s, true)
+    let name = ui.tokens.fit(slot_name(s), width.saturating_sub(badge.label.str_width() + 2), .Middle)
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.span(name, tui.Style { foreground: ink(), bold: true })
+        v.span("  ${badge.label}", tui.Style { foreground: badge.tone, bold: true })
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if height >= 13 { v.spacer(.Fill, .Fixed(1)) }
+        pool_field(mut v, "Slot", "v${s.version} · ${s.id}", soft(), height >= 9)
+        if height >= 8 && !(s.state is .Idle) { pool_field(mut v, "Owner", slot_who(s), lavender()) }
+        let base_ref = slot_base_ref(s.state)
+        if height >= 8 && !base_ref.is_empty() { pool_field(mut v, "Base", base_ref, ink()) }
+        if height >= 6 && (s.head_label.is_some() || s.head_subject.is_some()) {
+            v.row(tui.Box { width: .Fill }) { mut v =>
+                v.text("Head", tui.TextOptions { width: .Fixed(9), height: .Fixed(1), foreground: soft() })
+                v.rich(tui.TextOptions { width: .Fill, wrap: true }) { mut v =>
+                    if s.head_label is .Some(label) { v.span("${clean_one_line(label)}  ", tinted(sky())) }
+                    if s.head_subject is .Some(subject) { v.span(clean_one_line(subject), tinted(ink())) }
+                }
+            }
+        }
+        if !(s.state is .Idle) { pool_field(mut v, "Task", slot_task(s.state), ink(), true) }
+        pool_field(mut v, "Path", s.path, soft())
+    }
+    slot_actions(mut v, slot_keys(s), width)
+}
+
+priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow, width: u64, height: u64) needs { ActiveTheme } {
+    let snap = d.pool.snapshot
     match row {
+        .Slot { repo, slot } => slot_detail(mut v, snap.repos[repo].slots[slot], width, height),
         .Repo(i) => {
             let r = snap.repos[i]
-            let path = ui.tokens.fit(clean_one_line(r.repo), width.saturating_sub(20), .Middle)
-            slot_line(mut v, "◆ $path  ${pool_label(r.vcs)} · ${r.slots.len()}/${r.limit}", mint(), selected)
-        },
-        .Folder(i) => {
-            if d.room is .Some(room) {
-                let path = ui.tokens.fit(clean_one_line(room.workspaces[i].path), width.saturating_sub(18), .Middle)
-                slot_line(mut v, "◇ $path  + to enroll", soft(), selected)
+            let n = SlotCounts {}
+            n.count(r)
+            v.text(clean_one_line(r.repo), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true, cut: .Middle })
+            pool_field(mut v, "Base", "${pool_label(r.vcs)} · ${r.base_ref ?? "default"}", ink())
+            pool_field(mut v, "sccache", pool_label(r.sccache ?? .Auto), ink())
+            v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
+                slot_counts(mut v, n, width < 44)
+                v.span(" / ${r.limit}", tinted(soft()))
             }
+            if height >= 9 { v.spacer(.Fill, .Fixed(1)) }
+            slot_actions(mut v, ["n standalone slot", "N spawn agent in slot", "e edit repo", "X remove repo", "+ enroll"], width)
         },
         .Warning(i) => {
             let r = snap.unavailable_repos[i]
-            let path = ui.tokens.fit(clean_one_line(r.repo), width / 3, .Middle)
-            slot_line(mut v, "! $path · ${r.reason}", amber(), selected)
+            pool_field(mut v, "Repo", r.repo, ink())
+            pool_field(mut v, "Warning", r.reason, amber(), true)
+            slot_actions(mut v, ["r refresh"], width)
         },
-        .Slot { repo, slot } => {
-            let s = snap.repos[repo].slots[slot]
-            let tone = match s.state { .Idle => soft(), .Dirty { .. } => rose(), .ReadyToLand { .. } => sky(), _ => ink() }
-            let id = ui.tokens.fit(clean_one_line(s.id), if width >= 100 { 23 } else { 10 }, .Middle)
-            let head = if width >= 90 { "  ${s.head_label ?? ""} ${s.head_subject ?? ""}" } else { "" }
-            slot_line(mut v, "  $id  ${slot_caption(s)}$head", tone, selected)
+        .Folder(i) => {
+            if d.room is .Some(room) { pool_field(mut v, "Folder", room.workspaces[i].path, ink()) }
+            pool_field(mut v, "Pool", "Not enrolled", soft())
+            slot_actions(mut v, ["+ enroll this folder"], width)
         },
     }
 }
 
-priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow) needs { ActiveTheme } {
-    let snap = d.pool.snapshot
-    match row {
-        .Slot { repo, slot } => {
-            let s = snap.repos[repo].slots[slot]
-            slot_line(mut v, "v${s.version}  ${s.path}", ink())
-            slot_line(mut v, "${slot_base_ref(s.state)}  ${s.head_label ?? ""} ${s.head_subject ?? ""}", soft())
-            let keys = match s.state {
-                .Leased { owner: .External { .. }, .. } => "u release before landing",
-                .Leased { .. } => "l land  L target",
-                .ReadyToLand { .. } => "l land  L target  x discard",
-                .Dirty { .. } => "x discard  R reset",
-                .Idle => "D prune",
-            }
-            let edit = if s.state is .Idle { "" } else { "E edit  " }
-            slot_line(mut v, "d diff  $edit$keys", sky())
-        },
-        .Repo(i) => {
-            let r = snap.repos[i]
-            slot_line(mut v, "Base ${r.base_ref ?? "default"}  ·  sccache ${pool_label(r.sccache ?? .Auto)}", soft())
-            slot_line(mut v, "n standalone slot  N spawn agent in slot", sky())
-            slot_line(mut v, "+ enroll  e edit repo  X remove repo", sky())
-        },
-        .Warning(i) => slot_line(mut v, "Unavailable · ${snap.unavailable_repos[i].reason}", amber()),
-        .Folder(_) => slot_line(mut v, "+ enroll this folder", mint()),
+priv fn pool_list(mut v: tui.View<Intent>, d: Desk, rows: Vec<PoolRow>, width: u64) needs { ActiveTheme } {
+    let height = d.pool.page
+    let top = std.num.min(d.pool.cursor.saturating_sub(height / 2), rows.len().saturating_sub(height))
+    let spare = height.saturating_sub(rows.len())
+    for i in top..std.num.min(rows.len(), top + height) {
+        if spare > 0 && i > 0 && rows[i] is .Repo(_) {
+            v.spacer(.Fill, .Fixed(1))
+            spare -= 1
+        }
+        pool_row(mut v, d, rows[i], i == d.pool.cursor, width)
     }
+    if rows.is_empty() { v.text("  No repositories · + enroll", tui.TextOptions { foreground: soft() }) }
 }
 
 priv fn draw_slot_form(mut v: tui.View<Intent>, mut f: SlotForm, width: u64) needs { ActiveTheme } {
@@ -86,7 +250,7 @@ priv fn draw_slot_form(mut v: tui.View<Intent>, mut f: SlotForm, width: u64) nee
         .Edit { .. } => if f.fields.len() == 1 { "Edit slot task" } else { "Edit slot task or base ref" },
         .Target { .. } => "Land to branch or bookmark",
     }
-    slot_line(mut v, title, mint())
+    v.text("  $title", tui.TextOptions { height: .Fixed(1), foreground: mint(), bold: true })
     for i in 0..f.fields.len() {
         let active = i == f.focus
         let label = f.fields[i].label
@@ -99,18 +263,51 @@ priv fn draw_slot_form(mut v: tui.View<Intent>, mut f: SlotForm, width: u64) nee
             } else { v.text_untrusted(f.fields[i].input.text(), tui.TextOptions { width: .Fill, foreground: ink() }) }
         }
     }
-    if f.editor is .Enroll | .Repo(_) { slot_line(mut v, "sccache: auto/off · Run JSON: [\"tool\",\"arg\"]", soft()) }
+    if f.editor is .Enroll | .Repo(_) { v.text("  sccache: auto/off · Run JSON: [\"tool\",\"arg\"]", tui.TextOptions { foreground: soft() }) }
+}
+
+priv fn slots_footer(mut v: tui.View<Intent>, p: Slots, width: u64) needs { ActiveTheme } {
+    if p.panel is .Confirm { label, request } {
+        let prune = if request is .RemoveRepo { prune_disk, .. } { if prune_disk { " · PRUNE disk" } else { " · keep disk" } } else { "" }
+        // A long slot ID must not elide the writer attestation on release.
+        let action = if request is .Release { .. } { make_preview(label, width.saturating_sub(3)) }
+            else { ui.tokens.fit(clean_one_line(label), width.saturating_sub(3 + prune.str_width()), .Middle) }
+        let keys = if request is .RemoveRepo { .. } {
+            if width >= 40 { "p toggle prune · y confirm · Esc cancel" } else { "p prune  y confirm  Esc cancel" }
+        } else { "y confirm · Esc cancel" }
+        let prompt = " $action$prune?"
+        let inline = width >= prompt.str_width() + keys.str_width() + 4
+        let target = match p.painted {
+            .Some(.Repo(path)) => clean_one_line(path),
+            .Some(.Slot { id, version, .. }) => "v$version · ${clean_one_line(id)}",
+            _ => "",
+        }
+        v.text(if inline { "$prompt · $keys" } else { prompt }, tui.TextOptions {
+            width: .Fill, height: .Fixed(1), background: panel(), foreground: amber(), bold: true,
+        })
+        v.text(if inline { " $target" } else { " $keys" }, tui.TextOptions {
+            width: .Fill, height: .Fixed(1), background: panel(), foreground: if inline { soft() } else { ink() },
+        })
+        return
+    }
+    if p.panel is .Diff { title, truncated, .. } {
+        let flag = if truncated { "Truncated · " } else { "" }
+        v.text(" ${flag}Diff · ${clean_one_line(title)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if truncated { amber() } else { sky() } })
+    } else {
+        v.text(" ${clean_one_line(p.notice)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: amber() })
+    }
+    let keys = match p.panel {
+        .Form(_) => "Tab next  Enter submit  Esc cancel",
+        .Diff { .. } => "j/k scroll  PgUp/Dn  g/G top/bottom  Esc back",
+        _ => if width >= 54 { "Tab Room/All  j/k move  r refresh  + enroll  Esc back" } else { "Tab scope  j/k  r  +  Esc back" },
+    }
+    v.text(" $keys", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), background: panel() })
 }
 
 fn draw_slots(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let width = v.cols.to_u64()
     let rows = d.pool_rows()
-    let scope = if d.pool.all { "All" } else { "Room" }
-    let state = if !d.online { "Offline" } else if d.pool.pending_epoch.is_some() { "Working…" } else { "r${d.pool.snapshot.rev}" }
     let list = d.pool.panel is .List | .Confirm { .. }
-    let detail = list && v.rows >= 10 && !rows.is_empty()
-    let height = v.rows.to_u64().saturating_sub(3 + (if detail { 3u64 } else { 0u64 }))
-    d.pool.page = std.num.max(1u64, height)
     if list {
         d.pool.cursor = std.num.min(d.pool.cursor, rows.len().saturating_sub(1))
         if d.pool.painted is .Some(previous) {
@@ -120,42 +317,51 @@ fn draw_slots(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
         if d.pool.panel is .Confirm { .. } && d.pool.painted != selected { d.pool.disarm() }
         d.pool.painted = move selected
     }
+    let height = v.rows.to_u64().saturating_sub(3)
+    let detail = list && !rows.is_empty()
+    let wide = detail && width >= 96
+    // Reserve a stable page even when the selected task wraps or a repo has no slots.
+    let stacked = if detail && !wide && height >= 7 { height / 2 + 2 } else { 0u64 }
+    d.pool.page = std.num.max(1u64, height.saturating_sub(stacked))
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
-        v.text(" Slots   $scope   ·   $state", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true, background: panel() })
+        slots_header(mut v, d, rows, width)
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
             if d.pool.panel is .Form {
                 let .Form(f) = std.mem.replace(mut d.pool.panel, .List) else { return }
-                draw_slot_form(mut v, mut f, width)
+                let frame = height >= f.fields.len() + 4
+                v.col(tui.Box { width: .Fill, background: panel(), border: if frame { .Rounded } else { .None }, border_color: highlight() }) { mut v =>
+                    draw_slot_form(mut v, mut f, if frame { width.saturating_sub(2) } else { width })
+                }
                 d.pool.panel = .Form(move f)
             } else if d.pool.panel is .Diff { lines, .. } {
                 d.pool.scroll = std.num.min(d.pool.scroll, lines.len().saturating_sub(height))
                 for i in d.pool.scroll..std.num.min(lines.len(), d.pool.scroll + height) {
                     let text = lines[i]
                     let tone = if text.starts_with("+") { mint() } else if text.starts_with("-") { rose() }
-                        else if text.starts_with("@@") { sky() } else { ink() }
+                        else if text.starts_with("@@") { sky() } else if text.starts_with("diff --git") { lavender() }
+                        else if i == 0 || text.contains(" | ") { soft() } else { ink() }
                     v.text_untrusted(text, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tone })
                 }
+            } else if wide {
+                let left = width * 58 / 100
+                v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                    v.col(tui.Box { width: .Fixed(left.to_u16()), height: .Fill, clip: true }) { mut v =>
+                        pool_list(mut v, d, rows, left)
+                    }
+                    v.col(tui.Box { width: .Fill, height: .Fill, background: panel(), padding: tui.Insets.x(2), clip: true }) { mut v =>
+                        pool_detail(mut v, d, rows[d.pool.cursor], width - left - 4, height)
+                    }
+                }
             } else {
-                let top = std.num.min(d.pool.cursor.saturating_sub(height / 2), rows.len().saturating_sub(height))
-                for i in top..std.num.min(rows.len(), top + height) { pool_row(mut v, d, rows[i], i == d.pool.cursor, width) }
-                if rows.is_empty() { slot_line(mut v, "No repositories · + enroll", soft()) }
+                v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v => pool_list(mut v, d, rows, width) }
+                if stacked > 0 {
+                    v.text(std.text.repeat("─", width), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: highlight() })
+                    v.col(tui.Box { width: .Fill, height: .Fixed((stacked - 1).to_u16()), background: panel(), padding: tui.Insets.x(2), clip: true }) { mut v =>
+                        pool_detail(mut v, d, rows[d.pool.cursor], width.saturating_sub(4), stacked - 1)
+                    }
+                }
             }
         }
-        if detail && rows.get_cloned(d.pool.cursor) is .Some(row) { pool_detail(mut v, d, row) }
-        if d.pool.panel is .Confirm { label, request } {
-            let prune = if request is .RemoveRepo { prune_disk, .. } { if prune_disk { " · PRUNE disk" } else { " · keep disk" } } else { "" }
-            slot_line(mut v, "$label$prune?", amber())
-        } else if d.pool.panel is .Diff { title, truncated, .. } {
-            let flag = if truncated { "Truncated · " } else { "" }
-            slot_line(mut v, "${flag}Diff · $title", if truncated { amber() } else { sky() })
-        } else { slot_line(mut v, d.pool.notice, amber()) }
-        let keys = match d.pool.panel {
-            .Form(_) => "Tab next  Enter submit  Esc cancel",
-            .Confirm { request: .RemoveRepo { .. }, .. } => "p toggle prune  y confirm  Esc cancel",
-            .Confirm { .. } => "y confirm  Esc cancel",
-            .Diff { .. } => "j/k scroll  PgUp/Dn  Esc back",
-            .List => "Tab Room/All  j/k move  r refresh  + add  Esc back",
-        }
-        v.text(" $keys", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), background: panel() })
+        slots_footer(mut v, d.pool, width)
     }
 }
