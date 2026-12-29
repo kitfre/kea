@@ -78,7 +78,7 @@ priv fn agent_meta(mut v: tui.View<Intent>, a: AgentState, width: u64) -> u64 ne
 // Keep the call header in view as its detail scrolls. Only the open call
 // needs wrapping; the other calls are single-row landmarks.
 @derive(Copy)
-priv enum ActivityRow { Call(u64), Code(WrapLine), Output { line: WrapLine, value: bool }, Message(u64), Reply(u64), Gap }
+pub enum ActivityRow { Call(u64), Code(WrapLine), Output { line: WrapLine, value: bool }, Message(u64), Reply(u64), Gap }
 
 priv fn call_heading(mut v: tui.View<Intent>, item: ActivityItem, selected: bool, open: bool, width: u64, reader: ActivityReader) needs { ActiveTheme, std.sys.Clock } {
     let lead = if selected { "›" } else { " " }
@@ -136,10 +136,38 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
         return
     }
 
+    let content = width.saturating_sub(4)
     let focus = n - 1 - ctx.cursor
     let current = a.items[focus]
     let open = ctx.expanded == activity_key(current, focus)
-    let content = width.saturating_sub(4)
+    let page = ctx.history_page(a, room, replies, content, height)
+    for row in page.rows {
+        match row {
+            .Call(i) => call_heading(mut v, a.items[i], i == focus, i == focus && open, width, ctx.reader),
+            .Code(line) => call_detail(mut v, current, page.code, line, true),
+            .Output { line, value } => call_detail(mut v, current, page.output, line, false, value),
+            .Gap => context_line(mut v, "", soft()),
+            .Message(i) => context_line(mut v, "  ${make_preview(room.messages[i].body, content)}", ink()),
+            .Reply(i) => context_line(mut v, "  ${make_preview(replies[i].text, content)}", lavender()),
+        }
+    }
+}
+
+pub struct ActivityPage {
+    rows: Vec<ActivityRow> = []
+    code: HighlightedDoc = HighlightedDoc {}
+    output: HighlightedDoc = HighlightedDoc {}
+}
+
+// Both front ends must interleave exactly the same public excerpts, keep
+// the focused call pinned, and page only that call's expanded details.
+pub fn Context.history_page(mut ctx: Context, a: AgentState, room: Room, replies: Vec<LiveReply>, content: u64, height: u64)
+    -> ActivityPage {
+    let n = a.items.len()
+    if ctx.cursor >= n { return ActivityPage {} }
+    let focus = n - 1 - ctx.cursor
+    let current = a.items[focus]
+    let open = ctx.expanded == activity_key(current, focus)
     let lines = Vec.new<ActivityRow>()
     let code = HighlightedDoc {}
     let output = HighlightedDoc {}
@@ -194,17 +222,12 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
     ctx.reader.offset = std.num.min(ctx.reader.offset, ctx.reader.max_offset)
     let spare = height.saturating_sub(1 + detail)
     let top = std.num.min(head.saturating_sub(spare / 2), lines.len().saturating_sub(height))
+    let visible = Vec.new<ActivityRow>()
     for row in top..std.num.min(lines.len(), top + height) {
         let at = if row > head { row + ctx.reader.offset } else { row }
-        match lines[at] {
-            .Call(i) => call_heading(mut v, a.items[i], i == focus, i == focus && open, width, ctx.reader),
-            .Code(line) => call_detail(mut v, current, code, line, true),
-            .Output { line, value } => call_detail(mut v, current, output, line, false, value),
-            .Gap => context_line(mut v, "", soft()),
-            .Message(i) => context_line(mut v, "  ${make_preview(room.messages[i].body, content)}", ink()),
-            .Reply(i) => context_line(mut v, "  ${make_preview(replies[i].text, content)}", lavender()),
-        }
+        visible.push(lines[at])
     }
+    ActivityPage { rows: move visible, code: move code, output: move output }
 }
 
 priv fn agent_stack(mut v: tui.View<Intent>, mut d: Desk, agents: Vec<u64>, width: u64, height: u64) needs { ActiveTheme, std.sys.Clock } {

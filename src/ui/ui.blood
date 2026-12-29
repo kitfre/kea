@@ -219,7 +219,7 @@ const PANE_ROWS: u64 = 4
 
 // A visible right rail already owns the live panes. Otherwise show the same
 // agents, in the same order as the inspector, directly above the composer.
-priv fn Desk.chat_agents(d: Desk, room: str, now: u64) -> Vec<u64> {
+pub fn Desk.chat_agents(d: Desk, room: str, now: u64) -> Vec<u64> {
     if room.is_empty() || d.stage(d.cols) is .ThreeCol | .SplitRight { return [] }
     let agents = d.ctx.room_agents(d.live, room)
     agents.retain { i =>
@@ -231,7 +231,7 @@ priv fn Desk.chat_agents(d: Desk, room: str, now: u64) -> Vec<u64> {
 
 // Budget after the editor, queue and search rows. Never crowd out the chat
 // for a second pane; short terminals keep just a single activity line.
-priv fn Desk.activity_height(d: Desk, available: u64, cols: u64, count: u64) -> u64 {
+pub fn Desk.activity_height(d: Desk, available: u64, cols: u64, count: u64) -> u64 {
     if count == 0 || available < 2 { return 0 }
     if available < 16 || cols < 28 || d.ctx.dock is .Closed || d.browsing() || d.mode is .Search || d.voice.recording() { return 1 }
     if count > 1 && available >= 22 { 2 * PANE_ROWS } else { PANE_ROWS }

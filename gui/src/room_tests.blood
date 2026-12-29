@@ -35,10 +35,17 @@ priv fn paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
 }
 
 priv fn input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
-    w.input_with(mut s, ev, test_draw, |mut state, move msg, move cmds| {
-        on(mut state, move msg, mut cmds)
-        move cmds
-    })
+    w.input_with(mut s, ev, test_draw, test_on)
+}
+
+layer Clipboard.Demo: Clipboard {
+    fn read(host: u64) -> Option<str> { .Some("fruit") }
+    fn write(host: u64, text: str) -> bool { text == "Harvest" }
+}
+
+priv fn test_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { Clipboard.Demo } { on(mut state, move msg, mut cmds) }
+    move cmds
 }
 
 priv fn find(w: ui.Scene<Msg>, text: str) -> Option<u64> {
@@ -69,7 +76,7 @@ test "room scene paints themed markdown, visitor, live reply and peers" {
     assert sh.runs > 0 && find(w, " · from #pears").is_some() && find(w, "Checking").is_some()
     assert find(w, "you").is_some() && find(w, "running").is_some() && find(w, "◆  demo").is_some()
     let .Some(bold) = find(w, "Harvest") else { assert false; return }
-    assert w.slab.v.decl.styles[w.slab.v.decl.style[bold].to_u64()].font.face == BOLD
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[bold].to_u64()].font.face == FONT_BOLD
     let .Some(token) = find(w, "let") else { assert false; return }
     let before = w.slab.v.decl.styles[w.slab.v.decl.style[token].to_u64()].color
     assert before != .Some(rgb(s.desk.cfg.active_theme_colors().ink))
@@ -108,7 +115,10 @@ test "hub disclosure, child selection, compose and Enter route through Desk" {
     s.layout()
     w.invalidate()
     paint(mut w, s, mut sh)
+    assert w.control(ui.key("kea")).is_some()
+    assert w.focused() == ui.key("kea")
     input(mut w, mut s, .Key { key: .Char { ch: 'i' } })
+    assert s.desk.mode is .Write
     input(mut w, mut s, .Commit { text: "Ripe", composed: false })
     input(mut w, mut s, .Key { key: .Char { ch: 'j' } })
     assert s.desk.draft.text() == "Ripej"
@@ -159,6 +169,289 @@ test "wheel pauses at a shared stream anchor and t resumes following" {
     assert !s.context && s.desk.stream.bottom() > 3
     input(mut w, mut s, .Wheel { x: 380.0, y: 160.0, dy: -66.0 })
     assert s.desk.stream.top() == s.desk.stream.bottom() - 3
+    assert w.control(ui.key("kea")).is_some()
+    assert w.focused() == ui.key("kea")
     input(mut w, mut s, .Key { key: .Char { ch: 't' } })
     assert s.desk.stream.reading.is_none()
+}
+
+priv fn start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    w.prefer(.Instant)
+    s.layout()
+    paint(mut w, s, mut sh)
+    input(mut w, mut s, .Focus { id: ui.key("kea") })
+}
+
+priv fn key(mut w: ui.Scene<Msg>, mut s: RoomView, code: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    input(mut w, mut s, .Key { key: code, mods })
+}
+
+test "native font slots, advance and one delivery per printable key or text commit" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    let .Some(wordmark) = find(w, "kea") else { assert false; return }
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[wordmark].to_u64()].font.face == FONT_BOLD
+    let .Some(placeholder) = find(w, "Message #orchard") else { assert false; return }
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[placeholder].to_u64()].font.face == FONT_REGULAR
+    assert s.desk.stream.width == ((s.size.w - LEFT - RIGHT - 32.0) / s.cell).to_u64() - 4
+    key(mut w, mut s, .Char { ch: ':' }, ui.Mods { shift: true })
+    assert s.desk.line.is_some()
+    key(mut w, mut s, .Escape)
+    assert s.desk.line.is_none()
+    input(mut w, mut s, .Commit { text: "i", composed: false })
+    key(mut w, mut s, .Char { ch: 'a' })
+    input(mut w, mut s, .Commit { text: "é", composed: true })
+    key(mut w, mut s, .Space)
+    let shifted: Vec<u32> = [':', '/', '?', '+', ',', 'N', 'R', 'X', 'E', 'L', 'D', 'S']
+    for ch in shifted {
+        key(mut w, mut s, .Char { ch }, ui.Mods { shift: true })
+    }
+    assert s.desk.draft.text() == "aé :/?+,NRXELDS"
+    key(mut w, mut s, .Home)
+    key(mut w, mut s, .Right)
+    key(mut w, mut s, .Delete)
+    key(mut w, mut s, .End)
+    key(mut w, mut s, .Backspace)
+    assert s.desk.draft.text() == "a :/?+,NRXELD"
+    key(mut w, mut s, .Char { ch: 'u' }, ui.Mods { cmd: true })
+    key(mut w, mut s, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    key(mut w, mut s, .Char { ch: 'v' }, ui.Mods { ctrl: true, shift: true })
+    assert s.desk.draft.text() == "fruitfruit"
+    key(mut w, mut s, .Char { ch: 'w' }, ui.Mods { ctrl: true })
+    assert s.desk.draft.is_empty()
+    key(mut w, mut s, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    key(mut w, mut s, .Left)
+    key(mut w, mut s, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert s.desk.draft.text() == "frui"
+    key(mut w, mut s, .Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert s.commands.len() == 1 && s.commands[0] is .CancelTargets { .. }
+    assert !s.quit && s.desk.draft.text() == "frui"
+}
+
+test "composer completes a room peer, wraps, inserts newline, and plans one send" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    click(mut w, mut s, "Message #orchard")
+    assert s.desk.mode is .Write
+    input(mut w, mut s, .Commit { text: "@be", composed: false })
+    paint(mut w, s, mut sh)
+    assert find(w, "Tab").is_some()
+    key(mut w, mut s, .Tab)
+    assert s.desk.draft.text() == "@bee "
+    key(mut w, mut s, .Enter, ui.Mods { shift: true })
+    input(mut w, mut s, .Commit { text: "ready", composed: false })
+    paint(mut w, s, mut sh)
+    assert s.input_rows == 2 && find(w, "ready").is_some()
+    key(mut w, mut s, .Left)
+    assert s.desk.draft.caret() == 10
+    key(mut w, mut s, .Enter)
+    assert s.commands.len() == 1 && s.commands[0] is .Send { body: "@bee \nready", .. }
+}
+
+test "channel cursor, filter, new room fields and navigation stay on Desk" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    key(mut w, mut s, .Char { ch: 'c' })
+    key(mut w, mut s, .Down)
+    key(mut w, mut s, .Char { ch: '/' })
+    assert s.desk.mode is .Filter
+    input(mut w, mut s, .Commit { text: "archive", composed: false })
+    paint(mut w, s, mut sh)
+    assert s.desk.nav.query.text() == "archive" && find(w, "pears").is_none()
+    key(mut w, mut s, .Escape)
+    key(mut w, mut s, .Char { ch: 'n' })
+    input(mut w, mut s, .Commit { text: "plums", composed: false })
+    key(mut w, mut s, .Tab)
+    paint(mut w, s, mut sh)
+    assert s.desk.mode is .NewRoom && s.desk.nav.new_name.text() == "plums" && s.desk.nav.new_field == 1
+    assert find(w, "Optional folder").is_some()
+    key(mut w, mut s, .Tab, ui.Mods { shift: true })
+    assert s.desk.nav.new_field == 0
+    key(mut w, mut s, .Escape)
+    assert s.desk.mode is .Channels
+}
+
+test "activity strip, queued target, compact fallback and search hit jump" {
+    let s = demo()
+    s.size.w = 920.0
+    s.desk.live.agents[0].activity = "Checking fruit"
+    s.desk.live.queued.push(kea.QueuedMessage { channel: "h", seq: 3, preview: "later", targets: [kea.QueuedTarget { session: "bee", handle: "bee" }] })
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    assert s.activity == 4 && find(w, "Checking fruit").is_some()
+    assert find(w, "◷ 1 queued for @bee · later").is_some()
+    key(mut w, mut s, .Char { ch: '/' })
+    paint(mut w, s, mut sh)
+    assert s.activity == 1 && find(w, "Search messages…").is_some()
+    input(mut w, mut s, .Commit { text: "fruit", composed: false })
+    key(mut w, mut s, .Enter)
+    assert s.commands.len() == 1
+    s.desk.search.apply("fruit", [kea.SearchHit { channel_id: "h", seq: 2, author: "bee", snippet: "Harvest fruit" }], "h")
+    s.layout()
+    w.invalidate()
+    paint(mut w, s, mut sh)
+    click(mut w, mut s, "Harvest fruit")
+    assert s.desk.mode is .Read && s.desk.status == "Jumped to #2"
+}
+
+test "agent history and spawn popup keep keyboard focus including after pointer actions" {
+    let s = demo()
+    s.desk.live.agents[0].items.push(kea.ActivityItem { summary: "Count pears", code: "pears()", output: "four", ms: 1 })
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    click(mut w, mut s, "running")
+    assert s.desk.mode is .Context && s.desk.ctx.agent_id == "bee"
+    key(mut w, mut s, .Enter)
+    paint(mut w, s, mut sh)
+    assert s.desk.ctx.in_history
+    assert !s.desk.ctx.expanded.is_empty()
+    assert find(w, "    four").is_some()
+    key(mut w, mut s, .Escape)
+    key(mut w, mut s, .Char { ch: 'n' })
+    paint(mut w, s, mut sh)
+    assert s.desk.mode is .SpawnAgent && find(w, "Add agent").is_some()
+    assert w.focused() == ui.key("kea")
+    key(mut w, mut s, .Right)
+    assert s.desk.ctx.spawn_driver == 1
+    key(mut w, mut s, .Tab)
+    key(mut w, mut s, .Tab)
+    input(mut w, mut s, .Commit { text: "fern", composed: false })
+    assert s.desk.ctx.spawn_handle.text() == "fern"
+    input(mut w, mut s, .Down { x: 50.0, y: 100.0 })
+    input(mut w, mut s, .Up { x: 50.0, y: 100.0 })
+    assert s.desk.mode is .Context && s.commands.is_empty()
+}
+
+test "model filter requires a displayed raw destination and cross-harness review" {
+    let s = demo()
+    s.desk.live.agents[0].session.status = "idle"
+    s.desk.live.agents[0].session.driver = "pi"
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    key(mut w, mut s, .Char { ch: 'a' })
+    key(mut w, mut s, .Char { ch: 'm' })
+    assert s.commands.len() == 1 && s.desk.mode is .PickModel
+    let ticket = s.desk.ctx.models.ticket
+    s.desk.finish_models(ticket, .Ok([
+        kea.ModelChoice { driver: "pi", id: "pear", label: "Conference" },
+        kea.ModelChoice { driver: "agy", id: "plum", label: "Victoria" },
+    ]))
+    input(mut w, mut s, .Commit { text: "vtr", composed: false })
+    assert s.desk.ctx.models.hits == [1u64]
+    key(mut w, mut s, .Enter)
+    assert !s.desk.ctx.models.confirm
+    paint(mut w, s, mut sh)
+    assert find(w, "agy / plum").is_some()
+    key(mut w, mut s, .Enter)
+    assert s.desk.ctx.models.confirm
+    key(mut w, mut s, .Char { ch: 'y' })
+    assert s.commands.len() == 1
+    paint(mut w, s, mut sh)
+    assert find(w, "Switch harness").is_some()
+    key(mut w, mut s, .Char { ch: 'y' })
+    assert s.commands.len() == 2 && s.commands[1] is .SetModel { driver: "agy", model_id: "plum", .. }
+}
+
+test "drag selects the same rich bytes that Ctrl+C writes, without interrupting" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    let .Some(i) = find(w, "Harvest") else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + s.cell * 0.5
+    let y = rect.y + 4.0
+    input(mut w, mut s, .Down { x, y })
+    input(mut w, mut s, .Move { x: x + s.cell * 6.0, y })
+    input(mut w, mut s, .Up { x: x + s.cell * 6.0, y })
+    assert s.desk.stream.pick.text() == "Harvest"
+    paint(mut w, s, mut sh)
+    let .Some(selected) = find(w, "Harvest") else { assert false; return }
+    let style = w.slab.v.decl.styles[w.slab.v.decl.style[selected].to_u64()]
+    assert style.bg == .Some(rgb(s.desk.cfg.active_theme_colors().sky))
+    key(mut w, mut s, .Char { ch: 'c' }, ui.Mods { cmd: true })
+    assert s.desk.status == "Copied" && !s.desk.stream.pick.selected() && s.commands.is_empty()
+}
+
+test "rail opens real topic and folder editors" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    click(mut w, mut s, "Picking season")
+    assert s.desk.cfg.edit is .Topic
+    key(mut w, mut s, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    assert s.desk.cfg.editor.text() == "Picking seasonfruit"
+    key(mut w, mut s, .Escape)
+    key(mut w, mut s, .Escape)
+    paint(mut w, s, mut sh)
+    click(mut w, mut s, "+ Attach folder")
+    assert s.desk.cfg.edit is .AddWorkspace
+    key(mut w, mut s, .Tab)
+    assert s.commands.len() == 1 && s.desk.folders.pending
+}
+
+test "headless font registration and rich styles use the same four face slots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer runner.close()
+        register_fonts(mut runner)
+    }
+    let s = demo()
+    let w = ui.Scene.open<Msg>(64, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    let c = s.desk.cfg.active_theme_colors()
+    let line = kea.RichLine {}
+    line.add("regular", tui.Style {})
+    line.add("bold", tui.Style { bold: true })
+    line.add("italic", tui.Style { italic: true })
+    line.add("both", tui.Style { bold: true, italic: true, underline: true, dim: true, foreground: c.sky, background: c.panel })
+    let _ = w.step_with(line, mut sh, ui.OutlineText {}) { value, mut v =>
+        v.row("line", ui.Box {}) { mut v => rich(mut v, value, c) }
+    }
+    for (name, face) in [("regular", FONT_REGULAR), ("bold", FONT_BOLD), ("italic", FONT_ITALIC), ("both", FONT_BOLD_ITALIC)] {
+        let .Some(i) = find(w, name) else { assert false; return }
+        let style = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()]
+        assert style.font.face == face
+        if face == FONT_BOLD_ITALIC { assert style.opacity < 1.0 && style.color == .Some(rgb(c.sky)) && style.bg == .Some(rgb(c.panel)) }
+    }
+}
+
+test "skills reader pages a worker result and prompt editor shares multiline paste" {
+    let s = demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    click(mut w, mut s, "Skills ›")
+    let revision = s.desk.cfg.skill_revision
+    assert s.commands[0] is .LoadSkills { .. }
+    let _ = s.desk.apply(.SkillsLoaded { revision, entries: [kea.SkillEntry { name: "grafting", origin: .Workbench }], notice: "" }, 2)
+    s.layout()
+    w.invalidate()
+    paint(mut w, s, mut sh)
+    click(mut w, mut s, "grafting")
+    assert s.commands[1] is .ReadSkill { name: "grafting", .. }
+    let doc = kea.SkillDoc { name: "grafting", origin_label: "workbench", markdown: std.text.repeat("Branch\n", 40) }
+    let _ = s.desk.apply(.SkillDocLoaded { revision, doc: move doc }, 3)
+    s.layout()
+    w.invalidate()
+    paint(mut w, s, mut sh)
+    key(mut w, mut s, .PageDown)
+    assert s.desk.cfg.scroll.top > 0 && find(w, "Branch").is_some()
+    key(mut w, mut s, .Escape)
+    key(mut w, mut s, .Char { ch: '2' })
+    key(mut w, mut s, .Enter)
+    input(mut w, mut s, .Commit { text: "Choose a root", composed: false })
+    key(mut w, mut s, .Enter)
+    key(mut w, mut s, .Char { ch: 'v' }, ui.Mods { cmd: true })
+    assert s.desk.cfg.editor.text() == "Choose a root\nfruit" && s.desk.draft.is_empty()
 }

@@ -1,0 +1,97 @@
+namespace kea_gui
+
+service Clipboard {
+    fn read(host: u64) -> Option<str>
+    fn write(host: u64, text: str) -> bool
+}
+
+layer Clipboard.Live: Clipboard needs { ui.WindowHost } {
+    fn read(host: u64) -> Option<str> { ui.engine.host_clipboard_read(host) }
+    fn write(host: u64, text: str) -> bool { ui.engine.host_clipboard_write(host, text) }
+}
+
+// Linux emits EV_TEXT *or* EV_KEY. Host scalars and Commit arrive as
+// Text, whereas Scene.input_with's synthetic Char arrives as Key. Both
+// carry the typed scalar; never bind the same shortcuts via View.key.
+fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
+    let m = event.mods
+    let mods = if m.opt { terminal.MOD_ALT } else { 0u8 }
+    if m.cmd || m.ctrl { mods |= terminal.MOD_CTRL }
+    match move event.kind {
+        .Text { text } => {
+            if text.is_empty() { return .Take }
+            let ch = std.text.decode_char(text, 0)
+            if ch.len != text.len() { return .Send(.Paste(move text)) }
+            .Send(.Key(tui.KeyEvent { code: ch.c, mods }))
+        }
+        .Key { key, repeat } => {
+            if m.shift && (!(key is .Char { .. }) || m.cmd || m.ctrl) { mods |= terminal.MOD_SHIFT }
+            let code = match key {
+                .Char { ch } => ch,
+                .Space => 32u32, .Enter => terminal.KEY_ENTER, .Tab => terminal.KEY_TAB,
+                .Escape => terminal.KEY_ESCAPE, .Backspace => terminal.KEY_BACKSPACE,
+                .Delete => terminal.KEY_DELETE, .Insert => terminal.KEY_INSERT,
+                .Up => terminal.KEY_UP, .Down => terminal.KEY_DOWN,
+                .Left => terminal.KEY_LEFT, .Right => terminal.KEY_RIGHT,
+                .Home => terminal.KEY_HOME, .End => terminal.KEY_END,
+                .PageUp => terminal.KEY_PAGE_UP, .PageDown => terminal.KEY_PAGE_DOWN,
+                _ => return .Pass,
+            }
+            if (m.cmd || m.ctrl) && !m.opt && (code == 'v' || code == 'V') {
+                return if repeat { .Take } else { .Send(.Clipboard) }
+            }
+            let kind = if repeat { terminal.KEY_REPEAT } else { terminal.KEY_PRESS }
+            .Send(.Key(tui.KeyEvent { code, mods, kind }))
+        }
+        _ => .Pass,
+    }
+}
+
+fn stroke(code: u32) -> Msg { .Key(tui.KeyEvent { code }) }
+
+fn RoomView.paste(mut s: RoomView, text: str) {
+    if text.is_empty() || pending(s.desk) { return }
+    // Desk.input owns all paste filtering, modal guards and mode transitions.
+    let span = std.bytes.Span { off: 0, len: text.len().to_u32() }
+    let intent = s.desk.input(.Paste { span }, text)
+    s.plan(intent)
+}
+
+fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
+    if pending(s.desk) && key.code != terminal.KEY_ESCAPE { return }
+    let copy = s.desk.stream.pick.selected()
+    let chat = s.desk.mode is .Read | .Write
+    // Terminal Ctrl+C quits. In the GUI keep q for quit, copy a selection
+    // first, otherwise interrupt without sending an unfinished draft.
+    let cancel = key.code == 'c' && key.mods == terminal.MOD_CTRL
+    if cancel && !(chat && copy && !covered(s.desk)) {
+        if key.kind == terminal.KEY_PRESS && !covered(s.desk) {
+            if chat { s.plan(.Interrupt) }
+            else if s.desk.mode is .Context { s.plan(.CancelAgent) }
+        }
+        return
+    }
+    if s.complete_mention(key) { return }
+    let intent = s.desk.key(key)
+    if intent is .CopySelection {
+        let text = s.desk.stream.pick.text()
+        if !text.is_empty() && Clipboard.write(s.host, text) {
+            s.desk.stream.deselect()
+            s.desk.status = "Copied"
+        } else { s.desk.status = "Clipboard unavailable" }
+    } else { s.plan(intent) }
+}
+
+fn bind_keyboard(mut v: ui.View<Msg>, d: kea.Desk) {
+    // on_click makes the root an admitted focus target even before the
+    // first pointer event. Restore it after clicking any child control.
+    v.on_click(.Ignore)
+    v.on_input_masked(ui.InputMask.of(.Key).with(.Text)) { move event =>
+        let plain = event.mods == ui.Mods {}
+        if d.mode is .PickModel && plain && !covered(d)
+            && ((!d.ctx.models.confirm && event.kind is .Key { key: .Enter, repeat: false })
+                || (d.ctx.models.confirm && event.kind is .Text { text: "y" } | .Key { key: .Char { ch: 'y' }, repeat: false })) {
+            .Pass
+        } else { keyboard(move event) }
+    }
+}

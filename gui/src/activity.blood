@@ -1,0 +1,77 @@
+namespace kea_gui
+
+priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected: bool, compact: bool, more: u64, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let peer = a.session
+    let handle = kea.agent_handle(peer)
+    let height = if compact { LINE } else { 4.0 * LINE }
+    let now_ms = std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    let face = provide { kea.ActiveTheme.With(c) } { kea.activity_face(a, s.now, now_ms) }
+    list_row(mut v, peer.id, selected, height, c) { mut v =>
+        v.col("agent", ui.Box { gap: 3.0 }) { mut v =>
+            v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                label(mut v, "icon", face.icon, face.color)
+                label(mut v, "handle", "@$handle", c.ink, 14.0, FONT_BOLD)
+                label(mut v, "state", if compact { face.label } else { peer.status }, face.color, 12.0, FONT_REGULAR, .Fill)
+                label(mut v, "time", "${face.elapsed}${face.age}", c.soft, 12.0)
+                if more > 0 { badge(mut v, "more", "+$more", c.sky, c.base) }
+            }
+            if !compact {
+                let slot = s.desk.pool.badge(peer.id)
+                let model = peer.model ?? peer.driver
+                let ctx = if peer.context_usage.is_some() { " · ${kea.context_percent(peer)}" } else { "" }
+                let pressure = if a.compaction is .Some(r) { " ${kea.pressure_label(r)}" } else { "" }
+                let mark = if a.rotated_live { " ↻ rotated" } else if peer.active_checkpoint_id.is_some() { " ↻" } else { "" }
+                let color = if a.compaction is .Some(r) && r.alert { c.amber } else { c.soft }
+                label(mut v, "meta", "${peer.role} $model$ctx$pressure$mark $slot", color, 12.0, FONT_REGULAR, .Fill)
+                let busy = kea.busy_status(peer.status)
+                let latest = kea.prior_action(a, a.items.len())
+                let previous = if busy { a.last_step() } else { kea.prior_action(a, latest ?? 0) }
+                if previous is .Some(i) {
+                    let step = a.items[i]
+                    let mark = if step.is_error { "✗" } else if busy && !step.inferred { "✓" } else { "·" }
+                    label(mut v, "previous", "$mark ${step.summary}", if step.is_error { c.rose } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
+                }
+                if busy { label(mut v, "activity", face.label, face.color, 13.0, FONT_REGULAR, .Fill) }
+                else if latest is .Some(i) {
+                    let step = a.items[i]
+                    label(mut v, "latest", step.summary, if step.is_error { c.rose } else { c.soft }, 13.0, FONT_REGULAR, .Fill)
+                } else {
+                    let empty = match a.history { .Loading(_) => "Loading activity…", .Failed => "Activity unavailable", _ => "No recent activity" }
+                    label(mut v, "empty", empty, c.soft, 12.0)
+                }
+            }
+        }
+    }
+    v.on_click(.Peer(peer.id.clone()))
+}
+
+fn RoomView.pulsing(s: RoomView) -> bool {
+    if s.desk.voice.recording() { return true }
+    let id = s.desk.id()
+    for a in s.desk.live.agents {
+        if a.session.channel is .Some(room) && room == id && (kea.busy_status(a.session.status) || s.now < a.finished_until) { return true }
+    }
+    false
+}
+
+fn activity(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    let count = 0u64
+    let last = 0u64
+    let id = d.id()
+    for i in 0..d.live.queued.len() {
+        if d.live.queued[i].channel == id { count += 1; last = i }
+    }
+    if count > 0 {
+        let q = d.live.queued[last]
+        v.row("queued", ui.Box { h: .Fixed { pt: LINE }, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            label(mut v, "summary", "◷ $count queued for ${kea.format_handles(q.targets)} · ${q.preview}", c.amber, 13.0, FONT_REGULAR, .Fill)
+            if !d.live.queued_interrupt_targets(id).is_empty() { label(mut v, "run", "Ctrl+C run now", c.mint, 12.0) }
+        }
+    }
+    let panes = if s.activity == 1 { 1u64 } else { s.activity / kea.PANE_ROWS }
+    for i in 0..panes {
+        let more = if i + 1 == panes { s.agents.len() - panes } else { 0u64 }
+        agent_card(mut v, s, d.live.agents[s.agents[i]], false, s.activity == 1, more, c)
+    }
+}

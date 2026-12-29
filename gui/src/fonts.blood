@@ -1,0 +1,37 @@
+namespace kea_gui
+
+const FONT_REGULAR: u8 = ui.FACE_USER
+const FONT_BOLD: u8 = ui.FACE_USER + 1
+const FONT_ITALIC: u8 = ui.FACE_USER + 2
+const FONT_BOLD_ITALIC: u8 = ui.FACE_USER + 3
+const FONT_SIZE: f32 = 14.0
+const DEFAULT_FONT: str = "CaskaydiaCove Nerd Font Mono"
+
+// Runner accepts a family, PostScript name or file and weight 0..3, not a
+// Fontconfig pattern or slant. Resolve all four files once at startup so a
+// user override also gets real italic faces, with a generic mono fallback.
+fn font_file(family: str, weight: str, slant: str) -> str needs { std.sys.Process } {
+    let pattern = "$family,monospace:weight=$weight:slant=$slant"
+    let cmd = std.sys.argv_command(["fc-match", "-f", "%{file}", "--", move pattern])
+    cmd.stdout = .Capture
+    cmd.timeout_ns = 750_000_000
+    let out = std.sys.run_bytes(cmd, 4096) ?? return "monospace"
+    if out.truncated || !(out.status is .Code(0)) || out.stdout.is_empty() { return "monospace" }
+    std.text.from_utf8(out.stdout) ?? "monospace"
+}
+
+fn register_fonts(mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Process } {
+    let family = (std.sys.Env.var("KEA_GUI_FONT") ?? "").trim()
+    if family.is_empty() { family = DEFAULT_FONT }
+    runner.font(FONT_REGULAR, font_file(family, "regular", "roman"))
+    runner.font(FONT_BOLD, font_file(family, "bold", "roman"), 3)
+    runner.font(FONT_ITALIC, font_file(family, "regular", "italic"))
+    runner.font(FONT_BOLD_ITALIC, font_file(family, "bold", "italic"), 3)
+}
+
+// Same slot and empty family as View.measure_text. Desk.layout runs in
+// update, not draw, so sample the live window after its fonts are installed.
+fn advance(host: u64) -> f32 needs { ui.WindowHost } {
+    let width = ui.WindowHost.measure_text(host, b"MMMMMMMMMM", FONT_SIZE, FONT_REGULAR.to_u64(), b"")
+    if width > 0.0 { width / 10.0 } else { HEADLESS_CELL }
+}

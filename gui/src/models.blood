@@ -1,0 +1,90 @@
+namespace kea_gui
+
+const MODEL_WIDTH: f32 = 620.0
+const MODEL_HEIGHT: f32 = 520.0
+
+// Reserve the full raw destination independently of the fuzzy list. The
+// review stamp is invalidated by any cursor, catalog, target or size change.
+@derive(Copy, Eq)
+struct ModelReview { ticket: u64, choice: u64, confirm: bool, width: u64, rows: u64 }
+
+fn RoomView.model_review(s: RoomView) -> Option<ModelReview> {
+    let p = s.desk.ctx.models
+    if covered(s.desk) || s.desk.model_target().is_none() || p.loading || p.cursor >= p.hits.len() { return .None }
+    let width = ((std.num.min(MODEL_WIDTH, s.size.w - 24.0) - 44.0) / s.cell).to_u64()
+    let rows = ((std.num.min(MODEL_HEIGHT, s.size.h - 24.0) - 158.0) / LINE).to_u64()
+    let choice = p.hits[p.cursor]
+    let item = p.choices[choice]
+    let detail = kea.wrapped_line_count("${item.driver} / ${item.id}", width)
+    if detail + 2 > rows { return .None }
+    .Some(ModelReview { ticket: p.ticket, choice, confirm: p.confirm, width, rows })
+}
+
+fn model_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    let p = d.ctx.models
+    let title = if p.confirm { "Switch harness" } else { "Model" }
+    modal_frame(mut v, "models", title, MODEL_WIDTH, MODEL_HEIGHT, c) { mut v =>
+        if d.model_target() is .Some(idx) {
+            let sess = d.live.agents[idx].session
+            label(mut v, "target", "@${kea.agent_handle(sess)} · ${sess.driver}", c.sky)
+            if !p.confirm { text_box_view(mut v, "filter", p.query, "Model or harness…", true, false, c, ((MODEL_WIDTH - 64.0) / s.cell).to_u64()) }
+            if p.loading { label(mut v, "loading", "Loading model catalog…", c.soft) }
+            else if p.hits.is_empty() { label(mut v, "empty", "No matching models", c.soft) }
+            else if s.model_review() is .Some(review) {
+                // Only a binding on the displayed modal can authorize a
+                // switch. A probe draw or batched Enter/y cannot do that.
+                let key = if p.confirm { ui.KeyIn.Char { ch: 'y' } } else { ui.KeyIn.Enter }
+                v.key(key, ui.Mods {}, .Review(review))
+                let choice = p.choices[review.choice]
+                let detail = "${choice.driver} / ${choice.id}"
+                let lines = kea.wrap_editor_lines(detail, review.width)
+                if p.confirm {
+                    label(mut v, "warning", "New native conversation. Prior context may be shared.", c.amber)
+                } else {
+                    let count = review.rows - lines.len() - 1
+                    let start = page_start(p.cursor, p.hits.len(), count)
+                    v.col("choices", ui.Box {}) { mut v =>
+                        for i in start..std.num.min(start + count, p.hits.len()) {
+                            let item = p.choices[p.hits[i]]
+                            list_row(mut v, "model$i", p.cursor == i, LINE, c) { mut v =>
+                                if kea.current_model(sess, item) { label(mut v, "current", "●", c.mint) }
+                                label(mut v, "label", "${item.driver} · ${item.label}", c.ink, 13.0, FONT_REGULAR, .Fill)
+                            }
+                            v.on_click(.Model(i))
+                        }
+                    }
+                }
+                v.col("detail", ui.Box {}) { mut v =>
+                    for line in lines { label(mut v, "${line.start}", detail[line.start..line.end], c.sky) }
+                }
+            } else { label(mut v, "resize", "Resize to see full model ID", c.amber) }
+            let hint = if p.confirm { "y switch   Esc back" } else { "↑↓ pick   Enter apply / review   Esc back" }
+            footer_bar(mut v, p.error, hint, c)
+        } else { label(mut v, "unavailable", "Agent changed or unavailable · Esc back", c.amber) }
+    }
+}
+
+fn spawn_form(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let ctx = s.desk.ctx
+    let role = kea.spawn_role_name(ctx.spawn_role)
+    let cols = (430.0f32 / s.cell).to_u64()
+    modal_frame(mut v, "spawn", "Add agent", 494.0, 330.0, c) { mut v =>
+        list_row(mut v, "driver", ctx.spawn_field == 0, 34.0, c) { mut v =>
+            label(mut v, "driver", "Driver   ‹ ${kea.spawn_driver_name(ctx.spawn_driver)} ›", c.ink)
+        }
+        v.on_click(.SpawnField(0))
+        list_row(mut v, "role", ctx.spawn_field == 1, 34.0, c) { mut v =>
+            label(mut v, "role", "Role     ‹ $role ›", c.ink)
+        }
+        v.on_click(.SpawnField(1))
+        let hint = if role == "steward" { s.desk.ask.profile.handle } else { "Handle (optional)" }
+        text_box_view(mut v, "handle", ctx.spawn_handle, hint, ctx.spawn_field == 2, false, c, cols)
+        v.on_click(.SpawnField(2))
+        let task = if ctx.spawn_repo.is_some() { "Slot task (required)" } else { "Slot task (blank: mounted)" }
+        text_box_view(mut v, "task", ctx.spawn_task, task, ctx.spawn_field == 3, false, c, cols)
+        v.on_click(.SpawnField(3))
+        label(mut v, "cwd", ui.tokens.fit(ctx.spawn_repo ?? s.desk.project_dir(), cols, .Middle), c.soft, 12.0)
+        footer_bar(mut v, ctx.notice, "←→ pick   Tab next   Enter start   Esc back", c)
+    }
+}

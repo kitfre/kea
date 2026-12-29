@@ -1,0 +1,125 @@
+namespace kea_gui
+
+// PackedColor's low 24 bits are encoded sRGB. Color.from_rgb converts once
+// to linear light, including for custom palettes and markdown token colors.
+fn rgb(p: ui.tokens.PackedColor) -> ui.Color { ui.Color.from_rgb(p.raw(), 1.0) }
+
+fn fill(mut v: ui.View<Msg>, color: ui.tokens.PackedColor) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)), clip_children: true })
+}
+
+fn label(mut v: ui.View<Msg>, key: str, text: str, ink: ui.tokens.PackedColor,
+         size: f32 = 14.0, face: u8 = FONT_REGULAR, w: ui.Sizing = .Hug) {
+    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: ui.Font.sized(size, face) })
+    v.text_box(key, text, w, .Hug, style)
+}
+
+fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: Option<(u64, u64)> = .None) {
+    for run in line.runs {
+        let pen = run.style
+        let fg = if pen.foreground.is_default() { c.ink } else { pen.foreground }
+        let face = if pen.italic { if pen.bold { FONT_BOLD_ITALIC } else { FONT_ITALIC } }
+                   else if pen.bold { FONT_BOLD } else { FONT_REGULAR }
+        let pos = run.start
+        while pos < run.end {
+            let end = run.end
+            let selected = false
+            if selection is .Some((a, b)) {
+                if pos < a { end = std.num.min(end, a) }
+                else if pos < b { selected = true; end = std.num.min(end, b) }
+            }
+            let ink = if selected { c.base } else { fg }
+            let style = v.style(ui.Style {
+                font: ui.Font.sized(FONT_SIZE, face), color: .Some(rgb(ink)),
+                bg: if selected { .Some(rgb(c.sky)) } else if pen.background.is_default() { .None } else { .Some(rgb(pen.background)) },
+                opacity: if pen.dim && !selected { 0.65 } else { 1.0 },
+            })
+            v.col_ix(pos, ui.Box { w: .Hug }) { mut v =>
+                v.text("span", line.text[pos..end], style)
+                if pen.underline { v.rect("underline", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, ink) }) }
+            }
+            pos = end
+        }
+    }
+}
+
+fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) {
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 10.0 })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 2.0), style }) { mut v =>
+        label(mut v, "badge", text, fg, 12.0, FONT_BOLD)
+    }
+}
+
+fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors) {
+    v.row("header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+        label(mut v, "title", title, c.ink, 16.0, FONT_BOLD, .Fill)
+        if !subtitle.is_empty() { label(mut v, "subtitle", subtitle, c.sky, 13.0) }
+        if !status.is_empty() { badge(mut v, "status", status, status_tone, c.base) }
+    }
+}
+
+fn footer_bar(mut v: ui.View<Msg>, notice: str, keys_hint: str, c: kea.ThemeColors) {
+    v.row("footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+        label(mut v, "hint", if notice.is_empty() { keys_hint } else { notice }, if notice.is_empty() { c.soft } else { c.amber }, 12.0, FONT_REGULAR, .Fill)
+    }
+}
+
+@inline
+fn modal_frame(mut v: ui.View<Msg>, key: str, title: str, width: f32, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) {
+    // The scrim owns pointer clicks; a toolkit modal barrier would also
+    // remove the enclosing keyboard bridge from the displayed input routes.
+    let backdrop = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 0.58)) })
+    let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 12.0, clip_children: true })
+    let w = std.num.min(width, v.width() - 24.0)
+    let h = std.num.min(height, v.height() - 24.0)
+    v.col(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.on_click(stroke(terminal.KEY_ESCAPE))
+        v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(16.0), gap: 6.0, style: card }) { mut v =>
+            v.on_click(.Ignore)
+            label(mut v, "title", title, c.mint, 16.0, FONT_BOLD)
+            body(mut v)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move _ => .Take }
+}
+
+fn page_start(cursor: u64, total: u64, count: u64) -> u64 {
+    std.num.min(cursor.saturating_sub(count / 2), total.saturating_sub(count))
+}
+
+priv fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, active: bool, multiline: bool,
+                 c: kea.ThemeColors, cols: u64 = 0, max_rows: u64 = 6) {
+    let cell = v.measure_text("MMMMMMMMMM", ui.Font.sized(FONT_SIZE, FONT_REGULAR)) / 10.0
+    let width = if cols > 0 { cols } else { std.num.max(1.0f32, (v.width() - 64.0) / cell).to_u64() }
+    let text = input.text()
+    let lines = kea.wrap_editor_lines(text, width)
+    let caret = input.caret()
+    let row = kea.caret_visual_row(lines, caret, width)
+    let count = if multiline { std.num.min(lines.len(), max_rows) } else { 1u64 }
+    let start = page_start(row, lines.len(), count)
+    let style = v.style(ui.Style { bg: .Some(rgb(c.base)), border: .Some(rgb(if active { c.mint } else { c.highlight })),
+        border_w: 1.0, radius: 7.0, clip_children: true })
+    v.col(key, ui.Box { pad: ui.Insets.xy(10.0, 7.0), style }) { mut v =>
+        for i in start..start + count {
+            let line = lines[i]
+            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                if active && i == row {
+                    label(mut v, "before", text[line.start..caret], c.ink)
+                    v.rect("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: fill(mut v, c.mint) })
+                    label(mut v, "after", text[caret..line.end], c.ink)
+                } else { label(mut v, "text", text[line.start..line.end], c.ink) }
+                if text.is_empty() { label(mut v, "placeholder", placeholder, c.soft) }
+            }
+        }
+    }
+}
+
+@inline
+fn list_row(mut v: ui.View<Msg>, key: str, active: bool, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(rgb(if active { c.highlight } else { c.panel })),
+        hover_bg: .Some(rgb(c.highlight)), radius: 6.0, clip_children: true })
+    v.row(key, ui.Box { h: .Fixed { pt: height }, pad: ui.Insets.xy(5.0, 0.0), gap: 6.0, align: .Center, style }) { mut v =>
+        v.rect("cursor", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: height - 8.0 }, style: if active { fill(mut v, c.mint) } else { ui.StyleId.none() } })
+        body(mut v)
+    }
+}

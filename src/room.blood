@@ -639,7 +639,7 @@ priv fn Desk.follow_mention(mut d: Desk, handle: str) {
     d.status = "No agent @$handle in this room"
 }
 
-priv fn Desk.follow_link(mut d: Desk, link: str) -> Intent {
+pub fn Desk.follow_link(mut d: Desk, link: str) -> Intent {
     if (try link.strip_prefix("kea-channel:")) is .Ok(name) { return d.follow_channel(name) }
     if (try link.strip_prefix("kea-mention:")) is .Ok(handle) {
         d.follow_mention(handle)

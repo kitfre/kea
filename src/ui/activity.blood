@@ -4,11 +4,11 @@ priv fn agent_tint(a: AgentState) -> ui.tokens.PackedColor needs { ActiveTheme }
     match a.session.id.hash() % 5 { 0 => lavender(), 1 => sky(), 2 => mint(), 3 => amber(), _ => rose() }
 }
 
-priv struct ActivityFace {
+pub struct ActivityFace {
     icon: str, label: str, color: ui.tokens.PackedColor, elapsed: str = "", age: str = "",
 }
 
-priv fn activity_face(a: AgentState, now: u64, now_ms: u64) -> ActivityFace needs { ActiveTheme } {
+pub fn activity_face(a: AgentState, now: u64, now_ms: u64) -> ActivityFace needs { ActiveTheme } {
     let status = a.session.status
     if status == "waiting_permission" {
         return ActivityFace { icon: "⚠", label: "Waiting for permission", color: amber() }
@@ -59,7 +59,7 @@ priv fn activity_row(mut v: tui.View<Intent>, width: u64, edge: ui.tokens.Packed
     }
 }
 
-priv fn prior_action(a: AgentState, before: u64) -> Option<u64> {
+pub fn prior_action(a: AgentState, before: u64) -> Option<u64> {
     let i = before
     while i > 0 {
         i -= 1

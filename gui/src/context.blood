@@ -1,0 +1,136 @@
+namespace kea_gui
+
+fn RoomView.context_layout(mut s: RoomView) {
+    let agents = s.desk.ctx.visible_agents(s.desk.live, s.desk.id())
+    let row = s.desk.ctx.reconcile(s.desk.live, agents)
+    if agents.is_empty() { return }
+    let count = if s.desk.ctx.in_history { 1u64 } else { s.peer_count() }
+    let top = page_start(row, agents.len(), count)
+    for i in top..std.num.min(top + count, agents.len()) {
+        let idx = agents[i]
+        if s.desk.live.agents[idx].history is .Cold {
+            s.desk.ctx.next_history = .Some(idx)
+            if i == row { break }
+        }
+    }
+    if s.desk.ctx.in_history && s.desk.room is .Some(room) {
+        let a = s.desk.live.agents[agents[row]]
+        s.history = s.desk.ctx.history_page(a, room, s.desk.live.replies, s.desk.cols.to_u64().saturating_sub(8),
+            s.desk.rows.to_u64().saturating_sub(7))
+    }
+}
+
+fn RoomView.peer_count(s: RoomView) -> u64 {
+    std.num.max(1.0f32, (s.size.h - 285.0) / (LINE * 4.0)).to_u64()
+}
+
+fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let ctx = s.desk.ctx
+    let state = if !s.desk.online { "offline" } else if ctx.reader.following { "● live" } else { "${ctx.cursor} newer" }
+    panel_header(mut v, "Activity · @${kea.agent_handle(a.session)}", "#${room.name}", state, c.mint, c)
+    let session = a.session
+    let model = session.model ?? "default"
+    let ratio = if session.context_usage is .Some(u) { " · ${kea.token_label(u.used_tokens)}/${kea.token_label(session.effective_window())}" } else { "" }
+    label(mut v, "meta", "  $model · ${session.driver}$ratio", c.soft)
+    if session.last_error is .Some(err) { label(mut v, "error", kea.make_preview(err, s.desk.cols.to_u64()), c.rose) }
+    v.col("calls", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 4.0), style: fill(mut v, c.base) }) { mut v =>
+        if a.items.is_empty() {
+            let empty = match a.history { .Loading(_) | .Cold => "Loading…", .Failed => "Activity unavailable", _ => "No recent tool calls" }
+            label(mut v, "empty", empty, c.soft)
+            return
+        }
+        let focus = a.items.len() - 1 - ctx.cursor
+        let current = a.items[focus]
+        for row in 0..s.history.rows.len() {
+            v.row_ix(row, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                match s.history.rows[row] {
+                    .Call(i) => {
+                        let item = a.items[i]
+                        let time = if item.ms > 0 && item.ms <= 9_223_372_036_854 { kea.clock_label(item.ms) } else { "" }
+                        let icon = if item.active { kea.pulse_glyph(s.now) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
+                        let summary = if item.summary.is_empty() { item.tool_name } else { item.summary }
+                        list_row(mut v, "call", i == focus, LINE, c) { mut v =>
+                            label(mut v, "time", time, c.soft, 12.0)
+                            label(mut v, "step", "$icon $summary", if item.is_error { c.rose } else { c.ink }, 14.0, FONT_REGULAR, .Fill)
+                            if i == focus { label(mut v, "open", if ctx.expanded.is_empty() { "+" } else { item.language }, c.sky) }
+                        }
+                        if i == focus { v.on_click(stroke(terminal.KEY_ENTER)) }
+                    }
+                    .Code(line) => code_line(mut v, s.history.code, current.code, line, c),
+                    .Output { line, value } => {
+                        if value && !current.is_error { code_line(mut v, s.history.output, current.output, line, c) }
+                        else { label(mut v, "result", "    ${current.output[line.start..line.end]}", if current.is_error { c.rose } else { c.ink }) }
+                    }
+                    .Message(i) => label(mut v, "message", kea.make_preview(room.messages[i].body, s.desk.cols.to_u64()), c.ink),
+                    .Reply(i) => label(mut v, "reply", kea.make_preview(s.desk.live.replies[i].text, s.desk.cols.to_u64()), c.lavender),
+                    .Gap => {}
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_PAGE_DOWN } else { terminal.KEY_PAGE_UP })), _ => .Pass }
+    }
+    footer_bar(mut v, ctx.notice, "j/k call   PgUp/Dn scroll   Enter fold   G latest   Esc agents", c)
+}
+
+fn code_line(mut v: ui.View<Msg>, doc: kea.HighlightedDoc, text: str, line: kea.WrapLine, c: kea.ThemeColors) {
+    let result = kea.RichLine {}
+    provide { kea.ActiveTheme.With(c) } {
+        doc.emit_range(line.start, line.end) { span => result.add(text[span.start..span.end], kea.code_style(span.tone)) }
+    }
+    label(mut v, "indent", "    ", c.soft)
+    rich(mut v, result, c)
+}
+
+fn context(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    let .Some(room) = d.room else { return }
+    let agents = d.ctx.visible_agents(d.live, room.id)
+    let width = if full { s.size.w } else { RIGHT }
+    let focused = d.mode is .Context
+    v.col("context", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
+        if focused && d.ctx.in_history && d.live.find_agent(d.ctx.agent_id) is .Some(idx) {
+            history(mut v, s, room, d.live.agents[idx], c)
+        } else {
+            v.row("peers", ui.Box { h: .Fixed { pt: 42.0 }, pad: ui.Insets.xy(14.0, 0.0), align: .Center }) { mut v =>
+                label(mut v, "title", "PEERS · ${agents.len()}", if focused { c.mint } else { c.soft }, 12.0, FONT_BOLD, .Fill)
+                if focused { badge(mut v, "new", "n  Add agent", c.mint, c.base); v.on_click(stroke('n')) }
+            }
+            if agents.is_empty() { label(mut v, "empty", " No agents yet", c.soft) }
+            let count = s.peer_count()
+            let top = page_start(d.ctx.cursor, agents.len(), count)
+            for i in top..std.num.min(top + count, agents.len()) {
+                agent_card(mut v, s, d.live.agents[agents[i]], focused && d.ctx.cursor == i, false, 0, c)
+            }
+            if !d.live.stopped_peer_ids(room.id).is_empty() {
+                label(mut v, "stopped", if d.ctx.show_stopped { "▾ stopped · s hide" } else { "▸ stopped · s show" }, c.soft, 12.0)
+                if focused { v.on_click(stroke('s')) }
+            }
+            v.scroll("details", ui.Box { h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
+                v.col("rail", ui.Box { gap: 10.0 }) { mut v =>
+                    label(mut v, "topic", "TOPIC", c.soft, 11.0, FONT_BOLD)
+                    v.col("summary", ui.Box { gap: 2.0 }) { mut v =>
+                        if room.topic.is_empty() { label(mut v, "none", "Set topic…", c.sky) }
+                        for line in kea.wrap_editor_lines(room.topic, ((width - 32.0) / s.cell).to_u64()) {
+                            label(mut v, "${line.start}", room.topic[line.start..line.end], c.ink, 13.0, FONT_REGULAR, .Fill)
+                        }
+                    }
+                    v.on_click(.Settings(.Room, 1))
+                    label(mut v, "visibility", "Visibility · ${room.visibility}", c.sky, 13.0)
+                    v.on_click(.Settings(.Room, 0))
+                    label(mut v, "workspaces", "WORKSPACES", c.soft, 11.0, FONT_BOLD)
+                    for ws in room.workspaces { label(mut v, ws.path, "◆  ${ws.project_name()}", c.sky, 14.0, FONT_BOLD, .Fill) }
+                    label(mut v, "attach", "+ Attach folder", c.mint, 13.0)
+                    v.on_click(.Settings(.Room, room.attach_row()))
+                    label(mut v, "skills", "Skills ›", c.sky)
+                    v.on_click(.Settings(.Skills, 0))
+                    label(mut v, "prompts", "System prompts ›", c.sky)
+                    v.on_click(.Settings(.Prompts, 0))
+                }
+            }
+            if focused { label(mut v, "actions", " m model  x stop  p review  R reset", c.soft, 12.0) }
+            footer_bar(mut v, d.ctx.notice, if focused { "↑↓ select  Enter inspect  Esc" } else { "a focus   A hide" }, c)
+        }
+    }
+}

@@ -2,7 +2,7 @@ namespace kea_gui
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost,
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live,
         kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
     } {
         let usage = "usage: kea_gui [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id]]"
@@ -37,8 +37,8 @@ fn worker(client: kea.Client, commands: std.sync.Channel<kea.Command>, replies: 
 
 fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
-            std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            std.tasks.Tasks, ui.WindowHost } fails { std.os.Errno, kea.Problem } {
+            std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
+            std.tasks.Tasks, ui.WindowHost, Clipboard } fails { std.os.Errno, kea.Problem } {
     let (rx, tx) = std.os.unix_pair_nonblocking()?
     defer std.os.close_quiet(move rx)
     defer std.os.close_quiet(move tx)
@@ -48,9 +48,7 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     defer std.sync.Channel.release(move replies)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
-    runner.font(BOLD, "monospace", 3)
-    runner.font(ITALIC, "DejaVuSansMono-Oblique")
-    runner.font(BOLD_ITALIC, "DejaVuSansMono-BoldOblique")
+    register_fonts(mut runner)
     let state = RoomView { desk: move desk }
     scope {
         let first = fork { worker(client, commands, replies, tx) }
@@ -66,7 +64,7 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
 
 fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: kea.Client,
           commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>, rx: std.os.Fd)
-    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    needs { std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, ui.WindowHost, Clipboard } {
     let cursor = kea.FeedCursor {}
     loop {
         try {
@@ -86,7 +84,8 @@ fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: 
 // scheduled retry deadlines can wake an idle window for network work.
 fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: std.sync.Channel<kea.Command>,
         replies: std.sync.Channel<kea.Outcome>, rx: std.os.Fd, until: kea.Until) -> bool
-    needs { std.sys.Clock, std.os.Libc, ui.WindowHost } {
+    needs { std.sys.Clock, std.os.Libc, ui.WindowHost, Clipboard } {
+    s.now = std.sys.Clock.now()
     s.layout()
     runner.invalidate_all()
     let wake = rx.borrow().raw_fd()
@@ -97,16 +96,28 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, commands: 
                 if at != 0 && (deadline == 0 || deadline > at) { deadline = at }
             }
         }
+        if s.desk.card_history() is .Some(command) { kea.dispatch(commands, move command) }
         if !runner.next(mut s, |state, mut sh| {
             sh.window_with(ui.app.MAIN, "Kea", ui.app.WindowSpec {
                 theme: if state.desk.cfg.active_theme_colors().light { .Light } else { .Dark },
                 kind: .Standard { initial_size: state.size, min: .Some(ui.Size { w: 660.0, h: 380.0 }) },
             })
             sh.on_change { info => .Size(ui.Size { w: info.w, h: info.h }) }
+            if state.host == 0 { sh.at("initialize", 1, .Pulse) }
+            if state.pulsing() {
+                sh.every("pulse", std.time.Duration { ns: kea.PULSE_NS.to_i64() }, .Pulse)
+            }
             sh.fd(wake, .Replies)
             if until is .Feed(feed) { sh.fd(feed.raw_fd(), .ResumeFeed) }
             if deadline != 0 { sh.at("retry", deadline, .ResumeFeed) }
         }, |_id, state, mut v| { draw(state, mut v) }, on) || runner.open_error_count() > 0 { return false }
+        s.now = std.sys.Clock.now()
+        let host = runner.window_handle(ui.app.MAIN)
+        if host != 0 && host != s.host {
+            s.host = host
+            s.cell = advance(host)
+            let _ = runner.send(mut s, ui.app.MAIN, .Pulse, on)
+        }
         if !s.commands.is_empty() {
             for command in move std.mem.replace(mut s.commands, []) { kea.dispatch(commands, move command) }
         }

@@ -1,61 +1,120 @@
 namespace kea_gui
 
-const LEFT: f32 = 224.0
-const RIGHT: f32 = 248.0
+const HEADLESS_CELL: f32 = FONT_SIZE * 0.6
+const LEFT: f32 = 244.0
+const RIGHT: f32 = 278.0
 const LINE: f32 = 22.0
 const HEADER: f32 = 54.0
-const FOOTER: f32 = 80.0
-const CELL: f32 = 9.0
 
-// Shell state only. Desk owns the draft (including pending acknowledgements),
-// active room, history, viewport anchor and theme catalog.
+// Desk is the only editor and navigation state. The shell owns pixel budgets,
+// transient pointer/completion state, host handles and the worker outbox.
 struct RoomView {
     desk: kea.Desk
     size: ui.Size = ui.Size { w: 1280.0, h: 820.0 }
+    host: u64 = 0
+    cell: f32 = HEADLESS_CELL
+    now: u64 = 0
     context: bool = false
+    left: bool = false
     wheel: f32 = 0.0
+    history: kea.ActivityPage = kea.ActivityPage {}
+    agents: Vec<u64> = []
+    activity: u64 = 0
+    input_rows: u64 = 1
+    mention: u64 = 0
     commands: Vec<kea.Command> = []
     resume_feed: bool = false
     replies_ready: bool = false
+    quit: bool = false
 }
 
 enum Msg {
-    Size(ui.Size), Theme, Open(str), Fold(str), Draft(str), Send, Focus(ui.Id), Blur,
-    Wheel(f32), Page(bool), Jump(bool), Tail, ResumeFeed, Replies,
+    Size(ui.Size), Theme, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
+    Key(tui.KeyEvent), Paste(str), Clipboard, Ignore, Pulse, Tail, Compose, Mention(u64),
+    Wheel(f32), CancelPick, Pick(u8, f32, f32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
+    Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64), ResumeFeed, Replies,
+}
+
+fn covered(d: kea.Desk) -> bool {
+    d.confirm_quit || d.peek_visible() || d.line.is_some() || d.colon.is_some() || d.reset.is_some() || d.approval.is_some()
+        || d.compaction.inspector.is_some() || !(d.runner.phase is .Closed) || d.voice.recording()
 }
 
 fn RoomView.layout(mut s: RoomView) {
-    let cols = (s.size.w / CELL).to_u16()
-    s.context = s.desk.stage(cols) is .ThreeCol
-    let width = s.size.w - LEFT - (if s.context { RIGHT } else { 0.0 }) - 52.0
-    let height = s.size.h - HEADER - FOOTER - 20.0
+    let cols = (s.size.w / s.cell).to_u16()
+    s.desk.cols = cols
+    s.desk.rows = (s.size.h / LINE).to_u16()
+    let stage = s.desk.stage(cols)
+    s.context = stage is .ThreeCol | .SplitRight | .ContextOnly
+    s.left = stage is .ThreeCol | .SplitLeft | .Channels
+    s.desk.ctx.next_history = .None
+    if s.context { s.context_layout() }
+    if !s.desk.ctx.in_history { s.history = kea.ActivityPage {} }
+    if stage is .ConfigPage { s.settings_layout() }
+    if !(stage is .ThreeCol | .SplitRight | .SplitLeft | .Conversation) {
+        s.agents.clear()
+        return
+    }
+    let width = s.size.w - (if s.left { LEFT } else { 0.0 }) - (if s.context { RIGHT } else { 0.0 })
+    let cells = std.num.max(8.0f32, (width - 32.0) / s.cell).to_u64()
+    let editor = cells.saturating_sub(3)
+    let draft = kea.wrapped_line_count(s.desk.draft.text(), editor)
+    s.input_rows = std.num.min(draft, std.num.clamp(s.desk.rows.to_u64() / 4, 1u64, 6u64))
+    let search = kea.search_panel_height(s.desk)
+    let queued = s.desk.live.has_queued(s.desk.id())
+    let fixed = HEADER + 20.0 + 56.0 + (if queued { LINE } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+    let rows = std.num.max(1.0f32, (s.size.h - fixed) / LINE).to_u64().saturating_sub(search + s.input_rows)
+    s.agents = s.desk.chat_agents(s.desk.id(), s.now)
+    s.activity = s.desk.activity_height(rows, cells, s.agents.len())
+
     let session = s.desk.local_session.clone()
-    s.desk.layout(std.num.max(8.0f32, width / CELL).to_u64(), std.num.max(1.0f32, height / LINE).to_u64(), session)
+    // Stream subtracts the extra five cells for local messages itself.
+    s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, rows.saturating_sub(s.activity)), session)
+    s.desk.stream.pick_view(0, 0, cells)
     s.desk.mark_following_seen()
 }
 
 fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
+    if intent is .Quit { s.quit = true; return }
     if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
 }
 
-fn scroll(mut stream: kea.Stream, down: bool, rows: u64) {
-    let top = stream.top()
-    stream.seek(if down { top + rows } else { top.saturating_sub(rows) })
+fn RoomView.scroll(mut s: RoomView, dy: f32) {
+    s.wheel += dy
+    let rows = (std.f32.abs(s.wheel) / LINE).to_u64()
+    if rows == 0 { return }
+    let down = s.wheel > 0.0
+    s.wheel -= rows.to_f32() * (if down { LINE } else { -LINE })
+    let top = s.desk.stream.top()
+    s.desk.stream.deselect()
+    if !down && top == 0 && s.desk.has_older() { s.plan(.LoadOlder) }
+    else { s.desk.stream.seek(if down { top + rows } else { top.saturating_sub(rows) }) }
 }
 
-fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if msg is .Jump(false) | .Page(false) && s.desk.stream.top() == 0 && s.desk.has_older() {
-        s.plan(.LoadOlder)
-        return
-    }
+fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard } {
     match move msg {
         .ResumeFeed => { s.resume_feed = true; return }
         .Replies => { s.replies_ready = true; return }
+        .Pulse | .Ignore => {}
         .Size(size) => s.size = size
+        .Key(ev) => s.key(ev)
+        .Paste(text) => s.paste(text)
+        .Clipboard => {
+            if Clipboard.read(s.host) is .Some(text) { s.paste(text) }
+            else { s.desk.status = "Clipboard unavailable" }
+        }
         .Theme => s.desk.cfg.theme_cursor = (s.desk.cfg.theme_cursor + 1) % s.desk.cfg.theme.entries.len()
         .Open(id) => {
             for i in 0..s.desk.nav.channels.len() {
                 if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
+            }
+        }
+        .Quick => { let intent = s.desk.open_quick_channel(); s.plan(intent) }
+        .NewField(i) => { s.desk.folders.dismiss(); s.desk.nav.new_field = i }
+        .Folder(i) => {
+            if i < s.desk.folders.paths.len() {
+                s.desk.folders.cursor = i
+                s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
             }
         }
         .Fold(id) => {
@@ -67,21 +126,63 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 }
             }
         }
-        .Draft(text) => { s.desk.draft.set_text(text); s.desk.status = ""; return }
-        .Send => { if !s.desk.draft.text().trim().is_empty() { s.plan(.Send) } }
-        .Focus(id) => { s.desk.stream.acknowledge(); cmds.focus(id); return }
-        .Blur => { cmds.focus(ui.Id.none()); return }
-        .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
-        .Jump(down) => s.desk.stream.jump(down)
-        .Page(down) => scroll(mut s.desk.stream, down, std.num.max(1u64, s.desk.stream.height.saturating_sub(1)))
-        .Wheel(dy) => {
-            s.wheel += dy
-            let rows = (std.f32.abs(s.wheel) / LINE).to_u64()
-            if rows == 0 { return }
-            let down = s.wheel > 0.0
-            s.wheel -= rows.to_f32() * (if down { LINE } else { -LINE })
-            scroll(mut s.desk.stream, down, rows)
+        .Compose => {
+            if !covered(s.desk) && s.desk.mode is .Read | .Context | .Channels | .Search {
+                s.desk.mode = .Read
+                s.key(tui.KeyEvent { code: 'i' })
+            }
         }
+        .Mention(i) => { s.mention = i; s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
+        .Hit(i) => { s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+        .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
+        .Wheel(dy) => { if !pending(s.desk) && !(s.desk.mode is .PickModel | .SpawnAgent) { s.scroll(dy) } }
+        .CancelPick => s.desk.stream.deselect()
+        .Pick(kind, x, y) => {
+            if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
+            let col = std.num.max(0.0f32, (x - 16.0) / s.cell).to_u32()
+            let row = std.num.max(0.0f32, (y - 10.0) / LINE).to_u32()
+            s.desk.stream.pick_mouse(kind, 0, col, row)
+            if std.mem.replace(mut s.desk.stream.pick.clicked, .None) is .Some(link) {
+                let intent = s.desk.follow_link(link)
+                s.plan(intent)
+            }
+        }
+        .Peer(id) => {
+            for i in s.desk.ctx.visible_agents(s.desk.live, s.desk.id()) {
+                if s.desk.live.agents[i].session.id != id { continue }
+                s.desk.ctx.reset_activity()
+                s.desk.ctx.agent_id = id.clone()
+                s.desk.mode = .Context
+                s.desk.ctx.dock = .Open
+                s.desk.ctx.notice = ""
+                break
+            }
+        }
+        .Model(i) => { s.desk.ctx.models.cursor = i; s.desk.ctx.models.shown = false }
+        .Review(painted) => {
+            if s.model_review() == .Some(painted) {
+                s.desk.ctx.models.shown = true
+                s.key(tui.KeyEvent { code: if painted.confirm { 'y' } else { terminal.KEY_ENTER } })
+                s.desk.ctx.models.shown = false
+            }
+        }
+        .SpawnField(i) => {
+            s.desk.ctx.spawn_field = i
+            if i < 2 { s.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
+        }
+        .Settings(tab, i) => {
+            s.desk.mode = .Config
+            let intent = s.desk.cfg.select_tab(tab)
+            s.plan(intent)
+            if tab is .Room {
+                s.desk.cfg.room_cursor = i
+                if i != 0 { s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+            }
+        }
+        .Prompt(i) => { s.desk.cfg.prompt_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+        .Skill(i) => { s.desk.cfg.skill_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
     }
+    if s.quit { cmds.quit(); return }
     s.layout()
+    cmds.focus(ui.key("kea"))
 }

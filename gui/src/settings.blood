@@ -1,0 +1,77 @@
+namespace kea_gui
+
+fn RoomView.settings_layout(mut s: RoomView) {
+    if s.desk.cfg.skill_doc is .Some(doc) {
+        let lines = kea.wrapped_line_count(doc.markdown, s.desk.cols.to_u64().saturating_sub(10))
+        let page = s.desk.rows.to_u64().saturating_sub(8)
+        s.desk.cfg.scroll.height = page
+        s.desk.cfg.scroll.limit = lines.saturating_sub(page)
+    }
+}
+
+// The rail opens the existing Config editors: folder completion, permission
+// checks, revisions and worker responses stay on the same Desk path.
+fn room_settings(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    let cfg = d.cfg
+    let width = d.cols.to_u64().saturating_sub(10)
+    let height = d.rows.to_u64().saturating_sub(8)
+    v.col("settings", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+        panel_header(mut v, "Room settings", "1 Room   2 Prompts   3 Skills", "Esc back", c.mint, c)
+        v.col("body", ui.Box { h: .Fill, gap: 4.0, style: fill(mut v, c.base) }) { mut v =>
+            if !(cfg.edit is .None) {
+                let title = match cfg.edit { .Topic => "Topic", .AddWorkspace => "Attach folder", .Prompt => kea.prompt_slot_label(cfg.prompt_cursor), _ => "Edit" }
+                label(mut v, "title", title, c.mint)
+                text_box_view(mut v, "editor", cfg.editor, title, true, cfg.edit is .Prompt, c, width, height)
+                if cfg.edit is .AddWorkspace { folders(mut v, d.folders, c) }
+            } else if cfg.skill_doc is .Some(doc) {
+                label(mut v, "title", "${doc.name} · ${doc.origin_label}", c.sky)
+                let lines = kea.wrap_editor_lines(doc.markdown, width)
+                let top = std.num.min(cfg.scroll.top, lines.len().saturating_sub(height))
+                v.col("doc", ui.Box {}) { mut v =>
+                    for i in top..std.num.min(top + height, lines.len()) {
+                        label(mut v, "$i", doc.markdown[lines[i].start..lines[i].end], c.ink)
+                    }
+                }
+                v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                    match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+                }
+            } else if cfg.tab is .Skills {
+                label(mut v, "scope", if cfg.skill_workspace_scope { "Workspace skills" } else { "Room skills" }, c.mint)
+                let order = cfg.skill_order()
+                let count = height * 2 / 3
+                let start = page_start(cfg.skill_cursor, order.len(), count)
+                for i in start..std.num.min(start + count, order.len()) {
+                    let skill = cfg.skills[order[i]]
+                    list_row(mut v, "skill$i", i == cfg.skill_cursor, 28.0, c) { mut v =>
+                        label(mut v, "name", skill.name, if skill.effective_enabled { c.mint } else { c.soft })
+                        label(mut v, "description", skill.description ?? "", c.soft, 12.0, FONT_REGULAR, .Fill)
+                    }
+                    v.on_click(.Skill(i))
+                }
+            } else if cfg.tab is .Prompts {
+                for i in 0..3 {
+                    list_row(mut v, "prompt$i", cfg.prompt_cursor == i, 34.0, c) { mut v =>
+                        label(mut v, "name", kea.prompt_slot_label(i), c.ink)
+                    }
+                    v.on_click(.Prompt(i))
+                }
+            } else if cfg.tab is .Room && d.room is .Some(room) {
+                let count = height * 2 / 3
+                let start = page_start(cfg.room_cursor, room.attach_row() + 1, count)
+                for i in start..std.num.min(room.attach_row() + 1, start + count) {
+                    let value = if i == 0 { "Visibility · ${room.visibility}" } else if i == 1 { "Topic · ${room.topic}" }
+                        else if i == room.attach_row() { "+ Attach folder" } else { "◆ ${room.workspaces[i - 2].path}" }
+                    list_row(mut v, "setting$i", i == cfg.room_cursor, 32.0, c) { mut v => label(mut v, "label", value, c.ink) }
+                    if i == 0 { v.on_click(stroke('v')) }
+                    else { v.on_click(.Settings(.Room, i)) }
+                }
+            }
+        }
+        let keys = if cfg.edit is .Prompt { "Ctrl+S save   Esc cancel" } else if cfg.edit is .AddWorkspace { "Tab complete   Enter attach" }
+            else if cfg.skill_doc.is_some() { "↑↓ scroll   PgUp/Dn page   Esc back" }
+            else if cfg.tab is .Skills { "s scope   Space toggle   Enter read   r reload" }
+            else { "↑↓ select   Enter apply   Esc back" }
+        footer_bar(mut v, cfg.notice, keys, c)
+    }
+}

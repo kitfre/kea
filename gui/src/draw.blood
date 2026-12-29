@@ -1,108 +1,47 @@
 namespace kea_gui
 
-// PackedColor's low 24 bits are encoded sRGB. Color.from_rgb converts once
-// to linear light, including for custom palettes and markdown token colors.
-fn rgb(p: ui.tokens.PackedColor) -> ui.Color { ui.Color.from_rgb(p.raw(), 1.0) }
-
-fn fill(mut v: ui.View<Msg>, color: ui.tokens.PackedColor) -> ui.StyleId {
-    v.style(ui.Style { bg: .Some(rgb(color)), clip_children: true })
-}
-
-fn label(mut v: ui.View<Msg>, key: str, text: str, ink: ui.tokens.PackedColor,
-         size: f32 = 14.0, face: u8 = ui.FACE_REGULAR, w: ui.Sizing = .Hug) {
-    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: ui.Font.sized(size, face) })
-    v.text_box(key, text, w, .Hug, style)
-}
-
-fn channel(mut v: ui.View<Msg>, d: kea.Desk, ch: kea.Channel, branch: kea.Branch, c: kea.ThemeColors) {
-    let active = d.room is .Some(room) && room.id == ch.id
-    let (badges, _) = d.channel_badges(ch, branch)
-    let style = v.style(ui.Style {
-        bg: .Some(rgb(if active { c.highlight } else { c.panel })),
-        hover_bg: .Some(rgb(c.highlight)), radius: 6.0, clip_children: true,
-    })
-    v.row(ch.id, ui.Box { h: .Fixed { pt: 34.0 }, pad: ui.Insets.xy(9.0, 0.0), gap: 6.0, align: .Center, style }) { mut v =>
-        let name = ch.label().to_owned()
-        match branch {
-            .Hub { children, folded } => {
-                label(mut v, "hub", if folded { "▸ ◈" } else { "▾ ◈" }, c.mint, 15.0)
-                if !children.is_empty() { v.on_click(.Fold(ch.id.clone())) }
-            }
-            .Child { parent, last } => {
-                label(mut v, "tree", if last { "    └" } else { "    ├" }, c.soft, 14.0, ui.FACE_MONO)
-                name = kea.child_label(name, d.nav.channels[parent].label())
-            }
-            .Plain => label(mut v, "hash", "#", if active { c.mint } else { c.soft })
-        }
-        label(mut v, "room", name, if active || branch is .Hub { c.mint } else { c.ink }, 14.0,
-            if active || badges.unread > 0 { ui.FACE_BOLD } else { ui.FACE_REGULAR }, .Fill)
-        if badges.draft { label(mut v, "draft", "✎", c.amber) }
-        if badges.working { label(mut v, "busy", "●", c.mint, 11.0) }
-        if badges.unread > 0 {
-            let badge = v.style(ui.Style { bg: .Some(rgb(c.mint)), radius: 9.0 })
-            v.row("badge", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 2.0), style: badge }) { mut v =>
-                label(mut v, "count", "${badges.unread}", c.panel, 12.0, ui.FACE_BOLD)
-            }
-        }
-    }
-    v.on_click(.Open(ch.id.clone()))
-}
-
-fn channels(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
-    v.col("channels", ui.Box { w: .Fixed { pt: LEFT }, h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
-        v.row("brand", ui.Box { h: .Fixed { pt: HEADER }, pad: ui.Insets.xy(18.0, 0.0), align: .Center }) { mut v =>
-            label(mut v, "wordmark", "kea", c.mint, 23.0, ui.FACE_BOLD)
-        }
-        v.scroll("rooms", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
-            for visibility in ["public", "private"] {
-                v.col(visibility, ui.Box { gap: 2.0 }) { mut v =>
-                    v.row("heading", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
-                        label(mut v, "title", std.text.upper(visibility), c.soft, 11.0, ui.FACE_BOLD)
-                    }
-                    for row in d.nav.visible {
-                        if row is .Room(i, branch) && d.nav.channels[i].visibility == visibility {
-                            channel(mut v, d, d.nav.channels[i], branch, c)
-                        }
-                    }
-                }
-            }
-        }
-        if !d.nav.notice.is_empty() { label(mut v, "notice", d.nav.notice, c.amber, 12.0, ui.FACE_REGULAR, .Fill) }
-        let theme = d.cfg.theme.entries[d.cfg.theme_cursor]
-        v.row("theme", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
-            label(mut v, "palette", "◐  ${theme.name}", c.lavender, 13.0, ui.FACE_MEDIUM, .Fill)
-        }
-        v.on_click(.Theme)
+// Don't dispatch an invisible confirmation while the remaining surfaces
+// are being ported. Each page/overlay joins this router with its renderer.
+fn pending(d: kea.Desk) -> bool {
+    if d.confirm_quit { return false }
+    if covered(d) && !d.voice.recording() { return true }
+    return match d.mode {
+        .Ask | .Usage | .Slots | .Notes | .Board | .Repl | .Book => true,
+        .Config => !(d.cfg.tab is .Room | .Prompts | .Skills) || d.projects.detail.is_some() || d.cfg.hook_panel.is_some(),
+        _ => false,
     }
 }
 
-fn context(mut v: ui.View<Msg>, d: kea.Desk, room: kea.Room, c: kea.ThemeColors) {
-    v.scroll("context", ui.Box { w: .Fixed { pt: RIGHT }, h: .Fill, pad: ui.Insets.all(18.0), style: fill(mut v, c.panel) }) { mut v =>
-        v.col("details", ui.Box { gap: 14.0 }) { mut v =>
-            label(mut v, "title", "PEERS", c.soft, 11.0, ui.FACE_BOLD)
-            let agents = d.ctx.visible_agents(d.live, room.id)
-            if agents.is_empty() { label(mut v, "none", "No agents", c.soft) }
-            for i in agents {
-                let peer = d.live.agents[i].session
-                let active = d.online && kea.busy_status(peer.status)
-                v.row_ix(i, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                    label(mut v, "dot", if active { "●" } else { "○" }, if active { c.mint } else { c.soft })
-                    label(mut v, "handle", "@${kea.agent_handle(peer)}", c.ink, 14.0, ui.FACE_MEDIUM, .Fill)
-                    label(mut v, "state", peer.status, c.soft, 11.0)
-                }
-            }
-            if !room.topic.is_empty() {
-                label(mut v, "topic", "TOPIC", c.soft, 11.0, ui.FACE_BOLD)
-                v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
-                    for line in kea.wrap_editor_lines(room.topic, 24) {
-                        label(mut v, "${line.start}", room.topic[line.start..line.end], c.ink, 13.0, ui.FACE_REGULAR, .Fill)
+fn draw(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let c = s.desk.cfg.active_theme_colors()
+    let stage = s.desk.stage(s.desk.cols)
+    v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        match stage {
+            .Channels => channels(mut v, s, true, c),
+            .ContextOnly => context(mut v, s, true, c),
+            .ConfigPage => room_settings(mut v, s, c),
+            .ThreeCol | .SplitLeft | .SplitRight | .Conversation => {
+                v.row("workspace", ui.Box.fill()) { mut v =>
+                    if s.left { channels(mut v, s, false, c) }
+                    v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+                        if s.desk.room is .Some(room) { conversation(mut v, s, room, c) }
                     }
+                    if s.context { context(mut v, s, false, c) }
                 }
             }
-            if !room.workspaces.is_empty() {
-                label(mut v, "workspaces", "WORKSPACES", c.soft, 11.0, ui.FACE_BOLD)
-                for ws in room.workspaces { label(mut v, ws.path, "◆  ${ws.project_name()}", c.sky, 14.0, ui.FACE_MEDIUM, .Fill) }
+            _ => {}
+        }
+        if s.desk.mode is .PickModel { model_picker(mut v, s, c) }
+        if s.desk.mode is .SpawnAgent { spawn_form(mut v, s, c) }
+        if s.desk.confirm_quit {
+            modal_frame(mut v, "quit", "Discard drafts and quit?", 390.0, 115.0, c) { mut v =>
+                footer_bar(mut v, "", "y quit   n / Esc cancel", c)
+            }
+        } else if pending(s.desk) {
+            modal_frame(mut v, "pending", "View not available yet", 390.0, 115.0, c) { mut v =>
+                footer_bar(mut v, "", "Esc back", c)
             }
         }
     }
+    bind_keyboard(mut v, s.desk)
 }

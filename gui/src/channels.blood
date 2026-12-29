@@ -1,0 +1,97 @@
+namespace kea_gui
+
+fn channel(mut v: ui.View<Msg>, d: kea.Desk, ch: kea.Channel, branch: kea.Branch, selected: bool, c: kea.ThemeColors) {
+    let active = d.room is .Some(room) && room.id == ch.id
+    let (badges, _) = d.channel_badges(ch, branch)
+    list_row(mut v, ch.id, selected || (!d.browsing() && active), 34.0, c) { mut v =>
+        let name = ch.label().to_owned()
+        match branch {
+            .Hub { children, folded } => {
+                label(mut v, "hub", if folded { "▸ ◈" } else { "▾ ◈" }, c.mint, 15.0)
+                if !children.is_empty() { v.on_click(.Fold(ch.id.clone())) }
+            }
+            .Child { parent, last } => {
+                label(mut v, "tree", if last { "    └" } else { "    ├" }, c.soft, 14.0, FONT_REGULAR)
+                name = kea.child_label(name, d.nav.channels[parent].label())
+            }
+            .Plain => label(mut v, "hash", "#", if active { c.mint } else { c.soft })
+        }
+        label(mut v, "room", name, if active || branch is .Hub { c.mint } else { c.ink }, 14.0,
+            if active || badges.unread > 0 { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+        if ch.ephemeral { label(mut v, "ephemeral", "24h", c.amber, 11.0) }
+        if ch.visibility == "private" { label(mut v, "private", "◆", c.lavender, 10.0) }
+        if badges.draft { label(mut v, "draft", "✎", c.amber) }
+        if badges.working { label(mut v, "busy", "●", c.mint, 11.0) }
+        if badges.running { label(mut v, "running", "Running", c.sky, 11.0) }
+        if badges.unread > 0 { badge(mut v, "unread", "${badges.unread}", c.panel, c.mint) }
+    }
+    if !(d.mode is .NewRoom) { v.on_click(.Open(ch.id.clone())) }
+}
+
+fn folders(mut v: ui.View<Msg>, f: kea.FolderInput, c: kea.ThemeColors) {
+    if !f.notice.is_empty() { label(mut v, "notice", f.notice, c.soft, 12.0) }
+    let top = page_start(f.cursor, f.paths.len(), 3)
+    for i in top..std.num.min(top + 3, f.paths.len()) {
+        list_row(mut v, "folder$i", i == f.cursor, LINE, c) { mut v =>
+            label(mut v, "name", std.path.file_name(f.paths[i]) ?? f.paths[i].clone(), c.ink, 13.0)
+        }
+        v.on_click(.Folder(i))
+    }
+}
+
+fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) {
+    let d = s.desk
+    let nav = d.nav
+    let width = if full { s.size.w } else { LEFT }
+    let cols = ((width - 46.0) / s.cell).to_u64()
+    v.col("channels", ui.Box { w: .Fixed { pt: width }, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0, style: fill(mut v, c.panel) }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            label(mut v, "wordmark", "kea", c.mint, 23.0, FONT_BOLD, .Fill)
+            label(mut v, "scope", "CHANNELS", c.soft, 11.0, FONT_BOLD)
+        }
+        if d.mode is .NewRoom {
+            let title = if nav.new_parent is .Some(parent) { "New subchannel · #${parent.label}" } else { "New room · public" }
+            label(mut v, "new", title, c.mint, 13.0, FONT_BOLD)
+            text_box_view(mut v, "name", nav.new_name, "room-name", nav.new_field == 0, false, c, cols)
+            v.on_click(.NewField(0))
+            if nav.new_parent.is_none() {
+                text_box_view(mut v, "folder", nav.new_ws, "Optional folder", nav.new_field == 1, false, c, cols)
+                v.on_click(.NewField(1))
+                folders(mut v, d.folders, c)
+            }
+        } else if d.mode is .Filter {
+            text_box_view(mut v, "filter", nav.query, "Name or ID…", true, false, c, cols)
+        } else {
+            label(mut v, "browse", if d.browsing() { " / Filter  n New  s Sub" } else { " c Browse   [] Cycle" }, c.soft, 12.0)
+        }
+        if nav.pinned() {
+            list_row(mut v, "quick", d.browsing() && nav.on_quick(), 34.0, c) { mut v =>
+                let tone = provide { kea.ActiveTheme.With(c) } { nav.quick.color.tint() }
+                label(mut v, "name", "✦ ${nav.quick.name}", tone, 14.0, FONT_BOLD, .Fill)
+                if d.quick_busy() { label(mut v, "busy", "●", c.mint) }
+                if !d.ask.failed_questions.is_empty() { label(mut v, "draft", "✎", c.amber) }
+                if !d.ask.recent.is_empty() { badge(mut v, "recent", "${d.ask.recent.len()}", c.ink, c.highlight) }
+            }
+            v.on_click(.Quick)
+        }
+        v.scroll("rooms", ui.Box { h: .Fill }) { mut v =>
+            v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+                if nav.visible.is_empty() { label(mut v, "none", if d.online { "No matches" } else { "Connecting…" }, c.soft) }
+                let count = std.num.max(1.0f32, (s.size.h - 236.0) / 36.0).to_u64()
+                let start = if d.browsing() { nav.window_start(count) } else { 0u64 }
+                let end = if d.browsing() { std.num.min(start + count, nav.visible.len()) } else { nav.visible.len() }
+                for i in start..end {
+                    if nav.visible[i] is .Room(index, branch) {
+                        channel(mut v, d, nav.channels[index], branch, d.browsing() && nav.cursor == i, c)
+                    }
+                }
+            }
+        }
+        if d.browsing() || !nav.notice.is_empty() { footer_bar(mut v, nav.notice, kea.channel_help(d, true), c) }
+        let theme = d.cfg.theme.entries[d.cfg.theme_cursor]
+        v.row("theme", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            label(mut v, "palette", "◐  ${theme.name}", c.lavender, 13.0, FONT_BOLD, .Fill)
+        }
+        v.on_click(.Theme)
+    }
+}
