@@ -1,6 +1,6 @@
 namespace kea
 
-fn usage_tint(name: str, index: u64, grouping: kea_ext.Grouping) -> tui.Color needs { ActiveTheme } {
+fn usage_tint(name: str, index: u64, grouping: kea_ext.Grouping) -> ui.tokens.PackedColor needs { ActiveTheme } {
     if name == "Other" { return soft() }
     if grouping is .Harness {
         if name == "Pi" { return lavender() }
@@ -65,7 +65,7 @@ priv fn block(eighths: u64) -> str {
     match eighths { 1 => "▁", 2 => "▂", 3 => "▃", 4 => "▄", 5 => "▅", 6 => "▆", 7 => "▇", _ => "█" }
 }
 
-priv fn usage_cell(mut v: tui.View<Intent>, bar: UsageBar, colors: Vec<tui.Color>, floor: u64, width: u64) needs { ActiveTheme } {
+priv fn usage_cell(mut v: tui.View<Intent>, bar: UsageBar, colors: Vec<ui.tokens.PackedColor>, floor: u64, width: u64) needs { ActiveTheme } {
     let top = bar.ends[bar.ends.len() - 1]
     if top <= floor {
         v.span(std.text.repeat(if floor == 0 { "·" } else { " " }, width), tui.Style { foreground: highlight() })
@@ -118,7 +118,7 @@ fn draw_activity(mut v: tui.View<Intent>, p: UsagePlot, chart: UsageChart, dash:
         v.text("No chart data", tui.TextOptions { height: .Fixed(1), foreground: soft() })
         return
     }
-    let colors = Vec.new<tui.Color>()
+    let colors = Vec.new<ui.tokens.PackedColor>()
     for i in 0..chart.series.len() { colors.push(usage_tint(chart.series[i].name, i, dash.grouping)) }
     let n = p.bars.len()
     let bar_w = std.num.max(1u64, p.width / n - 1)

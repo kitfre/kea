@@ -78,6 +78,6 @@ fn capture_project(cmd: std.sys.Command) -> ProjectCapture needs { std.sys.Proce
     }
     if out.truncated { return .Error("$action output exceeded 1 MiB") }
     let .Code(code) = out.status else { return .Error("$action terminated unexpectedly") }
-    let stdout = std.text.from_utf8(out.stdout) ?? return .Error("Invalid UTF-8 in $action output")
-    .Exited { code: code.to_i32(), stdout, stderr: std.sys.decode_utf8_lossy(out.stderr) }
+    let stdout = Vec.into_str(move out.stdout) ?? return .Error("Invalid UTF-8 in $action output")
+    .Exited { code: code.to_i32(), stdout, stderr: Vec.into_str_lossy(move out.stderr) }
 }

@@ -315,7 +315,7 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, d: Desk, width: u64, height:
     }
 }
 
-fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: tui.Color) {
+fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: ui.tokens.PackedColor) {
     for ln in wrap_editor_lines(text, width.saturating_sub(2)) {
         v.text_untrusted("  ${text[ln.start..ln.end]}", tui.TextOptions {
             width: .Fill, height: .Fixed(1), foreground: color,

@@ -55,7 +55,7 @@ priv fn slot_who(s: cant_client.SlotSummary) -> str {
     }
 }
 
-priv struct SlotBadge { glyph: str, label: str, tone: tui.Color }
+priv struct SlotBadge { glyph: str, label: str, tone: ui.tokens.PackedColor }
 
 priv fn slot_badge(s: cant_client.SlotSummary, detail: bool = false) -> SlotBadge needs { ActiveTheme } {
     let badge = match s.state {
@@ -163,7 +163,7 @@ priv fn slot_keys(s: cant_client.SlotSummary) -> Vec<str> {
     }
 }
 
-priv fn pool_field(mut v: tui.View<Intent>, label: str, value: str, tone: tui.Color, wrap: bool = false) needs { ActiveTheme } {
+priv fn pool_field(mut v: tui.View<Intent>, label: str, value: str, tone: ui.tokens.PackedColor, wrap: bool = false) needs { ActiveTheme } {
     v.row(tui.Box { width: .Fill }) { mut v =>
         v.text(label, tui.TextOptions { width: .Fixed(9), height: .Fixed(1), foreground: soft() })
         v.text(clean_one_line(value), tui.TextOptions { width: .Fill, wrap, cut: .Middle, foreground: tone })

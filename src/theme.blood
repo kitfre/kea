@@ -2,20 +2,28 @@ namespace kea
 
 @derive(Copy, Eq)
 struct ThemeColors {
-    mint: tui.Color, sky: tui.Color, rose: tui.Color, lavender: tui.Color, amber: tui.Color,
-    soft: tui.Color, ink: tui.Color, panel: tui.Color, base: tui.Color, highlight: tui.Color,
+    mint: ui.tokens.PackedColor,
+    sky: ui.tokens.PackedColor,
+    rose: ui.tokens.PackedColor,
+    lavender: ui.tokens.PackedColor,
+    amber: ui.tokens.PackedColor,
+    soft: ui.tokens.PackedColor,
+    ink: ui.tokens.PackedColor,
+    panel: ui.tokens.PackedColor,
+    base: ui.tokens.PackedColor,
+    highlight: ui.tokens.PackedColor,
     light: bool = false,
 }
 
-fn ThemeColors.mine_bg(c: ThemeColors) -> tui.Color { c.base.tint(c.mint, 26) }
+fn ThemeColors.mine_bg(c: ThemeColors) -> ui.tokens.PackedColor { c.base.tint(c.mint, 26) }
 
 priv fn palette(mint: u32, sky: u32, rose: u32, lavender: u32, amber: u32,
     soft: u32, ink: u32, panel: u32, base: u32, highlight: u32, light: bool = false) -> ThemeColors {
     ThemeColors {
-        mint: tui.Color.hex(mint), sky: tui.Color.hex(sky), rose: tui.Color.hex(rose),
-        lavender: tui.Color.hex(lavender), amber: tui.Color.hex(amber), soft: tui.Color.hex(soft),
-        ink: tui.Color.hex(ink), panel: tui.Color.hex(panel), base: tui.Color.hex(base),
-        highlight: tui.Color.hex(highlight), light,
+        mint: ui.tokens.PackedColor.hex(mint), sky: ui.tokens.PackedColor.hex(sky), rose: ui.tokens.PackedColor.hex(rose),
+        lavender: ui.tokens.PackedColor.hex(lavender), amber: ui.tokens.PackedColor.hex(amber), soft: ui.tokens.PackedColor.hex(soft),
+        ink: ui.tokens.PackedColor.hex(ink), panel: ui.tokens.PackedColor.hex(panel), base: ui.tokens.PackedColor.hex(base),
+        highlight: ui.tokens.PackedColor.hex(highlight), light,
     }
 }
 
@@ -104,7 +112,7 @@ priv fn safe_theme_id(id: str) -> bool {
     true
 }
 
-priv fn override_color(obj: std.json.Value, key: str, fallback: tui.Color) -> tui.Color fails { Problem } {
+priv fn override_color(obj: std.json.Value, key: str, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor fails { Problem } {
     let .Some(value) = obj.get_view(key) else { return fallback }
     let hex = value.as_str() ?? ""
     let start = if hex.starts_with("#") { 1u64 } else { 0u64 }
@@ -112,7 +120,7 @@ priv fn override_color(obj: std.json.Value, key: str, fallback: tui.Color) -> tu
     if hex.len() != start + 6 || (try std.enc.hex_decode(hex[start..hex.len()], mut rgb)) is .Err(_) {
         fail Problem { reason: "Invalid $key · expected #rrggbb" }
     }
-    tui.Color.rgb(rgb[0], rgb[1], rgb[2])
+    ui.tokens.PackedColor.rgb(rgb[0], rgb[1], rgb[2])
 }
 
 priv fn ThemeCatalog.decode(cat: ThemeCatalog, obj: std.json.Value, id: str, path: str, source: ThemeSource) -> ThemeEntry fails { Problem } {
@@ -278,8 +286,8 @@ fn save_config_setting(key: str, child: str, value: str) needs { std.sys.Env, st
     }
 }
 
-priv fn theme_hex(color: tui.Color) -> str {
-    let n = color.raw
+priv fn theme_hex(color: ui.tokens.PackedColor) -> str {
+    let n = color.raw()
     let hex = std.text.to_hex([((n >> 16) & 255).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()])
     "#$hex"
 }

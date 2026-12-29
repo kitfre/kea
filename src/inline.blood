@@ -21,7 +21,7 @@ fn RichLine.add(mut line: RichLine, text: str, style: tui.Style) {
     line.runs.push(Run { start, end: line.text.len(), style })
 }
 
-fn tinted(color: tui.Color) -> tui.Style { tui.Style { foreground: color } }
+fn tinted(color: ui.tokens.PackedColor) -> tui.Style { tui.Style { foreground: color } }
 
 // Sanitize *after* Markdown decodes escapes and entities. Only block layout
 // and explicit break events should be able to introduce a new display row.

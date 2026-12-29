@@ -1,5 +1,7 @@
 namespace kea
 
+priv fn term_color(color: ui.tokens.PackedColor) -> terminal.Color { terminal.unpack_color(color.raw()) }
+
 test "theme selection updates only the config value, keeps AskProfile, refuses broken files" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
@@ -37,11 +39,11 @@ test "theme loading validates custom and inline palettes and falls back on inval
         assert valid.warning.is_empty() && valid.saved == 11 && valid.entries[10].id == "ash"
         let winter = valid.entries[valid.saved]
         assert winter.name == "Winter" && winter.colors.light && winter.colors.base == valid.entries[2].colors.base
-        assert winter.colors.mint == tui.Color.hex(0x123abc) && winter.colors.sky == tui.Color.hex(0xa0b1c2)
+        assert winter.colors.mint == ui.tokens.PackedColor.hex(0x123abc) && winter.colors.sky == ui.tokens.PackedColor.hex(0xa0b1c2)
         std.sys.write_text(path, r#"{"theme":{"extends":"nord","light":true,"rose":"ababab"}}"#)?
         let inline = ThemeCatalog.load()
         let entry = inline.entries[inline.saved]
-        assert entry.source is .Inline && entry.colors.light && entry.colors.rose == tui.Color.hex(0xababab)
+        assert entry.source is .Inline && entry.colors.light && entry.colors.rose == ui.tokens.PackedColor.hex(0xababab)
         assert entry.colors.base == valid.entries[5].colors.base
         for bad in ["{", r#"{"mint":"abcdef0"}"#, r#"{"sky":"zz1234"}"#, r#"{"rose":null}"#, r#"{"light":1}"#, r#"{"extends":"winter"}"#] {
             std.sys.write_text("$dir/themes/bad.json", bad)?

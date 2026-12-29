@@ -209,12 +209,12 @@ test "Activity uses the call language for source and values, not headers or erro
             let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
             let plain = language == "unknown" || (language.is_empty() && tool == "read")
             assert app.row(2) == "    $code" && app.row(4) == "    ⇒ \"梨\""
-            assert terminal.cell_style(app.rt.grid, 4, 2).fg == (if plain { ink() } else { lavender() }).to_term()
-            assert terminal.cell_style(app.rt.grid, 4, 3).fg == soft().to_term()
-            assert terminal.cell_style(app.rt.grid, 6, 4).fg == (if plain { ink() } else { mint() }).to_term()
+            assert terminal.cell_style(app.rt.grid, 4, 2).fg == term_color(if plain { ink() } else { lavender() })
+            assert terminal.cell_style(app.rt.grid, 4, 3).fg == term_color(soft())
+            assert terminal.cell_style(app.rt.grid, 6, 4).fg == term_color(if plain { ink() } else { mint() })
             d.live.agents[0].items[0].is_error = true
             let _ = app.draw { mut v => context_panel(mut v, mut d, 34, false) }
-            assert terminal.cell_style(app.rt.grid, 6, 4).fg == rose().to_term()
+            assert terminal.cell_style(app.rt.grid, 6, 4).fg == term_color(rose())
         }
     }
 }

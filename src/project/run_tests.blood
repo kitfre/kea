@@ -40,6 +40,14 @@ exit 7"#
     }
 }
 
+test "project runner: reject malformed stdout but keep diagnostics from malformed stderr" {
+    provide { std.sys.Host } {
+        let invalid = r#"printf 'bad: \377'"#
+        assert check_fixture(invalid, 2_000_000_000)? is .Error(reason) && reason.contains("Invalid UTF-8")
+        assert check_fixture("$invalid >&2", 2_000_000_000)? is .Exited { stderr: "bad: �", .. }
+    }
+}
+
 test "project runner: timeout during capture and after EOF, reject over-limit output" {
     provide { std.sys.Host } {
         let start = std.sys.Clock.now()

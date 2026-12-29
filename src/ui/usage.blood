@@ -35,7 +35,7 @@ priv fn build_model_rollups(live: Live) -> Vec<ModelRollup> {
     move out
 }
 
-priv fn usage_text(mut v: tui.View<Intent>, text: str, color: tui.Color, bold: bool = false) {
+priv fn usage_text(mut v: tui.View<Intent>, text: str, color: ui.tokens.PackedColor, bold: bool = false) {
     v.text_untrusted(text, tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: color, bold })
 }
 
@@ -48,12 +48,12 @@ fn usage_gap(mut v: tui.View<Intent>) needs { ActiveTheme } {
     if usage_spacing(v) > 0 { usage_text(mut v, "", soft()) }
 }
 
-fn usage_wrap(mut v: tui.View<Intent>, text: str, width: u64, color: tui.Color) {
+fn usage_wrap(mut v: tui.View<Intent>, text: str, width: u64, color: ui.tokens.PackedColor) {
     let safe = clean_one_line(text)
     for line in wrap_editor_lines(safe, width) { usage_text(mut v, safe[line.start..line.end], color) }
 }
 
-fn usage_gauge(mut v: tui.View<Intent>, value: u64, peak: u64, w: u64, color: tui.Color) needs { ActiveTheme } {
+fn usage_gauge(mut v: tui.View<Intent>, value: u64, peak: u64, w: u64, color: ui.tokens.PackedColor) needs { ActiveTheme } {
     let full = usage_scale(value, peak, w)
     v.rich(tui.TextOptions { width: .Fixed(w.to_u16()), height: .Fixed(1) }) { mut v =>
         v.span(std.text.repeat("█", full), tui.Style { foreground: color })
@@ -98,7 +98,7 @@ priv fn draw_rankings(mut v: tui.View<Intent>, chart: UsageChart, dash: kea_ext.
     }
 }
 
-priv fn occupancy_color(pct: u64) -> tui.Color needs { ActiveTheme } {
+priv fn occupancy_color(pct: u64) -> ui.tokens.PackedColor needs { ActiveTheme } {
     if pct >= 85 { rose() } else if pct >= 60 { amber() } else { mint() }
 }
 

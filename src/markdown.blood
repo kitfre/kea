@@ -5,7 +5,7 @@ enum PrefixKind { Item, Quote, Alert }
 
 struct Prefix {
     marker: str,
-    color: tui.Color,
+    color: ui.tokens.PackedColor,
     kind: PrefixKind = .Item,
     start: u64,
 }
@@ -111,7 +111,7 @@ fn Markdown.emit(mut m: Markdown, mut rows: Vec<Row>, line: RichLine, literal: b
     m.at.offset += line.text.len() + 1
 }
 
-fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: tui.Color, footnote: str = "") needs { ActiveTheme } {
+fn Markdown.plain(mut m: Markdown, mut rows: Vec<Row>, text: str, color: ui.tokens.PackedColor, footnote: str = "") needs { ActiveTheme } {
     let line = RichLine {}
     line.add(text, tinted(color))
     m.emit(mut rows, line, false, footnote)
@@ -133,7 +133,7 @@ fn item_marker(kind: md.ListKind, task: md.TaskState, index: u64) -> Prefix need
     Prefix { marker, color: mint(), start: index }
 }
 
-fn alert(tag: str) -> Option<(str, tui.Color)> needs { ActiveTheme } {
+fn alert(tag: str) -> Option<(str, ui.tokens.PackedColor)> needs { ActiveTheme } {
     match tag {
         "[!NOTE]" => .Some(("i Note", sky())),
         "[!TIP]" => .Some(("★ Tip", mint())),

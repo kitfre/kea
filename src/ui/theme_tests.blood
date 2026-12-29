@@ -48,7 +48,7 @@ test "theme picker creates, reloads, saves, and reports malformed custom themes"
         std.sys.write_text("/config/kea/themes/broken.json", "{")?
         let _ = d.key(tui.KeyEvent { code: 'r' })
         d.cfg.resolve_theme()
-        assert d.cfg.theme.entries[d.cfg.theme_cursor].colors.sky == tui.Color.hex(0xabcdef)
+        assert d.cfg.theme.entries[d.cfg.theme_cursor].colors.sky == ui.tokens.PackedColor.hex(0xabcdef)
         let app = tui.TestApp.new<Intent>(56, 20)
         d.test_frame(mut app)
         assert app.contains("broken: invalid JSON") && app.contains("[custom]") && app.contains("PREVIEW · Twilight")
@@ -81,7 +81,7 @@ test "theme picker refuses stale custom files without replacing an inline palett
             let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
             d.cfg.resolve_theme()
             assert std.sys.Fs.read_text(config)? == original
-            assert d.cfg.theme.index("cloud").is_none() && d.cfg.active_theme_colors().mint == tui.Color.hex(0x123456)
+            assert d.cfg.theme.index("cloud").is_none() && d.cfg.active_theme_colors().mint == ui.tokens.PackedColor.hex(0x123456)
             assert d.cfg.notice.contains("Not saved · cloud:")
             assert d.cfg.notice.contains(if deleted { "cannot read" } else { "invalid JSON" })
         }
@@ -124,10 +124,10 @@ test "theme change recolors retained chat code and split File Peek diff cells" {
             assert app.row(3).contains("fn chat") && app.row(3).contains("+fn after")
             let chat = terminal.cell_style(app.rt.grid, 4, 3)
             let added = terminal.cell_style(app.rt.grid, 85, 3)
-            assert chat.fg == c.lavender.to_term() && chat.bg == c.base.to_term()
-            assert added.fg == c.lavender.to_term() && added.bg == c.mine_bg().to_term()
-            assert terminal.cell_style(app.rt.grid, 84, 3).fg == c.mint.to_term()
-            assert terminal.cell_style(app.rt.grid, 85, 2).bg == c.base.tint(c.rose, 26).to_term()
+            assert chat.fg == term_color(c.lavender) && chat.bg == term_color(c.base)
+            assert added.fg == term_color(c.lavender) && added.bg == term_color(c.mine_bg())
+            assert terminal.cell_style(app.rt.grid, 84, 3).fg == term_color(c.mint)
+            assert terminal.cell_style(app.rt.grid, 85, 2).bg == term_color(c.base.tint(c.rose, 26))
         }
     }
 }
@@ -169,9 +169,9 @@ test "theme startup uses the saved palette on the first frame, including custom 
             d.cfg.load_theme()
             let app = tui.TestApp.new<Intent>(80, 18)
             d.test_frame(mut app)
-            let want = if setting == "cloud" { tui.Color.hex(0x351976) }
-                else if setting == "nord" { tui.Color.hex(0xb48ead) } else { ThemeColors.frappe().lavender }
-            assert terminal.cell_style(app.rt.grid, 4, 3).fg == want.to_term()
+            let want = if setting == "cloud" { ui.tokens.PackedColor.hex(0x351976) }
+                else if setting == "nord" { ui.tokens.PackedColor.hex(0xb48ead) } else { ThemeColors.frappe().lavender }
+            assert terminal.cell_style(app.rt.grid, 4, 3).fg == term_color(want)
             assert (app.rt.mode is .Light) == (setting == "cloud")
             assert d.cfg.theme.warning.is_empty() == (setting != "missing")
         }

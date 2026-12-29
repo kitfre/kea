@@ -9,7 +9,7 @@ fn Desk.quick_title(d: Desk) -> str {
     "✦ ${d.nav.quick.name}"
 }
 
-priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64, tint: tui.Color) needs { ActiveTheme, std.sys.Clock } {
+priv fn ask_recent(mut v: tui.View<Intent>, a: Ask, width: u64, height: u64, tint: ui.tokens.PackedColor) needs { ActiveTheme, std.sys.Clock } {
     let count = a.recent.len()
     let focus = a.cursor ?? 0
     let start = std.num.min(focus.saturating_sub(height / 2), count.saturating_sub(height))

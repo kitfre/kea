@@ -263,7 +263,7 @@ test "external panel shows the visible rows, routes navigation and never traps C
     assert box.viewport.columns == 106 && box.viewport.rows == 29
     assert app.contains("Demo panel") && app.contains("Choose a row") && app.contains("Esc back")
     assert app.contains("Item 0") && app.contains("Item 28") && !app.contains("Item 29")
-    assert terminal.cell_style(app.rt.grid, 7, 6).fg == d.cfg.active_theme_colors().amber.to_term()
+    assert terminal.cell_style(app.rt.grid, 7, 6).fg == term_color(d.cfg.active_theme_colors().amber)
     d.runner.notice = "Saved"
     d.test_frame(mut app)
     assert app.contains("Saved") && !app.contains("Esc back")
@@ -309,10 +309,10 @@ test "full-page panel fills the screen, paints semantic tones and keeps the host
     let colors = [c.mint, c.sky, c.ink, c.soft, c.sky, c.mint, c.amber, c.rose, c.ink, c.soft]
     for y in 0..colors.len() {
         let cell = terminal.cell_style(app.rt.grid, 0, y)
-        assert cell.fg == colors[y].to_term()
+        assert cell.fg == term_color(colors[y])
         assert (cell.attr == terminal.ATTR_BOLD) == (y == 0 || y == 4 || y == 8)
         let bg = if y == 0 || y >= 8 { c.panel } else { c.base }
-        assert terminal.cell_style(app.rt.grid, 119, y).bg == bg.to_term()
+        assert terminal.cell_style(app.rt.grid, 119, y).bg == term_color(bg)
     }
     page.subtitle = ""
     page.footer = std.text.repeat("x", 150)
@@ -322,7 +322,7 @@ test "full-page panel fills the screen, paints semantic tones and keeps the host
     d.runner.notice = "Saved"
     d.test_frame(mut app)
     assert app.row(9).starts_with("Saved") && !app.contains("Ctrl+C close")
-    assert terminal.cell_style(app.rt.grid, 0, 9).fg == c.mint.to_term()
+    assert terminal.cell_style(app.rt.grid, 0, 9).fg == term_color(c.mint)
 }
 
 test "extension shortcuts follow installed names in rooms and Home without intercepting typing" {

@@ -107,7 +107,7 @@ fn hook_help(d: Desk) -> str {
     move help
 }
 
-priv fn hook_control(mut v: tui.View<Intent>, key: str, name: str, state: str, tint: tui.Color, width: u64) needs { ActiveTheme } {
+priv fn hook_control(mut v: tui.View<Intent>, key: str, name: str, state: str, tint: ui.tokens.PackedColor, width: u64) needs { ActiveTheme } {
     let title = "    $name"
     let badge = if key.is_empty() { "" } else { "[$key]  " }
     let split = title.str_width() + 2 + state.str_width() + badge.str_width() > width

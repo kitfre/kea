@@ -138,7 +138,7 @@ test "file peek: narrow diff keeps source anchors and search backgrounds over sy
         let _ = app.draw { mut v => draw_peek(mut v, mut d.peek, "", 42, 11, true) }
         assert app.contains("d diff") && app.contains("~ 10 │ fn pear")
         let anchored = terminal.cell_style(app.rt.grid, 7, 4)
-        assert anchored.fg == lavender().to_term() && anchored.bg == base().tint(amber(), 22).to_term()
+        assert anchored.fg == term_color(lavender()) && anchored.bg == term_color(base().tint(amber(), 22))
         let _ = d.peek_key(tui.KeyEvent { code: '/' })
         d.peek.search_editor.set_text("pear")
         let _ = d.peek_key(tui.KeyEvent { code: terminal.KEY_ENTER })
@@ -152,8 +152,8 @@ test "file peek: narrow diff keeps source anchors and search backgrounds over sy
             assert app.contains("-fn gone") && app.contains("+fn pear")
             assert app.row(10).str_width() <= width.to_u64()
             let hit = terminal.cell_style(app.rt.grid, 8, 6)
-            assert hit.fg == lavender().to_term() && hit.bg == highlight().to_term()
-            assert terminal.cell_style(app.rt.grid, 8, 5).bg == base().tint(rose(), 26).to_term()
+            assert hit.fg == term_color(lavender()) && hit.bg == term_color(highlight())
+            assert terminal.cell_style(app.rt.grid, 8, 5).bg == term_color(base().tint(rose(), 26))
         }
         let _ = d.peek_key(tui.KeyEvent { code: 'd' })
         assert !d.peek.diff_mode && d.peek.current_line() == 10 && d.peek.hits == [9u64]

@@ -189,11 +189,11 @@ test "Slots: a wrapped inspector stacks below the list or sits beside it in both
             d.test_frame(mut app)
             let header = app.row(0)
             assert header.contains("[Room] All") && header.contains("1 dirty 1 leased 1 ready 1 idle · r7")
-            assert terminal.cell_style(app.rt.grid, header.split("1 dirty")[0].str_width(), 0).fg == colors.rose.to_term()
+            assert terminal.cell_style(app.rt.grid, header.split("1 dirty")[0].str_width(), 0).fg == term_color(colors.rose)
             let selected = app.row(2)
             assert selected.contains("◉ slot-1") && !selected.contains("11111111") && selected.contains("leased +2")
-            assert terminal.cell_style(app.rt.grid, selected.split("@fern")[0].str_width(), 2).fg == colors.lavender.to_term()
-            assert terminal.cell_style(app.rt.grid, 4, 4).fg == colors.rose.to_term()
+            assert terminal.cell_style(app.rt.grid, selected.split("@fern")[0].str_width(), 2).fg == term_color(colors.lavender)
+            assert terminal.cell_style(app.rt.grid, 4, 4).fg == term_color(colors.rose)
             assert app.contains("v17 · $id") && app.contains("d diff  E edit  l land  L target")
             let stacked = width == 56
             assert (d.pool.page == 7) == stacked

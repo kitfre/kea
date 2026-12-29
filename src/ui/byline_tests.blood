@@ -48,9 +48,9 @@ test "new markers respect the conversation width without clipping a full followu
         let first = std.text.repeat("雲", 12)
         assert app.row(6) == "  ▌ you  $first" && app.row(7) == "  ▌      雲雲雲"
         assert app.row(8) == "  ▌      $first" && app.row(9) == "  ▌      雲雲雲"
-        let tint = mine_bg().to_term()
+        let tint = term_color(mine_bg())
         for row in 6u64..10 {
-            assert terminal.cell_style(app.rt.grid, 2, row).fg == mint().to_term()
+            assert terminal.cell_style(app.rt.grid, 2, row).fg == term_color(mint())
             for col in [0u64, 9u64, 35u64] { assert terminal.cell_style(app.rt.grid, col, row).bg == tint }
         }
         assert terminal.cell_style(app.rt.grid, 4, 5).bg != tint
@@ -78,7 +78,7 @@ test "a visiting steward keeps its room and rail through wraps without shifting 
         assert app.row(3) == "  ▌ @steward · from #orchard ● NEW"
         let first = std.text.repeat("雲", 15)
         assert app.row(4) == "  ▌ $first" && app.row(5) == "  ▌ 雲"
-        for row in 3u64..6 { assert terminal.cell_style(app.rt.grid, 2, row).fg == lavender().to_term() }
+        for row in 3u64..6 { assert terminal.cell_style(app.rt.grid, 2, row).fg == term_color(lavender()) }
         d.stream.pick_mouse(terminal.MOUSE_PRESS, 0, 4, 4)
         d.stream.pick_mouse(terminal.MOUSE_RELEASE, 0, 7, 4)
         assert d.stream.pick.text() == "雲雲"
@@ -124,13 +124,13 @@ test "a streaming reply after local text gets a gap only at twelve or more chat 
         app.resize(36, 15)
         let _ = app.draw { mut v => draw(mut v, mut d, "local") }
         assert d.stream.height == 12 && app.row(2).is_empty() && app.row(3).contains("@fern · replying")
-        assert terminal.cell_style(app.rt.grid, 2, 2).bg != mine_bg().to_term()
+        assert terminal.cell_style(app.rt.grid, 2, 2).bg != term_color(mine_bg())
 
         // The composer changes the available rows even without a terminal resize.
         let _ = d.key(tui.KeyEvent { code: 'i' })
         let _ = app.draw { mut v => draw(mut v, mut d, "local") }
         assert app.row(2).contains("@fern · replying") && app.row(3).contains("typing")
-        assert terminal.cell_style(app.rt.grid, 4, 3).bg != mine_bg().to_term()
+        assert terminal.cell_style(app.rt.grid, 4, 3).bg != term_color(mine_bg())
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
         let _ = app.draw { mut v => draw(mut v, mut d, "local") }
         assert app.row(2).is_empty() && app.row(3).contains("@fern · replying")

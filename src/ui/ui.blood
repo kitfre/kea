@@ -1,16 +1,16 @@
 namespace kea
 
-fn mint() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().mint }
-fn sky() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().sky }
-fn rose() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().rose }
-fn lavender() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().lavender }
-fn amber() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().amber }
-fn soft() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().soft }
-fn ink() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().ink }
-fn panel() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().panel }
-fn base() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().base }
-fn mine_bg() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().mine_bg() }
-fn highlight() -> tui.Color needs { ActiveTheme } { ActiveTheme.colors().highlight }
+fn mint() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().mint }
+fn sky() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().sky }
+fn rose() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().rose }
+fn lavender() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().lavender }
+fn amber() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().amber }
+fn soft() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().soft }
+fn ink() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().ink }
+fn panel() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().panel }
+fn base() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().base }
+fn mine_bg() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().mine_bg() }
+fn highlight() -> ui.tokens.PackedColor needs { ActiveTheme } { ActiveTheme.colors().highlight }
 
 fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
 
@@ -112,7 +112,7 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
     }
 }
 
-priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, meta: tui.Color, fresh: bool) needs { ActiveTheme } {
+priv fn byline(mut v: tui.View<Intent>, cols: u64, author: str, detail: str, meta: ui.tokens.PackedColor, fresh: bool) needs { ActiveTheme } {
     let badge = if fresh { " ● NEW" } else { "" }
     let width = cols.saturating_sub(5 + badge.str_width())
     let suffix = if width >= detail.str_width() + 4 { " · $detail" } else { "" }

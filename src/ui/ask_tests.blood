@@ -3,8 +3,8 @@ namespace kea
 // At 120×30 the 80×20 frame leaves 20 columns and five rows on each side.
 priv fn floating_over_garden(app: tui.TestApp<Intent>) -> bool needs { ActiveTheme } {
     app.row(0).contains("#garden") && app.row(1).contains("@fern") && app.row(2).contains("line 10")
-        && terminal.cell_style(app.rt.grid, 2, 1).fg != sky().to_term()
-        && terminal.cell_style(app.rt.grid, 20, 5).fg == amber().to_term()
+        && terminal.cell_style(app.rt.grid, 2, 1).fg != term_color(sky())
+        && terminal.cell_style(app.rt.grid, 20, 5).fg == term_color(amber())
 }
 
 test "Ask floats over an unread room, fills a narrow terminal and restores the room on Esc" {
@@ -186,7 +186,7 @@ test "Quick channel rail and defaults follow the palette, filter and resize with
             let _ = d.key(tui.KeyEvent { code: 'c' })
             d.test_frame(mut app)
             assert app.row(2).contains("✦ Ideas") && app.row(2).contains("◐") && app.row(2).contains("1")
-            assert terminal.cell_style(app.rt.grid, 2, 2).fg == colors.rose.to_term()
+            assert terminal.cell_style(app.rt.grid, 2, 2).fg == term_color(colors.rose)
             assert app.row(3).contains("───") && app.row(4).contains("● garden")
             for c in "/gar".chars() { let _ = d.key(tui.KeyEvent { code: c }) }
             d.test_frame(mut app)
@@ -202,7 +202,7 @@ test "Quick channel rail and defaults follow the palette, filter and resize with
             assert app.contains("Recent (24h)") && app.contains("Orchard") && app.contains("Esc channels")
             if width == 140 {
                 assert app.row(2).contains("› ✦ Ideas") && app.contains("kea / channels")
-                assert terminal.cell_style(app.rt.grid, 2, 2).fg == colors.rose.to_term()
+                assert terminal.cell_style(app.rt.grid, 2, 2).fg == term_color(colors.rose)
             } else { assert !app.contains("kea / channels") }
             let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
             let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }

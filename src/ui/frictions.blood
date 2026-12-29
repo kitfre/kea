@@ -1,6 +1,6 @@
 namespace kea
 
-fn BoardFriction.tone(f: BoardFriction) -> tui.Color needs { ActiveTheme } {
+fn BoardFriction.tone(f: BoardFriction) -> ui.tokens.PackedColor needs { ActiveTheme } {
     if f.fixed { return soft() }
     match f.urgency { .Low => soft(), .Medium => amber(), .High => rose() }
 }

@@ -75,7 +75,7 @@ fn drawer_section(mut v: tui.View<Intent>, label: str, hint: str = "") needs { A
     }
 }
 
-fn drawer_line(mut v: tui.View<Intent>, width: u64, text: str, color: tui.Color) {
+fn drawer_line(mut v: tui.View<Intent>, width: u64, text: str, color: ui.tokens.PackedColor) {
     for ln in wrap_editor_lines(text, width.saturating_sub(4)) {
         v.text_untrusted("    ${text[ln.start..ln.end]}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: color })
     }
@@ -107,7 +107,7 @@ fn ProjectRun.label(run: ProjectRun) -> str {
     "${run.title} · $status$source"
 }
 
-fn ProjectRun.tint(run: ProjectRun) -> tui.Color needs { ActiveTheme } {
+fn ProjectRun.tint(run: ProjectRun) -> ui.tokens.PackedColor needs { ActiveTheme } {
     match run.receipt.status { "running" => sky(), "passed" => mint(), _ => rose() }
 }
 

@@ -1,6 +1,6 @@
 namespace kea
 
-priv fn colon_row(mut v: tui.View<Intent>, text: str, color: tui.Color, bar: bool = false) needs { ActiveTheme } {
+priv fn colon_row(mut v: tui.View<Intent>, text: str, color: ui.tokens.PackedColor, bar: bool = false) needs { ActiveTheme } {
     v.text_untrusted(" $text", tui.TextOptions {
         width: .Fill, height: .Fixed(1), foreground: color, background: if bar { panel() } else { base() }, bold: bar,
     })

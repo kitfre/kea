@@ -140,11 +140,11 @@ test "composer highlights only known @handle and #channel while typing and skips
     let hash_ok = std.bytes.find_byte(line, at_bad, line.len(), '#')
     let hash_bad = std.bytes.find_byte(line, hash_ok + 1, line.len(), '#')
     let tick_at = std.bytes.find_byte(line, hash_bad, line.len(), '@')
-    assert terminal.cell_style(app.rt.grid, at_ok, row).fg == c.lavender.to_term()
-    assert terminal.cell_style(app.rt.grid, at_bad, row).fg == c.ink.to_term()
-    assert terminal.cell_style(app.rt.grid, hash_ok, row).fg == c.mint.to_term()
-    assert terminal.cell_style(app.rt.grid, hash_bad, row).fg == c.ink.to_term()
-    assert terminal.cell_style(app.rt.grid, tick_at, row).fg == c.ink.to_term()
+    assert terminal.cell_style(app.rt.grid, at_ok, row).fg == term_color(c.lavender)
+    assert terminal.cell_style(app.rt.grid, at_bad, row).fg == term_color(c.ink)
+    assert terminal.cell_style(app.rt.grid, hash_ok, row).fg == term_color(c.mint)
+    assert terminal.cell_style(app.rt.grid, hash_bad, row).fg == term_color(c.ink)
+    assert terminal.cell_style(app.rt.grid, tick_at, row).fg == term_color(c.ink)
 }
 
 test "known references ignore stopped sessions unless another session or member keeps the handle" {

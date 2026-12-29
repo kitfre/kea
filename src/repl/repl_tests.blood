@@ -236,12 +236,12 @@ test "PsychoScript colors draft and history and keeps completion and reset at 47
         let app = tui.TestApp.new<Intent>(47, 16)
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert app.contains("PsychoScript REPL") && app.contains("Tab complete") && app.contains("Ctrl+R reset")
-        assert app.row(1).contains("let n") && terminal.cell_style(app.rt.grid, 3, 1).fg == lavender().to_term()
-        assert terminal.cell_style(app.rt.grid, 12, 1).fg == mint().to_term()
-        assert terminal.cell_style(app.rt.grid, 18, 1).fg == soft().to_term()
-        assert app.row(13).contains("const x") && terminal.cell_style(app.rt.grid, 3, 13).fg == lavender().to_term()
-        assert terminal.cell_style(app.rt.grid, 25, 13).fg == sky().to_term()
-        assert terminal.cell_style(app.rt.grid, 34, 13).fg == soft().to_term()
+        assert app.row(1).contains("let n") && terminal.cell_style(app.rt.grid, 3, 1).fg == term_color(lavender())
+        assert terminal.cell_style(app.rt.grid, 12, 1).fg == term_color(mint())
+        assert terminal.cell_style(app.rt.grid, 18, 1).fg == term_color(soft())
+        assert app.row(13).contains("const x") && terminal.cell_style(app.rt.grid, 3, 13).fg == term_color(lavender())
+        assert terminal.cell_style(app.rt.grid, 25, 13).fg == term_color(sky())
+        assert terminal.cell_style(app.rt.grid, 34, 13).fg == term_color(soft())
         let tab = tui.KeyEvent { code: terminal.KEY_TAB }
         d.repl.editor.set_text("cant().fern.r")
         assert d.key(tab) == .Stay && d.repl.editor.text() == "cant().fern.re"

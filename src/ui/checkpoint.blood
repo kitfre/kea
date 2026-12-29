@@ -69,7 +69,7 @@ fn CheckpointStats.matches(stats: CheckpointStats, sess: Session) -> bool {
     stats.checkpoint_id.is_empty() || stats.checkpoint_id == id
 }
 
-fn pressure_color(reading: CompactionReading) -> tui.Color needs { ActiveTheme } {
+fn pressure_color(reading: CompactionReading) -> ui.tokens.PackedColor needs { ActiveTheme } {
     match reading.plan.pressure { .Normal => mint(), .Warning => amber(), .Due => rose() }
 }
 
@@ -80,7 +80,7 @@ fn pressure_label(reading: CompactionReading) -> str {
     }
 }
 
-priv fn checkpoint_row(mut v: tui.View<Intent>, text: str, tint: tui.Color, bar: bool = false) needs { ActiveTheme } {
+priv fn checkpoint_row(mut v: tui.View<Intent>, text: str, tint: ui.tokens.PackedColor, bar: bool = false) needs { ActiveTheme } {
     v.text_untrusted(" $text", tui.TextOptions {
         width: .Fill, height: .Fixed(1), foreground: tint, background: if bar { panel() } else { base() }, bold: bar,
     })

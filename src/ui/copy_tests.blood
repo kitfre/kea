@@ -14,9 +14,9 @@ test "chat drag respects both rails, the local gutter and Markdown style boundar
         let _ = d.input(.Mouse { kind: terminal.MOUSE_RELEASE, button: 0, col: 38, row: 1, mods: 0 }, b"")
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         assert app.contains("Ctrl+C copy") && d.stream.pick.text() == "ne tw"
-        assert terminal.cell_style(app.rt.grid, 34, 1).bg == mint().to_term()
-        assert terminal.cell_style(app.rt.grid, 38, 1).bg == mint().to_term()
-        assert terminal.cell_style(app.rt.grid, 39, 1).bg == mine_bg().to_term()
+        assert terminal.cell_style(app.rt.grid, 34, 1).bg == term_color(mint())
+        assert terminal.cell_style(app.rt.grid, 38, 1).bg == term_color(mint())
+        assert terminal.cell_style(app.rt.grid, 39, 1).bg == term_color(mine_bg())
         let copy = tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL }
         assert d.key(copy) == .CopySelection
         assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
