@@ -1,6 +1,6 @@
 namespace kea_gui
 
-fn RoomView.context_layout(mut s: RoomView) {
+fn RoomView.context_layout(mut s: RoomView) needs { GuiScale } {
     let agents = s.desk.ctx.visible_agents(s.desk.live, s.desk.id())
     let row = s.desk.ctx.reconcile(s.desk.live, agents)
     if agents.is_empty() { return }
@@ -20,11 +20,11 @@ fn RoomView.context_layout(mut s: RoomView) {
     }
 }
 
-fn RoomView.peer_count(s: RoomView) -> u64 {
-    std.num.max(1.0f32, (s.size.h - 285.0) / (LINE * 4.0)).to_u64()
+fn RoomView.peer_count(s: RoomView) -> u64 needs { GuiScale } {
+    std.num.max(1.0f32, (s.size.h - 285.0) / (line_h() * 4.0)).to_u64()
 }
 
-fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let ctx = s.desk.ctx
     let state = if !s.desk.online { "offline" } else if ctx.reader.following { "● live" } else { "${ctx.cursor} newer" }
     panel_header(mut v, "Activity · @${kea.agent_handle(a.session)}", "#${room.name}", state, c.mint, c)
@@ -42,14 +42,14 @@ fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, 
         let focus = a.items.len() - 1 - ctx.cursor
         let current = a.items[focus]
         for row in 0..s.history.rows.len() {
-            v.row_ix(row, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+            v.row_ix(row, ui.Box { h: .Fixed { pt: line_h() }, align: .Center }) { mut v =>
                 match s.history.rows[row] {
                     .Call(i) => {
                         let item = a.items[i]
                         let time = if item.ms > 0 && item.ms <= 9_223_372_036_854 { kea.clock_label(item.ms) } else { "" }
                         let icon = if item.active { kea.pulse_glyph(s.now) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
                         let summary = if item.summary.is_empty() { item.tool_name } else { item.summary }
-                        list_row(mut v, "call", i == focus, LINE, c) { mut v =>
+                        list_row(mut v, "call", i == focus, line_h(), c) { mut v =>
                             label(mut v, "time", time, c.soft, 12.0)
                             label(mut v, "step", "$icon $summary", if item.is_error { c.rose } else { c.ink }, 14.0, FONT_REGULAR, .Fill)
                             if i == focus { label(mut v, "open", if ctx.expanded.is_empty() { "+" } else { item.language }, c.sky) }
@@ -68,13 +68,10 @@ fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, 
             }
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_PAGE_DOWN } else { terminal.KEY_PAGE_UP })), _ => .Pass }
-    }
     footer_bar(mut v, ctx.notice, "j/k call   PgUp/Dn scroll   Enter fold   G latest   Esc agents", c)
 }
 
-fn code_line(mut v: ui.View<Msg>, doc: kea.HighlightedDoc, text: str, line: kea.WrapLine, c: kea.ThemeColors) {
+fn code_line(mut v: ui.View<Msg>, doc: kea.HighlightedDoc, text: str, line: kea.WrapLine, c: kea.ThemeColors) needs { GuiScale } {
     let result = kea.RichLine {}
     provide { kea.ActiveTheme.With(c) } {
         doc.emit_range(line.start, line.end) { span => result.add(text[span.start..span.end], kea.code_style(span.tone)) }
@@ -83,7 +80,7 @@ fn code_line(mut v: ui.View<Msg>, doc: kea.HighlightedDoc, text: str, line: kea.
     rich(mut v, result, c)
 }
 
-fn context(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn context(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let .Some(room) = d.room else { return }
     let agents = d.ctx.visible_agents(d.live, room.id)

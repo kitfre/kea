@@ -22,6 +22,11 @@ fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
             if text.is_empty() { return .Take }
             let ch = std.text.decode_char(text, 0)
             if ch.len != text.len() { return .Send(.Paste(move text)) }
+            if (m.cmd || m.ctrl) && !m.opt {
+                if ch.c == '+' || ch.c == '=' { return .Send(.Zoom(1.0)) }
+                if ch.c == '-' || ch.c == '_' { return .Send(.Zoom(-1.0)) }
+                if ch.c == '0' { return .Send(.ZoomReset) }
+            }
             .Send(.Key(tui.KeyEvent { code: ch.c, mods }))
         }
         .Key { key, repeat } => {
@@ -37,8 +42,13 @@ fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
                 .PageUp => terminal.KEY_PAGE_UP, .PageDown => terminal.KEY_PAGE_DOWN,
                 _ => return .Pass,
             }
-            if (m.cmd || m.ctrl) && !m.opt && (code == 'v' || code == 'V') {
-                return if repeat { .Take } else { .Send(.Clipboard) }
+            if (m.cmd || m.ctrl) && !m.opt {
+                if code == 'v' || code == 'V' {
+                    return if repeat { .Take } else { .Send(.Clipboard) }
+                }
+                if code == '+' || code == '=' { return .Send(.Zoom(1.0)) }
+                if code == '-' || code == '_' { return .Send(.Zoom(-1.0)) }
+                if code == '0' { return if repeat { .Take } else { .Send(.ZoomReset) } }
             }
             let kind = if repeat { terminal.KEY_REPEAT } else { terminal.KEY_PRESS }
             .Send(.Key(tui.KeyEvent { code, mods, kind }))
@@ -72,6 +82,14 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
         }
         return
     }
+    // GUI punts external editor launch from File Peek: ignore plain 'e' when
+    // File Peek owns keyboard input outside its inline find bar.
+    let peek_active = s.desk.peek_visible() && s.desk.peek.picker.is_empty() && !s.desk.peek.searching
+        && (!s.desk.peek_split(s.desk.cols) || s.desk.peek.focused)
+        && !s.desk.confirm_quit && s.desk.approval.is_none() && s.desk.reset.is_none()
+        && !s.desk.voice.recording() && s.desk.runner.phase is .Closed
+        && s.desk.compaction.inspector.is_none() && s.desk.colon.is_none() && s.desk.line.is_none()
+    if peek_active && key.mods == 0 && key.code == 'e' { return }
     if s.complete_mention(key) { return }
     let intent = s.desk.key(key)
     if intent is .CopySelection {
@@ -87,7 +105,8 @@ fn bind_keyboard(mut v: ui.View<Msg>, d: kea.Desk) {
     // on_click makes the root an admitted focus target even before the
     // first pointer event. Restore it after clicking any child control.
     v.on_click(.Ignore)
-    v.on_input_masked(ui.InputMask.of(.Key).with(.Text)) { move event =>
+    v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
+        if event.kind is .Wheel { dy, .. } { return .Send(.Wheel(dy)) }
         let plain = event.mods == ui.Mods {}
         if d.mode is .PickModel && plain && !covered(d)
             && ((!d.ctx.models.confirm && event.kind is .Key { key: .Enter, repeat: false })

@@ -44,7 +44,7 @@ layer Clipboard.Demo: Clipboard {
 }
 
 priv fn test_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    provide { Clipboard.Demo } { on(mut state, move msg, mut cmds) }
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut state, move msg, mut cmds) }
     move cmds
 }
 
@@ -416,7 +416,7 @@ test "headless font registration and rich styles use the same four face slots" {
     line.add("italic", tui.Style { italic: true })
     line.add("both", tui.Style { bold: true, italic: true, underline: true, dim: true, foreground: c.sky, background: c.panel })
     let _ = w.step_with(line, mut sh, ui.OutlineText {}) { value, mut v =>
-        v.row("line", ui.Box {}) { mut v => rich(mut v, value, c) }
+        provide { GuiScale.Default } { v.row("line", ui.Box {}) { mut v => rich(mut v, value, c) } }
     }
     for (name, face) in [("regular", FONT_REGULAR), ("bold", FONT_BOLD), ("italic", FONT_ITALIC), ("both", FONT_BOLD_ITALIC)] {
         let .Some(i) = find(w, name) else { assert false; return }

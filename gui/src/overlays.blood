@@ -1,18 +1,18 @@
 namespace kea_gui
 
-priv fn colon_modal_dims(s: RoomView) -> (f32, f32, u64, u64) {
+priv fn colon_modal_dims(s: RoomView) -> (f32, f32, u64, u64) needs { GuiScale } {
     let w = std.num.min(720.0f32, std.num.max(64.0f32, s.size.w - 24.0))
     let h = std.num.min(520.0f32, std.num.max(64.0f32, s.size.h - 24.0))
     let cols = std.num.max(1.0f32, (w - 40.0) / s.cell).to_u64()
-    let rows = std.num.max(1.0f32, (h - 92.0) / LINE).to_u64()
+    let rows = std.num.max(1.0f32, (h - 92.0) / line_h()).to_u64()
     (w, h, cols, rows)
 }
 
-priv fn approval_modal_dims(s: RoomView) -> (f32, f32, u64, u64) {
+priv fn approval_modal_dims(s: RoomView) -> (f32, f32, u64, u64) needs { GuiScale } {
     let w = std.num.min(740.0f32, std.num.max(64.0f32, s.size.w - 24.0))
     let h = std.num.min(540.0f32, std.num.max(64.0f32, s.size.h - 24.0))
     let cols = std.num.max(1.0f32, (w - 40.0) / s.cell).to_u64()
-    let rows = std.num.max(1.0f32, (h - 92.0) / LINE).to_u64()
+    let rows = std.num.max(1.0f32, (h - 92.0) / line_h()).to_u64()
     (w, h, cols, rows)
 }
 
@@ -31,9 +31,9 @@ priv fn reset_minimum_cols(p: kea.ResetPrompt) -> u64 {
     minimum
 }
 
-fn overlays_layout(mut s: RoomView) {
+fn overlays_layout(mut s: RoomView) needs { GuiScale } {
     let cols = (s.size.w / s.cell).to_u16()
-    let rows = (s.size.h / LINE).to_u16()
+    let rows = (s.size.h / line_h()).to_u16()
     s.desk.cols = cols
     s.desk.rows = rows
 
@@ -122,7 +122,7 @@ fn overlays_layout(mut s: RoomView) {
     }
 }
 
-fn draw_command_line(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_command_line(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(line) = s.desk.line else { return }
     let d = s.desk
     let query = line.query()
@@ -164,7 +164,7 @@ fn draw_command_line(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn draw_colon(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_colon(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(r) = s.desk.colon else { return }
     let d = s.desk
     let (w, h, width, avail_rows) = colon_modal_dims(s)
@@ -196,9 +196,6 @@ fn draw_colon(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                         else if i == 0 { c.sky } else { c.ink }
                     label(mut v, "ln$i", line, ink, 13.0)
                 }
-            }
-            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-                match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
             }
             if !p.choices.is_empty() && !r.detail {
                 v.row("colon_choices", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -238,7 +235,7 @@ fn draw_colon(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn draw_approval(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_approval(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(a) = s.desk.approval else { return }
     let d = s.desk
     let (w, h, width, avail_rows) = approval_modal_dims(s)
@@ -294,9 +291,6 @@ fn draw_approval(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                 let is_title = ln.start <= title_end
                 label(mut v, "d$i", text[ln.start..ln.end], if is_title { c.sky } else { c.ink }, 13.0, if is_title { FONT_BOLD } else { FONT_REGULAR })
             }
-        }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_PAGE_DOWN } else { terminal.KEY_PAGE_UP })), _ => .Pass }
         }
 
         let position = if valid { "${choice + 1}/${req.options.len()}" } else { "${req.options.len()}" }
@@ -354,7 +348,7 @@ fn draw_approval(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn draw_reset(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_reset(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(p) = s.desk.reset else { return }
     let removing = p.request.target.removing()
     let minimum = reset_minimum_cols(p)
@@ -441,7 +435,7 @@ fn draw_reset(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-priv fn checkpoint_detail_view(mut v: ui.View<Msg>, a: kea.AgentState, width: u64, c: kea.ThemeColors) {
+priv fn checkpoint_detail_view(mut v: ui.View<Msg>, a: kea.AgentState, width: u64, c: kea.ThemeColors) needs { GuiScale } {
     let sess = a.session
     v.col("cp_detail", ui.Box { pad: ui.Insets.all(10.0), gap: 3.0, style: fill(mut v, c.base) }) { mut v =>
         if sess.context_usage is .Some(u) && sess.effective_window() > 0 {
@@ -468,7 +462,7 @@ priv fn checkpoint_detail_view(mut v: ui.View<Msg>, a: kea.AgentState, width: u6
     }
 }
 
-fn draw_checkpoint(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_checkpoint(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(p) = s.desk.compaction.inspector else { return }
     let d = s.desk
     let .Some(room) = d.room else { return }
@@ -546,7 +540,7 @@ priv fn ext_footer_text(notice: str, footer: str, can_back: bool, page: bool, co
     footer.clone()
 }
 
-fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let r = s.desk.runner
     if r.phase is .Closed { return }
     let box = r.layout(s.desk.cols, s.desk.rows)
@@ -574,19 +568,16 @@ fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                                 .Selected => (c.ink, true, true),
                             }
                             if selected {
-                                list_row(mut v, "el$i", true, LINE, c) { mut v =>
+                                list_row(mut v, "el$i", true, line_h(), c) { mut v =>
                                     label(mut v, "text", line.text, fg, 13.0, FONT_BOLD, .Fill)
                                 }
                             } else {
-                                v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                                     label(mut v, "text", line.text, fg, 13.0, if bold { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                                 }
                             }
                         }
                     }
-                }
-                v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-                    match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
                 }
                 v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
                     label(mut v, "hint", footer, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)
@@ -596,7 +587,7 @@ fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
         }
 
         let w = std.num.min(box.width.to_f32() * s.cell + 32.0, s.size.w - 24.0)
-        let h = std.num.min(std.num.max(220.0f32, box.height.to_f32() * LINE + 40.0), s.size.h - 24.0)
+        let h = std.num.min(std.num.max(220.0f32, box.height.to_f32() * line_h() + 40.0), s.size.h - 24.0)
         modal_frame(mut v, "ext_panel", content.title, w, h, c) { mut v =>
             if !content.subtitle.is_empty() { label(mut v, "subtitle", content.subtitle, c.soft, 13.0) }
             v.scroll("ext_body", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 4.0), style: fill(mut v, c.base) }) { mut v =>
@@ -613,19 +604,16 @@ fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                             .Selected => (c.ink, true, true),
                         }
                         if selected {
-                            list_row(mut v, "el$i", true, LINE, c) { mut v =>
+                            list_row(mut v, "el$i", true, line_h(), c) { mut v =>
                                 label(mut v, "text", line.text, fg, 13.0, FONT_BOLD, .Fill)
                             }
                         } else {
-                            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
                                 label(mut v, "text", line.text, fg, 13.0, if bold { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                             }
                         }
                     }
                 }
-            }
-            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-                match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
             }
             v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
                 label(mut v, "hint", footer, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)

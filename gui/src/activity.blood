@@ -1,9 +1,9 @@
 namespace kea_gui
 
-priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected: bool, compact: bool, more: u64, c: kea.ThemeColors) needs { std.sys.Clock } {
+priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected: bool, compact: bool, more: u64, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let peer = a.session
     let handle = kea.agent_handle(peer)
-    let height = if compact { LINE } else { 4.0 * LINE }
+    let height = if compact { line_h() } else { 4.0 * line_h() }
     let now_ms = std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
     let face = provide { kea.ActiveTheme.With(c) } { kea.activity_face(a, s.now, now_ms) }
     list_row(mut v, peer.id, selected, height, c) { mut v =>
@@ -61,7 +61,7 @@ fn RoomView.pulsing(s: RoomView) -> bool {
     false
 }
 
-fn activity(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn activity(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let count = 0u64
     let last = 0u64
@@ -71,7 +71,7 @@ fn activity(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sy
     }
     if count > 0 {
         let q = d.live.queued[last]
-        v.row("queued", ui.Box { h: .Fixed { pt: LINE }, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.row("queued", ui.Box { h: .Fixed { pt: line_h() }, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
             label(mut v, "summary", "◷ $count queued for ${kea.format_handles(q.targets)} · ${q.preview}", c.amber, 13.0, FONT_REGULAR, .Fill)
             if !d.live.queued_interrupt_targets(id).is_empty() { label(mut v, "run", "Ctrl+C run now", c.mint, 12.0) }
         }

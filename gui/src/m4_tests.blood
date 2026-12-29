@@ -45,27 +45,33 @@ priv fn m4_room() -> RoomView {
 }
 
 priv fn m4_layout(mut s: RoomView) {
-    s.desk.cols = (s.size.w / s.cell).to_u16()
-    s.desk.rows = (s.size.h / LINE).to_u16()
-    match s.desk.mode {
-        .Slots => slots_layout(mut s),
-        .Board => board_layout(mut s),
-        .Notes => notes_layout(mut s),
-        _ => s.layout(),
+    let scale = s.font_size
+    provide { GuiScale.With(scale) } {
+        s.desk.cols = (s.size.w / s.cell).to_u16()
+        s.desk.rows = (s.size.h / line_h()).to_u16()
+        match s.desk.mode {
+            .Slots => slots_layout(mut s),
+            .Board => board_layout(mut s),
+            .Notes => notes_layout(mut s),
+            _ => s.layout(),
+        }
     }
 }
 
 priv fn m4_draw(state: RoomView, mut v: ui.View<Msg>) {
-    let c = state.desk.cfg.active_theme_colors()
-    v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
-        match state.desk.mode {
-            .Slots => draw_slots(mut v, state, c),
-            .Board => draw_board(mut v, state, c),
-            .Notes => draw_notes(mut v, state, c),
-            _ => label(mut v, "other", "read", c.soft),
+    let scale = state.font_size
+    provide { GuiScale.With(scale) } {
+        let c = state.desk.cfg.active_theme_colors()
+        v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+            match state.desk.mode {
+                .Slots => draw_slots(mut v, state, c),
+                .Board => draw_board(mut v, state, c),
+                .Notes => draw_notes(mut v, state, c),
+                _ => label(mut v, "other", "read", c.soft),
+            }
         }
+        bind_keyboard(mut v, state.desk)
     }
-    bind_keyboard(mut v, state.desk)
 }
 
 priv fn m4_on(mut s: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {

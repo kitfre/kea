@@ -8,11 +8,11 @@ const MODEL_HEIGHT: f32 = 520.0
 @derive(Copy, Eq)
 struct ModelReview { ticket: u64, choice: u64, confirm: bool, width: u64, rows: u64 }
 
-fn RoomView.model_review(s: RoomView) -> Option<ModelReview> {
+fn RoomView.model_review(s: RoomView) -> Option<ModelReview> needs { GuiScale } {
     let p = s.desk.ctx.models
     if covered(s.desk) || s.desk.model_target().is_none() || p.loading || p.cursor >= p.hits.len() { return .None }
     let width = ((std.num.min(MODEL_WIDTH, s.size.w - 24.0) - 44.0) / s.cell).to_u64()
-    let rows = ((std.num.min(MODEL_HEIGHT, s.size.h - 24.0) - 158.0) / LINE).to_u64()
+    let rows = ((std.num.min(MODEL_HEIGHT, s.size.h - 24.0) - 158.0) / line_h()).to_u64()
     let choice = p.hits[p.cursor]
     let item = p.choices[choice]
     let detail = kea.wrapped_line_count("${item.driver} / ${item.id}", width)
@@ -20,7 +20,7 @@ fn RoomView.model_review(s: RoomView) -> Option<ModelReview> {
     .Some(ModelReview { ticket: p.ticket, choice, confirm: p.confirm, width, rows })
 }
 
-fn model_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn model_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     let p = d.ctx.models
     let title = if p.confirm { "Switch harness" } else { "Model" }
@@ -47,7 +47,7 @@ fn model_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
                     v.col("choices", ui.Box {}) { mut v =>
                         for i in start..std.num.min(start + count, p.hits.len()) {
                             let item = p.choices[p.hits[i]]
-                            list_row(mut v, "model$i", p.cursor == i, LINE, c) { mut v =>
+                            list_row(mut v, "model$i", p.cursor == i, line_h(), c) { mut v =>
                                 if kea.current_model(sess, item) { label(mut v, "current", "●", c.mint) }
                                 label(mut v, "label", "${item.driver} · ${item.label}", c.ink, 13.0, FONT_REGULAR, .Fill)
                             }
@@ -65,7 +65,7 @@ fn model_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn spawn_form(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn spawn_form(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let ctx = s.desk.ctx
     let role = kea.spawn_role_name(ctx.spawn_role)
     let cols = (430.0f32 / s.cell).to_u64()

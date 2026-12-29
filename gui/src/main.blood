@@ -2,7 +2,7 @@ namespace kea_gui
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live,
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live, FontMetrics.Live, ThemePersist.Live,
         kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
         kea_host.Wasm, kea.VoiceIO, kea.Voice.Live,
     } {
@@ -52,7 +52,7 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
             kea_host.Wasm, kea.Voice,
             std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            std.tasks.Tasks, ui.WindowHost, Clipboard } fails { std.os.Errno, kea.Problem } {
+            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist } fails { std.os.Errno, kea.Problem } {
     let (rx, tx) = std.os.unix_pair_nonblocking()?
     defer std.os.close_quiet(move rx)
     defer std.os.close_quiet(move tx)
@@ -67,7 +67,7 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     register_fonts(mut runner)
-    let state = RoomView { desk: move desk }
+    let state = RoomView { desk: move desk, font_family: active_font_family() }
     scope {
         let t1 = fork { worker(client, commands, replies, tx) }
         let t2 = fork { worker(client, commands, replies, tx) }
@@ -94,7 +94,7 @@ fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: 
           commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
           answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd)
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist } {
     let runtime = kea.ExtensionRuntime.new()
     defer kea.ExtensionRuntime.close(move runtime)
     defer kea.Voice.shutdown()
@@ -190,7 +190,7 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
         commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
         answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd, until: kea.Until) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist } {
     let dirty = true
     let wake = rx.borrow().raw_fd()
     loop {
@@ -255,7 +255,7 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
         }
         if s.desk.card_history() is .Some(command) { kea.dispatch(commands, move command) }
         if !runner.next(mut s, |state, mut sh| {
-            sh.window_with(ui.app.MAIN, "Kea", ui.app.WindowSpec {
+            sh.window_with(ui.app.MAIN, window_title(state.desk), ui.app.WindowSpec {
                 theme: if state.desk.cfg.active_theme_colors().light { .Light } else { .Dark },
                 kind: .Standard { initial_size: state.size, min: .Some(ui.Size { w: 660.0, h: 380.0 }) },
             })
@@ -273,7 +273,7 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
         let host = runner.window_handle(ui.app.MAIN)
         if host != 0 && host != s.host {
             s.host = host
-            s.cell = advance(host)
+            s.cell = advance(host, s.font_size)
             let _ = runner.send(mut s, ui.app.MAIN, .Pulse, on)
         }
         s.desk.cfg.resolve_theme()

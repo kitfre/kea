@@ -26,20 +26,24 @@ priv fn m5_demo() -> RoomView {
 }
 
 priv fn m5_layout(mut s: RoomView) {
-    s.desk.cols = (s.size.w / s.cell).to_u16()
-    s.desk.rows = (s.size.h / LINE).to_u16()
-    match s.desk.mode {
-        .Config => config_full_layout(mut s),
-        .Usage => usage_layout(mut s),
-        .Repl => repl_layout(mut s),
-        .Book => book_layout(mut s),
-        _ => s.layout(),
+    let scale = s.font_size
+    provide { GuiScale.With(scale) } {
+        s.desk.cols = (s.size.w / s.cell).to_u16()
+        s.desk.rows = (s.size.h / line_h()).to_u16()
+        match s.desk.mode {
+            .Config => config_full_layout(mut s),
+            .Usage => usage_layout(mut s),
+            .Repl => repl_layout(mut s),
+            .Book => book_layout(mut s),
+            _ => s.layout(),
+        }
     }
 }
 
 priv fn m5_draw(state: RoomView, mut v: ui.View<Msg>) {
     let c = state.desk.cfg.active_theme_colors()
-    provide { std.sys.Clock.Fixed } {
+    let scale = state.font_size
+    provide { std.sys.Clock.Fixed, GuiScale.With(scale) } {
         v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
             match state.desk.mode {
                 .Config => draw_config_full(mut v, state, c),
@@ -66,7 +70,7 @@ priv fn m5_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
             if tab is .Room { state.desk.cfg.room_cursor = i }
         }
         other => {
-            provide { Clipboard.Demo } { on(mut state, move other, mut cmds) }
+            provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut state, move other, mut cmds) }
         }
     }
     m5_layout(mut state)

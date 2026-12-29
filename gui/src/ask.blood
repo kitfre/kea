@@ -9,7 +9,7 @@ priv fn ask_size_hint_text(d: kea.Desk, spare: u64) -> str {
     if hint.str_width() + 4 <= spare { move hint } else { "" }
 }
 
-priv fn ask_pane_pixels(s: RoomView) -> (f32, f32, bool) {
+priv fn ask_pane_pixels(s: RoomView) -> (f32, f32, bool) needs { GuiScale } {
     let d = s.desk
     if d.mode is .Ask && d.ask.surface is .Channel { .. } && d.cols >= 100 {
         return (std.num.max(240.0f32, s.size.w - LEFT), s.size.h, false)
@@ -18,20 +18,20 @@ priv fn ask_pane_pixels(s: RoomView) -> (f32, f32, bool) {
     let floating = frame.w < d.cols || frame.h < d.rows
     if !floating { return (s.size.w, s.size.h, false) }
     let w = std.num.min(frame.w.to_f32() * s.cell, s.size.w - 24.0)
-    let h = std.num.min(frame.h.to_f32() * LINE, s.size.h - 24.0)
+    let h = std.num.min(frame.h.to_f32() * line_h(), s.size.h - 24.0)
     (std.num.max(320.0f32, w), std.num.max(240.0f32, h), true)
 }
 
-fn ask_layout(mut s: RoomView) {
+fn ask_layout(mut s: RoomView) needs { GuiScale } {
     let cols = (s.size.w / s.cell).to_u16()
-    let rows = (s.size.h / LINE).to_u16()
+    let rows = (s.size.h / line_h()).to_u16()
     s.desk.cols = cols
     s.desk.rows = rows
     if !(s.desk.mode is .Ask) && !s.desk.quick_chat() { return }
     let session = s.desk.local_session.clone()
     let colors = s.desk.cfg.active_theme_colors()
     let bg_cols = std.num.max(8.0f32, (s.size.w - 32.0) / s.cell).to_u64()
-    let bg_rows = std.num.max(1.0f32, (s.size.h - HEADER - 20.0) / LINE).to_u64()
+    let bg_rows = std.num.max(1.0f32, (s.size.h - HEADER - 20.0) / line_h()).to_u64()
     if s.desk.ask.parked is .Some(room) {
         if s.desk.saved.get_view(room.id) is .Some(place) { s.desk.ask.backdrop.reading = place.reading }
         s.desk.ask.backdrop.layout(room, std.num.max(1u64, bg_cols.saturating_sub(4)), bg_rows, [], session, colors)
@@ -45,8 +45,8 @@ fn ask_layout(mut s: RoomView) {
         s.input_rows = std.num.min(draft, std.num.clamp(s.desk.rows.to_u64() / 4, 1u64, 6u64))
         let search = kea.search_panel_height(s.desk)
         let queued = s.desk.live.has_queued(s.desk.id())
-        let fixed = HEADER + 20.0 + 56.0 + (if queued { LINE } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
-        let stream_rows = std.num.max(1.0f32, (ph - fixed) / LINE).to_u64().saturating_sub(search + s.input_rows)
+        let fixed = HEADER + 20.0 + 56.0 + (if queued { line_h() } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+        let stream_rows = std.num.max(1.0f32, (ph - fixed) / line_h()).to_u64().saturating_sub(search + s.input_rows)
         s.agents = s.desk.chat_agents(s.desk.id(), s.now)
         s.activity = s.desk.activity_height(stream_rows, cells, s.agents.len())
         s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, stream_rows.saturating_sub(s.activity)), session)
@@ -57,7 +57,7 @@ fn ask_layout(mut s: RoomView) {
     }
 }
 
-priv fn ask_background(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+priv fn ask_background(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     if d.ask.origin is .Some(.Channels) {
         channels(mut v, s, true, c)
@@ -82,7 +82,7 @@ priv fn ask_background(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) nee
     }
 }
 
-priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, pane_w: f32, c: kea.ThemeColors) needs { std.sys.Clock } {
+priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, pane_w: f32, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let cols = std.num.max(20.0f32, (pane_w - 32.0) / s.cell).to_u64()
     let tint = provide { kea.ActiveTheme.With(c) } { d.nav.quick.color.tint() }
@@ -110,11 +110,10 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
             if end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
             for i in first..end { stream_row(mut v, d.stream, room, i, s.cell, c) }
         }
-        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event =>
+        v.on_input_masked(ui.InputMask.pointer()) { move event =>
             let x = event.x
             let y = event.y
             match event.kind {
-                .Wheel { dy, .. } => .Send(.Wheel(dy)),
                 .Down { button: .Left, .. } => .Send(.Pick(terminal.MOUSE_PRESS, x, y)),
                 .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y)) } else { .Pass },
                 .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y)),
@@ -148,7 +147,7 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
     footer_bar(mut v, if d.mode is .Promote { d.ask.notice } else { d.status }, hint, c)
 }
 
-priv fn ask_recent(mut v: ui.View<Msg>, a: kea.Ask, cols: u64, max_rows: u64, tint: ui.tokens.PackedColor, c: kea.ThemeColors) needs { std.sys.Clock } {
+priv fn ask_recent(mut v: ui.View<Msg>, a: kea.Ask, cols: u64, max_rows: u64, tint: ui.tokens.PackedColor, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let count = a.recent.len()
     let focus = a.cursor ?? 0
     let height = std.num.max(1u64, max_rows)
@@ -183,7 +182,7 @@ priv fn ask_recent(mut v: ui.View<Msg>, a: kea.Ask, cols: u64, max_rows: u64, ti
     }
 }
 
-priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32, c: kea.ThemeColors) needs { std.sys.Clock } {
+priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     if d.quick_chat() && d.room is .Some(room) {
         ask_quick_conversation(mut v, s, room, pane_w, c)
@@ -192,7 +191,7 @@ priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32,
     let a = d.ask
     let tint = provide { kea.ActiveTheme.With(c) } { d.nav.quick.color.tint() }
     let cols = std.num.max(20.0f32, (pane_w - 32.0) / s.cell).to_u64()
-    let rows = std.num.max(8.0f32, pane_h / LINE).to_u64()
+    let rows = std.num.max(8.0f32, pane_h / line_h()).to_u64()
     let writing = a.cursor.is_none()
     let focus = writing && !a.busy
     let notice = kea.clean_one_line(a.notice)
@@ -237,7 +236,7 @@ priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32,
     }
 }
 
-fn draw_ask(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn draw_ask(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     if !(d.mode is .Ask) && !d.quick_chat() { return }
     if d.mode is .Ask && d.ask.surface is .Channel { .. } && d.cols >= 100 {
@@ -266,11 +265,6 @@ fn draw_ask(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sy
                 v.on_click(.Ignore)
                 ask_notebook(mut v, s, w, h, c)
             }
-        }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            if d.quick_chat() {
-                match ev.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass }
-            } else { .Take }
         }
     }
 }

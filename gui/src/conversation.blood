@@ -1,11 +1,11 @@
 namespace kea_gui
 
-fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, cell: f32, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, cell: f32, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let mine = stream.mine(i)
     let lead = stream.lead(i)
     let fresh = !mine && lead is .Some(first) && first.tail && stream.is_new(room.messages[first.index].seq)
     let bg = if mine { c.mine_bg() } else { c.base }
-    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, style: fill(mut v, bg) }) { mut v =>
+    v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, style: fill(mut v, bg) }) { mut v =>
         let rail = if mine { c.mint } else if stream.visiting(i) { c.lavender } else { bg }
         v.rect("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: fill(mut v, rail) })
         let gutter = cell * (if mine { 9.0 } else { 4.0 })
@@ -69,7 +69,7 @@ fn RoomView.complete_mention(mut s: RoomView, key: tui.KeyEvent) -> bool {
     true
 }
 
-fn completions(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn completions(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let options = mentions(s.desk)
     if options.is_empty() { return }
     let cursor = s.mention % options.len()
@@ -86,7 +86,7 @@ fn completions(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn search(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+fn search(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
     let q = d.search
     let count = q.visible.len()
     let scope = if q.room_only { "this room" } else { "all rooms" }
@@ -102,7 +102,7 @@ fn search(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
     let top = page_start(q.cursor, count, 6)
     for i in top..std.num.min(top + 6, count) {
         let hit = q.hits[q.visible[i]]
-        list_row(mut v, "hit$i", i == q.cursor, LINE, c) { mut v =>
+        list_row(mut v, "hit$i", i == q.cursor, line_h(), c) { mut v =>
             if !q.room_only { label(mut v, "room", hit.channel_name ?? hit.channel_id, c.sky, 12.0) }
             label(mut v, "author", "@${hit.author}", c.mint, 13.0)
             label(mut v, "snippet", kea.make_preview(hit.snippet, d.stream.width), c.ink, 13.0, FONT_REGULAR, .Fill)
@@ -111,7 +111,7 @@ fn search(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
     }
 }
 
-fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let paused = d.stream.reading.is_some()
     let unread = d.nav.unread(room.id, room.unread)
@@ -130,11 +130,10 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             if end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
             for i in first..end { stream_row(mut v, d.stream, room, i, s.cell, c) }
         }
-        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event =>
+        v.on_input_masked(ui.InputMask.pointer()) { move event =>
             let x = event.x
             let y = event.y
             match event.kind {
-                .Wheel { dy, .. } => .Send(.Wheel(dy)),
                 .Down { button: .Left, .. } => .Send(.Pick(terminal.MOUSE_PRESS, x, y)),
                 .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y)) } else { .Pass },
                 .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y)),

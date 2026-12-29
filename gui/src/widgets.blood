@@ -9,12 +9,13 @@ fn fill(mut v: ui.View<Msg>, color: ui.tokens.PackedColor) -> ui.StyleId {
 }
 
 fn label(mut v: ui.View<Msg>, key: str, text: str, ink: ui.tokens.PackedColor,
-         size: f32 = 14.0, face: u8 = FONT_REGULAR, w: ui.Sizing = .Hug) {
-    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: ui.Font.sized(size, face) })
+         size: f32 = FONT_SIZE, face: u8 = FONT_REGULAR, w: ui.Sizing = .Hug) needs { GuiScale } {
+    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: ui.Font.sized(font_pt(size), face) })
     v.text_box(key, text, w, .Hug, style)
 }
 
-fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: Option<(u64, u64)> = .None) {
+fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: Option<(u64, u64)> = .None) needs { GuiScale } {
+    let pt = GuiScale.size()
     for run in line.runs {
         let pen = run.style
         let fg = if pen.foreground.is_default() { c.ink } else { pen.foreground }
@@ -30,7 +31,7 @@ fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: 
             }
             let ink = if selected { c.base } else { fg }
             let style = v.style(ui.Style {
-                font: ui.Font.sized(FONT_SIZE, face), color: .Some(rgb(ink)),
+                font: ui.Font.sized(pt, face), color: .Some(rgb(ink)),
                 bg: if selected { .Some(rgb(c.sky)) } else if pen.background.is_default() { .None } else { .Some(rgb(pen.background)) },
                 opacity: if pen.dim && !selected { 0.65 } else { 1.0 },
             })
@@ -43,29 +44,31 @@ fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: 
     }
 }
 
-fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) {
+fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) needs { GuiScale } {
     let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 10.0 })
     v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 2.0), style }) { mut v =>
         label(mut v, "badge", text, fg, 12.0, FONT_BOLD)
     }
 }
 
-fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors) {
-    v.row("header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors) needs { GuiScale } {
+    let h = std.num.max(HEADER, line_h() + 24.0)
+    v.row("header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "title", title, c.ink, 16.0, FONT_BOLD, .Fill)
         if !subtitle.is_empty() { label(mut v, "subtitle", subtitle, c.sky, 13.0) }
         if !status.is_empty() { badge(mut v, "status", status, status_tone, c.base) }
     }
 }
 
-fn footer_bar(mut v: ui.View<Msg>, notice: str, keys_hint: str, c: kea.ThemeColors) {
-    v.row("footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+fn footer_bar(mut v: ui.View<Msg>, notice: str, keys_hint: str, c: kea.ThemeColors) needs { GuiScale } {
+    let h = std.num.max(26.0f32, line_h() + 4.0)
+    v.row("footer", ui.Box { h: .Fixed { pt: h }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "hint", if notice.is_empty() { keys_hint } else { notice }, if notice.is_empty() { c.soft } else { c.amber }, 12.0, FONT_REGULAR, .Fill)
     }
 }
 
 @inline
-fn modal_frame(mut v: ui.View<Msg>, key: str, title: str, width: f32, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) {
+fn modal_frame(mut v: ui.View<Msg>, key: str, title: str, width: f32, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) needs { GuiScale } {
     // The scrim owns pointer clicks; a toolkit modal barrier would also
     // remove the enclosing keyboard bridge from the displayed input routes.
     let backdrop = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 0.58)) })
@@ -80,7 +83,6 @@ fn modal_frame(mut v: ui.View<Msg>, key: str, title: str, width: f32, height: f3
             body(mut v)
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move _ => .Take }
 }
 
 fn page_start(cursor: u64, total: u64, count: u64) -> u64 {
@@ -95,8 +97,10 @@ struct TextBoxOpts {
     max_rows: u64 = 6,
 }
 
-fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, opts: TextBoxOpts, c: kea.ThemeColors) {
-    let cell = v.measure_text("MMMMMMMMMM", ui.Font.sized(FONT_SIZE, FONT_REGULAR)) / 10.0
+fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, opts: TextBoxOpts, c: kea.ThemeColors) needs { GuiScale } {
+    let pt = GuiScale.size()
+    let lh = line_h()
+    let cell = v.measure_text("MMMMMMMMMM", ui.Font.sized(pt, FONT_REGULAR)) / 10.0
     let width = if opts.cols > 0 { opts.cols } else { std.num.max(1.0f32, (v.width() - 64.0) / cell).to_u64() }
     let text = input.text()
     let lines = kea.wrap_editor_lines(text, width)
@@ -109,10 +113,10 @@ fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, place
     v.col(key, ui.Box { pad: ui.Insets.xy(10.0, 7.0), style }) { mut v =>
         for i in start..start + count {
             let line = lines[i]
-            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: lh }, align: .Center }) { mut v =>
                 if opts.active && i == row {
                     label(mut v, "before", text[line.start..caret], c.ink)
-                    v.rect("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 }, style: fill(mut v, c.mint) })
+                    v.rect("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: font_pt(18.0) }, style: fill(mut v, c.mint) })
                     label(mut v, "after", text[caret..line.end], c.ink)
                 } else { label(mut v, "text", text[line.start..line.end], c.ink) }
                 if text.is_empty() { label(mut v, "placeholder", placeholder, c.soft) }
@@ -122,11 +126,12 @@ fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, place
 }
 
 @inline
-fn list_row(mut v: ui.View<Msg>, key: str, active: bool, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) {
+fn list_row(mut v: ui.View<Msg>, key: str, active: bool, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) needs { GuiScale } {
+    let h = std.num.max(height, line_h())
     let style = v.style(ui.Style { bg: .Some(rgb(if active { c.highlight } else { c.panel })),
         hover_bg: .Some(rgb(c.highlight)), radius: 6.0, clip_children: true })
-    v.row(key, ui.Box { h: .Fixed { pt: height }, pad: ui.Insets.xy(5.0, 0.0), gap: 6.0, align: .Center, style }) { mut v =>
-        v.rect("cursor", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: height - 8.0 }, style: if active { fill(mut v, c.mint) } else { ui.StyleId.none() } })
+    v.row(key, ui.Box { h: .Fixed { pt: h }, pad: ui.Insets.xy(5.0, 0.0), gap: 6.0, align: .Center, style }) { mut v =>
+        v.rect("cursor", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: std.num.max(6.0f32, h - 8.0) }, style: if active { fill(mut v, c.mint) } else { ui.StyleId.none() } })
         body(mut v)
     }
 }

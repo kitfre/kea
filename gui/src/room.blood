@@ -3,8 +3,26 @@ namespace kea_gui
 const HEADLESS_CELL: f32 = FONT_SIZE * 0.6
 const LEFT: f32 = 244.0
 const RIGHT: f32 = 278.0
-const LINE: f32 = 22.0
 const HEADER: f32 = 54.0
+
+service ThemePersist default ThemePersist.Noop {
+    fn save(id: str) -> Result<(), str>
+}
+
+layer ThemePersist.Noop: ThemePersist {
+    fn save(_id: str) -> Result<(), str> { .Ok(()) }
+}
+
+layer ThemePersist.Live: ThemePersist needs { std.sys.Env, std.sys.Fs } {
+    fn save(id: str) -> Result<(), str> {
+        try {
+            kea.save_theme_selection(id)?
+            .Ok(())
+        } catch {
+            kea.Problem { reason } => .Err(move reason)
+        }
+    }
+}
 
 // Desk is the only editor and navigation state. The shell owns pixel budgets,
 // transient pointer/completion state, host handles and the worker outbox.
@@ -12,6 +30,8 @@ struct RoomView {
     desk: kea.Desk
     size: ui.Size = ui.Size { w: 1280.0, h: 820.0 }
     host: u64 = 0
+    font_size: f32 = FONT_SIZE
+    font_family: str = DEFAULT_FONT
     cell: f32 = HEADLESS_CELL
     now: u64 = 0
     context: bool = false
@@ -30,10 +50,23 @@ struct RoomView {
 }
 
 enum Msg {
-    Size(ui.Size), Theme, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
+    Size(ui.Size), Theme, Zoom(f32), ZoomReset, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
     Key(tui.KeyEvent), Paste(str), Clipboard, Ignore, Pulse, Tail, Compose, Mention(u64),
     Wheel(f32), CancelPick, Pick(u8, f32, f32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
     Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64), ResumeFeed, Replies,
+}
+
+fn window_title(d: kea.Desk) -> str {
+    let unread = 0u64
+    for ch in d.nav.channels {
+        unread += d.nav.unread(ch.id, ch.unread)
+    }
+    let prefix = if unread > 0 { "($unread) Kea" } else { "Kea" }
+    if d.room is .Some(room) && !room.name.is_empty() {
+        "$prefix — #${room.name}"
+    } else {
+        prefix
+    }
 }
 
 fn modal_covered(d: kea.Desk) -> bool {
@@ -46,72 +79,84 @@ fn covered(d: kea.Desk) -> bool {
     modal_covered(d) || (d.peek_visible() && d.peek.focused)
 }
 
+fn RoomView.set_font_size(mut s: RoomView, size: f32) needs { FontMetrics } {
+    let next = std.num.clamp(size, FONT_MIN, FONT_MAX)
+    if next == s.font_size { return }
+    s.font_size = next
+    s.cell = FontMetrics.cell(s.host, s.font_size)
+    s.desk.invalidate_review()
+}
+
 fn RoomView.layout(mut s: RoomView) {
-    let cols = (s.size.w / s.cell).to_u16()
-    s.desk.cols = cols
-    s.desk.rows = (s.size.h / LINE).to_u16()
-    let colors = s.desk.cfg.active_theme_colors()
-    // Refresh retained stream rows if the palette or file-ref set changed even while covered.
-    if s.desk.stream.width > 0 && (s.desk.stream.colors != colors || s.desk.stream.known_refs != s.desk.known_refs()) {
-        let session = s.desk.local_session.clone()
-        s.desk.layout(s.desk.stream.width, s.desk.stream.height, session)
-    }
-    s.desk.book.retheme(colors)
-    s.desk.peek.retheme(colors)
-    overlays_layout(mut s)
-    let stage = s.desk.stage(cols)
-    s.context = stage is .ThreeCol | .SplitRight | .ContextOnly
-    s.left = stage is .ThreeCol | .SplitLeft | .Channels
-    s.desk.ctx.next_history = .None
-    if s.context { s.context_layout() }
-    if !s.desk.ctx.in_history { s.history = kea.ActivityPage {} }
-    match stage {
-        .BookPage => { book_layout(mut s); s.agents.clear(); return }
-        .ConfigPage => { config_full_layout(mut s); s.agents.clear(); return }
-        .UsagePage => { usage_layout(mut s); s.agents.clear(); return }
-        .ReplPage => { repl_layout(mut s); s.agents.clear(); return }
-        .NotesPage => { notes_layout(mut s); s.agents.clear(); return }
-        .BoardPage => { board_layout(mut s); s.agents.clear(); return }
-        .SlotsPage => { slots_layout(mut s); s.agents.clear(); return }
-        .AskPage => { ask_layout(mut s); s.agents.clear(); return }
-        .Channels | .ContextOnly => { s.agents.clear(); return }
-        .ThreeCol | .SplitRight | .SplitLeft | .Conversation => {}
-    }
-    if s.desk.quick_chat() {
-        ask_layout(mut s)
-        return
-    }
-    if s.desk.peek_visible() {
-        peek_layout(mut s)
-        if s.desk.peek_split(cols) {
-            s.desk.mark_following_seen()
+    let scale = s.font_size
+    provide { GuiScale.With(scale) } {
+        let lh = line_h()
+        let cols = (s.size.w / s.cell).to_u16()
+        s.desk.cols = cols
+        s.desk.rows = (s.size.h / lh).to_u16()
+        let colors = s.desk.cfg.active_theme_colors()
+        // Refresh retained stream rows if the palette or file-ref set changed even while covered.
+        if s.desk.stream.width > 0 && (s.desk.stream.colors != colors || s.desk.stream.known_refs != s.desk.known_refs()) {
+            let session = s.desk.local_session.clone()
+            s.desk.layout(s.desk.stream.width, s.desk.stream.height, session)
+        }
+        s.desk.book.retheme(colors)
+        s.desk.peek.retheme(colors)
+        overlays_layout(mut s)
+        let stage = s.desk.stage(cols)
+        s.context = stage is .ThreeCol | .SplitRight | .ContextOnly
+        s.left = stage is .ThreeCol | .SplitLeft | .Channels
+        s.desk.ctx.next_history = .None
+        if s.context { s.context_layout() }
+        if !s.desk.ctx.in_history { s.history = kea.ActivityPage {} }
+        match stage {
+            .BookPage => { book_layout(mut s); s.agents.clear(); return }
+            .ConfigPage => { config_full_layout(mut s); s.agents.clear(); return }
+            .UsagePage => { usage_layout(mut s); s.agents.clear(); return }
+            .ReplPage => { repl_layout(mut s); s.agents.clear(); return }
+            .NotesPage => { notes_layout(mut s); s.agents.clear(); return }
+            .BoardPage => { board_layout(mut s); s.agents.clear(); return }
+            .SlotsPage => { slots_layout(mut s); s.agents.clear(); return }
+            .AskPage => { ask_layout(mut s); s.agents.clear(); return }
+            .Channels | .ContextOnly => { s.agents.clear(); return }
+            .ThreeCol | .SplitRight | .SplitLeft | .Conversation => {}
+        }
+        if s.desk.quick_chat() {
+            ask_layout(mut s)
             return
         }
-    }
-    let width = s.size.w - (if s.left { LEFT } else { 0.0 }) - (if s.context { RIGHT } else { 0.0 })
-    let cells = std.num.max(8.0f32, (width - 32.0) / s.cell).to_u64()
-    let editor = cells.saturating_sub(3)
-    let draft = kea.wrapped_line_count(s.desk.draft.text(), editor)
-    s.input_rows = std.num.min(draft, std.num.clamp(s.desk.rows.to_u64() / 4, 1u64, 6u64))
-    let search = kea.search_panel_height(s.desk)
-    let queued = s.desk.live.has_queued(s.desk.id())
-    let fixed = HEADER + 20.0 + 56.0 + (if queued { LINE } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
-    let rows = std.num.max(1.0f32, (s.size.h - fixed) / LINE).to_u64().saturating_sub(search + s.input_rows)
-    s.agents = s.desk.chat_agents(s.desk.id(), s.now)
-    s.activity = s.desk.activity_height(rows, cells, s.agents.len())
+        if s.desk.peek_visible() {
+            peek_layout(mut s)
+            if s.desk.peek_split(cols) {
+                s.desk.mark_following_seen()
+                return
+            }
+        }
+        let width = s.size.w - (if s.left { LEFT } else { 0.0 }) - (if s.context { RIGHT } else { 0.0 })
+        let cells = std.num.max(8.0f32, (width - 32.0) / s.cell).to_u64()
+        let editor = cells.saturating_sub(3)
+        let draft = kea.wrapped_line_count(s.desk.draft.text(), editor)
+        s.input_rows = std.num.min(draft, std.num.clamp(s.desk.rows.to_u64() / 4, 1u64, 6u64))
+        let search = kea.search_panel_height(s.desk)
+        let queued = s.desk.live.has_queued(s.desk.id())
+        let fixed = std.num.max(HEADER, lh + 24.0) + 20.0 + 56.0 + (if queued { lh } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+        let rows = std.num.max(1.0f32, (s.size.h - fixed) / lh).to_u64().saturating_sub(search + s.input_rows)
+        s.agents = s.desk.chat_agents(s.desk.id(), s.now)
+        s.activity = s.desk.activity_height(rows, cells, s.agents.len())
 
-    let session = s.desk.local_session.clone()
-    // Stream subtracts the extra five cells for local messages itself.
-    s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, rows.saturating_sub(s.activity)), session)
-    s.desk.stream.pick_view(0, 0, cells)
-    if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty() && cols < 76) {
-        s.desk.mark_following_seen()
+        let session = s.desk.local_session.clone()
+        // Stream subtracts the extra five cells for local messages itself.
+        s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, rows.saturating_sub(s.activity)), session)
+        s.desk.stream.pick_view(0, 0, cells)
+        if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty() && cols < 76) {
+            s.desk.mark_following_seen()
+        }
     }
 }
 
 fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if intent is .Quit { s.quit = true; return }
-    if intent is .EditPeek { s.desk.peek_notice = "External editor unavailable in GUI"; return }
+    if intent is .EditPeek { return }
     if intent is .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_)
         | .ToggleVoice | .Lifecycle(_) | .ReloadUsage | .ToggleCompaction | .ToggleUsage | .UsageEvent(_) {
         s.intents.push(move intent)
@@ -120,111 +165,201 @@ fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
 }
 
-fn RoomView.scroll(mut s: RoomView, dy: f32) {
+fn RoomView.wheel_scroll(mut s: RoomView, dy: f32) needs { GuiScale, Clipboard } {
+    if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.voice.recording() || s.desk.mode is .SpawnAgent {
+        return
+    }
+    if (s.wheel > 0.0 && dy < 0.0) || (s.wheel < 0.0 && dy > 0.0) { s.wheel = 0.0 }
+    let step_px = line_h()
     s.wheel += dy
-    let rows = (std.f32.abs(s.wheel) / LINE).to_u64()
+    let rows = (std.f32.abs(s.wheel) / step_px).to_u64()
     if rows == 0 { return }
     let down = s.wheel > 0.0
-    s.wheel -= rows.to_f32() * (if down { LINE } else { -LINE })
-    let top = s.desk.stream.top()
-    s.desk.stream.deselect()
-    if !down && top == 0 && s.desk.has_older() { s.plan(.LoadOlder) }
-    else { s.desk.stream.seek(if down { top + rows } else { top.saturating_sub(rows) }) }
-}
+    s.wheel -= rows.to_f32() * (if down { step_px } else { -step_px })
 
-fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard } {
-    match move msg {
-        .ResumeFeed => { s.resume_feed = true; return }
-        .Replies => { s.replies_ready = true; return }
-        .Pulse | .Ignore => {}
-        .Size(size) => {
-            if size.w != s.size.w || size.h != s.size.h { s.desk.invalidate_review() }
-            s.size = size
+    // Modals and overlays take priority over underlying views.
+    if s.desk.approval.is_some() || s.desk.colon.is_some() || s.desk.compaction.inspector.is_some()
+        || !(s.desk.runner.phase is .Closed) || s.desk.line.is_some() || s.desk.mode is .PickModel {
+        let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+        for _ in 0..rows { s.key(tui.KeyEvent { code }) }
+        return
+    }
+
+    // File Peek overlay or focused split pane scrolls Peek; unfocused split scrolls chat below.
+    if s.desk.peek_visible() && (!s.desk.peek_split(s.desk.cols) || s.desk.peek.focused) {
+        if !s.desk.peek.picker.is_empty() {
+            let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+            for _ in 0..rows { s.key(tui.KeyEvent { code }) }
+        } else if !s.desk.peek.loading && s.desk.peek.error.is_empty() && !s.desk.peek.binary {
+            s.desk.peek.seek(if down { s.desk.peek.scroll + rows } else { s.desk.peek.scroll.saturating_sub(rows) })
         }
-        .Key(ev) => s.key(ev)
-        .Paste(text) => s.paste(text)
-        .Clipboard => {
-            if Clipboard.read(s.host) is .Some(text) { s.paste(text) }
-            else { s.desk.status = "Clipboard unavailable" }
-        }
-        .Theme => s.desk.cfg.theme_cursor = (s.desk.cfg.theme_cursor + 1) % s.desk.cfg.theme.entries.len()
-        .Open(id) => {
-            for i in 0..s.desk.nav.channels.len() {
-                if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
+        return
+    }
+
+    match s.desk.mode {
+        .Repl => {
+            s.desk.repl.scroll = if down {
+                std.num.min(s.desk.repl.max_scroll, s.desk.repl.scroll.saturating_add(rows))
+            } else {
+                s.desk.repl.scroll.saturating_sub(rows)
             }
         }
-        .Quick => { let intent = s.desk.open_quick_channel(); s.plan(intent) }
-        .NewField(i) => { s.desk.folders.dismiss(); s.desk.nav.new_field = i }
-        .Folder(i) => {
-            if i < s.desk.folders.paths.len() {
-                s.desk.folders.cursor = i
-                s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+        .Context => {
+            if s.desk.ctx.in_history && s.desk.ctx.reader.max_offset > 0 {
+                if s.desk.ctx.reader.following {
+                    s.desk.ctx.reader.pinned = s.desk.ctx.expanded.clone()
+                    s.desk.ctx.reader.following = false
+                }
+                s.desk.ctx.reader.offset = if down {
+                    std.num.min(s.desk.ctx.reader.offset.saturating_add(rows), s.desk.ctx.reader.max_offset)
+                } else {
+                    s.desk.ctx.reader.offset.saturating_sub(rows)
+                }
+            } else {
+                let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+                for _ in 0..rows { s.key(tui.KeyEvent { code }) }
             }
         }
-        .Fold(id) => {
-            for row in 0..s.desk.nav.visible.len() {
-                if s.desk.nav.visible[row] is .Room(i, .Hub { folded, .. }) && s.desk.nav.channels[i].id == id {
-                    s.desk.nav.cursor = row
-                    s.desk.nav.fold(!folded)
-                    break
+        .Config => {
+            if s.desk.cfg.edit is .None {
+                let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+                for _ in 0..rows { s.key(tui.KeyEvent { code }) }
+            }
+        }
+        .Slots | .Board | .Notes | .Usage | .Book | .Channels | .Search => {
+            let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+            for _ in 0..rows { s.key(tui.KeyEvent { code }) }
+        }
+        .Ask => {
+            if !s.desk.ask.recent.is_empty() {
+                let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
+                for _ in 0..rows {
+                    if s.desk.ask.cursor.is_none() && down { s.desk.ask.cursor = .Some(0) }
+                    else if s.desk.ask.cursor.is_some() { s.key(tui.KeyEvent { code }) }
                 }
             }
         }
-        .Compose => {
-            if !covered(s.desk) && s.desk.mode is .Read | .Context | .Channels | .Search {
-                s.desk.mode = .Read
-                s.key(tui.KeyEvent { code: 'i' })
-            }
+        .Read | .Write => {
+            let top = s.desk.stream.top()
+            s.desk.stream.deselect()
+            if !down && top == 0 && s.desk.has_older() { s.plan(.LoadOlder) }
+            else { s.desk.stream.seek(if down { top + rows } else { top.saturating_sub(rows) }) }
         }
-        .Mention(i) => { s.mention = i; s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
-        .Hit(i) => { s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
-        .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
-        .Wheel(dy) => { if !modal_covered(s.desk) && !(s.desk.mode is .PickModel | .SpawnAgent) { s.scroll(dy) } }
-        .CancelPick => s.desk.stream.deselect()
-        .Pick(kind, x, y) => {
-            if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
-            let col = std.num.max(0.0f32, (x - 16.0) / s.cell).to_u32()
-            let row = std.num.max(0.0f32, (y - 10.0) / LINE).to_u32()
-            s.desk.stream.pick_mouse(kind, 0, col, row)
-            if std.mem.replace(mut s.desk.stream.pick.clicked, .None) is .Some(link) {
-                let intent = s.desk.follow_link(link)
+        .Filter | .NewRoom | .Promote | .PickModel | .SpawnAgent => {}
+    }
+}
+
+fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard, FontMetrics, ThemePersist } {
+    let scale = s.font_size
+    provide { GuiScale.With(scale) } {
+        match move msg {
+            .ResumeFeed => { s.resume_feed = true; return }
+            .Replies => { s.replies_ready = true; return }
+            .Pulse | .Ignore => {}
+            .Size(size) => {
+                if size.w != s.size.w || size.h != s.size.h { s.desk.invalidate_review() }
+                s.size = size
+            }
+            .Key(ev) => s.key(ev)
+            .Paste(text) => s.paste(text)
+            .Clipboard => {
+                if Clipboard.read(s.host) is .Some(text) { s.paste(text) }
+                else { s.desk.status = "Clipboard unavailable" }
+            }
+            .Zoom(delta) => s.set_font_size(s.font_size + delta)
+            .ZoomReset => s.set_font_size(FONT_SIZE)
+            .Theme => {
+                let entries = s.desk.cfg.theme.entries
+                if !entries.is_empty() {
+                    let next = (s.desk.cfg.theme_cursor + 1) % entries.len()
+                    s.desk.cfg.theme_cursor = next
+                    let entry = entries[next]
+                    if !(entry.source is .Inline) {
+                        match ThemePersist.save(entry.id) {
+                            .Ok(_) => { s.desk.cfg.theme.saved = next }
+                            .Err(reason) => { s.desk.status = "Theme not saved · $reason" }
+                        }
+                    }
+                }
+            }
+            .Open(id) => {
+                for i in 0..s.desk.nav.channels.len() {
+                    if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
+                }
+            }
+            .Quick => { let intent = s.desk.open_quick_channel(); s.plan(intent) }
+            .NewField(i) => { s.desk.folders.dismiss(); s.desk.nav.new_field = i }
+            .Folder(i) => {
+                if i < s.desk.folders.paths.len() {
+                    s.desk.folders.cursor = i
+                    s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
+                }
+            }
+            .Fold(id) => {
+                for row in 0..s.desk.nav.visible.len() {
+                    if s.desk.nav.visible[row] is .Room(i, .Hub { folded, .. }) && s.desk.nav.channels[i].id == id {
+                        s.desk.nav.cursor = row
+                        s.desk.nav.fold(!folded)
+                        break
+                    }
+                }
+            }
+            .Compose => {
+                if !covered(s.desk) && s.desk.mode is .Read | .Context | .Channels | .Search {
+                    s.desk.mode = .Read
+                    s.key(tui.KeyEvent { code: 'i' })
+                }
+            }
+            .Mention(i) => { s.mention = i; let _ = s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
+            .Hit(i) => { s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+            .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
+            .Wheel(dy) => s.wheel_scroll(dy)
+            .CancelPick => s.desk.stream.deselect()
+            .Pick(kind, x, y) => {
+                if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
+                let col = std.num.max(0.0f32, (x - 16.0) / s.cell).to_u32()
+                let row = std.num.max(0.0f32, (y - 10.0) / line_h()).to_u32()
+                s.desk.stream.pick_mouse(kind, 0, col, row)
+                if std.mem.replace(mut s.desk.stream.pick.clicked, .None) is .Some(link) {
+                    let intent = s.desk.follow_link(link)
+                    s.plan(intent)
+                }
+            }
+            .Peer(id) => {
+                for i in s.desk.ctx.visible_agents(s.desk.live, s.desk.id()) {
+                    if s.desk.live.agents[i].session.id != id { continue }
+                    s.desk.ctx.reset_activity()
+                    s.desk.ctx.agent_id = id.clone()
+                    s.desk.mode = .Context
+                    s.desk.ctx.dock = .Open
+                    s.desk.ctx.notice = ""
+                    break
+                }
+            }
+            .Model(i) => { s.desk.ctx.models.cursor = i; s.desk.ctx.models.shown = false }
+            .Review(painted) => {
+                if s.model_review() == .Some(painted) {
+                    s.desk.ctx.models.shown = true
+                    s.key(tui.KeyEvent { code: if painted.confirm { 'y' } else { terminal.KEY_ENTER } })
+                    s.desk.ctx.models.shown = false
+                }
+            }
+            .SpawnField(i) => {
+                s.desk.ctx.spawn_field = i
+                if i < 2 { s.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
+            }
+            .Settings(tab, i) => {
+                s.desk.mode = .Config
+                let intent = s.desk.cfg.select_tab(tab)
                 s.plan(intent)
+                if tab is .Room {
+                    s.desk.cfg.room_cursor = i
+                    if i != 0 { s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+                }
             }
+            .Prompt(i) => { s.desk.cfg.prompt_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+            .Skill(i) => { s.desk.cfg.skill_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
         }
-        .Peer(id) => {
-            for i in s.desk.ctx.visible_agents(s.desk.live, s.desk.id()) {
-                if s.desk.live.agents[i].session.id != id { continue }
-                s.desk.ctx.reset_activity()
-                s.desk.ctx.agent_id = id.clone()
-                s.desk.mode = .Context
-                s.desk.ctx.dock = .Open
-                s.desk.ctx.notice = ""
-                break
-            }
-        }
-        .Model(i) => { s.desk.ctx.models.cursor = i; s.desk.ctx.models.shown = false }
-        .Review(painted) => {
-            if s.model_review() == .Some(painted) {
-                s.desk.ctx.models.shown = true
-                s.key(tui.KeyEvent { code: if painted.confirm { 'y' } else { terminal.KEY_ENTER } })
-                s.desk.ctx.models.shown = false
-            }
-        }
-        .SpawnField(i) => {
-            s.desk.ctx.spawn_field = i
-            if i < 2 { s.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
-        }
-        .Settings(tab, i) => {
-            s.desk.mode = .Config
-            let intent = s.desk.cfg.select_tab(tab)
-            s.plan(intent)
-            if tab is .Room {
-                s.desk.cfg.room_cursor = i
-                if i != 0 { s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
-            }
-        }
-        .Prompt(i) => { s.desk.cfg.prompt_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
-        .Skill(i) => { s.desk.cfg.skill_cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
     }
     if s.quit { cmds.quit(); return }
     s.layout()

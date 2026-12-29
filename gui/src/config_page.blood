@@ -1,14 +1,14 @@
 namespace kea_gui
 
-priv fn config_content_dims(s: RoomView) -> (u64, u64) {
+priv fn config_content_dims(s: RoomView) -> (u64, u64) needs { GuiScale } {
     let rail = if s.size.w >= 760.0 { 200.0f32 } else { 0.0f32 }
     let w = std.num.max(20.0f32, (s.size.w - rail - 48.0) / s.cell).to_u64()
     let extra = if s.size.w >= 760.0 { HEADER + 56.0 } else { HEADER + 94.0 }
-    let h = std.num.max(3.0f32, (s.size.h - extra) / LINE).to_u64()
+    let h = std.num.max(3.0f32, (s.size.h - extra) / line_h()).to_u64()
     (w, h)
 }
 
-fn config_full_layout(mut s: RoomView) {
+fn config_full_layout(mut s: RoomView) needs { GuiScale } {
     let (w, page) = config_content_dims(s)
     s.desk.cfg.hook_shown = .None
     s.desk.cfg.project_shown = .None
@@ -82,14 +82,14 @@ fn config_full_layout(mut s: RoomView) {
     s.desk.cfg.scroll.review_visible = true
 }
 
-priv fn section_heading(mut v: ui.View<Msg>, key: str, title: str, hint: str, c: kea.ThemeColors) {
-    v.row(key, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 10.0 }) { mut v =>
+priv fn section_heading(mut v: ui.View<Msg>, key: str, title: str, hint: str, c: kea.ThemeColors) needs { GuiScale } {
+    v.row(key, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 10.0 }) { mut v =>
         label(mut v, "lbl", title, c.sky, 12.0, FONT_BOLD)
         if !hint.is_empty() { label(mut v, "hint", hint, c.soft, 12.0, FONT_REGULAR, .Fill) }
     }
 }
 
-priv fn draw_hooks_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+priv fn draw_hooks_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(target) = d.hook_target() else {
         label(mut v, "changed", "Attachment changed · Esc to return", c.amber, 14.0, FONT_BOLD, .Fill)
         return
@@ -188,7 +188,7 @@ priv fn draw_hooks_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
     }
 }
 
-priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.ProjectDetail, c: kea.ThemeColors) {
+priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.ProjectDetail, c: kea.ThemeColors) needs { GuiScale } {
     let name = std.path.file_name(detail.path) ?? detail.path
     let receipt = p.run_for(detail.room, detail.path, detail.rev)
     let slot = receipt is .Some(r) && r.path != r.attachment
@@ -276,7 +276,7 @@ priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.Proje
     }
 }
 
-priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) {
+priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(room) = d.room else {
         label(mut v, "no-room", "No room open.", c.soft, 14.0)
         return
@@ -368,7 +368,7 @@ priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: ke
     }
 }
 
-priv fn draw_config_prompts_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) {
+priv fn draw_config_prompts_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(room) = d.room else {
         label(mut v, "no-room", "No room open.", c.soft, 14.0)
         return
@@ -410,7 +410,7 @@ priv fn draw_config_prompts_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, he
     }
 }
 
-priv fn draw_config_skills_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) {
+priv fn draw_config_skills_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) needs { GuiScale } {
     if d.cfg.skill_doc is .Some(doc) {
         let meta = if doc.path.is_empty() { doc.origin_label } else { "${doc.origin_label} · ${doc.path}" }
         let md_rows = Vec.new<kea.Row>()
@@ -423,13 +423,10 @@ priv fn draw_config_skills_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, hei
             v.col("doc-body", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), style: fill(mut v, c.panel) }) { mut v =>
                 for i in top..std.num.min(md_rows.len(), top + height) {
                     if md_rows[i].content is .Body(line) {
-                        v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => rich(mut v, line, c) }
+                        v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center }) { mut v => rich(mut v, line, c) }
                     }
                 }
             }
-        }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
         }
         return
     }
@@ -475,7 +472,7 @@ priv fn draw_config_skills_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, hei
     }
 }
 
-priv fn draw_backup_row_gui(mut v: ui.View<Msg>, key: str, label_text: str, backup: Option<kea.Backup>, selected: bool, c: kea.ThemeColors) {
+priv fn draw_backup_row_gui(mut v: ui.View<Msg>, key: str, label_text: str, backup: Option<kea.Backup>, selected: bool, c: kea.ThemeColors) needs { GuiScale } {
     let driver = if backup is .Some(fb) { fb.driver.label() } else { "Off" }
     let model = if backup is .Some(fb) {
         if fb.model.is_empty() { "Driver default" } else { fb.model }
@@ -487,7 +484,7 @@ priv fn draw_backup_row_gui(mut v: ui.View<Msg>, key: str, label_text: str, back
     }
 }
 
-priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) {
+priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) needs { GuiScale } {
     let cfg = d.cfg
     v.col("agents-cfg", ui.Box { gap: 8.0 }) { mut v =>
         section_heading(mut v, "sec-roll", "QUOTA ROLLOVER · ALL ROOMS", "Cant retries once on quota exhaustion.", c)
@@ -544,7 +541,7 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
     }
 }
 
-priv fn draw_voice_setup_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.ThemeColors) {
+priv fn draw_voice_setup_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.ThemeColors) needs { GuiScale } {
     let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0 })
     v.col("voice-setup", ui.Box { pad: ui.Insets.all(14.0), gap: 8.0, style: card_style }) { mut v =>
         if s.stage is .Working {
@@ -579,7 +576,7 @@ priv fn draw_voice_setup_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.Them
     }
 }
 
-priv fn draw_voice_config_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.ThemeColors) {
+priv fn draw_voice_config_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.ThemeColors) needs { GuiScale } {
     let recorder = if !s.checked { "unchecked" } else if s.recorder { "found" } else { "missing" }
     let server = if !s.checked { "unchecked" } else if s.server { "online" } else { "offline" }
     let managed = if s.managed { "installed" } else { "optional" }
@@ -597,7 +594,7 @@ priv fn draw_voice_config_gui(mut v: ui.View<Msg>, s: kea.VoiceState, c: kea.The
     }
 }
 
-priv fn extension_row_gui(mut v: ui.View<Msg>, key: str, name: str, shortcut: str, active: bool, enabled: bool, failed: bool, c: kea.ThemeColors) {
+priv fn extension_row_gui(mut v: ui.View<Msg>, key: str, name: str, shortcut: str, active: bool, enabled: bool, failed: bool, c: kea.ThemeColors) needs { GuiScale } {
     let state = if failed { "Error" } else if enabled { "Enabled" } else { "Disabled" }
     let tint = if failed { c.amber } else if enabled { c.mint } else { c.soft }
     list_row(mut v, key, active, 32.0, c) { mut v =>
@@ -607,7 +604,7 @@ priv fn extension_row_gui(mut v: ui.View<Msg>, key: str, name: str, shortcut: st
     }
 }
 
-priv fn draw_config_extensions_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+priv fn draw_config_extensions_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
     if d.voice_setup_open() { draw_voice_setup_gui(mut v, d.voice, c); return }
     let selected = d.cfg.extension
     let e = d.extensions
@@ -693,7 +690,7 @@ priv fn theme_swatches(mut v: ui.View<Msg>, key: str, tc: kea.ThemeColors) {
     }
 }
 
-priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry) {
+priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry) needs { GuiScale } {
     let tc = entry.colors
     let card_style = v.style(ui.Style { bg: .Some(rgb(tc.base)), border: .Some(rgb(tc.highlight)), border_w: 1.0, radius: 10.0, clip_children: true })
     v.col("theme-preview", ui.Box { w: .Fill, style: card_style }) { mut v =>
@@ -727,7 +724,8 @@ priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry) {
     }
 }
 
-priv fn draw_config_theme_gui(mut v: ui.View<Msg>, cfg: kea.ConfigState, height: u64, wide: bool, c: kea.ThemeColors) {
+priv fn draw_config_theme_gui(mut v: ui.View<Msg>, s: RoomView, height: u64, wide: bool, c: kea.ThemeColors) needs { GuiScale } {
+    let cfg = s.desk.cfg
     let entries = cfg.theme.entries
     if entries.is_empty() { return }
     let cursor = std.num.min(cfg.theme_cursor, entries.len() - 1)
@@ -735,12 +733,17 @@ priv fn draw_config_theme_gui(mut v: ui.View<Msg>, cfg: kea.ConfigState, height:
     let warning = cfg.theme.warning
     let show_warn = !warning.is_empty() || (entries[cfg.theme.saved].source is .Inline && cursor != cfg.theme.saved)
 
+    let pt = s.font_size.round().to_u64()
     v.col("theme-cfg", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("font-info", ui.Box { h: .Fixed { pt: std.num.max(28.0f32, line_h() + 6.0) }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "font-lbl", "Font: ${s.font_family} · ${pt}pt", c.ink, 13.0, FONT_BOLD)
+            label(mut v, "font-hint", "(Ctrl+/- zoom, Ctrl+0 reset, KEA_GUI_FONT)", c.soft, 12.0, FONT_REGULAR, .Fill)
+        }
         if show_warn {
             let note = if warning.is_empty() { "Save replaces your inline theme" } else { warning }
             label(mut v, "warn", "! $note", c.amber, 13.0, FONT_BOLD, .Fill)
         }
-        let rows = std.num.max(4u64, height.saturating_sub(if wide { 2u64 } else { 10u64 }))
+        let rows = std.num.max(4u64, height.saturating_sub(if wide { 3u64 } else { 11u64 }))
         let first = page_start(cursor, entries.len(), rows)
         if wide {
             v.row("theme-split", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
@@ -790,7 +793,7 @@ priv fn draw_config_theme_gui(mut v: ui.View<Msg>, cfg: kea.ConfigState, height:
     }
 }
 
-priv fn config_tab_item(mut v: ui.View<Msg>, key: str, label_text: str, tab: kea.ConfigTab, active: bool, rail: bool, c: kea.ThemeColors) {
+priv fn config_tab_item(mut v: ui.View<Msg>, key: str, label_text: str, tab: kea.ConfigTab, active: bool, rail: bool, c: kea.ThemeColors) needs { GuiScale } {
     if rail {
         list_row(mut v, key, active, 34.0, c) { mut v =>
             label(mut v, "lbl", label_text, if active { c.mint } else { c.soft }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR }, .Fill)
@@ -804,7 +807,7 @@ priv fn config_tab_item(mut v: ui.View<Msg>, key: str, label_text: str, tab: kea
     v.on_click(.Settings(tab, 0))
 }
 
-fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let _ = std.sys.Clock.wall()
     let d = s.desk
     let cfg = d.cfg
@@ -836,13 +839,8 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                         .Skills => draw_config_skills_gui(mut v, d, width, height, c),
                         .Agents => draw_config_agents_gui(mut v, d, width, c),
                         .Extensions => draw_config_extensions_gui(mut v, d, c),
-                        .Theme => draw_config_theme_gui(mut v, cfg, height, true, c),
+                        .Theme => draw_config_theme_gui(mut v, s, height, true, c),
                     }
-                }
-                v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-                    if cfg.edit is .None {
-                        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
-                    } else { .Pass }
                 }
             }
         } else {
@@ -861,13 +859,8 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                     .Skills => draw_config_skills_gui(mut v, d, width, height, c),
                     .Agents => draw_config_agents_gui(mut v, d, width, c),
                     .Extensions => draw_config_extensions_gui(mut v, d, c),
-                    .Theme => draw_config_theme_gui(mut v, cfg, height, false, c),
+                    .Theme => draw_config_theme_gui(mut v, s, height, false, c),
                 }
-            }
-            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-                if cfg.edit is .None {
-                    match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
-                } else { .Pass }
             }
         }
         let help = kea.config_footer(d, d.cols.to_u64())

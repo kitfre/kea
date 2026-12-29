@@ -5,7 +5,48 @@ const FONT_BOLD: u8 = ui.FACE_USER + 1
 const FONT_ITALIC: u8 = ui.FACE_USER + 2
 const FONT_BOLD_ITALIC: u8 = ui.FACE_USER + 3
 const FONT_SIZE: f32 = 14.0
+const FONT_MIN: f32 = 10.0
+const FONT_MAX: f32 = 24.0
 const DEFAULT_FONT: str = "CaskaydiaCove Nerd Font Mono"
+
+service GuiScale default GuiScale.Default {
+    fn size() -> f32
+}
+
+layer GuiScale.Default: GuiScale {
+    fn size() -> f32 { FONT_SIZE }
+}
+
+layer GuiScale.With(size: f32): GuiScale {
+    fn size() -> f32 { size }
+}
+
+fn font_pt(base: f32) -> f32 needs { GuiScale } {
+    base * (GuiScale.size() / FONT_SIZE)
+}
+
+fn line_h() -> f32 needs { GuiScale } {
+    (GuiScale.size() * 1.57).round()
+}
+
+fn headless_cell(size: f32) -> f32 { size * 0.6 }
+
+service FontMetrics default FontMetrics.Headless {
+    fn cell(host: u64, size: f32) -> f32
+}
+
+layer FontMetrics.Headless: FontMetrics {
+    fn cell(_host: u64, size: f32) -> f32 { headless_cell(size) }
+}
+
+layer FontMetrics.Live: FontMetrics needs { ui.WindowHost } {
+    fn cell(host: u64, size: f32) -> f32 { advance(host, size) }
+}
+
+fn active_font_family() -> str needs { std.sys.Env } {
+    let family = (std.sys.Env.var("KEA_GUI_FONT") ?? "").trim()
+    if family.is_empty() { DEFAULT_FONT } else { family }
+}
 
 // Runner accepts a family, PostScript name or file and weight 0..3, not a
 // Fontconfig pattern or slant. Resolve all four files once at startup so a
@@ -21,8 +62,7 @@ fn font_file(family: str, weight: str, slant: str) -> str needs { std.sys.Proces
 }
 
 fn register_fonts(mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Process } {
-    let family = (std.sys.Env.var("KEA_GUI_FONT") ?? "").trim()
-    if family.is_empty() { family = DEFAULT_FONT }
+    let family = active_font_family()
     runner.font(FONT_REGULAR, font_file(family, "regular", "roman"))
     runner.font(FONT_BOLD, font_file(family, "bold", "roman"), 3)
     runner.font(FONT_ITALIC, font_file(family, "regular", "italic"))
@@ -31,7 +71,8 @@ fn register_fonts(mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.Window
 
 // Same slot and empty family as View.measure_text. Desk.layout runs in
 // update, not draw, so sample the live window after its fonts are installed.
-fn advance(host: u64) -> f32 needs { ui.WindowHost } {
-    let width = ui.WindowHost.measure_text(host, b"MMMMMMMMMM", FONT_SIZE, FONT_REGULAR.to_u64(), b"")
-    if width > 0.0 { width / 10.0 } else { HEADLESS_CELL }
+fn advance(host: u64, size: f32 = FONT_SIZE) -> f32 needs { ui.WindowHost } {
+    if host == 0 { return headless_cell(size) }
+    let width = ui.WindowHost.measure_text(host, b"MMMMMMMMMM", size, FONT_REGULAR.to_u64(), b"")
+    if width > 0.0 { width / 10.0 } else { headless_cell(size) }
 }

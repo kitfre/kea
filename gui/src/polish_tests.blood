@@ -1,0 +1,411 @@
+namespace kea_gui
+
+layer ThemePersist.Capture(saved: std.sync.Channel<str>, fail_msg: str): ThemePersist {
+    fn save(id: str) -> Result<(), str> {
+        let _ = saved.try_send(id.clone())
+        if fail_msg.is_empty() { .Ok(()) } else { .Err(fail_msg.clone()) }
+    }
+}
+
+priv fn polish_room() -> RoomView {
+    let msgs = Vec.new<kea.Message>()
+    for i in 1..40u64 {
+        msgs.push(kea.Message {
+            seq: i, sender: if i % 2 == 0 { "me" } else { "bee" },
+            author: if i % 2 == 0 { "local" } else { "bee" },
+            ms: i * 1000,
+            body: "Line $i of demo conversation for scroll and zoom checks.",
+        })
+    }
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: move msgs,
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard"), unread: 3 },
+        kea.Channel { id: "a", name: .Some("archive"), visibility: "private", unread: 2 },
+        kea.Channel { id: "m", name: .Some("meadow"), visibility: "public" },
+    ], "h")
+    d.live.seed([kea.Session { id: "bee", handle: .Some("bee"), driver: "pi", status: "idle", channel: .Some("h") }], 1)
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 720.0 } }
+    s.layout()
+    move s
+}
+
+priv fn polish_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed } { draw(state, mut v) }
+}
+
+priv fn polish_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn polish_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, polish_draw)
+}
+
+priv fn polish_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Focus { id: ui.key("kea") })
+}
+
+priv fn polish_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, polish_draw, polish_on)
+}
+
+priv fn polish_has(w: ui.Scene<Msg>, needle: str) -> bool {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        let piece = std.text.from_utf8_lossy(decl.bytes[start..end])
+        if piece.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn polish_find_style(w: ui.Scene<Msg>, needle: str) -> Option<ui.Style> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        let piece = std.text.from_utf8_lossy(decl.bytes[start..end])
+        if piece.contains(needle) {
+            return .Some(decl.styles[decl.style[i].to_u64()])
+        }
+    }
+    .None
+}
+
+test "polish: Ctrl+/Ctrl-/Ctrl0 live zoom clamps 10..24pt, rescales cell and layout, updates Config Theme font display" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    polish_start(mut w, mut s, mut sh)
+
+    let base_cols = s.desk.cols
+    let base_rows = s.desk.rows
+    let base_cell = s.cell
+    assert s.font_size == 14.0
+
+    // Zoom in with Ctrl+= and Ctrl++
+    let ctrl = ui.Mods { ctrl: true }
+    polish_input(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ctrl })
+    assert s.font_size == 15.0
+    assert s.cell > base_cell
+    assert s.desk.cols < base_cols
+    assert s.desk.rows < base_rows
+
+    polish_input(mut w, mut s, .Key { key: .Char { ch: '+' }, mods: ui.Mods { ctrl: true, shift: true } })
+    assert s.font_size == 16.0
+
+    // Painted text reflects scaled GuiScale font size
+    polish_paint(mut w, s, mut sh)
+    let .Some(st16) = polish_find_style(w, "Line 39") else { assert false; return }
+    assert st16.font.size_pt == 16.0
+
+    // Clamp at 24.0pt upper bound
+    for _ in 0..15 { polish_input(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ctrl }) }
+    assert s.font_size == 24.0
+    assert s.cell == headless_cell(24.0)
+
+    // Zoom out and clamp at 10.0pt lower bound
+    for _ in 0..25 { polish_input(mut w, mut s, .Key { key: .Char { ch: '-' }, mods: ctrl }) }
+    assert s.font_size == 10.0
+    assert s.cell == headless_cell(10.0)
+    assert s.desk.cols > base_cols
+    assert s.desk.rows > base_rows
+
+    // Reset with Ctrl+0
+    polish_input(mut w, mut s, .Key { key: .Char { ch: '0' }, mods: ctrl })
+    assert s.font_size == 14.0
+    assert s.cell == base_cell
+    assert s.desk.cols == base_cols
+    assert s.desk.rows == base_rows
+
+    // Config -> Theme tab displays GUI font family, live size, and shortcuts
+    s.desk.mode = .Config
+    s.desk.cfg.tab = .Theme
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Font: CaskaydiaCove Nerd Font Mono · 14pt")
+    assert polish_has(w, "KEA_GUI_FONT")
+
+    // Zooming while on Config -> Theme updates the displayed size
+    polish_input(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ctrl })
+    polish_input(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ctrl })
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Font: CaskaydiaCove Nerd Font Mono · 16pt")
+}
+
+test "polish: wheel scrolling works smoothly across Chat, Slots, Board, Notes, Config, Peek, REPL, Book, Channels, PickModel" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    polish_start(mut w, mut s, mut sh)
+
+    // 1. Main Chat stream (smooth accumulation + scroll up/down)
+    let bottom = s.desk.stream.top()
+    assert bottom > 3
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: -10.0 })
+    assert s.desk.stream.top() == bottom
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: -56.0 })
+    assert s.desk.stream.top() < bottom
+
+    // 2. Slots
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    let _ = s.desk.open_slots()
+    s.desk.pool.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 44.0 })
+    assert s.desk.pool.cursor > 0
+
+    // 3. Board (Ledger)
+    let _ = s.desk.open_board(.Ledger)
+    s.desk.board.loaded = true
+    s.desk.board.book = kea.BoardBook {
+        receipts: [
+            kea.BoardReceipt { id: "R1", summary: "First" },
+            kea.BoardReceipt { id: "R2", summary: "Second" },
+            kea.BoardReceipt { id: "R3", summary: "Third" },
+        ],
+    }
+    s.desk.board.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 44.0 })
+    assert s.desk.board.cursor > 0
+
+    // 4. Notes
+    s.desk.mode = .Notes
+    s.desk.notes.loaded = true
+    s.desk.notes.book.items = [
+        kea.NoteCard { id: "N1", text: "Note one", status: .Assigned, tone: .Mint },
+        kea.NoteCard { id: "N2", text: "Note two", status: .Queued, tone: .Amber },
+        kea.NoteCard { id: "N3", text: "Note three", status: .Queued, tone: .Sky },
+    ]
+    s.desk.notes.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 44.0 })
+    assert s.desk.notes.cursor > 0
+
+    // 5. Config (Theme tab cursor)
+    s.desk.mode = .Config
+    s.desk.cfg.tab = .Theme
+    s.desk.cfg.theme_cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 44.0 })
+    assert s.desk.cfg.theme_cursor > 0
+
+    // 6. Peek (overlay via modal_frame, unfocused split -> chat, focused split -> peek)
+    s.desk.mode = .Read
+    let code_lines = Vec.new<str>()
+    for i in 1..80u64 { code_lines.push("let x_$i = $i") }
+    let target = kea.FileTarget { path: "/workspace/demo/main.blood", label: "main.blood:L1", start_line: 1, end_line: 1 }
+    let _ = s.desk.peek.open_target(target)
+    s.desk.peek.loading = false
+    s.desk.peek.lines = move code_lines
+    s.desk.peek.scroll = 0
+    s.desk.peek.floating = true
+    s.desk.peek.focused = true
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 66.0 })
+    assert s.desk.peek.scroll > 0
+
+    // Split Peek: unfocused scrolls chat, focused scrolls Peek
+    s.desk.peek.floating = false
+    s.desk.peek.focused = false
+    s.desk.peek.scroll = 0
+    s.desk.stream.seek(s.desk.stream.bottom())
+    s.layout()
+    assert s.desk.peek_split(s.desk.cols)
+    let chat_before = s.desk.stream.top()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: -66.0 })
+    assert s.desk.peek.scroll == 0
+    assert s.desk.stream.top() < chat_before
+
+    s.desk.peek.focused = true
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 900.0, y: 300.0, dy: 66.0 })
+    assert s.desk.peek.scroll > 0
+    s.desk.peek.close()
+
+    // 7. REPL (smooth output scroll without recalling input history)
+    s.desk.mode = .Repl
+    s.desk.repl.target = .Some(kea.ReplTarget { room: "h", epoch: "e1", cwd: "/workspace/demo", guest: .Janet })
+    let out = ""
+    for i in 1..60u64 { out.push("line $i\n") }
+    s.desk.repl.history = [
+        kea.ReplEntry { code: "(range 60)", reply: .Some(kea.ReplReply { text: move out, is_error: false }) },
+    ]
+    s.desk.repl.scroll = 0
+    s.layout()
+    assert s.desk.repl.max_scroll > 0
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 66.0 })
+    assert s.desk.repl.scroll > 0
+    assert s.desk.repl.editor.text().is_empty()
+
+    // 8. Book
+    let _ = s.desk.open_book(0)
+    s.desk.book.top = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 66.0 })
+    assert s.desk.book.top > 0
+
+    // 9. PickModel modal (modal_frame no longer swallows wheel)
+    s.desk.mode = .Read
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Key { key: .Char { ch: 'a' } })
+    polish_input(mut w, mut s, .Key { key: .Char { ch: 'm' } })
+    let ticket = s.desk.ctx.models.ticket
+    assert ticket > 0 && s.desk.mode is .PickModel
+    s.desk.finish_models(ticket, .Ok([
+        kea.ModelChoice { driver: "pi", id: "alpha", label: "Alpha" },
+        kea.ModelChoice { driver: "pi", id: "beta", label: "Beta" },
+        kea.ModelChoice { driver: "agy", id: "gamma", label: "Gamma" },
+    ]))
+    s.desk.ctx.models.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: 44.0 })
+    assert s.desk.ctx.models.cursor > 0
+
+    // 10. Channels browse mode
+    s.desk.mode = .Channels
+    s.desk.nav.cursor = 0
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    polish_input(mut w, mut s, .Wheel { x: 100.0, y: 300.0, dy: 44.0 })
+    assert s.desk.nav.cursor > 0
+}
+
+test "polish: window_title formats room name and summed unread counts" {
+    let s = polish_room()
+    // Active room "orchard" with 3 + 2 = 5 unreads across channels
+    assert window_title(s.desk) == "(5) Kea — #orchard"
+
+    // Active room with 0 unreads
+    s.desk.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public" },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", unread: 0 },
+    ], "h")
+    assert window_title(s.desk) == "Kea — #orchard"
+
+    // No active room with unreads > 0
+    s.desk.room = .None
+    s.desk.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", unread: 4 },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", unread: 2 },
+    ], "")
+    assert window_title(s.desk) == "(6) Kea"
+
+    // No active room and 0 unreads
+    s.desk.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", unread: 0 },
+    ], "")
+    assert window_title(s.desk) == "Kea"
+}
+
+test "polish: sidebar theme click persists via ThemePersist and syncs saved indicator" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    polish_paint(mut w, s, mut sh)
+
+    let saved_ch = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move saved_ch)
+
+    let before = s.desk.cfg.theme_cursor
+    let expected_next = (before + 1) % s.desk.cfg.theme.entries.len()
+    let expected_id = s.desk.cfg.theme.entries[expected_next].id.clone()
+
+    let .Some(i) = find(w, "◐  Catppuccin Frappé") else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + 4.0
+    let y = rect.y + 4.0
+    w.input_with(mut s, .Down { x, y }, polish_draw) { mut st, move msg, move cmds =>
+        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, "") } {
+            on(mut st, move msg, mut cmds)
+        }
+        move cmds
+    }
+    w.input_with(mut s, .Up { x, y }, polish_draw) { mut st, move msg, move cmds =>
+        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, "") } {
+            on(mut st, move msg, mut cmds)
+        }
+        move cmds
+    }
+
+    assert s.desk.cfg.theme_cursor == expected_next
+    assert s.desk.cfg.theme.saved == expected_next
+    assert saved_ch.try_recv() == .Ok(expected_id)
+
+    // Failure path keeps preview active, does not overwrite saved index, and sets status notice
+    let after_ok = s.desk.cfg.theme.saved
+    let cmds = ui.Cmds.new<Msg>()
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, "disk full") } {
+        on(mut s, .Theme, mut cmds)
+    }
+    assert s.desk.cfg.theme_cursor == (expected_next + 1) % s.desk.cfg.theme.entries.len()
+    assert s.desk.cfg.theme.saved == after_ok
+    assert s.desk.status.contains("Theme not saved") && s.desk.status.contains("disk full")
+}
+
+test "polish: File Peek hides e edit hint and ignores plain e without error notice" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    let target = kea.FileTarget { path: "/workspace/demo/demo.blood", label: "demo.blood:L1", start_line: 1, end_line: 1 }
+    let _ = s.desk.peek.open_target(target)
+    s.desk.peek.loading = false
+    s.desk.peek.lines = ["fn main() {}", "let ok = true"]
+    s.desk.peek.floating = false
+    s.desk.peek.focused = true
+    s.layout()
+    polish_start(mut w, mut s, mut sh)
+
+    // Footer hints must NOT advertise "e edit"
+    assert !polish_has(w, "e edit")
+    assert polish_has(w, "Esc close")
+
+    // Pressing 'e' in focused File Peek is a silent no-op (no error flash, stays open)
+    polish_input(mut w, mut s, .Key { key: .Char { ch: 'e' } })
+    assert s.desk.peek.open
+    assert s.desk.peek_notice.is_empty()
+
+    // Pressing 'e' inside File Peek's inline find bar still types 'e'
+    polish_input(mut w, mut s, .Key { key: .Char { ch: '/' } })
+    assert s.desk.peek.searching
+    polish_input(mut w, mut s, .Key { key: .Char { ch: 'e' } })
+    assert s.desk.peek.search_editor.text() == "e"
+    polish_input(mut w, mut s, .Key { key: .Escape })
+
+    // In unfocused split Peek, typing 'e' in chat Write mode still reaches the draft
+    s.desk.peek.focused = false
+    s.desk.mode = .Write
+    s.layout()
+    polish_input(mut w, mut s, .Key { key: .Char { ch: 'e' } })
+    assert s.desk.draft.text() == "e"
+}

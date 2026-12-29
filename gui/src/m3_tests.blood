@@ -41,13 +41,17 @@ priv fn m3_demo() -> RoomView {
 
 priv fn m3_layout(mut s: RoomView) {
     s.layout()
-    ask_layout(mut s)
-    peek_layout(mut s)
-    overlays_layout(mut s)
+    let scale = s.font_size
+    provide { GuiScale.With(scale) } {
+        ask_layout(mut s)
+        peek_layout(mut s)
+        overlays_layout(mut s)
+    }
 }
 
 priv fn m3_draw(s: RoomView, mut v: ui.View<Msg>) {
-    provide { std.sys.Clock.Fixed } {
+    let scale = s.font_size
+    provide { std.sys.Clock.Fixed, GuiScale.With(scale) } {
         let c = s.desk.cfg.active_theme_colors()
         let stage = s.desk.stage(s.desk.cols)
         v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
@@ -96,7 +100,7 @@ priv fn m3_on(mut s: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         _ => {}
     }
     if !handled {
-        provide { Clipboard.Demo } { on(mut s, move msg, mut cmds) }
+        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut s, move msg, mut cmds) }
     }
     if s.quit { cmds.quit(); return move cmds }
     m3_layout(mut s)

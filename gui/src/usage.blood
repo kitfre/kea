@@ -38,10 +38,10 @@ priv fn usage_panel_rows(d: kea.Desk) -> (u64, u64) {
     (total, focus_row)
 }
 
-fn usage_layout(mut s: RoomView) {
+fn usage_layout(mut s: RoomView) needs { GuiScale } {
     let d = s.desk
     s.desk.usage.cursor = std.num.min(d.usage.cursor, d.live.agents.len().saturating_sub(1))
-    let page = std.num.max(4u64, ((s.size.h - HEADER - 64.0) / LINE).to_u64())
+    let page = std.num.max(4u64, ((s.size.h - HEADER - 64.0) / line_h()).to_u64())
     let (total, focus_row) = usage_panel_rows(s.desk)
     s.desk.usage.scroll.height = page
     s.desk.usage.scroll.limit = total.saturating_sub(page)
@@ -75,7 +75,7 @@ priv fn progress_bar(mut v: ui.View<Msg>, key: str, value: u64, peak: u64, width
 }
 
 priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea.Quota, now: u64,
-                                bar_w: f32, c: kea.ThemeColors, mut missing: str) {
+                                bar_w: f32, c: kea.ThemeColors, mut missing: str) needs { GuiScale } {
     if q.windows.is_empty() {
         let reason = match q.status {
             .Checking => "checking…",
@@ -101,7 +101,7 @@ priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea
             let expired = win.reset > 0 && win.reset <= now
             let pct = std.num.min(100u64, win.remaining)
             let tone = if pct <= 10 { c.rose } else if pct <= 25 { c.amber } else { c.mint }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 10.0 }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 10.0 }) { mut v =>
                 label(mut v, "lbl", kea.clean_one_line(win.label), c.soft, 13.0, FONT_REGULAR, .Fill)
                 if expired {
                     label(mut v, "expired", "reset passed", c.amber, 13.0, FONT_BOLD)
@@ -115,7 +115,7 @@ priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea
     }
 }
 
-priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide: bool, c: kea.ThemeColors) {
+priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide: bool, c: kea.ThemeColors) needs { GuiScale } {
     v.col("quotas", ui.Box { gap: 8.0 }) { mut v =>
         v.row("q-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             label(mut v, "title", "Remaining", c.ink, 15.0, FONT_BOLD)
@@ -142,7 +142,7 @@ priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide:
     }
 }
 
-priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.UsageState, c: kea.ThemeColors) {
+priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.UsageState, c: kea.ThemeColors) needs { GuiScale } {
     let d = dash.dashboard
     let window = match d.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
     let metric = match d.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
@@ -237,7 +237,7 @@ priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.
     }
 }
 
-priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.UsageState, count: u64, c: kea.ThemeColors) {
+priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.UsageState, count: u64, c: kea.ThemeColors) needs { GuiScale } {
     let dash = u.dashboard
     let title = match dash.grouping {
         .Language => "Top languages", .Channel => "Top channels",
@@ -266,7 +266,7 @@ priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.Usa
             let color = provide { kea.ActiveTheme.With(c) } {
                 if i < 5 { kea.usage_tint(item.name, i, .Model) } else { c.soft }
             }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 8.0 }) { mut v =>
                 label(mut v, "name", kea.clean_one_line(item.name), if i == 0 { c.ink } else { c.soft }, 13.0,
                     if i == 0 { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                 if compare {
@@ -282,7 +282,7 @@ priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.Usa
     }
 }
 
-priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c: kea.ThemeColors) {
+priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c: kea.ThemeColors) needs { GuiScale } {
     let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
     v.col("top-context", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
         label(mut v, "title", "Live context · ${live.agents.len()} sessions", c.ink, 15.0, FONT_BOLD)
@@ -295,7 +295,7 @@ priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c:
             let sess = live.agents[order[i]].session
             let pct = kea.session_usage_pct(sess)
             let tone = provide { kea.ActiveTheme.With(c) } { kea.occupancy_color(pct) }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 8.0 }) { mut v =>
                 label(mut v, "handle", "@${kea.agent_handle(sess)}", c.soft, 13.0, FONT_REGULAR, .Fill)
                 progress_bar(mut v, "bar", pct, 100, 110.0, 8.0, tone, c.base)
                 label(mut v, "pct", kea.context_value(sess, false), c.ink, 13.0, FONT_BOLD)
@@ -304,7 +304,7 @@ priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c:
     }
 }
 
-priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     let order = kea.usage_session_order(d.live)
     let running = 0u64
@@ -360,7 +360,7 @@ priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
                 for i in 0..std.num.min(4u64, rollups.len()) {
                     let row = rollups[i]
                     let cnt = if row.sessions == 1 { "1 session" } else { "${row.sessions} sessions" }
-                    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 10.0 }) { mut v =>
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 10.0 }) { mut v =>
                         label(mut v, "name", row.name, c.ink, 13.0, FONT_REGULAR, .Fill)
                         label(mut v, "cnt", "$cnt · ${kea.token_label(row.tokens)} tokens", c.soft, 12.0)
                     }
@@ -370,7 +370,7 @@ priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
     }
 }
 
-priv fn usage_tab_btn(mut v: ui.View<Msg>, key: str, shortcut: u32, label_text: str, active: bool, c: kea.ThemeColors) {
+priv fn usage_tab_btn(mut v: ui.View<Msg>, key: str, shortcut: u32, label_text: str, active: bool, c: kea.ThemeColors) needs { GuiScale } {
     let style = v.style(ui.Style {
         bg: .Some(rgb(if active { c.highlight } else { c.base })),
         hover_bg: .Some(rgb(c.highlight)),
@@ -382,7 +382,7 @@ priv fn usage_tab_btn(mut v: ui.View<Msg>, key: str, shortcut: u32, label_text: 
     v.on_click(stroke(shortcut))
 }
 
-fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let dash = d.usage.dashboard
     let chart = d.usage.chart
@@ -451,9 +451,6 @@ fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.
                 }
                 skipped += panel_h
             }
-        }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
         }
         footer_bar(mut v, status, kea.usage_help(page, d.usage.scroll, d.cols.to_u64()), c)
     }

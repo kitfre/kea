@@ -42,7 +42,7 @@ priv fn m6_draw(state: RoomView, mut v: ui.View<Msg>) {
 }
 
 priv fn m6_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    provide { Clipboard.Demo } { on(mut state, move msg, mut cmds) }
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut state, move msg, mut cmds) }
     move cmds
 }
 
@@ -375,7 +375,7 @@ test "m6: real draw + layout routes Ask, quick_chat, Peek split & overlay, and a
     assert s.desk.reset is .Some(rp2) && !rp2.shown
 }
 
-test "m6: runtime intents queue cleanly for main loop and EditPeek sets GUI notice" {
+test "m6: runtime intents queue cleanly for main loop and EditPeek is a no-op in GUI" {
     let s = m6_demo()
     s.plan(.LoadExternalExt(0))
     s.plan(.ToggleCompaction)
@@ -387,5 +387,5 @@ test "m6: runtime intents queue cleanly for main loop and EditPeek sets GUI noti
     assert s.intents[1] is .ToggleCompaction
     assert s.intents[2] is .ToggleVoice
     assert s.intents[3] is .ReloadUsage
-    assert !s.desk.peek_notice.is_empty()
+    assert s.desk.peek_notice.is_empty()
 }

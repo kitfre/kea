@@ -2,9 +2,9 @@ namespace kea_gui
 
 const NOTES_PREVIEW_MIN_W: f32 = 960.0
 
-fn notes_layout(mut s: RoomView) {
+fn notes_layout(mut s: RoomView) needs { GuiScale } {
     if s.desk.cols == 0 { s.desk.cols = (s.size.w / s.cell).to_u16() }
-    if s.desk.rows == 0 { s.desk.rows = (s.size.h / LINE).to_u16() }
+    if s.desk.rows == 0 { s.desk.rows = (s.size.h / line_h()).to_u16() }
     s.desk.notes.clamp()
 }
 
@@ -13,7 +13,7 @@ priv fn note_status_label(status: kea.NoteStatus) -> str {
 }
 
 priv fn draw_note_card(mut v: ui.View<Msg>, key: str, card: kea.NoteCard, selected: bool,
-                       card_w: f32, text_cols: u64, c: kea.ThemeColors) {
+                       card_w: f32, text_cols: u64, c: kea.ThemeColors) needs { GuiScale } {
     let tone = provide { kea.ActiveTheme.With(c) } { card.tone.ink() }
     let status = note_status_label(card.status)
     let has_title = !card.title.is_empty() && card.title != card.text
@@ -48,7 +48,7 @@ priv fn draw_note_card(mut v: ui.View<Msg>, key: str, card: kea.NoteCard, select
     }
 }
 
-priv fn draw_note_preview(mut v: ui.View<Msg>, card: kea.NoteCard, cols: u64, c: kea.ThemeColors) {
+priv fn draw_note_preview(mut v: ui.View<Msg>, card: kea.NoteCard, cols: u64, c: kea.ThemeColors) needs { GuiScale } {
     let tone = provide { kea.ActiveTheme.With(c) } { card.tone.ink() }
     let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 10.0, clip_children: true })
     let body_rows = Vec.new<kea.Row>()
@@ -69,7 +69,7 @@ priv fn draw_note_preview(mut v: ui.View<Msg>, card: kea.NoteCard, cols: u64, c:
             v.col("lines", ui.Box { gap: 2.0 }) { mut v =>
                 for i in 0..body_rows.len() {
                     if body_rows[i].content is .Body(line) {
-                        v.row("md$i", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                        v.row("md$i", ui.Box { h: .Fixed { pt: line_h() }, align: .Center }) { mut v =>
                             rich(mut v, line, c)
                         }
                     }
@@ -93,7 +93,7 @@ priv fn draw_note_preview(mut v: ui.View<Msg>, card: kea.NoteCard, cols: u64, c:
     }
 }
 
-priv fn draw_voice_notes_banner(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) {
+priv fn draw_voice_notes_banner(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
     let room_id = d.id()
     let pending = 0u64
     let failed = 0u64
@@ -110,7 +110,7 @@ priv fn draw_voice_notes_banner(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeCo
     }
 }
 
-priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea.ThemeColors) {
+priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea.ThemeColors) needs { GuiScale } {
     let n = s.desk.notes
     let queue = n.mode is .Queue
     if rows.is_empty() {
@@ -165,18 +165,15 @@ priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea
             draw_note_preview(mut v, n.book.items[n.cursor], prev_cols, c)
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
-    }
 }
 
-priv fn draw_note_editor(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+priv fn draw_note_editor(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let n = s.desk.notes
     let draft = n.mode is .Draft
     let tone = provide { kea.ActiveTheme.With(c) } { if draft { c.sky } else { n.tone.ink() } }
     let style = v.style(ui.Style { bg: .Some(rgb(c.panel.tint(tone, 20))), border: .Some(rgb(tone)), border_w: 1.0, radius: 10.0, clip_children: true })
     let cols = std.num.max(20.0f32, (s.size.w - 80.0) / s.cell).to_u64()
-    let max_rows = std.num.max(4.0f32, (s.size.h - 240.0) / LINE).to_u64()
+    let max_rows = std.num.max(4.0f32, (s.size.h - 240.0) / line_h()).to_u64()
     let placeholder = if draft { "Review your message…" } else { "Write a note…" }
     v.col("note-editor-card", ui.Box { h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0, style }) { mut v =>
         v.row("editor-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -195,7 +192,7 @@ priv fn draw_note_editor(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn draw_notes(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_notes(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     let n = d.notes
     let spin = n.mode is .Spinoff

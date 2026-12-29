@@ -8,17 +8,17 @@ priv fn peek_split_widths(s: RoomView) -> (f32, f32, u64) {
     (left_px, right_px, std.num.max(1u64, right_cols.saturating_sub(2)))
 }
 
-priv fn peek_overlay_dims(s: RoomView) -> (f32, f32, u64, u64) {
+priv fn peek_overlay_dims(s: RoomView) -> (f32, f32, u64, u64) needs { GuiScale } {
     let w = std.num.min(104.0f32 * s.cell + 32.0, s.size.w - 24.0)
     let h = std.num.min(std.num.max(260.0f32, s.size.h - 44.0), s.size.h - 24.0)
     let cols = std.num.max(1.0f32, (w - 40.0) / s.cell).to_u64()
-    let rows = std.num.max(1.0f32, (h - 116.0) / LINE).to_u64()
+    let rows = std.num.max(1.0f32, (h - 116.0) / line_h()).to_u64()
     (w, h, cols, rows)
 }
 
-fn peek_layout(mut s: RoomView) {
+fn peek_layout(mut s: RoomView) needs { GuiScale } {
     let cols = (s.size.w / s.cell).to_u16()
-    let rows = (s.size.h / LINE).to_u16()
+    let rows = (s.size.h / line_h()).to_u16()
     s.desk.cols = cols
     s.desk.rows = rows
     s.desk.peek.retheme(s.desk.cfg.active_theme_colors())
@@ -29,7 +29,7 @@ fn peek_layout(mut s: RoomView) {
     }
     if s.desk.peek_split(cols) {
         let (left_px, _, right_cols) = peek_split_widths(s)
-        let peek_rows = std.num.max(1.0f32, (s.size.h - HEADER - 40.0) / LINE).to_u64()
+        let peek_rows = std.num.max(1.0f32, (s.size.h - HEADER - 40.0) / line_h()).to_u64()
         s.desk.peek.layout(right_cols, peek_rows)
         if s.desk.room.is_some() {
             let cells = std.num.max(8.0f32, (left_px - 32.0) / s.cell).to_u64()
@@ -38,8 +38,8 @@ fn peek_layout(mut s: RoomView) {
             s.input_rows = std.num.min(draft, std.num.clamp(rows.to_u64() / 4, 1u64, 6u64))
             let search = kea.search_panel_height(s.desk)
             let queued = s.desk.live.has_queued(s.desk.id())
-            let fixed = HEADER + 20.0 + 56.0 + (if queued { LINE } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
-            let stream_rows = std.num.max(1.0f32, (s.size.h - fixed) / LINE).to_u64().saturating_sub(search + s.input_rows)
+            let fixed = HEADER + 20.0 + 56.0 + (if queued { line_h() } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+            let stream_rows = std.num.max(1.0f32, (s.size.h - fixed) / line_h()).to_u64().saturating_sub(search + s.input_rows)
             s.agents = s.desk.chat_agents(s.desk.id(), s.now)
             s.activity = s.desk.activity_height(stream_rows, cells, s.agents.len())
             let session = s.desk.local_session.clone()
@@ -71,7 +71,7 @@ priv fn peek_header_text(p: kea.FilePeek, target: kea.FileTarget, cols: u64) -> 
     "$title$mode$tail"
 }
 
-priv fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTarget, c: kea.ThemeColors) {
+priv fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTarget, c: kea.ThemeColors) needs { GuiScale } {
     let mark = if p.hit < p.hits.len() { p.hits[p.hit] } else { kea.MAX_U64 }
     let lines = p.visible_lines()
     let spans = p.visible_spans()
@@ -85,7 +85,7 @@ priv fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTar
         if p.diff_mode {
             let row = p.changes.rows[i]
             if !row.header.is_empty() {
-                v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.base) }) { mut v =>
+                v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.base) }) { mut v =>
                     label(mut v, "hunk", row.header, c.lavender, 13.0, FONT_BOLD)
                 }
                 continue
@@ -101,7 +101,7 @@ priv fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTar
             else if p.diff_mode && old == 0 { c.base.tint(c.mint, 26) }
             else { c.base }
 
-        v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: fill(mut v, bg) }) { mut v =>
+        v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: fill(mut v, bg) }) { mut v =>
             if p.rendered() {
                 label(mut v, "hit", if i == mark { "?" } else { " " }, c.amber, 13.0, FONT_BOLD)
                 if p.md_rows[i].content is .Body(line) { rich(mut v, line, c) }
@@ -162,7 +162,7 @@ priv fn peek_hints_text(p: kea.FilePeek, width: u64, split: bool, wide: bool) ->
     let raw = if p.is_markdown && !p.diff_mode { "r toggle" } else { "" }
     let pane = if split { "Tab chat" } else if wide { "| split" } else { "" }
     let float_hint = if split { "| float" } else { "" }
-    for item in [mode, rev, "/ find", raw, "e edit", pane, float_hint, "Esc close"] {
+    for item in [mode, rev, "/ find", raw, pane, float_hint, "Esc close"] {
         if item.is_empty() { continue }
         let sep = if hint.is_empty() { "" } else { "  " }
         if hint.len() + sep.len() + item.len() < width { hint.push(sep); hint.push(item) }
@@ -170,7 +170,7 @@ priv fn peek_hints_text(p: kea.FilePeek, width: u64, split: bool, wide: bool) ->
     move hint
 }
 
-priv fn peek_footer_view(mut v: ui.View<Msg>, d: kea.Desk, cols: u64, split: bool, c: kea.ThemeColors) {
+priv fn peek_footer_view(mut v: ui.View<Msg>, d: kea.Desk, cols: u64, split: bool, c: kea.ThemeColors) needs { GuiScale } {
     let p = d.peek
     if p.searching {
         v.row("peek_search_bar", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
@@ -184,7 +184,7 @@ priv fn peek_footer_view(mut v: ui.View<Msg>, d: kea.Desk, cols: u64, split: boo
     footer_bar(mut v, d.peek_notice, hint, c)
 }
 
-priv fn peek_content(mut v: ui.View<Msg>, s: RoomView, cols: u64, split: bool, c: kea.ThemeColors) {
+priv fn peek_content(mut v: ui.View<Msg>, s: RoomView, cols: u64, split: bool, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     let p = d.peek
     let .Some(target) = p.target else { return }
@@ -207,13 +207,10 @@ priv fn peek_content(mut v: ui.View<Msg>, s: RoomView, cols: u64, split: bool, c
             }
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
-    }
     peek_footer_view(mut v, d, cols, split, c)
 }
 
-fn draw_peek_split(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_peek_split(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     if !d.peek_split(d.cols) { return }
     let .Some(target) = d.peek.target else { return }
@@ -234,7 +231,7 @@ fn draw_peek_split(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-priv fn draw_peek_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+priv fn draw_peek_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let p = s.desk.peek
     let count = p.picker.len()
     let page = std.num.min(9u64, count)
@@ -265,7 +262,7 @@ priv fn draw_peek_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
     }
 }
 
-fn draw_peek_overlay(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_peek_overlay(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     if !d.peek_visible() || d.peek_split(d.cols) { return }
     if !d.peek.picker.is_empty() {

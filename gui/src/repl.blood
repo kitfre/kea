@@ -28,14 +28,14 @@ fn repl_pane_layout(mut r: kea.RoomRepl, cols: u64, rows: u64, scratch: Option<k
     r.scroll = std.num.min(r.scroll, r.max_scroll)
 }
 
-fn repl_layout(mut s: RoomView) {
+fn repl_layout(mut s: RoomView) needs { GuiScale } {
     let cols = std.num.max(16u64, ((s.size.w - 32.0) / s.cell).to_u64())
-    let rows = std.num.max(4u64, ((s.size.h - 48.0) / LINE).to_u64())
+    let rows = std.num.max(4u64, ((s.size.h - 48.0) / line_h()).to_u64())
     repl_pane_layout(mut s.desk.repl, cols, rows)
 }
 
 priv fn repl_code_line(mut v: ui.View<Msg>, doc: kea.HighlightedDoc, text: str, line: kea.WrapLine,
-                       prefix: str, prefix_color: ui.tokens.PackedColor, c: kea.ThemeColors) {
+                       prefix: str, prefix_color: ui.tokens.PackedColor, c: kea.ThemeColors) needs { GuiScale } {
     let rich_line = kea.RichLine {}
     provide { kea.ActiveTheme.With(c) } {
         doc.emit_range(line.start, line.end) { span =>
@@ -47,7 +47,7 @@ priv fn repl_code_line(mut v: ui.View<Msg>, doc: kea.HighlightedDoc, text: str, 
     rich(mut v, rich_line, c)
 }
 
-priv fn draw_repl_reset_gui(mut v: ui.View<Msg>, room_name: str, guest: str, c: kea.ThemeColors) {
+priv fn draw_repl_reset_gui(mut v: ui.View<Msg>, room_name: str, guest: str, c: kea.ThemeColors) needs { GuiScale } {
     v.col("repl-reset", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0, style: fill(mut v, c.base) }) { mut v =>
         panel_header(mut v, "Reset REPL for #$room_name?", guest, "Confirm", c.amber, c)
         v.col("card", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 8.0, style: fill(mut v, c.panel) }) { mut v =>
@@ -68,9 +68,9 @@ priv fn repl_gui_help(width: u64, multiline: bool) -> str {
 
 fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: f32, height_px: f32, cell: f32,
                       scope_room: str, scratch: Option<kea.ReplGuest>, preview: Option<kea.ReplGuest>,
-                      focused: bool, c: kea.ThemeColors) {
+                      focused: bool, c: kea.ThemeColors) needs { GuiScale } {
     let cols = std.num.max(16u64, ((width_px - 32.0) / cell).to_u64())
-    let rows = std.num.max(4u64, ((height_px - 48.0) / LINE).to_u64())
+    let rows = std.num.max(4u64, ((height_px - 48.0) / line_h()).to_u64())
     let width = std.num.max(1u64, cols.saturating_sub(4))
     let language: Option<kea.ReplGuest> = if scratch is .Some(g) { .Some(g) } else { r.language() }
     let guest = if language is .Some(g) { g.label() } else { "Room" }
@@ -110,7 +110,7 @@ fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: 
                 let scroll = std.num.min(r.scroll, total.saturating_sub(page))
                 let doc = if scroll < code.len() { kea.repl_source(language, entry.code) } else { kea.HighlightedDoc {} }
                 for i in scroll..std.num.min(total, scroll + page) {
-                    v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v =>
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center }) { mut v =>
                         if i < code.len() {
                             let line = code[i]
                             let lead = if i == 0 { "› " } else { "  " }
@@ -125,11 +125,8 @@ fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: 
                 }
             }
         }
-        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_PAGE_DOWN } else { terminal.KEY_PAGE_UP })), _ => .Pass }
-        }
         if enabled && !r.notice.is_empty() {
-            v.row("notice", ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.base) }) { mut v =>
+            v.row("notice", ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.base) }) { mut v =>
                 label(mut v, "text", kea.make_preview(r.notice, cols.saturating_sub(2)), c.amber, 13.0, FONT_REGULAR, .Fill)
             }
         }
@@ -163,7 +160,7 @@ fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: 
     }
 }
 
-fn draw_repl(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_repl(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let name = if s.desk.room is .Some(room) { room.name } else { "" }
     if s.desk.repl.phase is .ConfirmReset {
         let guest = if s.desk.repl.target is .Some(target) { target.guest.label() } else { "Room" }

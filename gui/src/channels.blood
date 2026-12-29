@@ -1,6 +1,6 @@
 namespace kea_gui
 
-fn channel(mut v: ui.View<Msg>, d: kea.Desk, ch: kea.Channel, branch: kea.Branch, selected: bool, c: kea.ThemeColors) {
+fn channel(mut v: ui.View<Msg>, d: kea.Desk, ch: kea.Channel, branch: kea.Branch, selected: bool, c: kea.ThemeColors) needs { GuiScale } {
     let active = d.room is .Some(room) && room.id == ch.id
     let (badges, _) = d.channel_badges(ch, branch)
     list_row(mut v, ch.id, selected || (!d.browsing() && active), 34.0, c) { mut v =>
@@ -28,18 +28,18 @@ fn channel(mut v: ui.View<Msg>, d: kea.Desk, ch: kea.Channel, branch: kea.Branch
     if !(d.mode is .NewRoom) { v.on_click(.Open(ch.id.clone())) }
 }
 
-fn folders(mut v: ui.View<Msg>, f: kea.FolderInput, c: kea.ThemeColors) {
+fn folders(mut v: ui.View<Msg>, f: kea.FolderInput, c: kea.ThemeColors) needs { GuiScale } {
     if !f.notice.is_empty() { label(mut v, "notice", f.notice, c.soft, 12.0) }
     let top = page_start(f.cursor, f.paths.len(), 3)
     for i in top..std.num.min(top + 3, f.paths.len()) {
-        list_row(mut v, "folder$i", i == f.cursor, LINE, c) { mut v =>
+        list_row(mut v, "folder$i", i == f.cursor, line_h(), c) { mut v =>
             label(mut v, "name", std.path.file_name(f.paths[i]) ?? f.paths[i].clone(), c.ink, 13.0)
         }
         v.on_click(.Folder(i))
     }
 }
 
-fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) {
+fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     let nav = d.nav
     let width = if full { s.size.w } else { LEFT }

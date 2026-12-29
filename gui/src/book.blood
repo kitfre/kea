@@ -11,7 +11,7 @@ fn book_layout(mut s: RoomView) {
     }
 }
 
-priv fn book_contents_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, c: kea.ThemeColors) {
+priv fn book_contents_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, c: kea.ThemeColors) needs { GuiScale } {
     let count = 0u64
     let focus = 0u64
     let cursor = if b.toc { b.cursor } else { b.chapter }
@@ -29,7 +29,7 @@ priv fn book_contents_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, c: ke
             let chapter = b.chapters[i]
             if i == 0 || chapter.section != b.chapters[i - 1].section {
                 if pos >= first {
-                    v.row_ix(pos, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                    v.row_ix(pos, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
                         label(mut v, "sec", chapter.section, c.sky, 12.0, FONT_BOLD, .Fill)
                     }
                 }
@@ -50,25 +50,22 @@ priv fn book_contents_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, c: ke
     }
 }
 
-priv fn book_page_gui(mut v: ui.View<Msg>, b: kea.Book, c: kea.ThemeColors) {
+priv fn book_page_gui(mut v: ui.View<Msg>, b: kea.Book, c: kea.ThemeColors) needs { GuiScale } {
     let mark = if !b.hits.is_empty() && b.hits[b.hit].seq == b.chapter { b.row_at(b.hits[b.hit]) } else { b.rows.len() }
     let end = std.num.min(b.rows.len(), b.top + b.page)
     v.col("page", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(16.0, 10.0), style: fill(mut v, c.base) }) { mut v =>
         for i in b.top..end {
             let .Body(line) = b.rows[i].content else { continue }
             let bg = if i == mark { c.highlight } else { c.base }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: 4.0, style: fill(mut v, bg) }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 4.0, style: fill(mut v, bg) }) { mut v =>
                 label(mut v, "mark", if i == mark { "›" } else { " " }, c.amber, 13.0, FONT_BOLD)
                 rich(mut v, line, c)
             }
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
-        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
-    }
 }
 
-priv fn book_footer_gui(mut v: ui.View<Msg>, b: kea.Book, cols: u64, c: kea.ThemeColors) {
+priv fn book_footer_gui(mut v: ui.View<Msg>, b: kea.Book, cols: u64, c: kea.ThemeColors) needs { GuiScale } {
     if b.searching {
         v.row("search-bar", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
             label(mut v, "slash", "/", c.mint, 15.0, FONT_BOLD)
@@ -90,7 +87,7 @@ priv fn book_footer_gui(mut v: ui.View<Msg>, b: kea.Book, cols: u64, c: kea.Them
     footer_bar(mut v, if missed { text } else { "" }, text, c)
 }
 
-priv fn book_scratch_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, height_px: f32, cell: f32, preview: Option<kea.ReplGuest>, c: kea.ThemeColors) {
+priv fn book_scratch_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, height_px: f32, cell: f32, preview: Option<kea.ReplGuest>, c: kea.ThemeColors) needs { GuiScale } {
     let guest = b.guest
     if b.repl.phase is .ConfirmReset {
         v.col("scratch-reset", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 8.0, style: fill(mut v, c.base) }) { mut v =>
@@ -106,7 +103,7 @@ priv fn book_scratch_gui(mut v: ui.View<Msg>, b: kea.Book, width_px: f32, height
     draw_repl_pane_gui(mut v, "book-scratch", b.repl, width_px, height_px, cell, "", .Some(guest), preview, b.repl_focus, c)
 }
 
-priv fn book_reader_gui(mut v: ui.View<Msg>, b: kea.Book, reader_px: f32, rail_px: f32, cell: f32, preview: Option<kea.ReplGuest>, c: kea.ThemeColors) {
+priv fn book_reader_gui(mut v: ui.View<Msg>, b: kea.Book, reader_px: f32, rail_px: f32, cell: f32, preview: Option<kea.ReplGuest>, c: kea.ThemeColors) needs { GuiScale } {
     let drawer = b.toc && !b.docked
     let chapter_title = if b.chapters.is_empty() { "Kea Book" } else if drawer { "Contents" } else { b.chapters[b.chapter].title }
     let badge_text = if preview.is_some() { "${b.guest.label()} preview" }
@@ -130,7 +127,7 @@ priv fn book_reader_gui(mut v: ui.View<Msg>, b: kea.Book, reader_px: f32, rail_p
     }
 }
 
-fn draw_book(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+fn draw_book(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let b = s.desk.book
     let preview = s.desk.book_preview()
     let split = b.repl_pane && s.desk.cols >= kea.BOOK_DOCK
