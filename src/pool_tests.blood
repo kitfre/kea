@@ -83,6 +83,14 @@ test "Slots wire: exact operation tags, fields and no admin credentials" {
     }
 }
 
+test "Slots wire: overlay-only changes preserve other settings, including when clearing the list" {
+    let seed = cant_client.PoolRequest.UpsertRepo { repo: "/workspace/demo",
+        overlay: .Some([cant_client.OverlayEntry { path: "build/out.a", mode: .Seed }]) }
+    let clear = cant_client.PoolRequest.UpsertRepo { repo: "/workspace/demo", overlay: .Some([]) }
+    assert same_wire(std.json.encode(seed), r#"{"op":"upsert_repo","repo":"/workspace/demo","overlay":[{"path":"build/out.a","mode":"seed"}]}"#)?
+    assert same_wire(std.json.encode(clear), r#"{"op":"upsert_repo","repo":"/workspace/demo","overlay":[]}"#)?
+}
+
 test "Slots wire: scripted RPC responses and pooled session start never downgrade" {
     let calls = std.sync.Channel.unbounded<CantCall>()
     defer std.sync.Channel.release(move calls)

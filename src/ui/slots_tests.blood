@@ -67,6 +67,98 @@ priv fn slot_frame(theme: u64, width: u16) fails { std.json.Bad } {
     assert app.contains("Slots") && app.contains("1 leased") && app.contains("1 unavailable") && app.contains("w manage")
 }
 
+test "Slots: overlays require explicit legacy modes and save only the edited list" {
+    let d = slot_desk()?
+    let app = tui.TestApp.new<Intent>(56, 21)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let open = tui.KeyEvent { code: 'o' }
+    let _ = d.open_slots()
+    let _ = d.key(open)
+    assert d.pool.panel is .List
+    d.test_frame(mut app)
+    assert app.contains("Overlays") && app.contains("1 · config") && app.contains("o overlays")
+    let _ = d.key(open)
+    d.test_frame(mut app)
+    assert app.contains("/workspace/demo") && app.contains("› [?]") && app.contains("config")
+    for path in ["temp", "build/out.a"] {
+        let _ = d.key(tui.KeyEvent { code: 'a' })
+        d.pool.paste(path)
+        assert d.key(enter) == .Stay
+    }
+    assert d.key(enter) == .Stay && d.plan(.Pool).is_none()
+    d.test_frame(mut app)
+    assert app.contains("Set mode (m)") && app.contains("› [seed]") && app.contains("build/out.a")
+    let _ = d.key(tui.KeyEvent { code: 'k' })
+    let _ = d.key(tui.KeyEvent { code: 'x' })
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_UP })
+    app.resize(140, 21)
+    for mode in ["seed", "copy", "symlink"] {
+        let _ = d.key(tui.KeyEvent { code: 'm' })
+        d.test_frame(mut app)
+        assert app.contains("› [$mode]") && !app.contains("temp")
+    }
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    let _ = d.key(tui.KeyEvent { code: ' ' })
+    assert d.key(tui.KeyEvent { code: 's' }) == .Pool && d.pool.panel is .List
+    let .Some(.Pool { request, .. }) = d.plan(.Pool) else { assert false; return }
+    assert same_wire(std.json.encode(request), r#"{"op":"upsert_repo","repo":"/workspace/demo","overlay":[{"path":"config","mode":"symlink"},{"path":"build/out.a","mode":"copy"}]}"#)?
+}
+
+test "Slots: overlays validate relative paths, cancel inline and accept the first seed" {
+    let d = slot_desk()?
+    let app = tui.TestApp.new<Intent>(56, 21)
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+    let add = tui.KeyEvent { code: 'a' }
+    let _ = d.open_slots()
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'o' })
+    for path in [" ", "/build/out.a", "build/../out.a", "config"] {
+        let _ = d.key(add)
+        d.pool.paste(path)
+        assert d.key(enter) == .Stay && !d.pool.notice.is_empty()
+        assert d.pool.panel is .Overlays(e) && e.adding && e.rows.len() == 1
+        let _ = d.key(esc)
+    }
+    let _ = d.key(tui.KeyEvent { code: 'd' })
+    let _ = d.key(esc)
+    assert d.pool.panel is .List && d.plan(.Pool).is_none()
+    d.pool.snapshot.repos[0].overlay = []
+    d.test_frame(mut app)
+    assert app.contains("None")
+    let _ = d.key(tui.KeyEvent { code: 'o' })
+    d.test_frame(mut app)
+    assert app.contains("No overlays")
+    let _ = d.key(add)
+    d.pool.paste("build/out.")
+    let _ = d.key(add)
+    d.test_frame(mut app)
+    assert app.contains("build/out.a") && app.contains("Esc cancel")
+    assert d.key(enter) == .Stay
+    assert d.key(enter) == .Pool
+    let .Some(.Pool { request, .. }) = d.plan(.Pool) else { assert false; return }
+    assert request is .UpsertRepo { overlay: .Some(entries), .. } && entries.len() == 1 && entries[0].mode is .Seed && entries[0].path == "build/out.a"
+}
+
+test "Slots: a competing overlay change disarms the editor but slot churn does not" {
+    let d = slot_desk()?
+    let app = tui.TestApp.new<Intent>(56, 21)
+    let _ = d.open_slots()
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'o' })
+    let _ = d.key(tui.KeyEvent { code: 'm' })
+    let fresh = d.pool.snapshot.clone()
+    fresh.rev += 1
+    fresh.repos[0].slots[0].version += 1
+    d.pool.observe(fresh.clone())
+    assert d.pool.panel is .Overlays(_)
+    fresh.rev += 1
+    fresh.repos[0].overlay.push("assets")
+    d.pool.observe(move fresh)
+    assert d.pool.panel is .List && d.pool.notice.contains("changed")
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay && d.plan(.Pool).is_none()
+}
+
 test "Slots: a live version change disarms confirm, edit and targeted land" {
     let keys: Vec<u32> = ['l', 'E', 'L']
     for code in keys {

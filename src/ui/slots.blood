@@ -209,12 +209,18 @@ priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow, width: u64, 
             v.text(clean_one_line(r.repo), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true, cut: .Middle })
             pool_field(mut v, "Base", "${pool_label(r.vcs)} · ${r.base_ref ?? "default"}", ink())
             pool_field(mut v, "sccache", pool_label(r.sccache ?? .Auto), ink())
+            let overlays = repo_overlays(r)
+            if overlays.is_empty() { pool_field(mut v, "Overlays", "None", soft()) }
+            else {
+                let more = if overlays.len() > 1 { ", …" } else { "" }
+                pool_field(mut v, "Overlays", "${overlays.len()} · ${overlays[0].path}$more", lavender())
+            }
             v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
                 slot_counts(mut v, n, width < 44)
                 v.span(" / ${r.limit}", tinted(soft()))
             }
-            if height >= 9 { v.spacer(.Fill, .Fixed(1)) }
-            slot_actions(mut v, ["n standalone slot", "N spawn agent in slot", "e edit repo", "X remove repo", "+ enroll"], width)
+            if height >= 10 { v.spacer(.Fill, .Fixed(1)) }
+            slot_actions(mut v, ["n standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], width)
         },
         .Warning(i) => {
             let r = snap.unavailable_repos[i]
@@ -266,6 +272,49 @@ priv fn draw_slot_form(mut v: tui.View<Intent>, mut f: SlotForm, width: u64) nee
     if f.editor is .Enroll | .Repo(_) { v.text("  sccache: auto/off · Run JSON: [\"tool\",\"arg\"]", tui.TextOptions { foreground: soft() }) }
 }
 
+priv fn draw_overlays(mut v: tui.View<Intent>, mut e: OverlayEditor, width: u64, height: u64) needs { ActiveTheme } {
+    let count = e.rows.len()
+    let legend = height >= 4
+    let page = height.saturating_sub((if legend { 2u64 } else { 1u64 }) + (if e.adding { 1u64 } else { 0u64 }))
+    let top = std.num.min(e.cursor.saturating_sub(page / 2), count.saturating_sub(page))
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+        v.span("  Overlays  ", tui.Style { foreground: mint(), bold: true })
+        v.span(ui.tokens.fit(clean_one_line(e.repo), width.saturating_sub(13), .Middle), tinted(lavender()))
+    }
+    if legend {
+        let full = width >= 60
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+            v.span(if full { "  seed: mutable artifact" } else { "  seed: mutable" }, tinted(mint()))
+            v.span(" · copy: read-only", tinted(amber()))
+            v.span(" · symlink: shared", tinted(sky()))
+        }
+    }
+    for i in top..std.num.min(count, top + page) {
+        let row = e.rows[i]
+        let selected = i == e.cursor && !e.adding
+        let tone = match row.mode {
+            .Some(.Seed) => mint(), .Some(.Copy) => amber(), .Some(.Symlink) => sky(), .None => rose(),
+        }
+        let label = if row.mode is .Some(mode) { pool_label(mode) } else { "?" }
+        let gap = std.text.repeat(" ", 9u64 - label.len())
+        let path = ui.tokens.fit(clean_one_line(row.path), width.saturating_sub(14), .Middle)
+        v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { panel() } }) { mut v =>
+            v.span(if selected { "› " } else { "  " }, tinted(mint()))
+            v.span("[$label]$gap", tinted(tone))
+            v.span(path, tui.Style { foreground: ink(), bold: selected })
+        }
+    }
+    if e.adding {
+        v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
+            v.text("+ [seed]     ", tui.TextOptions { foreground: mint() })
+            e.input.sync_scroll(std.num.max(1u64, width.saturating_sub(14)).to_u16(), 1)
+            tui.text_input(mut v, "overlay-path", mut e.input, "Relative path", tui.TextInputOptions { height: .Fixed(1), foreground: ink() })
+        }
+    } else if count == 0 {
+        v.text("  No overlays · a add path", tui.TextOptions { foreground: soft() })
+    }
+}
+
 priv fn slots_footer(mut v: tui.View<Intent>, p: Slots, width: u64) needs { ActiveTheme } {
     if p.panel is .Confirm { label, request } {
         let prune = if request is .RemoveRepo { prune_disk, .. } { if prune_disk { " · PRUNE disk" } else { " · keep disk" } } else { "" }
@@ -298,7 +347,12 @@ priv fn slots_footer(mut v: tui.View<Intent>, p: Slots, width: u64) needs { Acti
     }
     let keys = match p.panel {
         .Form(_) => "Tab next  Enter submit  Esc cancel",
+        .Overlays(e) => if e.adding { "Enter add path  Esc cancel" }
+            else if width >= 64 { "j/k move  m/Space mode  a add  d remove  s/Enter save  Esc back" }
+            else { "j/k  m mode  a add  d remove  s save  Esc back" },
         .Diff { .. } => "j/k scroll  PgUp/Dn  g/G top/bottom  Esc back",
+        .List if p.painted is .Some(.Repo(_)) => if width >= 66 { "Tab Room/All  j/k move  o overlays  r refresh  + enroll  Esc back" }
+            else { "Tab scope  j/k  o overlays  r  +  Esc back" },
         _ => if width >= 54 { "Tab Room/All  j/k move  r refresh  + enroll  Esc back" } else { "Tab scope  j/k  r  +  Esc back" },
     }
     v.text(" $keys", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: soft(), background: panel() })
@@ -333,6 +387,10 @@ fn draw_slots(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
                     draw_slot_form(mut v, mut f, if frame { width.saturating_sub(2) } else { width })
                 }
                 d.pool.panel = .Form(move f)
+            } else if d.pool.panel is .Overlays(_) {
+                let .Overlays(e) = std.mem.replace(mut d.pool.panel, .List) else { return }
+                draw_overlays(mut v, mut e, width, height)
+                d.pool.panel = .Overlays(move e)
             } else if d.pool.panel is .Diff { lines, .. } {
                 d.pool.scroll = std.num.min(d.pool.scroll, lines.len().saturating_sub(height))
                 for i in d.pool.scroll..std.num.min(lines.len(), d.pool.scroll + height) {

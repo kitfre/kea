@@ -40,9 +40,25 @@ enum PoolSelection { Repo(str), Slot { id: str, version: u64, state: str }, Fold
 enum SlotEditor { Enroll, Repo(str), Acquire(str), Edit { id: str, version: u64 }, Target { id: str, version: u64, session: Option<str> } }
 struct SlotField { label: str, original: str, input: tui.TextInputState }
 struct SlotForm { editor: SlotEditor, fields: Vec<SlotField> = [], focus: u64 = 0 }
+
+@derive(Eq)
+struct OverlayRow { path: str, mode: Option<cant_client.OverlayMode> }
+struct OverlayEditor {
+    repo: str, original: Vec<OverlayRow>, rows: Vec<OverlayRow>, cursor: u64 = 0,
+    adding: bool = false, input: tui.TextInputState = tui.TextInputState.single_line(),
+}
+
+// Legacy summaries contain paths only. Never guess a mode for a replacement list.
+fn repo_overlays(r: cant_client.RepoSummary) -> Vec<OverlayRow> {
+    let rows = Vec.new<OverlayRow>()
+    for path in r.overlay { rows.push(OverlayRow { path: path.clone(), mode: .None }) }
+    move rows
+}
+
 enum SlotPanel {
     List,
     Form(SlotForm),
+    Overlays(OverlayEditor),
     Confirm { label: str, request: cant_client.PoolRequest },
     Diff { title: str, lines: Vec<str>, truncated: bool },
 }
@@ -114,7 +130,12 @@ fn Slots.observe(mut p: Slots, move snapshot: cant_client.PoolSnapshot) {
         }
         if !valid { p.disarm() }
     } else if p.painted is .Some(.Repo(path)) {
-        let valid = for repo in snapshot.repos { if repo.repo == path { break true } } else { false }
+        let valid = for repo in snapshot.repos {
+            if repo.repo != path { continue }
+            // Upsert replaces the whole list. Disarm on a competing edit, not on slot churn.
+            if p.panel is .Overlays(e) { break e.original == repo_overlays(repo) }
+            break true
+        } else { false }
         if !valid { p.disarm() }
     }
     p.snapshot = move snapshot
@@ -237,11 +258,75 @@ priv fn SlotForm.request(f: SlotForm) -> cant_client.PoolRequest fails { Problem
     }
 }
 
+priv fn OverlayEditor.add(mut e: OverlayEditor) fails { Problem } {
+    let path = e.input.text().trim()
+    if path.is_empty() { fail Problem { reason: "Enter a relative path" } }
+    if path.starts_with("/") { fail Problem { reason: "Use a relative path" } }
+    for part in path.split("/") {
+        if part == ".." || part == "." || part.is_empty() { fail Problem { reason: "No empty, . or .. path segments" } }
+    }
+    for row in e.rows { if row.path == path { fail Problem { reason: "Path already listed" } } }
+    e.cursor = e.rows.len()
+    e.rows.push(OverlayRow { path, mode: .Some(.Seed) })
+    e.adding = false
+}
+
+priv fn OverlayEditor.request(e: OverlayEditor) -> cant_client.PoolRequest fails { Problem } {
+    let entries = Vec.new<cant_client.OverlayEntry>()
+    for row in e.rows {
+        let mode = row.mode ?? fail Problem { reason: "Set mode (m) on ? entries before saving" }
+        entries.push(cant_client.OverlayEntry { path: row.path.clone(), mode })
+    }
+    .UpsertRepo { repo: e.repo.clone(), overlay: .Some(move entries) }
+}
+
+priv fn Slots.overlay_key(mut p: Slots, key: tui.KeyEvent) -> Intent {
+    let .Overlays(e) = std.mem.replace(mut p.panel, .List) else { return .Stay }
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS
+    p.notice = ""
+    if press && c == terminal.KEY_ESCAPE {
+        if !e.adding { return .Stay }
+        e.adding = false
+    } else if e.adding {
+        if press && c == terminal.KEY_ENTER {
+            try { e.add()? } catch { Problem { reason } => p.notice = reason }
+        } else { let _ = e.input.handle_key(key) }
+    } else if key.mods == 0 {
+        if c == 'j' || c == terminal.KEY_DOWN { e.cursor = std.num.min(e.cursor + 1, e.rows.len().saturating_sub(1)) }
+        else if c == 'k' || c == terminal.KEY_UP { e.cursor = e.cursor.saturating_sub(1) }
+        else if press && c == 'a' {
+            e.input = tui.TextInputState.single_line()
+            e.adding = true
+        } else if press && (c == 's' || c == terminal.KEY_ENTER) {
+            let request = try { e.request()? } catch {
+                Problem { reason } => { p.notice = reason; p.panel = .Overlays(move e); return .Stay },
+            }
+            return p.send(move request)
+        } else if press && (c == 'm' || c == ' ') && !e.rows.is_empty() {
+            let mode: cant_client.OverlayMode = match e.rows[e.cursor].mode {
+                .None | .Some(.Symlink) => .Seed, .Some(.Seed) => .Copy, .Some(.Copy) => .Symlink,
+            }
+            e.rows[e.cursor].mode = .Some(mode)
+        } else if press && (c == 'd' || c == 'x') {
+            if (try e.rows.remove(e.cursor)) is .Ok(_) {
+                e.cursor = std.num.min(e.cursor, e.rows.len().saturating_sub(1))
+            }
+        }
+    }
+    p.panel = .Overlays(move e)
+    .Stay
+}
+
 fn Slots.paste(mut p: Slots, text: str) {
-    if !(p.panel is .Form(_)) { return }
-    let .Form(f) = std.mem.replace(mut p.panel, .List) else { return }
-    let _ = f.fields[f.focus].input.paste(text)
-    p.panel = .Form(move f)
+    p.panel = match std.mem.replace(mut p.panel, .List) {
+        .Form(f) => { let _ = f.fields[f.focus].input.paste(text); .Form(move f) },
+        .Overlays(e) => {
+            if e.adding { let _ = e.input.paste(text) }
+            .Overlays(move e)
+        },
+        other => move other,
+    }
 }
 
 priv fn Slots.form_key(mut p: Slots, key: tui.KeyEvent) -> Intent {
@@ -335,6 +420,14 @@ priv fn Slots.repo_form(mut p: Slots, path: str, repo: Option<view cant_client.R
 fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     let press = key.kind == terminal.KEY_PRESS
+    if d.pool.panel is .Overlays(e) {
+        if d.pool.painted is .Some(.Repo(path)) && path == e.repo
+            && d.room is .Some(room) && (d.pool.all || room.has_workspace(path)) {
+            return d.pool.overlay_key(key)
+        }
+        d.pool.disarm()
+        return .Stay
+    }
     if press && c == terminal.KEY_ESCAPE {
         if d.pool.panel is .List { d.mode = .Read }
         else { d.pool.panel = .List; d.pool.notice = "" }
@@ -393,7 +486,10 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         form.add("Base ref", "")
         d.pool.panel = .Form(move form)
     } else if row is .Slot { slot, .. } { return d.pool.slot_action(c, repo.slots[slot]) }
-    else if c == 'e' { d.pool.repo_form(repo.repo, .Some(repo)) }
+    else if c == 'o' {
+        let rows = repo_overlays(repo)
+        d.pool.panel = .Overlays(OverlayEditor { repo: repo.repo.clone(), original: rows.clone(), rows })
+    } else if c == 'e' { d.pool.repo_form(repo.repo, .Some(repo)) }
     else if c == 'X' { d.pool.panel = .Confirm { label: "Remove repository", request: .RemoveRepo { repo: repo.repo.clone(), prune_disk: false } } }
     .Stay
 }
