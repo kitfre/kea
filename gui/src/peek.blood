@@ -1,0 +1,281 @@
+namespace kea_gui
+
+priv fn peek_split_widths(s: RoomView) -> (f32, f32, u64) {
+    let left_cols = kea.peek_left(s.desk.cols)
+    let right_cols = s.desk.cols.to_u64().saturating_sub(left_cols.to_u64() + 1)
+    let left_px = std.num.max(240.0f32, left_cols.to_f32() * s.cell)
+    let right_px = std.num.max(220.0f32, s.size.w - left_px - 1.0)
+    (left_px, right_px, std.num.max(1u64, right_cols.saturating_sub(2)))
+}
+
+priv fn peek_overlay_dims(s: RoomView) -> (f32, f32, u64, u64) {
+    let w = std.num.min(104.0f32 * s.cell + 32.0, s.size.w - 24.0)
+    let h = std.num.min(std.num.max(260.0f32, s.size.h - 44.0), s.size.h - 24.0)
+    let cols = std.num.max(1.0f32, (w - 40.0) / s.cell).to_u64()
+    let rows = std.num.max(1.0f32, (h - 116.0) / LINE).to_u64()
+    (w, h, cols, rows)
+}
+
+fn peek_layout(mut s: RoomView) {
+    let cols = (s.size.w / s.cell).to_u16()
+    let rows = (s.size.h / LINE).to_u16()
+    s.desk.cols = cols
+    s.desk.rows = rows
+    s.desk.peek.retheme(s.desk.cfg.active_theme_colors())
+    if !s.desk.peek_visible() { return }
+    if !s.desk.peek.picker.is_empty() {
+        s.desk.peek.focused = true
+        return
+    }
+    if s.desk.peek_split(cols) {
+        let (left_px, _, right_cols) = peek_split_widths(s)
+        let peek_rows = std.num.max(1.0f32, (s.size.h - HEADER - 40.0) / LINE).to_u64()
+        s.desk.peek.layout(right_cols, peek_rows)
+        if s.desk.room.is_some() {
+            let cells = std.num.max(8.0f32, (left_px - 32.0) / s.cell).to_u64()
+            let editor = cells.saturating_sub(3)
+            let draft = kea.wrapped_line_count(s.desk.draft.text(), editor)
+            s.input_rows = std.num.min(draft, std.num.clamp(rows.to_u64() / 4, 1u64, 6u64))
+            let search = kea.search_panel_height(s.desk)
+            let queued = s.desk.live.has_queued(s.desk.id())
+            let fixed = HEADER + 20.0 + 56.0 + (if queued { LINE } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+            let stream_rows = std.num.max(1.0f32, (s.size.h - fixed) / LINE).to_u64().saturating_sub(search + s.input_rows)
+            s.agents = s.desk.chat_agents(s.desk.id(), s.now)
+            s.activity = s.desk.activity_height(stream_rows, cells, s.agents.len())
+            let session = s.desk.local_session.clone()
+            s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, stream_rows.saturating_sub(s.activity)), session)
+            s.desk.stream.pick_view(0, 0, cells)
+        }
+    } else {
+        s.desk.peek.focused = true
+        let (_, _, pcols, prows) = peek_overlay_dims(s)
+        s.desk.peek.layout(pcols, prows)
+    }
+}
+
+priv fn peek_header_text(p: kea.FilePeek, target: kea.FileTarget, cols: u64) -> str {
+    let summary = ""
+    let mode = if p.loading { "" } else if p.diff_mode && p.changes.active is .Some(id) {
+        let label = " · Diff ${id[0..8]}"
+        if p.changes.position(id) is .Some(pos) {
+            label.push(" ($pos/${p.changes.history.len()})")
+            summary = p.changes.history[pos - 1].subject.clone()
+        }
+        move label
+    } else if p.diff_mode && p.changes.repo is .Some(repo) { " · Diff vs ${repo.revision()}" }
+        else if !p.is_markdown { "" } else if p.raw { " · Raw" } else { " · Markdown" }
+    let tail = if p.truncated { " · truncated" } else { "" }
+    let title = kea.make_preview(kea.peek_label(target, true), cols.saturating_sub(1 + mode.str_width() + tail.str_width()))
+    let room = cols.saturating_sub(3 + title.str_width() + mode.str_width() + tail.str_width())
+    if room >= 10 && !summary.is_empty() { mode.push("  ${kea.make_preview(summary, room)}") }
+    "$title$mode$tail"
+}
+
+priv fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTarget, c: kea.ThemeColors) {
+    let mark = if p.hit < p.hits.len() { p.hits[p.hit] } else { kea.MAX_U64 }
+    let lines = p.visible_lines()
+    let spans = p.visible_spans()
+    let digits = "${lines.len()}".len()
+    let old_digits = "${p.changes.old_lines.len()}".len()
+    let end = std.num.min(p.row_count(), p.scroll + p.page)
+
+    for i in p.scroll..end {
+        let n = i + 1
+        let old = 0u64
+        if p.diff_mode {
+            let row = p.changes.rows[i]
+            if !row.header.is_empty() {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.base) }) { mut v =>
+                    label(mut v, "hunk", row.header, c.lavender, 13.0, FONT_BOLD)
+                }
+                continue
+            }
+            n = row.new
+            old = row.old
+        }
+        let anchored = !p.rendered() && (!p.diff_mode || p.changes.snapshot.is_none())
+            && target.start_line > 0 && n >= target.start_line && n <= std.num.max(target.start_line, target.end_line)
+        let bg = if i == mark { c.highlight }
+            else if anchored { c.base.tint(c.amber, 22) }
+            else if n == 0 { c.base.tint(c.rose, 26) }
+            else if p.diff_mode && old == 0 { c.base.tint(c.mint, 26) }
+            else { c.base }
+
+        v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: fill(mut v, bg) }) { mut v =>
+            if p.rendered() {
+                label(mut v, "hit", if i == mark { "?" } else { " " }, c.amber, 13.0, FONT_BOLD)
+                if p.md_rows[i].content is .Body(line) { rich(mut v, line, c) }
+            } else {
+                let gutter_ink = if anchored || i == mark { c.amber } else { c.soft }
+                let number = kea.peek_number(n, digits)
+                if p.diff_mode {
+                    label(mut v, "num", "${kea.peek_number(old, old_digits)} $number ", gutter_ink, 13.0)
+                    let sign = if n == 0 { "-" } else if old == 0 { "+" } else { " " }
+                    let sign_ink = if n == 0 { c.rose } else if old == 0 { c.mint } else { c.soft }
+                    label(mut v, "sign", sign, sign_ink, 13.0, FONT_BOLD)
+                } else {
+                    if !p.changes.marks.is_empty() {
+                        let (sym, sym_ink) = match p.changes.marks[i] {
+                            .None => (" ", c.soft),
+                            .Added => ("+", c.mint),
+                            .Modified => ("~", c.amber),
+                            .DeletedBelow => ("▾", c.rose),
+                        }
+                        label(mut v, "mark", sym, sym_ink, 13.0, FONT_BOLD)
+                    }
+                    label(mut v, "num", " $number │ ", gutter_ink, 13.0)
+                }
+                let rich_line = kea.RichLine {}
+                provide { kea.ActiveTheme.With(c) } {
+                    if n == 0 && old > 0 && old <= p.changes.old_lines.len() {
+                        let text = p.changes.old_lines[old - 1]
+                        if old <= p.changes.old_spans.len() {
+                            for span in p.changes.old_spans[old - 1] {
+                                rich_line.add(text[span.start..span.end], kea.code_style(span.tone))
+                            }
+                        } else {
+                            rich_line.add(text, tui.Style { foreground: c.ink })
+                        }
+                    } else if n > 0 && n <= spans.len() {
+                        let text = lines[n - 1]
+                        for span in spans[n - 1] {
+                            rich_line.add(text[span.start..span.end], kea.code_style(span.tone))
+                        }
+                    } else {
+                        rich_line.add(lines[n - 1], tui.Style { foreground: c.ink })
+                    }
+                }
+                rich(mut v, rich_line, c)
+            }
+        }
+    }
+}
+
+priv fn peek_hints_text(p: kea.FilePeek, width: u64, split: bool, wide: bool) -> str {
+    let hint = ""
+    if !p.hits.is_empty() { hint = "${p.hit + 1}/${p.hits.len()} n/N" }
+    else if !p.query.is_empty() { hint = "No matches" }
+    let mode = if p.diff_mode { "d file  [ ] hunk" } else if !p.changes.hunks.is_empty() { "d diff" } else { "" }
+    let pinned = p.target is .Some(target) && p.pinned_revs.contains(target.path)
+    let steps = p.changes.history.len() + if pinned || p.changes.active.is_none() { 1u64 } else { 0u64 }
+    let rev = if p.diff_mode && steps > 1 { "< > rev" } else { "" }
+    let raw = if p.is_markdown && !p.diff_mode { "r toggle" } else { "" }
+    let pane = if split { "Tab chat" } else if wide { "| split" } else { "" }
+    let float_hint = if split { "| float" } else { "" }
+    for item in [mode, rev, "/ find", raw, "e edit", pane, float_hint, "Esc close"] {
+        if item.is_empty() { continue }
+        let sep = if hint.is_empty() { "" } else { "  " }
+        if hint.len() + sep.len() + item.len() < width { hint.push(sep); hint.push(item) }
+    }
+    move hint
+}
+
+priv fn peek_footer_view(mut v: ui.View<Msg>, d: kea.Desk, cols: u64, split: bool, c: kea.ThemeColors) {
+    let p = d.peek
+    if p.searching {
+        v.row("peek_search_bar", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 4.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "slash", "/", c.mint, 14.0, FONT_BOLD)
+            text_box_view(mut v, "peek_search", p.search_editor, "Find in file", true, false, c, cols.saturating_sub(4))
+        }
+        return
+    }
+    let hint = if !p.focused { "Tab focus file" }
+        else { peek_hints_text(p, cols, split, d.cols >= 120) }
+    footer_bar(mut v, d.peek_notice, hint, c)
+}
+
+priv fn peek_content(mut v: ui.View<Msg>, s: RoomView, cols: u64, split: bool, c: kea.ThemeColors) {
+    let d = s.desk
+    let p = d.peek
+    let .Some(target) = p.target else { return }
+    v.col("peek_body_wrap", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        if p.loading {
+            v.col("loading", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                label(mut v, "msg", "Loading…", c.soft, 14.0)
+            }
+        } else if !p.error.is_empty() {
+            v.col("error", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                label(mut v, "msg", p.error, c.amber, 14.0)
+            }
+        } else if p.binary {
+            v.col("binary", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                label(mut v, "msg", "Binary file", c.soft, 14.0)
+            }
+        } else {
+            v.col("lines", ui.Box { h: .Fill }) { mut v =>
+                peek_body_view(mut v, p, target, c)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+        match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+    }
+    peek_footer_view(mut v, d, cols, split, c)
+}
+
+fn draw_peek_split(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    if !d.peek_split(d.cols) { return }
+    let .Some(target) = d.peek.target else { return }
+    let (_, right_px, cols) = peek_split_widths(s)
+    let title = peek_header_text(d.peek, target, cols)
+    v.rect("peek_divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, c.highlight) })
+    v.col("peek_split", ui.Box { w: .Fixed { pt: right_px }, h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        v.row("peek_header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "title", title, if d.peek.focused { c.mint } else { c.soft }, 14.0, FONT_BOLD, .Fill)
+            if d.peek.focused {
+                badge(mut v, "float_btn", "| float", c.soft, c.base)
+                v.on_click(stroke('|'))
+                badge(mut v, "close_btn", "Esc", c.soft, c.base)
+                v.on_click(stroke(terminal.KEY_ESCAPE))
+            }
+        }
+        peek_content(mut v, s, cols, true, c)
+    }
+}
+
+priv fn draw_peek_picker(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let p = s.desk.peek
+    let count = p.picker.len()
+    let page = std.num.min(9u64, count)
+    let start = page_start(p.picker_cursor, count, page)
+    let w = std.num.min(580.0f32, s.size.w - 24.0)
+    let extra = if p.searching { 48.0f32 } else { 0.0f32 }
+    let h = std.num.min(110.0 + extra + page.to_f32() * 30.0, s.size.h - 24.0)
+    let cols = std.num.max(16.0f32, (w - 56.0) / s.cell).to_u64()
+
+    modal_frame(mut v, "file_picker", "File Peek", w, h, c) { mut v =>
+        if p.searching {
+            text_box_view(mut v, "picker_search", p.search_editor, "Filter files…", true, false, c, cols)
+        }
+        v.col("matches", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in start..std.num.min(start + page, count) {
+                let selected = p.picker_cursor == i
+                let title = kea.peek_label(p.picker[i], false)
+                list_row(mut v, "pick$i", selected, 28.0, c) { mut v =>
+                    label(mut v, "idx", "[${i + 1}]", if selected { c.mint } else { c.sky }, 13.0, FONT_BOLD)
+                    label(mut v, "path", title, if selected { c.mint } else { c.ink }, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                }
+                if i < 9 { v.on_click(stroke(('1' + i).to_u32())) }
+                else if selected { v.on_click(stroke(terminal.KEY_ENTER)) }
+                else { v.on_click(stroke(if i > p.picker_cursor { terminal.KEY_DOWN } else { terminal.KEY_UP })) }
+            }
+        }
+        footer_bar(mut v, "", "1–9 open   j/k select   Enter open   Esc cancel", c)
+    }
+}
+
+fn draw_peek_overlay(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let d = s.desk
+    if !d.peek_visible() || d.peek_split(d.cols) { return }
+    if !d.peek.picker.is_empty() {
+        draw_peek_picker(mut v, s, c)
+        return
+    }
+    let .Some(target) = d.peek.target else { return }
+    let (w, h, cols, _) = peek_overlay_dims(s)
+    let title = peek_header_text(d.peek, target, cols)
+    modal_frame(mut v, "file_peek", title, w, h, c) { mut v =>
+        peek_content(mut v, s, cols, false, c)
+    }
+}

@@ -1,0 +1,593 @@
+namespace kea_gui
+
+priv fn m3_demo() -> RoomView {
+    let room = kea.Room {
+        id: "r1", name: "orchard", visibility: "public",
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [
+            kea.Message { seq: 1, sender: "me", author: "local", ms: 1, body: "Inspect `src/demo.blood:2` and `README.md:1`" },
+            kea.Message { seq: 2, sender: "bee", author: "bee", ms: 2, body: "Ready for review." },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room), "/workspace/demo")
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "r1", name: .Some("orchard"), kind: "room", visibility: "public" },
+        kea.Channel { id: "r2", name: .Some("pears"), kind: "room", visibility: "private" },
+    ], "r1")
+    d.live.seed([
+        kea.Session {
+            id: "s-bee", handle: .Some("bee"), role: "peer", driver: "codex",
+            status: "idle", channel: .Some("r1"), cwd: "/workspace/demo",
+            auto_rotate_percent: .Some(80),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 48000, context_window: 100000, source: "exact" }),
+            active_checkpoint_id: .Some("ckpt-alpha-01"),
+            last_checkpoint_stats: .Some(kea.CheckpointStats {
+                checkpoint_id: "ckpt-alpha-01", seed_tokens: 3200, trigger: "auto",
+                brief_source: "digest", full_count: 4, stub_count: 2, folded_count: 3,
+                burst_folded_count: 1, pins_count: 2, digest_inlined: true,
+            }),
+        },
+        kea.Session {
+            id: "s-owl", handle: .Some("owl"), role: "peer", driver: "pi",
+            status: "stopped", channel: .Some("r1"), cwd: "/workspace/demo",
+        },
+    ], 1)
+    let s = RoomView { desk: move d }
+    m3_layout(mut s)
+    move s
+}
+
+priv fn m3_layout(mut s: RoomView) {
+    s.layout()
+    ask_layout(mut s)
+    peek_layout(mut s)
+    overlays_layout(mut s)
+}
+
+priv fn m3_draw(s: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed } {
+        let c = s.desk.cfg.active_theme_colors()
+        let stage = s.desk.stage(s.desk.cols)
+        v.stack("kea", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+            if s.desk.mode is .Ask || s.desk.quick_chat() {
+                draw_ask(mut v, s, c)
+            } else {
+                v.row("workspace", ui.Box.fill()) { mut v =>
+                    if s.left && !(stage is .Conversation) { channels(mut v, s, false, c) }
+                    v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+                        if s.desk.room is .Some(room) { conversation(mut v, s, room, c) }
+                    }
+                    if s.desk.peek_split(s.desk.cols) { draw_peek_split(mut v, s, c) }
+                    else if s.context { context(mut v, s, false, c) }
+                }
+            }
+            if s.desk.peek_visible() && !s.desk.peek_split(s.desk.cols) { draw_peek_overlay(mut v, s, c) }
+            if s.desk.colon.is_some() { draw_colon(mut v, s, c) }
+            if s.desk.compaction.inspector.is_some() { draw_checkpoint(mut v, s, c) }
+            if s.desk.approval.is_some() { draw_approval(mut v, s, c) }
+            if s.desk.reset.is_some() { draw_reset(mut v, s, c) }
+            if !(s.desk.runner.phase is .Closed) && s.desk.approval.is_none() { draw_ext_runner(mut v, s, c) }
+            if s.desk.line.is_some() { draw_command_line(mut v, s, c) }
+        }
+        bind_keyboard(mut v, s.desk)
+    }
+}
+
+priv fn m3_on(mut s: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let handled = false
+    match msg {
+        .Key(ev) => {
+            if s.desk.mode is .Ask || s.desk.quick_chat() || covered(s.desk) {
+                let intent = s.desk.key(ev)
+                s.plan(intent)
+                handled = true
+            }
+        }
+        .Paste(text) => {
+            if s.desk.mode is .Ask || s.desk.quick_chat() || covered(s.desk) {
+                let span = std.bytes.Span { off: 0, len: text.len().to_u32() }
+                let intent = s.desk.input(.Paste { span }, text)
+                s.plan(intent)
+                handled = true
+            }
+        }
+        _ => {}
+    }
+    if !handled {
+        provide { Clipboard.Demo } { on(mut s, move msg, mut cmds) }
+    }
+    if s.quit { cmds.quit(); return move cmds }
+    m3_layout(mut s)
+    cmds.focus(ui.key("kea"))
+    move cmds
+}
+
+priv fn m3_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, m3_draw)
+}
+
+priv fn m3_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, m3_draw, m3_on)
+}
+
+priv fn m3_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    w.prefer(.Instant)
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    m3_input(mut w, mut s, .Focus { id: ui.key("kea") })
+}
+
+priv fn m3_key(mut w: ui.Scene<Msg>, mut s: RoomView, code: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    m3_input(mut w, mut s, .Key { key: code, mods })
+}
+
+priv fn m3_find(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        let text = std.text.from_utf8_slice(decl.bytes[start..end]) ?? ""
+        if text == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn m3_contains(w: ui.Scene<Msg>, needle: str) -> bool {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        let text = std.text.from_utf8_slice(decl.bytes[start..end]) ?? ""
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn m3_click(mut w: ui.Scene<Msg>, mut s: RoomView, text: str) {
+    let .Some(i) = m3_find(w, text) else { assert false; return }
+    let rect = w.slab.shown.presented[i]
+    let x = rect.x + 4.0
+    let y = rect.y + 4.0
+    m3_input(mut w, mut s, .Down { x, y })
+    m3_input(mut w, mut s, .Up { x, y })
+}
+
+test "m3: quick ask renders floating window, workspace toggle, resize, docked channel ask, and quick chat" {
+    let s = m3_demo()
+    s.desk.ask.recent = [
+        kea.Channel { id: "q1", name: .Some("quick-demo"), visibility: "private", ephemeral: true, updated_ms: 5000 },
+    ]
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    // Open floating Quick Ask from Read mode
+    m3_key(mut w, mut s, .Char { ch: '?' }, ui.Mods { shift: true })
+    assert s.desk.mode is .Ask
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "kea / Ask")
+    assert m3_contains(w, "Private · 24h default")
+    assert m3_contains(w, "Recent chats")
+    assert m3_contains(w, "quick-demo")
+    assert m3_contains(w, "Include project")
+    assert m3_contains(w, "Alt+Shift+←→↑↓ resize")
+    assert m3_contains(w, "#orchard")
+
+    // Click Ctrl+R workspace toggle row
+    m3_click(mut w, mut s, "Include project")
+    assert s.desk.ask.workspace == "/workspace/demo"
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "[x]")
+
+    // Toggle fullscreen with Alt+M
+    m3_key(mut w, mut s, .Char { ch: 'm' }, ui.Mods { opt: true })
+    assert s.desk.ask.size.maximized
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Fullscreen")
+    assert !m3_contains(w, "#orchard")
+
+    // Restore floating, close with Esc
+    m3_key(mut w, mut s, .Char { ch: 'm' }, ui.Mods { opt: true })
+    assert !s.desk.ask.size.maximized
+    m3_key(mut w, mut s, .Escape)
+    assert s.desk.mode is .Read
+
+    // Channel-docked Ask alongside channels rail
+    let _ = s.desk.open_quick_channel()
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.mode is .Ask && s.desk.ask.surface is .Channel { .. }
+    assert m3_contains(w, "CHANNELS")
+    assert m3_contains(w, "Recent (24h)")
+    assert m3_contains(w, "Private · 24h")
+
+    // Floating Quick Chat conversation over parked room
+    let s2 = m3_demo()
+    let parked = s2.desk.room.clone()
+    s2.desk.ask.origin = .Some(.Read)
+    s2.desk.ask.parked = parked
+    s2.desk.room = .Some(kea.Room {
+        id: "ask-1", name: "quick-topic", visibility: "private", ephemeral: true,
+        messages: [kea.Message { seq: 1, sender: "me", author: "local", ms: 10, body: "Quick answer check" }],
+    })
+    s2.desk.mode = .Read
+    m3_layout(mut s2)
+    let w2 = ui.Scene.open<Msg>(256, s2.size.w, s2.size.h)
+    let sh2 = ui.FakeShell {}
+    m3_paint(mut w2, s2, mut sh2)
+    assert s2.desk.quick_chat()
+    assert m3_contains(w2, "quick-topic")
+    assert m3_contains(w2, "Quick answer check")
+    assert m3_contains(w2, "Private · 24h")
+    assert m3_contains(w2, "#orchard")
+}
+
+test "m3: file picker overlay and file peek split + overlay with syntax highlighting, diff and search" {
+    let s = m3_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    // Open multi-file picker
+    let targets: Vec<kea.FileTarget> = [
+        kea.FileTarget { path: "/workspace/demo/src/demo.blood", label: "src/demo.blood:L2", start_line: 2, end_line: 2 },
+        kea.FileTarget { path: "/workspace/demo/README.md", label: "README.md:L1", start_line: 1, end_line: 1 },
+    ]
+    s.desk.peek.open_picker(move targets)
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "File Peek")
+    assert m3_contains(w, "[1]") && m3_contains(w, "src/demo.blood:2")
+    assert m3_contains(w, "[2]") && m3_contains(w, "README.md:1")
+
+    // Click row [1] to open file target
+    m3_click(mut w, mut s, "[1]")
+    assert s.desk.peek.picker.is_empty() && s.desk.peek.loading
+    assert s.commands.len() == 1 && s.commands[0] is .LoadPeek { .. }
+    let ticket = s.desk.peek.ticket
+
+    // Load syntax-highlighted Blood source with diff hunk
+    let lines: Vec<str> = ["fn demo() -> u64 {", "    let value = 42", "}"]
+    let old_lines: Vec<str> = ["fn demo() -> u64 {", "    let value = 7", "}"]
+    let spans = kea.highlight_file("/workspace/demo/src/demo.blood", lines)
+    let diff_rows: Vec<kea.PeekDiffRow> = [
+        kea.PeekDiffRow { header: "@@ -1,3 +1,3 @@", source: 1 },
+        kea.PeekDiffRow { old: 1, new: 1, source: 1 },
+        kea.PeekDiffRow { old: 2, new: 0, source: 2 },
+        kea.PeekDiffRow { old: 0, new: 2, source: 2 },
+    ]
+    let old_spans = kea.highlight_file("/workspace/demo/src/demo.blood", old_lines)
+    let changes = kea.PeekDiff {
+        marks: [.None, .Modified, .None],
+        old_lines: move old_lines,
+        old_spans: move old_spans,
+        rows: move diff_rows,
+        hunks: [0],
+    }
+    let data = kea.FilePeekData {
+        source: "fn demo() -> u64 {\n    let value = 42\n}",
+        lines: move lines,
+        spans: move spans,
+        changes: move changes,
+    }
+    let _ = s.desk.apply(.PeekLoaded { ticket, data: move data }, 5)
+    m3_layout(mut s)
+    assert s.desk.peek_split(s.desk.cols)
+    assert s.desk.peek.page > 0
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "src/demo.blood:L2")
+    assert m3_contains(w, "let") && m3_contains(w, "42")
+    assert m3_contains(w, "d diff")
+
+    // Toggle diff mode with 'd'
+    m3_key(mut w, mut s, .Char { ch: 'd' })
+    assert s.desk.peek.diff_mode
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "@@ -1,3 +1,3 @@")
+    assert m3_contains(w, "7") && m3_contains(w, "42")
+
+    // Open in-file search with '/'
+    m3_key(mut w, mut s, .Char { ch: '/' })
+    assert s.desk.peek.searching
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Find in file")
+    m3_key(mut w, mut s, .Escape)
+    assert !s.desk.peek.searching
+
+    // Float to modal overlay with '|'
+    m3_key(mut w, mut s, .Char { ch: '|' }, ui.Mods { shift: true })
+    assert s.desk.peek.floating && !s.desk.peek_split(s.desk.cols)
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "src/demo.blood:L2")
+    assert m3_contains(w, "| split")
+
+    // Close peek with Esc
+    m3_key(mut w, mut s, .Escape)
+    assert !s.desk.peek.open
+}
+
+test "m3: command line palette renders choices, filters, and executes on click or Enter" {
+    let s = m3_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    // Open command palette with ':'
+    m3_key(mut w, mut s, .Char { ch: ':' }, ui.Mods { shift: true })
+    assert s.desk.line.is_some()
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Command palette")
+    assert m3_contains(w, ":bounce")
+    assert m3_contains(w, ":notes")
+
+    // Filter to unknown command to check amber notice
+    let bad: Vec<u32> = ['z', 'z', 'z']
+    for ch in bad { m3_key(mut w, mut s, .Char { ch }) }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Unknown command · try :help")
+
+    // Clear and filter to :notes, select and click active row
+    for _ in 0..3 { m3_key(mut w, mut s, .Backspace) }
+    let notes_word: Vec<u32> = ['n', 'o', 't', 'e', 's']
+    for ch in notes_word { m3_key(mut w, mut s, .Char { ch }) }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, ":notes")
+    m3_click(mut w, mut s, ":notes")
+    assert s.desk.line.is_none() && s.desk.mode is .Notes
+}
+
+test "m3: colon modal renders loading, confirmable page, diff review, choices, and y confirm" {
+    let s = m3_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    // Start colon task -> waiting state
+    let intent = s.desk.start_colon(.Bounce)
+    s.plan(intent)
+    let ticket = s.desk.colon_ticket
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, ": #orchard · r1")
+    assert m3_contains(w, "Loading…")
+
+    // Finish with confirmable page + detail diff + lang choices
+    let page = kea.ColonPage {
+        title: "Refresh prompts",
+        body: "Room prompts differ from defaults.\nReview changes before applying.",
+        detail: "+ Use crisp replies\n− Old stale prompt",
+        apply: .Some(.RefreshPrompts(kea.RoomPrompts {})),
+        choices: [kea.LangChoice { key: '1', label: "Janet", args: "channel janet" }],
+    }
+    let _ = s.desk.finish_colon(ticket, .Ok(move page))
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.colon is .Some(c) && c.shown
+    assert m3_contains(w, "Refresh prompts")
+    assert m3_contains(w, "1 Janet")
+    assert m3_contains(w, "y confirm")
+
+    // Click 'Enter changes' to inspect diff view
+    m3_click(mut w, mut s, "Enter changes")
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Review changes")
+    assert m3_contains(w, "+ Use crisp replies")
+    assert m3_contains(w, "− Old stale prompt")
+
+    // Esc back to summary, then click 'y confirm'
+    m3_key(mut w, mut s, .Escape)
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.colon is .Some(c2) && c2.shown && !c2.detail
+    m3_click(mut w, mut s, "y confirm")
+    assert s.desk.colon_pending != 0
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Applying…")
+}
+
+test "m3: approval modal renders options, codex kind nuance, confirm review, and clickable send" {
+    let s = m3_demo()
+    s.desk.live.agents[0].session.status = "waiting_permission"
+    s.desk.mode = .Context
+    s.desk.ctx.agent_id = "s-bee"
+    let target = kea.ApprovalTarget {
+        room: "r1", session: "s-bee", handle: "bee", driver: "codex", cwd: "/workspace/demo",
+    }
+    let reqs: Vec<kea.PermissionRequest> = [
+        kea.PermissionRequest {
+            request_id: "perm-1",
+            session_id: "s-bee",
+            title: "Run unit tests",
+            detail: .Some("blood test --filter demo"),
+            options: [
+                kea.PermissionOption { option_id: "accept_session", label: "Allow", kind: .Some("allow_always") },
+                kea.PermissionOption { option_id: "reject", label: "Deny", kind: .Some("reject_once") },
+            ],
+        },
+        kea.PermissionRequest {
+            request_id: "perm-2",
+            session_id: "s-bee",
+            title: "Write config",
+            detail: .None,
+            options: [kea.PermissionOption { option_id: "allow", label: "Allow once", kind: .None }],
+        },
+    ]
+    s.desk.approval = .Some(kea.Approval {
+        ticket: 1, target: move target, requests: move reqs, phase: .Choose, choice: .Some(0),
+    })
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    assert s.desk.approval is .Some(a) && a.shown
+    assert m3_contains(w, "Permission 1/2")
+    assert m3_contains(w, "@bee · codex · #orchard (r1)")
+    assert m3_contains(w, "Run unit tests")
+    assert m3_contains(w, "blood test --filter demo")
+    // Codex accept_session must not display allow_always
+    assert !m3_contains(w, "allow_always")
+
+    // Step to next request with ']' badge click
+    m3_click(mut w, mut s, "] next")
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Permission 2/2") && m3_contains(w, "Write config")
+
+    // Step back to first request, select option 0 and press Enter -> Confirm phase
+    m3_click(mut w, mut s, "[ prev")
+    m3_key(mut w, mut s, .Down)
+    m3_paint(mut w, s, mut sh)
+    m3_key(mut w, mut s, .Enter)
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.approval is .Some(a2) && a2.phase is .Confirm && a2.shown
+    assert m3_contains(w, "Confirm option 1/2")
+    assert m3_contains(w, "ID: \"accept_session\"")
+    assert m3_contains(w, "y send")
+
+    // Click 'y send' -> Sending phase
+    m3_click(mut w, mut s, "y send")
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.approval is .Some(a3) && a3.phase is .Sending
+    assert m3_contains(w, "Sending…")
+}
+
+test "m3: reset modal covers agent reset, peer removal, prune, room keep-notes toggle and typed reset" {
+    let s = m3_demo()
+    s.desk.mode = .Context
+    s.desk.ctx.agent_id = "s-bee"
+    s.desk.reset = .Some(kea.ResetPrompt {
+        request: kea.ResetRequest { room: "r1", target: .Agent { session: "s-bee", handle: "bee" } },
+        room_name: "orchard",
+    })
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    assert s.desk.reset is .Some(r) && r.shown
+    assert m3_contains(w, "Reset agent @bee?")
+    assert m3_contains(w, "Room messages and Notes stay.")
+    m3_click(mut w, mut s, "Esc cancel")
+    assert s.desk.reset.is_none()
+
+    // Room reset: toggle Keep Notes via click, type "reset", press Enter
+    s.desk.mode = .Config
+    let _ = s.desk.cfg.select_tab(.Room)
+    s.desk.reset = .Some(kea.ResetPrompt {
+        request: kea.ResetRequest { room: "r1", target: .Room { keep_notes: true } },
+        room_name: "orchard",
+    })
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Reset room #orchard?")
+    assert m3_contains(w, "[x] Keep Notes")
+
+    m3_click(mut w, mut s, "[x] Keep Notes")
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "[ ] Keep Notes · Notes will be erased")
+
+    let reset_word: Vec<u32> = ['r', 'e', 's', 'e', 't']
+    for ch in reset_word { m3_key(mut w, mut s, .Char { ch }) }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Type reset then Enter: reset_")
+    m3_key(mut w, mut s, .Enter)
+    assert s.desk.reset is .Some(r2) && r2.pending
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Reset pending…")
+}
+
+test "m3: checkpoint inspector renders agent stats and stages earlier room cap" {
+    let s = m3_demo()
+    s.desk.extensions.compaction = true
+    let _ = s.desk.open_checkpoint()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    // Read-only before rotation owner is ready
+    assert s.desk.compaction.inspector is .Some(p0) && !p0.shown
+    assert m3_contains(w, "Cant default · read only")
+
+    // Enable rotation ownership in this window
+    s.desk.rotation_ready = true
+    s.desk.projects.mount = .Ready
+    m3_layout(mut s)
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.compaction.inspector is .Some(p) && p.shown
+    assert m3_contains(w, "CHECKPOINT · 1/1 · #orchard")
+    assert m3_contains(w, "@bee")
+    assert m3_contains(w, "48000/100000 · exact")
+    assert m3_contains(w, "ckpt-alpha-01")
+    assert m3_contains(w, "Seed 3200 tokens · auto · digest")
+    assert m3_contains(w, "Room cap  Cant default")
+
+    // Click '- 5%' to stage 75%, then click 'Enter apply'
+    m3_click(mut w, mut s, "- 5%")
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Room cap  Cant default → 75%")
+    m3_click(mut w, mut s, "Enter apply")
+    m3_paint(mut w, s, mut sh)
+    assert s.desk.compaction.earlier("r1") == .Some(75)
+    assert m3_contains(w, "Room cap  75%")
+
+    // Reset cap back to default with 'r default' + Enter
+    m3_click(mut w, mut s, "r default")
+    m3_paint(mut w, s, mut sh)
+    m3_key(mut w, mut s, .Enter)
+    assert s.desk.compaction.earlier("r1").is_none()
+}
+
+test "m3: extension runner renders loading, ready text, overlay panel, and full-page styled PanelView" {
+    let s = m3_demo()
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    m3_start(mut w, mut s, mut sh)
+
+    // Loading state
+    s.desk.runner = kea.ExtRunner { phase: .Loading, name: "counter" }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Loading counter…")
+
+    // Ready simple text state with clickable actions
+    s.desk.runner = kea.ExtRunner { phase: .Ready, name: "counter", text: "Count: 7", notice: "" }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "counter") && m3_contains(w, "Count: 7") && m3_contains(w, "n next")
+    m3_click(mut w, mut s, "Esc close")
+    assert s.desk.runner.phase is .Closed
+
+    // Overlay PanelView with all 7 LineTone variants
+    let overlay_json = r#"{"title":"Demo overlay","subtitle":"Pick an item","lines":[{"text":"Normal row","tone":"Normal"},{"text":"Dim row","tone":"Dim"},{"text":"Accent row","tone":"Accent"},{"text":"Ok row","tone":"Ok"},{"text":"Warn row","tone":"Warn"},{"text":"Err row","tone":"Err"},{"text":"Selected row","tone":"Selected"}],"footer":"Esc close","can_back":false,"full_page":false}"#
+    s.desk.runner = kea.ExtRunner {
+        phase: .Ready,
+        name: "demo-panel",
+        panel: .Some(std.json.decode(overlay_json)?),
+    }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Demo overlay") && m3_contains(w, "Pick an item")
+    for label in ["Normal row", "Dim row", "Accent row", "Ok row", "Warn row", "Err row", "Selected row"] {
+        assert m3_contains(w, label)
+    }
+
+    // Full-page PanelView with can_back + Ctrl+C close + notice override
+    let page_json = r#"{"title":"Full page ext","subtitle":"Live board","lines":[{"text":"Header accent","tone":"Accent"},{"text":"Active item","tone":"Selected"},{"text":"Passing check","tone":"Ok"},{"text":"Warning check","tone":"Warn"},{"text":"Failing check","tone":"Err"}],"footer":"Esc back","can_back":true,"full_page":true}"#
+    s.desk.runner = kea.ExtRunner {
+        phase: .Ready,
+        name: "full-panel",
+        panel: .Some(std.json.decode(page_json)?),
+    }
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Full page ext") && m3_contains(w, "Live board")
+    assert m3_contains(w, "Header accent") && m3_contains(w, "Active item")
+    assert m3_contains(w, "Esc back  ·  Ctrl+C close")
+    let c = s.desk.cfg.active_theme_colors()
+    let .Some(acc) = m3_find(w, "Header accent") else { assert false; return }
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[acc].to_u64()].color == .Some(rgb(c.sky))
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[acc].to_u64()].font.face == FONT_BOLD
+    let .Some(err_node) = m3_find(w, "Failing check") else { assert false; return }
+    assert w.slab.v.decl.styles[w.slab.v.decl.style[err_node].to_u64()].color == .Some(rgb(c.rose))
+
+    // Notice overrides footer
+    s.desk.runner.notice = "Saved changes"
+    m3_paint(mut w, s, mut sh)
+    assert m3_contains(w, "Saved changes")
+}

@@ -7,7 +7,7 @@ struct CheckpointInspector {
     shown: bool = false,
 }
 
-priv fn Desk.checkpoint_agents(d: Desk, room: str) -> Vec<u64> {
+fn Desk.checkpoint_agents(d: Desk, room: str) -> Vec<u64> {
     let agents = d.ctx.room_agents(d.live, room)
     agents.retain { i => d.live.agents[i].session.status != "stopped" }
     move agents
@@ -121,7 +121,7 @@ priv fn checkpoint_detail(mut v: tui.View<Intent>, a: AgentState, width: u64) ne
     checkpoint_row(mut v, "Burst ${stats.burst_folded_count} · pins ${stats.pins_count} · digest $digest", soft())
 }
 
-priv fn cap_label(cap: Option<u64>) -> str {
+fn cap_label(cap: Option<u64>) -> str {
     if cap is .Some(n) { "$n%" } else { "Cant default" }
 }
 

@@ -1,0 +1,652 @@
+namespace kea_gui
+
+priv fn colon_modal_dims(s: RoomView) -> (f32, f32, u64, u64) {
+    let w = std.num.min(720.0f32, std.num.max(64.0f32, s.size.w - 24.0))
+    let h = std.num.min(520.0f32, std.num.max(64.0f32, s.size.h - 24.0))
+    let cols = std.num.max(1.0f32, (w - 40.0) / s.cell).to_u64()
+    let rows = std.num.max(1.0f32, (h - 92.0) / LINE).to_u64()
+    (w, h, cols, rows)
+}
+
+priv fn approval_modal_dims(s: RoomView) -> (f32, f32, u64, u64) {
+    let w = std.num.min(740.0f32, std.num.max(64.0f32, s.size.w - 24.0))
+    let h = std.num.min(540.0f32, std.num.max(64.0f32, s.size.h - 24.0))
+    let cols = std.num.max(1.0f32, (w - 40.0) / s.cell).to_u64()
+    let rows = std.num.max(1.0f32, (h - 92.0) / LINE).to_u64()
+    (w, h, cols, rows)
+}
+
+priv fn reset_minimum_cols(p: kea.ResetPrompt) -> u64 {
+    let minimum = 43u64
+    if p.request.target is .PruneStopped { sessions } {
+        minimum = std.num.max(minimum, "Remove ${kea.stopped_peers_label(sessions.len())} permanently?".len() + 2)
+        minimum = std.num.max(minimum, p.room_name.str_width() + 3)
+        minimum = std.num.max(minimum, p.request.room.str_width() + 2)
+    }
+    if p.request.target is .Remove { session, handle } {
+        minimum = std.num.max(minimum, handle.str_width() + "Remove peer @?".len() + 2)
+        minimum = std.num.max(minimum, p.room_name.str_width() + 3)
+        minimum = std.num.max(minimum, session.str_width() + "Session: ".len() + 2)
+    }
+    minimum
+}
+
+fn overlays_layout(mut s: RoomView) {
+    let cols = (s.size.w / s.cell).to_u16()
+    let rows = (s.size.h / LINE).to_u16()
+    s.desk.cols = cols
+    s.desk.rows = rows
+
+    if std.mem.replace(mut s.desk.colon, .None) is .Some(r) {
+        r.shown = false
+        let (_, _, width, avail_rows) = colon_modal_dims(s)
+        if width >= 38 && avail_rows >= 6 && r.state is .Page(p) {
+            let text = if r.detail { terminal.sanitize(p.detail) } else { terminal.sanitize(p.body) }
+            let keys = ""
+            for choice in p.choices {
+                if !keys.is_empty() { keys.push("   ") }
+                std.text.push_scalar(mut keys, choice.key)
+                keys.push(" ${choice.label}")
+            }
+            let choices = if keys.is_empty() { Vec.new<kea.WrapLine>() } else { kea.wrap_editor_lines(keys, width) }
+            let height = avail_rows.saturating_sub(3 + choices.len())
+            if height >= 3 {
+                let lines = kea.wrap_editor_lines(text, width)
+                r.page = height - 1
+                r.max_scroll = lines.len().saturating_sub(height)
+                r.scroll = std.num.min(r.scroll, r.max_scroll)
+                r.shown = !r.detail && !s.desk.confirm_quit
+            }
+        }
+        s.desk.colon = .Some(move r)
+    }
+
+    if std.mem.replace(mut s.desk.approval, .None) is .Some(a) {
+        a.shown = false
+        a.max_scroll = 0
+        a.page = 1
+        let (_, _, width, avail_rows) = approval_modal_dims(s)
+        let t = a.target
+        let who = if t.handle.is_empty() { t.session.clone() } else { "@${t.handle}" }
+        let room = if s.desk.room is .Some(r) && r.id == t.room { "#${r.name} (${t.room})" } else { t.room.clone() }
+        let scope = "${terminal.sanitize_visible(who)} · ${terminal.sanitize_visible(t.driver)} · ${terminal.sanitize_visible(room)}\nSession cwd: ${terminal.sanitize_visible(t.cwd)}"
+        let context = kea.wrap_editor_lines(scope, width)
+        let remaining = avail_rows.saturating_sub(1 + context.len())
+        if width >= 36 && remaining >= 5 && a.phase is .Choose | .Confirm && a.index < a.requests.len() {
+            let r = a.requests[a.index]
+            let confirm = a.phase is .Confirm
+            let choice = a.choice ?? r.options.len()
+            let valid = choice < r.options.len()
+            if !confirm || valid {
+                let review = if confirm { kea.approval_review(a.target.driver, r.options[choice]) } else { "" }
+                let lines = kea.wrap_editor_lines(review, width)
+                let two = !confirm && width < 68
+                let available = remaining.saturating_sub(if two { 3u64 } else { 2u64 })
+                let count = if confirm { lines.len() } else { std.num.min(r.options.len(), available / 2) }
+                if count < available {
+                    let text = terminal.sanitize(r.title)
+                    if r.detail is .Some(detail) && !detail.is_empty() { text.push("\n${terminal.sanitize(detail)}") }
+                    let body = kea.wrap_editor_lines(text, width)
+                    let height = available - count
+                    a.page = std.num.max(1u64, height.saturating_sub(1))
+                    a.max_scroll = body.len().saturating_sub(height)
+                    a.scroll = std.num.min(a.scroll, a.max_scroll)
+                    a.shown = valid && count > 0 && !s.desk.confirm_quit
+                }
+            }
+        }
+        s.desk.approval = .Some(move a)
+    }
+
+    if std.mem.replace(mut s.desk.reset, .None) is .Some(p) {
+        let minimum = reset_minimum_cols(p)
+        let need_rows = if p.request.target is .Room { .. } { 13u16 } else { 10u16 }
+        let avail_cols = std.num.max(0.0f32, (s.size.w - 56.0) / s.cell).to_u64()
+        p.shown = avail_cols >= minimum && rows >= need_rows && !p.pending && !s.desk.confirm_quit
+        s.desk.reset = .Some(move p)
+    }
+
+    if std.mem.replace(mut s.desk.compaction.inspector, .None) is .Some(p) {
+        if s.desk.room is .Some(room) && room.id == p.room && s.desk.compaction_ready() {
+            let agents = s.desk.checkpoint_agents(room.id)
+            let row = for i in 0..agents.len() {
+                if s.desk.live.agents[agents[i]].session.id == p.agent { break i }
+            } else { 0u64 }
+            p.agent = if agents.is_empty() { "" } else { s.desk.live.agents[agents[row]].session.id.clone() }
+            let fits = cols >= 43 && rows >= 12
+            p.shown = fits && s.desk.can_set_rotation() && !s.desk.confirm_quit
+        } else {
+            p.shown = false
+        }
+        s.desk.compaction.inspector = .Some(move p)
+    }
+}
+
+fn draw_command_line(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let .Some(line) = s.desk.line else { return }
+    let d = s.desk
+    let query = line.query()
+    let room = d.mode is .Read
+    let items = d.command_choices(query)
+    let count = items.len()
+    let cursor = line.selected ?? 0
+    let visible = std.num.min(count, 11u64)
+    let first = page_start(cursor, count, visible)
+    let modal_w = std.num.min(640.0f32, s.size.w - 24.0)
+    let modal_h = std.num.min(148.0 + visible.to_f32() * 30.0, s.size.h - 24.0)
+    let input_cols = std.num.max(12.0f32, (modal_w - 76.0) / s.cell).to_u64()
+    let hint = if !line.notice.is_empty() { line.notice.clone() }
+        else if count > 0 { "↑↓ select   Tab complete   Enter run   Esc cancel" }
+        else if query.starts_with("book ") { "Unknown chapter · try :book for the list" }
+        else if !room { "Home: :book · :lang default · :help · :quit" }
+        else if query.starts_with("ext ") { "Unknown extension · :ext to browse" }
+        else if query.starts_with("lang ") { "Try :lang then Tab for options" }
+        else { "Unknown command · try :help" }
+
+    modal_frame(mut v, "command_line", if room { "Command palette" } else { "Home commands" }, modal_w, modal_h, c) { mut v =>
+        v.row("cmd_input_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "colon_prefix", ":", c.mint, 16.0, FONT_BOLD)
+            text_box_view(mut v, "command", line.editor, if room { "Room command" } else { "Home command" }, true, false, c, input_cols)
+        }
+        v.col("cmd_choices", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            for i in first..std.num.min(first + visible, count) {
+                let item = items[i]
+                let active = line.selected == .Some(i) || (line.selected.is_none() && item.name == query)
+                list_row(mut v, "cmd$i", active, 28.0, c) { mut v =>
+                    label(mut v, "name", ":${item.name}", if active { c.mint } else { c.sky }, 13.0, if active { FONT_BOLD } else { FONT_REGULAR })
+                    label(mut v, "hint", item.hint, if active { c.ink } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
+                }
+                if active { v.on_click(stroke(terminal.KEY_ENTER)) }
+                else { v.on_click(stroke(if i > cursor { terminal.KEY_DOWN } else { terminal.KEY_UP })) }
+            }
+        }
+        footer_bar(mut v, if count == 0 || !line.notice.is_empty() { hint } else { "" }, hint, c)
+    }
+}
+
+fn draw_colon(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let .Some(r) = s.desk.colon else { return }
+    let d = s.desk
+    let (w, h, width, avail_rows) = colon_modal_dims(s)
+    let scope = if r.target.room.is_empty() { "Home" }
+        else if d.room is .Some(room) && room.id == r.target.room { "#${room.name} · ${room.id}" }
+        else { r.target.room.clone() }
+    modal_frame(mut v, "colon", ": ${terminal.sanitize_visible(scope)}", w, h, c) { mut v =>
+        if width < 38 || avail_rows < 6 {
+            label(mut v, "small", "Enlarge window · Esc back", c.amber, 14.0, FONT_BOLD)
+            footer_bar(mut v, "", "Esc back", c)
+            return
+        }
+        if r.state is .Page(p) {
+            let confirming = !r.detail && p.apply.is_some()
+            let title = if r.detail { "Review changes" } else { terminal.sanitize_visible(p.title) }
+            let text = if r.detail { terminal.sanitize(p.detail) } else { terminal.sanitize(p.body) }
+            let lines = kea.wrap_editor_lines(text, width)
+            let body_h = std.num.max(3u64, avail_rows.saturating_sub(if p.choices.is_empty() { 3u64 } else { 5u64 }))
+            let scroll = std.num.min(r.scroll, lines.len().saturating_sub(body_h))
+            let end = std.num.min(scroll + body_h, lines.len())
+            let range = if lines.len() > body_h { "${scroll + 1}–$end/${lines.len()} · " } else { "" }
+            label(mut v, "page_title", "$range$title", if confirming { c.amber } else { c.mint }, 14.0, FONT_BOLD)
+            v.col("colon_body", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 6.0), style: fill(mut v, c.base) }) { mut v =>
+                for i in scroll..end {
+                    let ln = lines[i]
+                    let line = text[ln.start..ln.end]
+                    let ink = if r.detail && line.starts_with("+ ") { c.mint }
+                        else if r.detail && line.starts_with("− ") { c.rose }
+                        else if i == 0 { c.sky } else { c.ink }
+                    label(mut v, "ln$i", line, ink, 13.0)
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+                match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_DOWN } else { terminal.KEY_UP })), _ => .Pass }
+            }
+            if !p.choices.is_empty() && !r.detail {
+                v.row("colon_choices", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    for i in 0..p.choices.len() {
+                        let choice = p.choices[i]
+                        let key_str = ""
+                        std.text.push_scalar(mut key_str, choice.key)
+                        badge(mut v, "choice$i", "$key_str ${choice.label}", c.mint, c.base)
+                        v.on_click(stroke(choice.key))
+                    }
+                }
+            }
+            if confirming {
+                v.row("colon_actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if !p.detail.is_empty() {
+                        badge(mut v, "review_diff", "Enter changes", c.sky, c.base)
+                        v.on_click(stroke(terminal.KEY_ENTER))
+                    }
+                    badge(mut v, "confirm", "y confirm", c.amber, c.base)
+                    v.on_click(stroke('y'))
+                    badge(mut v, "cancel", "Esc cancel", c.soft, c.base)
+                    v.on_click(stroke(terminal.KEY_ESCAPE))
+                }
+            }
+            let hints = if r.detail { "↑↓ PgUp/Dn scroll   Esc summary" }
+                else if confirming && !p.detail.is_empty() { "Enter changes   y confirm   Esc cancel" }
+                else if confirming { "y confirm   ↑↓ scroll   Esc cancel" }
+                else { "↑↓ scroll   Esc close" }
+            footer_bar(mut v, if confirming { hints } else { "" }, hints, c)
+        } else if d.colon_pending != 0 {
+            label(mut v, "applying", "Applying…", c.amber, 14.0, FONT_BOLD)
+            footer_bar(mut v, "Applying…   Esc hide", "Esc hide", c)
+        } else {
+            label(mut v, "loading", "Loading…", c.soft, 14.0)
+            footer_bar(mut v, "", "Esc cancel", c)
+        }
+    }
+}
+
+fn draw_approval(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let .Some(a) = s.desk.approval else { return }
+    let d = s.desk
+    let (w, h, width, avail_rows) = approval_modal_dims(s)
+    let t = a.target
+    let who = if t.handle.is_empty() { t.session.clone() } else { "@${t.handle}" }
+    let room = if d.room is .Some(r) && r.id == t.room { "#${r.name} (${t.room})" } else { t.room.clone() }
+    let status = if a.phase is .Loading { "Loading…" }
+        else if a.phase is .Sending { "Sending…" }
+        else { "${a.index + 1}/${a.requests.len()}" }
+
+    modal_frame(mut v, "approval", "Permission $status", w, h, c) { mut v =>
+        label(mut v, "scope", "${terminal.sanitize_visible(who)} · ${terminal.sanitize_visible(t.driver)} · ${terminal.sanitize_visible(room)}", c.ink, 13.0, FONT_BOLD)
+        label(mut v, "cwd", "Session cwd: ${terminal.sanitize_visible(t.cwd)}", c.soft, 12.0)
+        if width < 36 || avail_rows < 6 {
+            label(mut v, "small", "Enlarge window to review", c.amber, 14.0, FONT_BOLD)
+            if !(a.phase is .Sending) { footer_bar(mut v, "", "Esc back", c) }
+            return
+        }
+        if a.phase is .Loading {
+            label(mut v, "loading", "Loading pending permissions…", c.soft, 14.0)
+            footer_bar(mut v, "", "Esc back", c)
+            return
+        }
+        if a.phase is .Sending {
+            label(mut v, "sending", "Sending decision…", c.amber, 14.0, FONT_BOLD)
+            return
+        }
+        if a.index >= a.requests.len() {
+            label(mut v, "none", "No request · Esc back", c.soft, 14.0)
+            footer_bar(mut v, "", "Esc back", c)
+            return
+        }
+        let req = a.requests[a.index]
+        let confirm = a.phase is .Confirm
+        let choice = a.choice ?? req.options.len()
+        let valid = choice < req.options.len()
+        if confirm && !valid {
+            label(mut v, "invalid", "No option selected · Esc back", c.amber, 14.0)
+            footer_bar(mut v, "", "Esc back", c)
+            return
+        }
+        let text = terminal.sanitize(req.title)
+        let title_end = text.len()
+        if req.detail is .Some(detail) && !detail.is_empty() { text.push("\n${terminal.sanitize(detail)}") }
+        let body = kea.wrap_editor_lines(text, width)
+        let detail_rows = std.num.max(3u64, avail_rows / 2)
+        let scroll = std.num.min(a.scroll, body.len().saturating_sub(detail_rows))
+        let end = std.num.min(body.len(), scroll + detail_rows)
+
+        v.col("req_detail", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 6.0), style: fill(mut v, c.base) }) { mut v =>
+            for i in scroll..end {
+                let ln = body[i]
+                let is_title = ln.start <= title_end
+                label(mut v, "d$i", text[ln.start..ln.end], if is_title { c.sky } else { c.ink }, 13.0, if is_title { FONT_BOLD } else { FONT_REGULAR })
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            match ev.kind { .Wheel { dy, .. } => .Send(stroke(if dy > 0.0 { terminal.KEY_PAGE_DOWN } else { terminal.KEY_PAGE_UP })), _ => .Pass }
+        }
+
+        let position = if valid { "${choice + 1}/${req.options.len()}" } else { "${req.options.len()}" }
+        let heading = if confirm { "Confirm option $position" } else if req.options.is_empty() { "No options offered" } else { "Options  $position" }
+        let range = if a.max_scroll > 0 { "  ·  ${scroll + 1}–$end/${body.len()}" } else { "" }
+        v.row("opt_header", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            label(mut v, "heading", "$heading$range", if confirm { c.amber } else { c.lavender }, 13.0, FONT_BOLD, .Fill)
+            if !confirm && a.requests.len() > 1 {
+                badge(mut v, "prev_req", "[ prev", c.sky, c.base)
+                v.on_click(stroke('['))
+                badge(mut v, "next_req", "] next", c.sky, c.base)
+                v.on_click(stroke(']'))
+            }
+        }
+
+        if confirm {
+            let review = kea.approval_review(a.target.driver, req.options[choice])
+            let review_lines = kea.wrap_editor_lines(review, width)
+            v.col("review_box", ui.Box { pad: ui.Insets.all(8.0), gap: 2.0, style: fill(mut v, c.highlight) }) { mut v =>
+                for i in 0..review_lines.len() {
+                    let ln = review_lines[i]
+                    label(mut v, "r$i", review[ln.start..ln.end], c.ink, 13.0, FONT_BOLD)
+                }
+            }
+            v.row("confirm_actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                badge(mut v, "send", "y send", c.amber, c.base)
+                v.on_click(stroke('y'))
+                badge(mut v, "back", "Esc back", c.soft, c.base)
+                v.on_click(stroke(terminal.KEY_ESCAPE))
+            }
+            footer_bar(mut v, "y send   PgUp/Dn details   Esc back", "y send   PgUp/Dn details   Esc back", c)
+        } else {
+            let opt_count = std.num.min(req.options.len(), 6u64)
+            let start = page_start(if valid { choice } else { 0u64 }, req.options.len(), opt_count)
+            v.col("options", ui.Box { gap: 2.0 }) { mut v =>
+                for i in start..std.num.min(start + opt_count, req.options.len()) {
+                    let item = req.options[i]
+                    let current = a.choice == .Some(i)
+                    let lbl = terminal.sanitize_visible(item.label)
+                    let id = terminal.sanitize_visible(item.option_id)
+                    let kind = terminal.sanitize_visible(kea.approval_kind(a.target.driver, item))
+                    let hint = if kind.is_empty() || kind == id { id } else { "$id  ·  $kind" }
+                    let row_text = ui.tokens.fit("$lbl  ·  $hint", width.saturating_sub(4), .Middle)
+                    list_row(mut v, "opt$i", current, 26.0, c) { mut v =>
+                        label(mut v, "mark", if current { "›" } else { " " }, if current { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+                        label(mut v, "row", row_text, if current { c.mint } else { c.ink }, 13.0, if current { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                    }
+                    if current { v.on_click(stroke(terminal.KEY_ENTER)) }
+                    else if !valid || i > choice { v.on_click(stroke(terminal.KEY_DOWN)) }
+                    else { v.on_click(stroke(terminal.KEY_UP)) }
+                }
+            }
+            footer_bar(mut v, "", "[ ] request   PgUp/Dn details   j/k choose   Enter review   Esc back", c)
+        }
+    }
+}
+
+fn draw_reset(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let .Some(p) = s.desk.reset else { return }
+    let removing = p.request.target.removing()
+    let minimum = reset_minimum_cols(p)
+    let want_cols = std.num.max(minimum, 56u64)
+    let w = std.num.min(s.size.w - 24.0, want_cols.to_f32() * s.cell + 40.0)
+    let h = if p.request.target is .Room { .. } { 390.0f32 } else { 310.0f32 }
+    let heading = match p.request.target {
+        .Agent { handle, .. } => "Reset agent @$handle?",
+        .PruneStopped { sessions } => "Remove ${kea.stopped_peers_label(sessions.len())} permanently?",
+        .Remove { handle, .. } => "Remove peer @$handle?",
+        .Room { .. } => "Reset room #${p.room_name}?",
+    }
+
+    modal_frame(mut v, "reset", heading, w, h, c) { mut v =>
+        if p.pending {
+            label(mut v, "pending", if removing { "Removal pending…" } else { "Reset pending…" }, c.amber, 14.0, FONT_BOLD)
+            label(mut v, "note", "Ctrl+C quit · does not cancel", c.ink, 13.0)
+            return
+        }
+        if !p.shown {
+            label(mut v, "small", if removing { "Enlarge to remove" } else { "Enlarge to reset" }, c.amber, 14.0, FONT_BOLD)
+            footer_bar(mut v, "", "Esc cancel", c)
+            return
+        }
+        match p.request.target {
+            .Agent { session, .. } => {
+                label(mut v, "sub", "#${p.room_name} · $session", c.soft, 13.0)
+                label(mut v, "l1", "Erases this agent's local turn history, context, transcript and watches.", c.ink, 13.0)
+                label(mut v, "l2", "The agent will hibernate.", c.ink, 13.0)
+                label(mut v, "keep", "Room messages and Notes stay.", c.mint, 13.0)
+                label(mut v, "warn", "Cannot be undone.", c.amber, 13.0, FONT_BOLD)
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    badge(mut v, "confirm", "y reset agent", c.amber, c.base)
+                    v.on_click(stroke('y'))
+                    badge(mut v, "cancel", "Esc cancel", c.soft, c.base)
+                    v.on_click(stroke(terminal.KEY_ESCAPE))
+                }
+                footer_bar(mut v, "", "y reset agent    Esc cancel", c)
+            }
+            .PruneStopped { .. } => {
+                label(mut v, "room", "#${p.room_name}", c.ink, 13.0, FONT_BOLD)
+                label(mut v, "id", p.request.room, c.soft, 12.0)
+                label(mut v, "l1", "Deletes their sessions, history and peer-owned bindings.", c.ink, 13.0)
+                label(mut v, "keep", "Room chat, Notes and room/* stay.", c.mint, 13.0)
+                label(mut v, "warn", "Cannot be undone.", c.amber, 13.0, FONT_BOLD)
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    badge(mut v, "confirm", "y prune", c.amber, c.base)
+                    v.on_click(stroke('y'))
+                    badge(mut v, "cancel", "Esc cancel", c.soft, c.base)
+                    v.on_click(stroke(terminal.KEY_ESCAPE))
+                }
+                footer_bar(mut v, "", "y prune    Esc cancel", c)
+            }
+            .Remove { session, .. } => {
+                label(mut v, "room", "#${p.room_name}", c.ink, 13.0, FONT_BOLD)
+                label(mut v, "sess", "Session: $session", c.soft, 12.0)
+                label(mut v, "l1", "Permanently deletes this session, its history and peer-owned bindings.", c.ink, 13.0)
+                label(mut v, "keep", "Room chat, Notes and room/* stay.", c.mint, 13.0)
+                label(mut v, "warn", "Cannot be undone.", c.amber, 13.0, FONT_BOLD)
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    badge(mut v, "confirm", "y remove peer", c.amber, c.base)
+                    v.on_click(stroke('y'))
+                    badge(mut v, "cancel", "Esc cancel", c.soft, c.base)
+                    v.on_click(stroke(terminal.KEY_ESCAPE))
+                }
+                footer_bar(mut v, "", "y remove peer    Esc cancel", c)
+            }
+            .Room { keep_notes } => {
+                label(mut v, "id", p.request.room, c.soft, 12.0)
+                label(mut v, "l1", "Erases chat, Room Env, docs and imports.", c.ink, 13.0)
+                label(mut v, "l2", "Clears agent history and context.", c.ink, 13.0)
+                label(mut v, "l3", "With a steward: removes all peers. Otherwise: removes stopped agents only.", c.ink, 13.0)
+                label(mut v, "l4", "Room and attached folders stay.", c.soft, 13.0)
+                let keep = if keep_notes { "[x] Keep Notes" } else { "[ ] Keep Notes · Notes will be erased" }
+                v.row("keep_toggle", ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                    label(mut v, "keep", keep, if keep_notes { c.mint } else { c.amber }, 13.0, FONT_BOLD)
+                }
+                v.on_click(stroke(' '))
+                label(mut v, "warn", "Cannot be undone.", c.amber, 13.0, FONT_BOLD)
+                label(mut v, "typed", "Type reset then Enter: ${p.typed}_", c.ink, 14.0, FONT_BOLD)
+                footer_bar(mut v, "", "Space toggle    Enter confirm    Esc cancel", c)
+            }
+        }
+    }
+}
+
+priv fn checkpoint_detail_view(mut v: ui.View<Msg>, a: kea.AgentState, width: u64, c: kea.ThemeColors) {
+    let sess = a.session
+    v.col("cp_detail", ui.Box { pad: ui.Insets.all(10.0), gap: 3.0, style: fill(mut v, c.base) }) { mut v =>
+        if sess.context_usage is .Some(u) && sess.effective_window() > 0 {
+            let source = if u.source == "exact" { "exact" } else if u.source == "estimated" { "estimated" } else { "source unknown" }
+            label(mut v, "ctx", "Context  ${u.used_tokens}/${sess.effective_window()} · $source", c.ink, 13.0, FONT_BOLD)
+        } else {
+            label(mut v, "ctx", "Context unavailable", c.soft, 13.0, FONT_BOLD)
+        }
+        let native = if sess.auto_rotate_percent is .Some(n) { "$n%" } else { "off" }
+        let effective = if a.compaction is .Some(r) && r.plan.limit is .Some(n) { " · effective $n%" } else { "" }
+        label(mut v, "drv", "Driver   $native$effective", c.soft, 12.0)
+        let active = sess.active_checkpoint_id ?? "—"
+        label(mut v, "act", "Active   ${ui.tokens.fit(kea.clean_one_line(active), width.saturating_sub(11), .Middle)}", c.sky, 12.0)
+        if sess.last_checkpoint_stats is .Some(stats) {
+            let last = ui.tokens.fit(kea.clean_one_line(stats.checkpoint_id), width.saturating_sub(11), .Middle)
+            label(mut v, "last", "Last     $last", c.sky, 12.0)
+            label(mut v, "seed", "Seed ${stats.seed_tokens} tokens · ${kea.clean_one_line(stats.trigger)} · ${kea.clean_one_line(stats.brief_source)}", c.ink, 12.0)
+            label(mut v, "counts", "Full ${stats.full_count} · stub ${stats.stub_count} · folded ${stats.folded_count}", c.soft, 12.0)
+            let digest = if stats.digest_inlined { "inline" } else { "not inline" }
+            label(mut v, "burst", "Burst ${stats.burst_folded_count} · pins ${stats.pins_count} · digest $digest", c.soft, 12.0)
+        } else {
+            label(mut v, "nostats", "No checkpoint statistics yet", c.soft, 12.0)
+        }
+    }
+}
+
+fn draw_checkpoint(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let .Some(p) = s.desk.compaction.inspector else { return }
+    let d = s.desk
+    let .Some(room) = d.room else { return }
+    if room.id != p.room || !d.compaction_ready() { return }
+    let agents = d.checkpoint_agents(room.id)
+    let n = agents.len()
+    let row = for i in 0..n {
+        if d.live.agents[agents[i]].session.id == p.agent { break i }
+    } else { 0u64 }
+    let pos = if n == 0 { "0" } else { "${row + 1}/$n" }
+    let w = std.num.min(700.0f32, s.size.w - 24.0)
+    let h = std.num.min(520.0f32, s.size.h - 24.0)
+    let width = std.num.max(30.0f32, (w - 40.0) / s.cell).to_u64()
+
+    modal_frame(mut v, "checkpoint", "CHECKPOINT · $pos · #${kea.clean_one_line(room.name)}", w, h, c) { mut v =>
+        if d.cols < 43 || d.rows < 12 {
+            label(mut v, "small", "Enlarge window · Esc back", c.amber, 14.0, FONT_BOLD)
+            footer_bar(mut v, "", "Esc back", c)
+            return
+        }
+        let visible = std.num.min(n, 6u64)
+        let top = page_start(row, n, visible)
+        v.col("cp_agents", ui.Box { gap: 2.0 }) { mut v =>
+            for i in top..std.num.min(top + visible, n) {
+                let a = d.live.agents[agents[i]]
+                let selected = i == row
+                let color = if a.compaction is .Some(r) {
+                    provide { kea.ActiveTheme.With(c) } { kea.pressure_color(r) }
+                } else { c.soft }
+                let state = if a.compaction is .Some(r) { "  ${kea.pressure_label(r)}" } else { "" }
+                let badge_text = "${kea.context_percent(a.session)}$state"
+                list_row(mut v, "cpa$i", selected, 26.0, c) { mut v =>
+                    label(mut v, "lead", if selected { "›" } else { " " }, if selected { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+                    label(mut v, "name", "@${kea.agent_handle(a.session)}", if selected { c.ink } else { c.soft }, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                    label(mut v, "pct", badge_text, color, 12.0, if selected { FONT_BOLD } else { FONT_REGULAR })
+                }
+                if !selected { v.on_click(stroke(if i > row { terminal.KEY_DOWN } else { terminal.KEY_UP })) }
+            }
+            if n == 0 { label(mut v, "empty", "No active agents in this room", c.soft, 13.0) }
+        }
+        if n > 0 { checkpoint_detail_view(mut v, d.live.agents[agents[row]], width, c) }
+        if p.shown {
+            let current = d.compaction.earlier(room.id)
+            let edit = if current != p.staged { " → ${kea.cap_label(p.staged)}" } else { "" }
+            v.row("cap_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "cap", "Room cap  ${kea.cap_label(current)}$edit", if edit.is_empty() { c.sky } else { c.amber }, 13.0, FONT_BOLD, .Fill)
+                badge(mut v, "minus", "- 5%", c.ink, c.base)
+                v.on_click(stroke('-'))
+                badge(mut v, "plus", "+ 5%", c.ink, c.base)
+                v.on_click(stroke('+'))
+                badge(mut v, "default", "r default", c.soft, c.base)
+                v.on_click(stroke('r'))
+                if !edit.is_empty() {
+                    badge(mut v, "apply", "Enter apply", c.mint, c.base)
+                    v.on_click(stroke(terminal.KEY_ENTER))
+                }
+            }
+            label(mut v, "note", "This window · earlier only · off stays off", c.soft, 12.0)
+            footer_bar(mut v, "", "j/k  +/- cap  r default  Enter apply  Esc", c)
+        } else {
+            label(mut v, "ro", "Cant default · read only", c.soft, 12.0, FONT_BOLD)
+            footer_bar(mut v, "", "j/k select agent   Esc back", c)
+        }
+    }
+}
+
+priv fn ext_footer_text(notice: str, footer: str, can_back: bool, page: bool, cols: u64) -> str {
+    if !notice.is_empty() { return notice.clone() }
+    if page && can_back {
+        let exit = "  ·  Ctrl+C close"
+        let available = cols.saturating_sub(exit.str_width())
+        if available == 0 || footer.is_empty() { return "Ctrl+C close" }
+        return "${ui.tokens.fit(footer, available, .Right)}$exit"
+    }
+    footer.clone()
+}
+
+fn draw_ext_runner(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) {
+    let r = s.desk.runner
+    if r.phase is .Closed { return }
+    let box = r.layout(s.desk.cols, s.desk.rows)
+    if box.width == 0 || box.height == 0 { return }
+
+    if r.panel is .Some(content) {
+        let count = std.num.min(box.viewport.rows, content.lines.len())
+        let footer = ext_footer_text(r.notice, content.footer, content.can_back, content.full_page, box.viewport.columns)
+        if content.full_page {
+            let page_style = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgb(c.base)), clip_children: true })
+            v.col("ext_page", ui.Box { h: .Fill, style: page_style }) { mut v =>
+                v.on_click(.Ignore)
+                panel_header(mut v, content.title, content.subtitle, if content.can_back { "Ctrl+C close" } else { "Esc close" }, c.mint, c)
+                v.scroll("ext_body", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 8.0), style: fill(mut v, c.base) }) { mut v =>
+                    v.col("ext_lines", ui.Box { gap: 1.0 }) { mut v =>
+                        for i in 0..count {
+                            let line = content.lines[i]
+                            let (fg, bold, selected) = match line.tone {
+                                .Normal => (c.ink, false, false),
+                                .Dim => (c.soft, false, false),
+                                .Accent => (c.sky, true, false),
+                                .Ok => (c.mint, false, false),
+                                .Warn => (c.amber, false, false),
+                                .Err => (c.rose, false, false),
+                                .Selected => (c.ink, true, true),
+                            }
+                            if selected {
+                                list_row(mut v, "el$i", true, LINE, c) { mut v =>
+                                    label(mut v, "text", line.text, fg, 13.0, FONT_BOLD, .Fill)
+                                }
+                            } else {
+                                v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    label(mut v, "text", line.text, fg, 13.0, if bold { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+                    label(mut v, "hint", footer, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)
+                }
+            }
+            return
+        }
+
+        let w = std.num.min(box.width.to_f32() * s.cell + 32.0, s.size.w - 24.0)
+        let h = std.num.min(std.num.max(220.0f32, box.height.to_f32() * LINE + 40.0), s.size.h - 24.0)
+        modal_frame(mut v, "ext_panel", content.title, w, h, c) { mut v =>
+            if !content.subtitle.is_empty() { label(mut v, "subtitle", content.subtitle, c.soft, 13.0) }
+            v.scroll("ext_body", ui.Box { h: .Fill, pad: ui.Insets.xy(6.0, 4.0), style: fill(mut v, c.base) }) { mut v =>
+                v.col("ext_lines", ui.Box { gap: 1.0 }) { mut v =>
+                    for i in 0..count {
+                        let line = content.lines[i]
+                        let (fg, bold, selected) = match line.tone {
+                            .Normal => (c.ink, false, false),
+                            .Dim => (c.soft, false, false),
+                            .Accent => (c.sky, true, false),
+                            .Ok => (c.mint, false, false),
+                            .Warn => (c.amber, false, false),
+                            .Err => (c.rose, false, false),
+                            .Selected => (c.ink, true, true),
+                        }
+                        if selected {
+                            list_row(mut v, "el$i", true, LINE, c) { mut v =>
+                                label(mut v, "text", line.text, fg, 13.0, FONT_BOLD, .Fill)
+                            }
+                        } else {
+                            v.row_ix(i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                                label(mut v, "text", line.text, fg, 13.0, if bold { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                            }
+                        }
+                    }
+                }
+            }
+            v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+                label(mut v, "hint", footer, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)
+            }
+        }
+        return
+    }
+
+    let text = if r.phase is .Loading { "Loading ${r.name}…" } else { r.text.clone() }
+    let keys = if !(r.phase is .Ready) { "Esc close" } else { "n next   r reset   Esc close" }
+    let w = std.num.min(540.0f32, s.size.w - 24.0)
+    modal_frame(mut v, "ext_runner", r.name, w, 210.0, c) { mut v =>
+        v.col("body", ui.Box { h: .Fill, justify: .Center, align: .Center, pad: ui.Insets.all(10.0), style: fill(mut v, c.base) }) { mut v =>
+            label(mut v, "text", text, if r.phase is .Failed { c.amber } else { c.ink }, 15.0, FONT_BOLD)
+        }
+        if r.phase is .Ready {
+            v.row("ext_actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                badge(mut v, "next", "n next", c.mint, c.base)
+                v.on_click(stroke('n'))
+                badge(mut v, "reset", "r reset", c.sky, c.base)
+                v.on_click(stroke('r'))
+                badge(mut v, "close", "Esc close", c.soft, c.base)
+                v.on_click(stroke(terminal.KEY_ESCAPE))
+            }
+        }
+        v.row("ext_footer", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "hint", if r.notice.is_empty() { keys } else { r.notice }, if r.notice.is_empty() { c.soft } else { c.mint }, 12.0, FONT_REGULAR, .Fill)
+        }
+    }
+}

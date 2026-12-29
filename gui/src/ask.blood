@@ -1,0 +1,276 @@
+namespace kea_gui
+
+priv fn ask_size_hint_text(d: kea.Desk, spare: u64) -> str {
+    if !d.ask_resizable() { return "" }
+    let hint = if d.ask.size.maximized && spare < 30 { "Fullscreen" }
+        else if d.ask.size.maximized { "Fullscreen · Alt+M restore" }
+        else if spare >= 52 { "Alt+Shift+←→↑↓ resize   Alt+M full   Alt+0 reset" }
+        else { "Alt+Shift+←→↑↓ resize" }
+    if hint.str_width() + 4 <= spare { move hint } else { "" }
+}
+
+priv fn ask_pane_pixels(s: RoomView) -> (f32, f32, bool) {
+    let d = s.desk
+    if d.mode is .Ask && d.ask.surface is .Channel { .. } && d.cols >= 100 {
+        return (std.num.max(240.0f32, s.size.w - LEFT), s.size.h, false)
+    }
+    let frame = d.ask_frame()
+    let floating = frame.w < d.cols || frame.h < d.rows
+    if !floating { return (s.size.w, s.size.h, false) }
+    let w = std.num.min(frame.w.to_f32() * s.cell, s.size.w - 24.0)
+    let h = std.num.min(frame.h.to_f32() * LINE, s.size.h - 24.0)
+    (std.num.max(320.0f32, w), std.num.max(240.0f32, h), true)
+}
+
+fn ask_layout(mut s: RoomView) {
+    let cols = (s.size.w / s.cell).to_u16()
+    let rows = (s.size.h / LINE).to_u16()
+    s.desk.cols = cols
+    s.desk.rows = rows
+    if !(s.desk.mode is .Ask) && !s.desk.quick_chat() { return }
+    let session = s.desk.local_session.clone()
+    let colors = s.desk.cfg.active_theme_colors()
+    let bg_cols = std.num.max(8.0f32, (s.size.w - 32.0) / s.cell).to_u64()
+    let bg_rows = std.num.max(1.0f32, (s.size.h - HEADER - 20.0) / LINE).to_u64()
+    if s.desk.ask.parked is .Some(room) {
+        if s.desk.saved.get_view(room.id) is .Some(place) { s.desk.ask.backdrop.reading = place.reading }
+        s.desk.ask.backdrop.layout(room, std.num.max(1u64, bg_cols.saturating_sub(4)), bg_rows, [], session, colors)
+        s.desk.ask.backdrop.painted_top = s.desk.ask.backdrop.top()
+    }
+    if s.desk.quick_chat() && s.desk.room.is_some() {
+        let (pw, ph, _) = ask_pane_pixels(s)
+        let cells = std.num.max(8.0f32, (pw - 32.0) / s.cell).to_u64()
+        let editor = cells.saturating_sub(3)
+        let draft = kea.wrapped_line_count(s.desk.draft.text(), editor)
+        s.input_rows = std.num.min(draft, std.num.clamp(s.desk.rows.to_u64() / 4, 1u64, 6u64))
+        let search = kea.search_panel_height(s.desk)
+        let queued = s.desk.live.has_queued(s.desk.id())
+        let fixed = HEADER + 20.0 + 56.0 + (if queued { LINE } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+        let stream_rows = std.num.max(1.0f32, (ph - fixed) / LINE).to_u64().saturating_sub(search + s.input_rows)
+        s.agents = s.desk.chat_agents(s.desk.id(), s.now)
+        s.activity = s.desk.activity_height(stream_rows, cells, s.agents.len())
+        s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, stream_rows.saturating_sub(s.activity)), session)
+        s.desk.stream.pick_view(0, 0, cells)
+        s.desk.mark_following_seen()
+    } else if s.desk.mode is .Ask && s.desk.ask.parked.is_none() && s.desk.room.is_some() && !(s.desk.ask.surface is .Channel { .. }) {
+        s.desk.layout(std.num.max(1u64, bg_cols.saturating_sub(4)), bg_rows, session)
+    }
+}
+
+priv fn ask_background(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    if d.ask.origin is .Some(.Channels) {
+        channels(mut v, s, true, c)
+        return
+    }
+    v.col("ask_bg", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        if d.ask.parked is .Some(room) {
+            panel_header(mut v, "#${room.name}", "", "", c.soft, c)
+            v.col("backdrop_stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+                let first = d.ask.backdrop.painted_top
+                let end = std.num.min(first + d.ask.backdrop.height, d.ask.backdrop.len())
+                for i in first..end { stream_row(mut v, d.ask.backdrop, room, i, s.cell, c) }
+            }
+        } else if d.room is .Some(room) {
+            panel_header(mut v, "#${room.name} · ${room.visibility}", "", "", c.soft, c)
+            v.col("room_stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+                let first = d.stream.painted_top
+                let end = std.num.min(first + d.stream.height, d.stream.len())
+                for i in first..end { stream_row(mut v, d.stream, room, i, s.cell, c) }
+            }
+        }
+    }
+}
+
+priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, pane_w: f32, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    let cols = std.num.max(20.0f32, (pane_w - 32.0) / s.cell).to_u64()
+    let tint = provide { kea.ActiveTheme.With(c) } { d.nav.quick.color.tint() }
+    let paused = d.stream.reading.is_some()
+    let unread = d.nav.unread(room.id, room.unread)
+    let status = if !d.online { "◌ reconnecting" }
+        else if unread > 0 { "↓ $unread new · t" }
+        else if paused { "↑ paused" } else { "● live" }
+    let scope = if room.visibility != "private" { "Not private" }
+        else if room.ephemeral { "Private · 24h" } else { "Private" }
+    let title = kea.make_preview(d.quick_title(), cols.saturating_sub(scope.str_width() + status.str_width() + 6))
+    let size_hint = ask_size_hint_text(d, cols.saturating_sub(title.str_width() + scope.str_width() + status.str_width() + 22))
+    v.row("ask_chat_header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+        label(mut v, "title", title, tint, 16.0, FONT_BOLD)
+        if cols >= 52 { label(mut v, "room_name", kea.clean_one_line(room.name), c.ink, 14.0, FONT_BOLD, .Fill) }
+        if !size_hint.is_empty() { label(mut v, "size_hint", size_hint, c.soft, 12.0) }
+        badge(mut v, "scope", scope, if room.visibility == "private" { c.soft } else { c.amber }, c.base)
+        badge(mut v, "status", status, if d.online && !paused { c.mint } else { c.amber }, c.base)
+    }
+    v.on_click(.Tail)
+    v.stack("timeline", ui.Box { h: .Fill, align: .End, style: fill(mut v, c.base) }) { mut v =>
+        v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            let first = d.stream.painted_top
+            let end = std.num.min(first + d.stream.height, d.stream.len())
+            if end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
+            for i in first..end { stream_row(mut v, d.stream, room, i, s.cell, c) }
+        }
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move event =>
+            let x = event.x
+            let y = event.y
+            match event.kind {
+                .Wheel { dy, .. } => .Send(.Wheel(dy)),
+                .Down { button: .Left, .. } => .Send(.Pick(terminal.MOUSE_PRESS, x, y)),
+                .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y)) } else { .Pass },
+                .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y)),
+                .Cancel => .Send(.CancelPick),
+                _ => .Pass,
+            }
+        }
+        completions(mut v, s, c)
+    }
+    if d.mode is .Search { search(mut v, d, c) }
+    activity(mut v, s, c)
+    v.col("compose", ui.Box { pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+        if d.mode is .Promote {
+            let notice = kea.clean_one_line(d.ask.notice)
+            let heading = if notice.is_empty() { "Keep as a private room" } else { move notice }
+            label(mut v, "promote_title", heading, if d.ask.notice.is_empty() { c.mint } else { c.amber }, 13.0, FONT_BOLD)
+            text_box_view(mut v, "promote", d.ask.name, "room-name", true, false, c, d.stream.width)
+        } else if d.voice.recording() {
+            label(mut v, "voice", "● Voice · ${d.voice.preview}", c.rose)
+        } else {
+            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", d.mode is .Write, true, c, d.stream.width + 1, s.input_rows)
+            v.on_click(.Compose)
+        }
+    }
+    let hint = if d.mode is .Promote {
+        if d.ask.busy { "Esc back · continues in background" } else { "Enter keep private room   Esc cancel" }
+    } else if d.voice.recording() { "Enter send   Tab review   Esc discard" }
+        else if d.stream.pick.selected() { "Ctrl+C copy selection   Esc clear" }
+        else if d.mode is .Write { "Enter send   Shift+Enter newline   Ctrl+C interrupt   Esc keep draft" }
+        else { kea.hints(d, d.stream.width < 60, d.stream.width) }
+    footer_bar(mut v, if d.mode is .Promote { d.ask.notice } else { d.status }, hint, c)
+}
+
+priv fn ask_recent(mut v: ui.View<Msg>, a: kea.Ask, cols: u64, max_rows: u64, tint: ui.tokens.PackedColor, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let count = a.recent.len()
+    let focus = a.cursor ?? 0
+    let height = std.num.max(1u64, max_rows)
+    let start = page_start(focus, count, height)
+    let pos = if a.cursor.is_some() && focus < count { "${focus + 1}/$count" } else { "$count" }
+    let heading = if a.surface is .Channel { .. } { "Recent (24h)" } else { "Recent chats" }
+    v.row("recent_header", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        label(mut v, "heading", heading, if a.cursor.is_some() { tint } else { c.ink }, 13.0, FONT_BOLD, .Fill)
+        label(mut v, "pos", pos, c.soft, 12.0)
+    }
+    v.col("recent_list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        if count == 0 {
+            label(mut v, "empty", "No recent chats yet.", c.soft, 13.0)
+            return
+        }
+        for i in start..std.num.min(start + height, count) {
+            let ch = a.recent[i]
+            let selected = a.cursor == .Some(i)
+            let time = if cols >= 28 && ch.updated_ms > 0 && ch.updated_ms <= 9_223_372_036_854 {
+                kea.clock_label(ch.updated_ms)
+            } else { "" }
+            let name = kea.make_preview(ch.label(), cols.saturating_sub(time.len() + 6))
+            list_row(mut v, "recent$i", selected, 28.0, c) { mut v =>
+                label(mut v, "lead", if selected { "›" } else { "·" }, if selected { tint } else { c.soft }, 13.0, FONT_BOLD)
+                label(mut v, "name", name, c.ink, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                if !time.is_empty() { label(mut v, "time", time, c.soft, 12.0) }
+            }
+            if selected { v.on_click(stroke(terminal.KEY_ENTER)) }
+            else if a.cursor.is_none() { v.on_click(stroke(terminal.KEY_TAB)) }
+            else { v.on_click(stroke(if i > focus { terminal.KEY_DOWN } else { terminal.KEY_UP })) }
+        }
+    }
+}
+
+priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    if d.quick_chat() && d.room is .Some(room) {
+        ask_quick_conversation(mut v, s, room, pane_w, c)
+        return
+    }
+    let a = d.ask
+    let tint = provide { kea.ActiveTheme.With(c) } { d.nav.quick.color.tint() }
+    let cols = std.num.max(20.0f32, (pane_w - 32.0) / s.cell).to_u64()
+    let rows = std.num.max(8.0f32, pane_h / LINE).to_u64()
+    let writing = a.cursor.is_none()
+    let focus = writing && !a.busy
+    let notice = kea.clean_one_line(a.notice)
+    let review = writing && !(a.review is .Ready)
+    let included = !a.workspace.is_empty()
+    let project = if included { ui.tokens.fit(kea.clean_one_line(a.workspace), cols.saturating_sub(14), .Middle) }
+        else if cols >= 27 { "Include project" } else { "Project" }
+    let editor_rows = std.num.clamp(rows / 3, 2u64, 6u64)
+    let recent_rows = std.num.max(1u64, rows.saturating_sub(editor_rows + 8))
+
+    v.col("ask_notebook", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(16.0, 12.0), style: fill(mut v, c.base) }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            if a.surface is .Channel { .. } {
+                let title = kea.make_preview(d.quick_title(), cols.saturating_sub(16))
+                label(mut v, "title", "$title · Private · 24h", tint, 16.0, FONT_BOLD, .Fill)
+            } else {
+                let title = "kea / ${d.quick_title()}"
+                let scope = if cols < 32 { "Private" } else { "Private · 24h default" }
+                let size_hint = ask_size_hint_text(d, cols.saturating_sub(title.str_width() + scope.str_width()))
+                label(mut v, "title", title, tint, 16.0, FONT_BOLD, .Fill)
+                if !size_hint.is_empty() { label(mut v, "size_hint", size_hint, c.soft, 12.0) }
+                badge(mut v, "scope", scope, c.soft, c.panel)
+            }
+        }
+        text_box_view(mut v, "ask_editor", a.editor, "Ask a question…", focus, true, c, cols.saturating_sub(2), editor_rows)
+        v.row("project_toggle", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            label(mut v, "hotkey", "Ctrl+R", c.sky, 12.0, FONT_BOLD)
+            label(mut v, "check", if included { "[x]" } else { "[ ]" }, if included { c.amber } else { c.soft }, 13.0, FONT_BOLD)
+            label(mut v, "project", project, if included { c.amber } else { c.soft }, 13.0, FONT_REGULAR, .Fill)
+        }
+        v.on_click(.Key(tui.KeyEvent { code: 'r', mods: terminal.MOD_CTRL }))
+        ask_recent(mut v, a, cols, recent_rows, tint, c)
+        let back = if a.surface is .Channel { .. } { "Tab recent   Esc channels" }
+            else if a.recent.is_empty() { "Esc back" } else { "Tab recent   Esc back" }
+        let help = if a.busy && a.channel_starts.contains(a.ticket) { "Esc leave · restore on failure" }
+            else if a.busy { "Esc back · continues in background" }
+            else if !writing { "↑↓  Enter open  Tab edit  Esc back" }
+            else if review { "Edit first  $back" }
+            else if cols < 54 { "Enter ask  $back" }
+            else { "Enter ask   Alt+Enter newline   $back" }
+        footer_bar(mut v, notice, help, c)
+    }
+}
+
+fn draw_ask(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock } {
+    let d = s.desk
+    if !(d.mode is .Ask) && !d.quick_chat() { return }
+    if d.mode is .Ask && d.ask.surface is .Channel { .. } && d.cols >= 100 {
+        let pane_w = std.num.max(240.0f32, s.size.w - LEFT)
+        v.row("ask_docked", ui.Box.fill()) { mut v =>
+            channels(mut v, s, false, c)
+            v.col("ask_pane", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+                ask_notebook(mut v, s, pane_w, s.size.h, c)
+            }
+        }
+        return
+    }
+    let (w, h, floating) = ask_pane_pixels(s)
+    if !floating {
+        ask_notebook(mut v, s, s.size.w, s.size.h, c)
+        return
+    }
+    let tint = provide { kea.ActiveTheme.With(c) } { d.nav.quick.color.tint() }
+    let backdrop = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
+    let card = v.style(ui.Style { bg: .Some(rgb(c.base)), border: .Some(rgb(tint)), border_w: 1.5, radius: 12.0, clip_children: true })
+    v.stack("ask_floating", ui.Box.fill()) { mut v =>
+        ask_background(mut v, s, c)
+        v.col("ask_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+            v.on_click(stroke(terminal.KEY_ESCAPE))
+            v.col("ask_card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: card }) { mut v =>
+                v.on_click(.Ignore)
+                ask_notebook(mut v, s, w, h, c)
+            }
+        }
+        v.on_input_masked(ui.InputMask.of(.Wheel)) { move ev =>
+            if d.quick_chat() {
+                match ev.kind { .Wheel { dy, .. } => .Send(.Wheel(dy)), _ => .Pass }
+            } else { .Take }
+        }
+    }
+}

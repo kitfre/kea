@@ -15,12 +15,12 @@ priv fn approval_quote(text: str) -> str {
 
 // ACP can label both options "Allow" and put the scope only in kind.
 // Codex's accept_session is session-only despite its allow_always category.
-priv fn approval_kind(driver: str, option: PermissionOption) -> str {
+fn approval_kind(driver: str, option: PermissionOption) -> str {
     if driver == "codex" && option.option_id == "accept_session" { return "" }
     if option.kind is .Some(kind) { kind.clone() } else { "" }
 }
 
-priv fn approval_review(driver: str, option: PermissionOption) -> str {
+fn approval_review(driver: str, option: PermissionOption) -> str {
     let text = "Label: ${approval_quote(option.label)}\nID: ${approval_quote(option.option_id)}"
     let kind = approval_kind(driver, option)
     if !kind.is_empty() { text.push("\nKind: ${approval_quote(kind)}") }
