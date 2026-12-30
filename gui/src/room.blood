@@ -56,6 +56,8 @@ struct RoomView {
     last_click_count: u8 = 0
     context_menu: Option<ContextMenuState> = .None
     context_menu_gen: u64 = 0
+    media: MediaCache = MediaCache {}
+    voice_levels: Vec<f32> = []
     resume_feed: bool = false
     replies_ready: bool = false
     quit: bool = false
@@ -75,6 +77,8 @@ enum Msg {
     PaneDrag(PaneSplitter, ui.DragKind, f32),
     SetDensity(Density), SetMotion(MotionMode), SetInlineImages(bool), ResetPaneWidths,
     HistoryCall(u64),
+    CopyBlock(str), CopyMessage(str), QuoteMessage(str),
+    OpenSlot(str), OpenCheckpoint(str), OpenFilePeek(kea.FileTarget),
     OpenContextMenu { target: ContextTarget, pos: Option<(f32, f32)> },
     StreamRightClick(f32, f32, f32),
     ContextMenuPick(ContextAction),
@@ -228,6 +232,7 @@ fn RoomView.layout(mut s: RoomView) {
             peek_layout(mut s)
             if s.desk.peek_split(cols) {
                 s.desk.mark_following_seen()
+                s.sync_media_requests()
                 return
             }
         }
@@ -250,6 +255,65 @@ fn RoomView.layout(mut s: RoomView) {
         s.desk.stream.pick_view(0, 0, cells)
         if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty() && cols < 76) {
             s.desk.mark_following_seen()
+        }
+        s.sync_media_requests()
+    }
+}
+
+fn RoomView.sample_voice_level(mut s: RoomView) {
+    if !s.desk.voice.recording() {
+        if !s.voice_levels.is_empty() { s.voice_levels.clear() }
+        return
+    }
+    let raw = s.desk.voice.level ?? 0u64
+    let norm = std.num.clamp(raw.to_f32() / 100.0f32, 0.0f32, 1.0f32)
+    if s.voice_levels.len() < VOICE_WAVE_SAMPLES {
+        s.voice_levels.push(norm)
+    } else {
+        for i in 1..VOICE_WAVE_SAMPLES {
+            s.voice_levels[i - 1] = s.voice_levels[i]
+        }
+        s.voice_levels[VOICE_WAVE_SAMPLES - 1] = norm
+    }
+}
+
+fn RoomView.focus_slot_by_id(mut s: RoomView, slot_id: str) {
+    if slot_id.is_empty() { return }
+    for pass in 0..2u64 {
+        if pass == 1 { s.desk.pool.all = true }
+        let rows = s.desk.pool_rows()
+        for i in 0..rows.len() {
+            if rows[i] is .Slot { repo, slot } {
+                if s.desk.pool.snapshot.repos[repo].slots[slot].id == slot_id {
+                    s.desk.pool.cursor = i
+                    s.desk.pool.painted = .Some(s.desk.selection(rows[i]))
+                    return
+                }
+            }
+        }
+    }
+}
+
+fn RoomView.sync_media_requests(mut s: RoomView) {
+    if s.desk.peek_visible() && s.desk.peek.target is .Some(target) && is_supported_image_path(target.path) {
+        s.media.ensure(target.path, .Peek)
+    }
+    if s.prefs.inline_images && s.desk.room is .Some(room) {
+        let first = s.desk.stream.painted_top
+        let end = std.num.min(first + s.desk.stream.height, s.desk.stream.len())
+        let seen_seq = Set.new<u64>()
+        let base_dir = s.desk.project_dir()
+        for i in first..end {
+            let r = s.desk.stream.row(i)
+            if r.at.gap || r.at.seq >= kea.LIVE_SEQ_BASE || !seen_seq.insert(r.at.seq) { continue }
+            for m in room.messages {
+                if m.seq == r.at.seq {
+                    for target in extract_message_image_targets(room, m.body, base_dir, s.desk.home) {
+                        s.media.ensure(target.path, .Thumb)
+                    }
+                    break
+                }
+            }
         }
     }
 }
@@ -440,7 +504,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
         match move msg {
             .ResumeFeed => { s.resume_feed = true; return }
             .Replies => { s.replies_ready = true; return }
-            .Pulse | .Ignore => {}
+            .Pulse => { s.sample_voice_level() }
+            .Ignore => {}
             .Size(size) => {
                 if size.w != s.size.w || size.h != s.size.h { s.desk.invalidate_review() }
                 s.size = size
@@ -505,7 +570,12 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.context_menu = .None
                 if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
                 let col = std.num.max(0.0f32, (x - 16.0) / s.cell).to_u32()
-                let row = std.num.max(0.0f32, (y - 10.0) / line_h()).to_u32()
+                let mapped = stream_y_to_row(s, y)
+                if kind == terminal.MOUSE_PRESS && mapped.is_none() { return }
+                let row = match mapped {
+                    .Some(abs_row) => abs_row.saturating_sub(s.desk.stream.painted_top).to_u32(),
+                    .None => std.num.max(0.0f32, (y - 10.0) / line_h()).to_u32(),
+                }
                 if kind == terminal.MOUSE_PRESS {
                     let local_clicks = s.record_click("stream:$row").to_u32()
                     let clicks = std.num.max(ui_clicks, local_clicks)
@@ -875,9 +945,53 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.context_menu_gen += 1
                 s.context_menu = .Some(ContextMenuState { target: move target, x, y, gen: s.context_menu_gen })
             }
+            .CopyBlock(text) => {
+                s.context_menu = .None
+                if !text.is_empty() && Clipboard.write(s.host, text) { s.desk.status = "Copied code block" }
+                else { s.desk.status = "Clipboard unavailable" }
+            }
+            .CopyMessage(text) => {
+                s.context_menu = .None
+                if !text.is_empty() && Clipboard.write(s.host, text) { s.desk.status = "Copied message" }
+                else { s.desk.status = "Clipboard unavailable" }
+            }
+            .QuoteMessage(author) => {
+                s.context_menu = .None
+                if !covered(s.desk) {
+                    if !(s.desk.mode is .Write) {
+                        s.desk.mode = .Read
+                        s.key(tui.KeyEvent { code: 'i' })
+                    }
+                    s.paste("@$author ")
+                }
+            }
+            .OpenSlot(slot_id) => {
+                s.context_menu = .None
+                let intent = s.desk.open_slots()
+                s.plan(intent)
+                s.focus_slot_by_id(slot_id)
+            }
+            .OpenCheckpoint(agent_id) => {
+                s.context_menu = .None
+                s.desk.ctx.agent_id = agent_id
+                let intent = s.desk.open_checkpoint()
+                s.plan(intent)
+            }
+            .OpenFilePeek(target) => {
+                s.context_menu = .None
+                if s.desk.ctx.in_history {
+                    s.desk.ctx.in_history = false
+                    s.desk.mode = .Read
+                } else if !(s.desk.mode is .Read | .Write) {
+                    s.desk.mode = .Read
+                }
+                s.desk.peek.floating = false
+                let intent = s.desk.open_peek(target)
+                s.plan(intent)
+            }
             .StreamRightClick(wx, wy, local_y) => {
                 if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
-                let row = s.desk.stream.painted_top + std.num.max(0.0f32, (local_y - 10.0) / line_h()).to_u64()
+                let row = stream_y_to_row(s, local_y) ?? return
                 if stream_message_at(s, row) is .Some((author, body)) {
                     s.context_menu_gen += 1
                     s.context_menu = .Some(ContextMenuState {

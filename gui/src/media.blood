@@ -1,0 +1,500 @@
+namespace kea_gui
+
+const MAX_CACHED_IMAGES: u64 = 64
+const MAX_IMAGE_FILE_BYTES: u64 = 12 * 1024 * 1024
+const MAX_DECODE_PIXELS: u64 = 24_000_000
+const MAX_PEEK_DIM: u32 = 1600
+const MAX_THUMB_W: u32 = 360
+const MAX_THUMB_H: u32 = 220
+
+service ImageHost default ImageHost.Noop {
+    fn upload(host: u64, rgba: [u8], w: u64, h: u64) -> ui.ImageId
+    fn release(host: u64, id: ui.ImageId)
+}
+
+layer ImageHost.Noop: ImageHost {
+    fn upload(_host: u64, _rgba: [u8], _w: u64, _h: u64) -> ui.ImageId { ui.ImageId.none() }
+    fn release(_host: u64, _id: ui.ImageId) {}
+}
+
+layer ImageHost.Live: ImageHost needs { ui.WindowHost } {
+    fn upload(host: u64, rgba: [u8], w: u64, h: u64) -> ui.ImageId {
+        if host == 0 || w == 0 || h == 0 || rgba.len != w * h * 4 { return ui.ImageId.none() }
+        let raw = ui.WindowHost.image(host, 0u64, rgba, w, h)
+        ui.ImageId { raw: raw.to_u32() }
+    }
+    fn release(host: u64, id: ui.ImageId) {
+        if host == 0 || id.is_none() || id.is_external() { return }
+        let _ = ui.WindowHost.release_image(host, id.raw.to_u64())
+    }
+}
+
+fn is_remote_url(raw: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    lower.starts_with("http://") || lower.starts_with("https://")
+        || lower.starts_with("data:") || lower.starts_with("ftp://")
+        || lower.starts_with("ws://") || lower.starts_with("wss://")
+        || lower.starts_with("//")
+}
+
+fn is_svg_path(path: str) -> bool {
+    if is_remote_url(path) || terminal.has_term_hazard(path) { return false }
+    std.text.ascii_lower_str(path.trim()).ends_with(".svg")
+}
+
+fn is_supported_image_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || is_remote_url(trimmed) || terminal.has_term_hazard(trimmed) { return false }
+    let lower = std.text.ascii_lower_str(trimmed)
+    lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp") || lower.ends_with(".gif")
+        || lower.ends_with(".bmp") || lower.ends_with(".svg")
+}
+
+fn format_bytes(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1024 * 1024 {
+        let tenths = (n * 10) / 1024
+        return "${tenths / 10}.${tenths % 10} KB"
+    }
+    let tenths = (n * 10) / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+fn fit_aspect(w: u32, h: u32, max_w: f32, max_h: f32) -> ui.Size {
+    if w == 0 || h == 0 || max_w <= 1.0 || max_h <= 1.0 {
+        return ui.Size { w: std.num.max(1.0f32, max_w), h: std.num.max(1.0f32, max_h) }
+    }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let scale = std.num.min(max_w / fw, max_h / fh)
+    let clamped = std.num.min(scale, 1.0f32)
+    ui.Size {
+        w: std.num.max(1.0f32, (fw * clamped).round()),
+        h: std.num.max(1.0f32, (fh * clamped).round()),
+    }
+}
+
+priv fn fit_u32(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 { return (1u32, 1u32) }
+    if w <= max_w && h <= max_h { return (w, h) }
+    let scale = std.num.min(max_w.to_f32() / w.to_f32(), max_h.to_f32() / h.to_f32())
+    let nw = std.num.max(1u32, (w.to_f32() * scale).round().to_u32())
+    let nh = std.num.max(1u32, (h.to_f32() * scale).round().to_u32())
+    (std.num.min(nw, max_w), std.num.min(nh, max_h))
+}
+
+struct DecodedImage {
+    orig_w: u32,
+    orig_h: u32,
+    w: u32,
+    h: u32,
+    file_bytes: u64,
+    rgba: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+enum MediaKind { Peek, Thumb }
+
+struct MediaRequest {
+    key: str,
+    path: str,
+    kind: MediaKind,
+}
+
+enum MediaDecodeResult {
+    Ok { image: DecodedImage, stat: Option<std.sys.Stat> },
+    Missing,
+    Err(str),
+}
+
+struct MediaDecoded {
+    key: str,
+    path: str,
+    kind: MediaKind,
+    result: MediaDecodeResult,
+}
+
+enum MediaState {
+    Pending,
+    Ready {
+        image: ui.ImageId,
+        orig_w: u32,
+        orig_h: u32,
+        tex_w: u32,
+        tex_h: u32,
+        file_bytes: u64,
+    },
+    Missing,
+    Failed(str),
+}
+
+struct MediaEntry {
+    key: str,
+    path: str,
+    kind: MediaKind,
+    stat: Option<std.sys.Stat> = .None,
+    last_used: u64 = 0,
+    state: MediaState = .Pending,
+}
+
+struct MediaCache {
+    entries: Vec<MediaEntry> = [],
+    queued: Vec<MediaRequest> = [],
+    tick: u64 = 0,
+}
+
+fn media_key(path: str, kind: MediaKind) -> str {
+    match kind {
+        .Thumb => "thumb:$path",
+        .Peek => "peek:$path",
+    }
+}
+
+fn decode_image_bytes(path: str, bytes: [u8], file_bytes: u64, kind: MediaKind) -> Result<DecodedImage, str> {
+    if !is_supported_image_path(path) { return .Err("Unsupported image format") }
+    if bytes.len == 0 { return .Err("Empty image file") }
+    if bytes.len > MAX_IMAGE_FILE_BYTES { return .Err("Image exceeds 12 MiB limit") }
+    let max_w = if kind is .Thumb { MAX_THUMB_W } else { MAX_PEEK_DIM }
+    let max_h = if kind is .Thumb { MAX_THUMB_H } else { MAX_PEEK_DIM }
+    if is_svg_path(path) {
+        let vp = try { svg.probe_svg_viewport(bytes, 0, 0)? } catch {
+            err => return .Err("Invalid SVG · ${svg.error_message(err)}"),
+        }
+        let orig_w = if vp.width > 0 { std.num.min(vp.width, 16384u64).to_u32() } else { 512u32 }
+        let orig_h = if vp.height > 0 { std.num.min(vp.height, 16384u64).to_u32() } else { 512u32 }
+        let (rw, rh) = fit_u32(orig_w, orig_h, max_w, max_h)
+        let surf = try { svg.render(bytes, rw.to_u64(), rh.to_u64())? } catch {
+            err => return .Err("SVG render failed · ${svg.error_message(err)}"),
+        }
+        return .Ok(DecodedImage {
+            orig_w,
+            orig_h,
+            w: surf.width.to_u32(),
+            h: surf.height.to_u32(),
+            file_bytes,
+            rgba: move surf.pixels,
+        })
+    }
+    let decoded = try {
+        image.decode(bytes, image.Caps { max_pixels: MAX_DECODE_PIXELS, max_chunks: 1024 })?
+    } catch {
+        image.Error.PixelLimit { w, h } => return .Err("Image too large (${w}×${h})"),
+        image.Error.Unsupported => return .Err("Unsupported image encoding"),
+        image.Error.Malformed => return .Err("Corrupt or unreadable image"),
+    }
+    let orig_w = decoded.w
+    let orig_h = decoded.h
+    let (tw, th) = fit_u32(orig_w, orig_h, max_w, max_h)
+    let out = if tw != orig_w || th != orig_h {
+        try { image.resample(decoded, tw, th, .Bilinear)? } catch {
+            _ => return .Err("Image resize failed"),
+        }
+    } else {
+        move decoded
+    }
+    .Ok(DecodedImage {
+        orig_w,
+        orig_h,
+        w: out.w,
+        h: out.h,
+        file_bytes,
+        rgba: move out.pixels,
+    })
+}
+
+fn load_image_request(move req: MediaRequest) -> MediaDecoded needs { std.sys.Fs } {
+    if !is_supported_image_path(req.path) {
+        return MediaDecoded {
+            key: req.key, path: req.path, kind: req.kind,
+            result: .Err("Unsupported image format"),
+        }
+    }
+    let fd = try { std.sys.Fs.open(req.path, .ReadNonBlock)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            return MediaDecoded {
+                key: req.key, path: req.path, kind: req.kind,
+                result: .Missing,
+            }
+        }
+        _ => {
+            return MediaDecoded {
+                key: req.key, path: req.path, kind: req.kind,
+                result: .Err("Cannot open image file"),
+            }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) ?? {
+        return MediaDecoded {
+            key: req.key, path: req.path, kind: req.kind,
+            result: .Err("Cannot inspect image file"),
+        }
+    }
+    if !(meta.kind is .File) {
+        return MediaDecoded {
+            key: req.key, path: req.path, kind: req.kind,
+            result: .Err("Not a regular file"),
+        }
+    }
+    if meta.len > MAX_IMAGE_FILE_BYTES {
+        return MediaDecoded {
+            key: req.key, path: req.path, kind: req.kind,
+            result: .Err("Image exceeds 12 MiB limit"),
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= MAX_IMAGE_FILE_BYTES {
+        let remaining = MAX_IMAGE_FILE_BYTES + 1 - buf.len()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, remaining) ?? {
+            return MediaDecoded {
+                key: req.key, path: req.path, kind: req.kind,
+                result: .Err("Cannot read image file"),
+            }
+        }
+        if n == 0 { break }
+    }
+    if buf.len() > MAX_IMAGE_FILE_BYTES {
+        return MediaDecoded {
+            key: req.key, path: req.path, kind: req.kind,
+            result: .Err("Image exceeds 12 MiB limit"),
+        }
+    }
+    let res: MediaDecodeResult = match decode_image_bytes(req.path, buf.view_of(), buf.len(), req.kind) {
+        .Ok(img) => .Ok { image: move img, stat: .Some(meta) },
+        .Err(msg) => .Err(move msg),
+    }
+    MediaDecoded {
+        key: req.key,
+        path: req.path,
+        kind: req.kind,
+        result: move res,
+    }
+}
+
+fn MediaCache.find(m: MediaCache, key: str) -> Option<u64> {
+    for i in 0..m.entries.len() {
+        if m.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn MediaCache.lookup(m: MediaCache, path: str, kind: MediaKind) -> Option<MediaState> {
+    let key = media_key(path, kind)
+    let .Some(i) = m.find(key) else { return .None }
+    .Some(m.entries[i].state.clone())
+}
+
+fn MediaCache.ready_count(m: MediaCache) -> u64 {
+    let n = 0u64
+    for e in m.entries {
+        if e.state is .Ready { .. } { n += 1 }
+    }
+    n
+}
+
+fn MediaCache.ensure(mut m: MediaCache, path: str, kind: MediaKind) {
+    if !is_supported_image_path(path) { return }
+    let key = media_key(path, kind)
+    m.tick += 1
+    if m.find(key) is .Some(i) {
+        m.entries[i].last_used = m.tick
+        return
+    }
+    m.entries.push(MediaEntry {
+        key: key.clone(),
+        path: path.clone(),
+        kind,
+        last_used: m.tick,
+        state: .Pending,
+    })
+    m.queued.push(MediaRequest { key, path: path.clone(), kind })
+}
+
+fn MediaCache.take_requests(mut m: MediaCache) -> Vec<MediaRequest> {
+    std.mem.replace(mut m.queued, [])
+}
+
+priv fn MediaCache.evict_lru(mut m: MediaCache, host: u64) needs { ImageHost } {
+    while m.ready_count() > MAX_CACHED_IMAGES {
+        let victim: Option<u64> = .None
+        let oldest = kea.MAX_U64
+        for i in 0..m.entries.len() {
+            if m.entries[i].state is .Ready { .. } && m.entries[i].last_used < oldest {
+                oldest = m.entries[i].last_used
+                victim = .Some(i)
+            }
+        }
+        let .Some(idx) = victim else { break }
+        if m.entries[idx].state is .Ready { image, .. } {
+            ImageHost.release(host, image)
+        }
+        match try m.entries.remove(idx) {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+    // Keep non-ready error/missing tombstones bounded as well.
+    while m.entries.len() > MAX_CACHED_IMAGES * 2 {
+        let victim: Option<u64> = .None
+        let oldest = kea.MAX_U64
+        for i in 0..m.entries.len() {
+            if !(m.entries[i].state is .Ready { .. }) && !(m.entries[i].state is .Pending) && m.entries[i].last_used < oldest {
+                oldest = m.entries[i].last_used
+                victim = .Some(i)
+            }
+        }
+        let .Some(idx) = victim else { break }
+        match try m.entries.remove(idx) {
+            .Ok(_) => {},
+            .Err(_) => break,
+        }
+    }
+}
+
+fn MediaCache.finish(mut m: MediaCache, host: u64, move decoded: MediaDecoded) needs { ImageHost } {
+    m.tick += 1
+    let idx = match m.find(decoded.key) {
+        .Some(i) => i,
+        .None => {
+            m.entries.push(MediaEntry {
+                key: decoded.key.clone(),
+                path: decoded.path.clone(),
+                kind: decoded.kind,
+                last_used: m.tick,
+                state: .Pending,
+            })
+            m.entries.len() - 1
+        }
+    }
+    if m.entries[idx].state is .Ready { image, .. } {
+        ImageHost.release(host, image)
+    }
+    m.entries[idx].last_used = m.tick
+    match move decoded.result {
+        .Ok { image: img, stat } => {
+            let id = ImageHost.upload(host, img.rgba.view_of(), img.w.to_u64(), img.h.to_u64())
+            m.entries[idx].stat = stat
+            if id.is_none() {
+                m.entries[idx].state = .Failed("GPU texture upload unavailable")
+            } else {
+                m.entries[idx].state = .Ready {
+                    image: id,
+                    orig_w: img.orig_w,
+                    orig_h: img.orig_h,
+                    tex_w: img.w,
+                    tex_h: img.h,
+                    file_bytes: img.file_bytes,
+                }
+            }
+        }
+        .Missing => {
+            m.entries[idx].state = if decoded.kind is .Thumb { .Missing } else { .Failed("Image file not found") }
+        }
+        .Err(reason) => {
+            m.entries[idx].state = .Failed(move reason)
+        }
+    }
+    m.evict_lru(host)
+}
+
+fn MediaCache.release_all(mut m: MediaCache, host: u64) needs { ImageHost } {
+    for e in m.entries {
+        if e.state is .Ready { image, .. } { ImageHost.release(host, image) }
+    }
+    m.entries.clear()
+    m.queued.clear()
+}
+
+priv fn path_within_root(path: str, root: str) -> bool {
+    let nr = std.path.normalize(root)
+    let np = std.path.normalize(path)
+    if nr.is_empty() || np.is_empty() { return false }
+    if np == nr { return true }
+    if nr == "/" { return np.starts_with("/") }
+    np.starts_with("$nr/")
+}
+
+priv fn path_in_workspaces(path: str, workspaces: Vec<kea.ChannelWorkspace>) -> bool {
+    for ws in workspaces {
+        if path_within_root(path, ws.path) { return true }
+    }
+    false
+}
+
+priv fn strip_token_punct(raw: str) -> str {
+    let s = raw.trim()
+    while !s.is_empty() {
+        let b = s.byte(0)
+        if b == '(' || b == '[' || b == '{' || b == '<' || b == '"' || b == '\'' || b == '`' {
+            s = s[1..s.len()].clone()
+        } else { break }
+    }
+    while !s.is_empty() {
+        let b = s.byte(s.len() - 1)
+        if b == ')' || b == ']' || b == '}' || b == '>' || b == '"' || b == '\'' || b == '`'
+            || b == ',' || b == ';' || b == '.' || b == '!' || b == '?' {
+            s = s[0..s.len() - 1].clone()
+        } else { break }
+    }
+    move s
+}
+
+priv fn split_candidate_tokens(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b <= 32 || b == '"' || b == '\'' || b == '`' || b == '(' || b == ')' || b == '[' || b == ']'
+            || b == '{' || b == '}' || b == '<' || b == '>' || b == ',' || b == ';' {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n {
+            let c = text.byte(i)
+            if c <= 32 || c == '"' || c == '\'' || c == '`' || c == '(' || c == ')' || c == '[' || c == ']'
+                || c == '{' || c == '}' || c == '<' || c == '>' || c == ',' || c == ';' { break }
+            i += 1
+        }
+        let tok = strip_token_punct(text[start..i].clone())
+        if !tok.is_empty() { out.push(move tok) }
+    }
+    move out
+}
+
+fn extract_message_image_targets(room: kea.Room, body: str, base_dir: str, home: str) -> Vec<kea.FileTarget> {
+    let targets = Vec.new<kea.FileTarget>()
+    if body.is_empty() { return move targets }
+    let seen = Set.new<str>()
+    for tok in split_candidate_tokens(body) {
+        if targets.len() >= 2 { break }
+        if is_remote_url(tok) { continue }
+        let is_file_uri = tok.starts_with("file://")
+        if !is_supported_image_path(tok) { continue }
+        if is_file_uri {
+            let .Some(t) = kea.parse_file_target(tok, base_dir, home) else { continue }
+            if is_supported_image_path(t.path) && seen.insert(t.path.clone()) {
+                targets.push(move t)
+            }
+            continue
+        }
+        if room.workspaces.is_empty() { continue }
+        if tok.starts_with("/") || tok.starts_with("~/") {
+            let .Some(t) = kea.parse_file_target(tok, base_dir, home) else { continue }
+            if is_supported_image_path(t.path) && path_in_workspaces(t.path, room.workspaces) && seen.insert(t.path.clone()) {
+                targets.push(move t)
+            }
+        } else {
+            for ws in room.workspaces {
+                let .Some(t) = kea.parse_file_target(tok, ws.path, home) else { continue }
+                if is_supported_image_path(t.path) && path_within_root(t.path, ws.path) && seen.insert(t.path.clone()) {
+                    targets.push(move t)
+                    break
+                }
+            }
+        }
+    }
+    move targets
+}

@@ -4,7 +4,7 @@ pub fn main() -> u8 {
     let last_cursor = std.sync.Atomic.new<u32>(0u32)
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live, FontMetrics.Live,
-        ThemePersist.Live, GuiPrefsStore.Live, PointerCursorHost.Live(move last_cursor),
+        ThemePersist.Live, GuiPrefsStore.Live, PointerCursorHost.Live(move last_cursor), ImageHost.Live,
         kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
         kea_host.Wasm, kea.VoiceIO, kea.Voice.Live,
     } {
@@ -50,11 +50,21 @@ fn compiler_worker(loads: std.sync.Channel<kea.LoadExternalExt>,
     kea.run_external_worker(loads, results) { let _ = std.os.send(wake, "!") ?? 0 }
 }
 
+fn media_worker(reqs: std.sync.Channel<MediaRequest>, done: std.sync.Channel<MediaDecoded>, wake: std.os.Fd)
+    needs { std.sys.Fs, std.os.Libc } {
+    loop {
+        let req = reqs.recv() ?? return
+        let decoded = load_image_request(move req)
+        let _ = done.try_send(move decoded)
+        let _ = std.os.send(wake, "!") ?? 0
+    }
+}
+
 fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
             kea_host.Wasm, kea.Voice,
             std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost } fails { std.os.Errno, kea.Problem } {
+            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost } fails { std.os.Errno, kea.Problem } {
     let (rx, tx) = std.os.unix_pair_nonblocking()?
     defer std.os.close_quiet(move rx)
     defer std.os.close_quiet(move tx)
@@ -66,6 +76,10 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     defer kea.ExternalLoader.close(move loader)
     let answers = std.sync.Channel.unbounded<kea.ProjectAnswer>()
     defer std.sync.Channel.release(move answers)
+    let media_reqs = std.sync.Channel.unbounded<MediaRequest>()
+    defer std.sync.Channel.release(move media_reqs)
+    let media_done = std.sync.Channel.unbounded<MediaDecoded>()
+    defer std.sync.Channel.release(move media_done)
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     register_fonts(mut runner)
@@ -85,10 +99,13 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
         let loads = loader.loads
         let results = loader.results
         let compiler = fork { compiler_worker(loads, results, tx) }
-        listen(mut runner, mut state, client, commands, replies, answers, loader, rx)
+        let media = fork { media_worker(media_reqs, media_done, tx) }
+        listen(mut runner, mut state, client, commands, replies, answers, loader, media_reqs, media_done, rx)
+        std.sync.Channel.close(media_reqs)
         std.sync.Channel.close(loader.loads)
         std.sync.Channel.close(answers)
         std.sync.Channel.close(commands)
+        std.tasks.Task.join_ok(move media)
         std.tasks.Task.join_ok(move compiler)
         std.tasks.Task.join_ok(move adapter)
         std.tasks.Task.join_ok(move t1)
@@ -101,12 +118,14 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
 
 fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: kea.Client,
           commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
-          answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd)
+          answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader,
+          media_reqs: std.sync.Channel<MediaRequest>, media_done: std.sync.Channel<MediaDecoded>, rx: std.os.Fd)
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost } {
     let runtime = kea.ExtensionRuntime.new()
     defer kea.ExtensionRuntime.close(move runtime)
     defer kea.Voice.shutdown()
+    defer s.media.release_all(s.host)
     s.desk.reload_usage(mut runtime)
     s.desk.prepare_guest_policy(mut runtime, loader)
     let cursor = kea.FeedCursor {}
@@ -127,10 +146,10 @@ fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: 
                 s.desk.check_approval()
                 s.desk.check_colon()
                 if changes.disconnected { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
-                if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, rx, .Feed(feed.borrow())) { return }
+                if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, media_reqs, media_done, rx, .Feed(feed.borrow())) { return }
             }
         } catch { std.sys.IoError { .. } => s.desk.feed_lost() }
-        if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
+        if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, media_reqs, media_done, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
     }
 }
 
@@ -197,9 +216,11 @@ priv fn min_deadline(a: u64, b: u64) -> u64 {
 // background extension/voice/hook work.
 fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtime: kea.ExtensionRuntime,
         commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
-        answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd, until: kea.Until) -> bool
+        answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader,
+        media_reqs: std.sync.Channel<MediaRequest>, media_done: std.sync.Channel<MediaDecoded>,
+        rx: std.os.Fd, until: kea.Until) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost } {
     let dirty = true
     let wake = rx.borrow().raw_fd()
     loop {
@@ -209,6 +230,12 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
             s.desk.loaded_external(mut runtime, move result, s.desk.cols, s.desk.rows)
             s.desk.runner.flush_rpcs(commands)
             dirty = true
+        }
+        if s.host != 0 {
+            while media_done.try_recv() is .Ok(decoded) {
+                s.media.finish(s.host, move decoded)
+                dirty = true
+            }
         }
         let retry_at = if until is .Retry(at) { at } else { 0u64 }
         let service_at = 0u64
@@ -236,6 +263,7 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
                 if s.desk.plan(intent) is .Some(cmd) { kea.dispatch(commands, move cmd) }
                 dirty = true
             }
+            s.sample_voice_level()
             service_at = min_deadline(service_at, std.sys.Clock.now() + 50_000_000)
         }
         if s.desk.mode is .Usage && s.desk.usage.dashboard.page is .Overview {
@@ -261,6 +289,11 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
             dirty = false
             s.layout()
             runner.invalidate_all()
+        }
+        if s.host != 0 {
+            for req in move s.media.take_requests() {
+                let _ = media_reqs.try_send(move req)
+            }
         }
         if s.desk.card_history() is .Some(command) { kea.dispatch(commands, move command) }
         if !runner.next(mut s, |state, mut sh| {

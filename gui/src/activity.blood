@@ -1,5 +1,200 @@
 namespace kea_gui
 
+fn session_slot_id(pool: kea.Slots, session_id: str) -> Option<str> {
+    let best: Option<str> = .None
+    let best_prio = 0u8
+    for repo in pool.snapshot.repos {
+        for slot in repo.slots {
+            if kea.slot_session(slot.state) is .Some(sid) && sid == session_id {
+                let prio: u8 = match slot.state {
+                    .Dirty { .. } => 3u8,
+                    .ReadyToLand { .. } => 2u8,
+                    .Leased { .. } => 1u8,
+                    .Idle => 0u8,
+                }
+                if prio > best_prio || best.is_none() {
+                    best_prio = prio
+                    best = .Some(slot.id.clone())
+                }
+            }
+        }
+    }
+    move best
+}
+
+fn room_slot_pill(d: kea.Desk, room: kea.Room, c: kea.ThemeColors) -> Option<HeaderPill> {
+    if room.workspaces.is_empty() { return .None }
+    let dirty = 0u64
+    let ready = 0u64
+    let leased = 0u64
+    let dirty_id = ""
+    let ready_id = ""
+    let leased_id = ""
+    for repo in d.pool.snapshot.repos {
+        if !room.has_workspace(repo.repo) { continue }
+        for slot in repo.slots {
+            match slot.state {
+                .Dirty { .. } => {
+                    dirty += 1
+                    if dirty_id.is_empty() { dirty_id = slot.id.clone() }
+                }
+                .ReadyToLand { .. } => {
+                    ready += 1
+                    if ready_id.is_empty() { ready_id = slot.id.clone() }
+                }
+                .Leased { .. } => {
+                    leased += 1
+                    if leased_id.is_empty() { leased_id = slot.id.clone() }
+                }
+                .Idle => {}
+            }
+        }
+    }
+    if dirty > 0 {
+        return .Some(HeaderPill { text: "✗ $dirty dirty", tone: c.rose, msg: .OpenSlot(dirty_id) })
+    }
+    if ready > 0 {
+        return .Some(HeaderPill { text: "✓ $ready ready", tone: c.mint, msg: .OpenSlot(ready_id) })
+    }
+    if leased > 0 {
+        return .Some(HeaderPill { text: "◉ $leased leased", tone: c.sky, msg: .OpenSlot(leased_id) })
+    }
+    .None
+}
+
+priv fn known_file_ext(lower: str) -> bool {
+    lower.ends_with(".blood") || lower.ends_with(".rs") || lower.ends_with(".md")
+        || lower.ends_with(".markdown") || lower.ends_with(".toml") || lower.ends_with(".json")
+        || lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cpp")
+        || lower.ends_with(".hpp") || lower.ends_with(".py") || lower.ends_with(".ts")
+        || lower.ends_with(".tsx") || lower.ends_with(".js") || lower.ends_with(".jsx")
+        || lower.ends_with(".janet") || lower.ends_with(".yaml") || lower.ends_with(".yml")
+        || lower.ends_with(".txt") || lower.ends_with(".sh") || lower.ends_with(".css")
+        || lower.ends_with(".html") || lower.ends_with(".wgsl") || lower.ends_with(".sql")
+        || lower.ends_with(".xml") || lower.ends_with(".lock") || lower.ends_with(".go")
+        || is_supported_image_path(lower)
+}
+
+priv fn strip_line_anchor(tok: str) -> str {
+    let end = tok.len()
+    if std.bytes.rfind_byte(tok, '#') is .Some(i) && tok[i..end].starts_with("#L") {
+        end = i
+    } else if !tok.starts_with("file://") {
+        if std.bytes.rfind_byte(tok, ':') is .Some(i) && i + 1 < end && std.text.is_ascii_digit(tok.byte(i + 1)) {
+            end = i
+        }
+    }
+    tok[0..end].clone()
+}
+
+priv fn looks_like_tool_file(tok: str) -> bool {
+    if tok.is_empty() || is_remote_url(tok) || tok.starts_with("-") || terminal.has_term_hazard(tok) {
+        return false
+    }
+    if tok.starts_with("file://") { return true }
+    let base = strip_line_anchor(tok)
+    if base.is_empty() || base.ends_with("/") || base.contains("://") { return false }
+    if base.starts_with("/") || base.starts_with("~/") {
+        return base.len() > 2 && (known_file_ext(std.text.ascii_lower_str(base)) || std.bytes.rfind_byte(base, '/') != .Some(0))
+    }
+    if base.contains("/") {
+        let b0 = base.byte(0)
+        return std.text.is_ascii_alnum(b0) || b0 == '.' || b0 == '_'
+    }
+    known_file_ext(std.text.ascii_lower_str(base))
+}
+
+priv fn match_tool_tokens(text: str, d: kea.Desk) -> Option<(str, kea.FileTarget)> {
+    if text.is_empty() { return .None }
+    let base_dir = d.project_dir()
+    let has_ws = d.room is .Some(r) && !r.workspaces.is_empty()
+    for tok in split_candidate_tokens(text) {
+        if !looks_like_tool_file(tok) { continue }
+        if tok.starts_with("file://") {
+            if kea.parse_file_target(tok, base_dir, d.home) is .Some(target) {
+                return .Some((target.label.clone(), move target))
+            }
+            continue
+        }
+        if tok.starts_with("/") || tok.starts_with("~/") {
+            if kea.parse_file_target(tok, base_dir, d.home) is .Some(target) {
+                if !has_ws {
+                    return .Some((target.label.clone(), move target))
+                }
+                if d.room is .Some(room) && path_in_workspaces(target.path, room.workspaces) {
+                    return .Some((target.label.clone(), move target))
+                }
+                if !base_dir.is_empty() && path_within_root(target.path, base_dir) {
+                    return .Some((target.label.clone(), move target))
+                }
+            }
+            continue
+        }
+        if d.room is .Some(room) && !room.workspaces.is_empty() {
+            let root = room.workspaces[0].path
+            if kea.parse_file_target(tok, root, d.home) is .Some(target) {
+                if path_within_root(target.path, root) {
+                    return .Some((target.label.clone(), move target))
+                }
+            }
+        } else if !base_dir.is_empty() {
+            if kea.parse_file_target(tok, base_dir, d.home) is .Some(target) {
+                return .Some((target.label.clone(), move target))
+            }
+        }
+    }
+    .None
+}
+
+fn extract_tool_file_path(item: kea.ActivityItem, d: kea.Desk) -> Option<(str, kea.FileTarget)> {
+    if match_tool_tokens(item.summary, d) is .Some(hit) { return .Some(move hit) }
+    match_tool_tokens(item.code, d)
+}
+
+fn context_meter(mut v: ui.View<Msg>, key: str, s: RoomView, a: kea.AgentState, c: kea.ThemeColors) needs { GuiScale } {
+    let peer = a.session
+    let has_ctx = peer.context_usage is .Some(_) && peer.effective_window() > 0
+    let show_chk = has_ctx || peer.active_checkpoint_id.is_some() || a.rotated_live || a.compaction.is_some()
+    let slot_badge = s.desk.pool.badge(peer.id)
+    let slot_id: Option<str> = if !slot_badge.is_empty() { session_slot_id(s.desk.pool, peer.id) } else { .None }
+    if !has_ctx && !show_chk && slot_id.is_none() { return }
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+        if peer.context_usage is .Some(u) {
+            let win = peer.effective_window()
+            if win > 0 {
+                let pct = std.num.min(100u64, (u.used_tokens * 100) / win)
+                let frac = std.num.clamp(u.used_tokens.to_f32() / win.to_f32(), 0.0f32, 1.0f32)
+                let tone = if pct < 65 { c.mint } else if pct <= 85 { c.amber } else { c.rose }
+                let bar_w = 46.0f32
+                let fill_w = if frac <= 0.0 { 0.0f32 } else { std.num.max(2.0f32, bar_w * frac) }
+                let track_st = v.style(ui.Style {
+                    bg: .Some(rgb(c.base)),
+                    border: .Some(rgb(c.highlight)),
+                    border_w: 1.0,
+                    radius: 3.0,
+                    clip_children: true,
+                })
+                let fill_st = v.style(ui.Style { bg: .Some(rgb(tone)), radius: 3.0 })
+                v.row("ctx-bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                    if fill_w > 0.0 {
+                        v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                    }
+                }
+                label_cap(mut v, "ctx-pct", "$pct%", tone, 11.0, FONT_BOLD)
+            }
+        }
+        if show_chk {
+            let mark = if a.rotated_live { "↻ rot" } else { "↻" }
+            let chk_tone = if a.compaction is .Some(r) && r.alert { c.amber } else { c.soft }
+            compact_pill(mut v, "chk-btn", mark, chk_tone, c.base, .OpenCheckpoint(peer.id.clone()))
+        }
+        if slot_id is .Some(sid) {
+            let slot_tone = if slot_badge == "dirty" { c.rose } else if slot_badge == "ready" { c.mint } else { c.sky }
+            compact_pill(mut v, "slot-btn", slot_badge, slot_tone, c.base, .OpenSlot(sid))
+        }
+    }
+}
+
 priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected: bool, compact: bool, more: u64, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let peer = a.session
     let handle = kea.agent_handle(peer)
@@ -19,25 +214,34 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
                 if more > 0 { badge(mut v, "more", "+$more", c.sky, c.base) }
             }
             if !compact {
-                let slot = s.desk.pool.badge(peer.id)
                 let model = peer.model ?? peer.driver
-                let ctx = if peer.context_usage.is_some() { " · ${kea.context_percent(peer)}" } else { "" }
                 let pressure = if a.compaction is .Some(r) { " ${kea.pressure_label(r)}" } else { "" }
-                let mark = if a.rotated_live { " ↻ rotated" } else if peer.active_checkpoint_id.is_some() { " ↻" } else { "" }
                 let color = if a.compaction is .Some(r) && r.alert { c.amber } else { c.soft }
-                label(mut v, "meta", "${peer.role} $model$ctx$pressure$mark $slot", color, 12.0, FONT_REGULAR, .Fill)
-                let _ = busy
+                v.row("meta-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    label(mut v, "meta", "${peer.role} $model$pressure", color, 12.0, FONT_REGULAR, .Fill)
+                    context_meter(mut v, "meter", s, a, c)
+                }
                 let latest = kea.prior_action(a, a.items.len())
                 let previous = if busy { a.last_step() } else { kea.prior_action(a, latest ?? 0) }
                 if previous is .Some(i) {
                     let step = a.items[i]
                     let mark = if step.is_error { "✗" } else if busy && !step.inferred { "✓" } else { "·" }
-                    label(mut v, "previous", "$mark ${step.summary}", if step.is_error { c.rose } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
+                    v.row("prev-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        label(mut v, "previous", "$mark ${step.summary}", if step.is_error { c.rose } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
+                        if extract_tool_file_path(step, s.desk) is .Some((file_lbl, target)) {
+                            compact_pill(mut v, "prev-file", file_lbl, c.sky, c.base, .OpenFilePeek(move target))
+                        }
+                    }
                 }
                 if busy { label(mut v, "activity", face.label, face.color, 13.0, FONT_REGULAR, .Fill) }
                 else if latest is .Some(i) {
                     let step = a.items[i]
-                    label(mut v, "latest", step.summary, if step.is_error { c.rose } else { c.soft }, 13.0, FONT_REGULAR, .Fill)
+                    v.row("latest-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        label(mut v, "latest", step.summary, if step.is_error { c.rose } else { c.soft }, 13.0, FONT_REGULAR, .Fill)
+                        if extract_tool_file_path(step, s.desk) is .Some((file_lbl, target)) {
+                            compact_pill(mut v, "latest-file", file_lbl, c.sky, c.base, .OpenFilePeek(move target))
+                        }
+                    }
                 } else {
                     let empty = match a.history { .Loading(_) => "Loading activity…", .Failed => "Activity unavailable", _ => "No recent activity" }
                     label(mut v, "empty", empty, c.soft, 12.0)

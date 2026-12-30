@@ -32,7 +32,10 @@ fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, 
     let session = a.session
     let model = session.model ?? "default"
     let ratio = if session.context_usage is .Some(u) { " · ${kea.token_label(u.used_tokens)}/${kea.token_label(session.effective_window())}" } else { "" }
-    label(mut v, "meta", "  $model · ${session.driver}$ratio", c.soft)
+    v.row("hist-meta", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 4.0) }) { mut v =>
+        label(mut v, "meta", "$model · ${session.driver}$ratio", c.soft, 13.0, FONT_REGULAR, .Fill)
+        context_meter(mut v, "hist-meter", s, a, c)
+    }
     if session.last_error is .Some(err) { label(mut v, "error", kea.make_preview(err, s.desk.cols.to_u64()), c.rose) }
     v.col("calls", ui.Box { h: .Fill, pad: ui.Insets.xy(12.0, 4.0), style: fill(mut v, c.base) }) { mut v =>
         if a.items.is_empty() {
@@ -57,6 +60,9 @@ fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, 
                                 label(mut v, "step", summary, c.ink, 14.0, FONT_REGULAR, .Fill)
                             } else {
                                 label(mut v, "step", "$icon $summary", if item.is_error { c.rose } else { c.ink }, 14.0, FONT_REGULAR, .Fill)
+                            }
+                            if extract_tool_file_path(item, s.desk) is .Some((file_lbl, target)) {
+                                compact_pill(mut v, "call-file", file_lbl, c.sky, c.base, .OpenFilePeek(move target))
                             }
                             if i == focus { label(mut v, "open", if ctx.expanded.is_empty() { "+" } else { item.language }, c.sky) }
                         }

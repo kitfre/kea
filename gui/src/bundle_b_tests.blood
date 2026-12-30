@@ -1,0 +1,457 @@
+namespace kea_gui
+
+
+
+layer ImageHost.Fake(move next_id: std.sync.Atomic<u32>, released: std.sync.Channel<u32>): ImageHost {
+    fn upload(host: u64, rgba: [u8], w: u64, h: u64) -> ui.ImageId {
+        if host == 0 || w == 0 || h == 0 || rgba.len != w * h * 4 { return ui.ImageId.none() }
+        let id = next_id.fetch_add(1u32, .Relaxed) + 1u32
+        ui.ImageId { raw: id }
+    }
+    fn release(host: u64, id: ui.ImageId) {
+        if host == 0 || id.is_none() { return }
+        let _ = released.try_send(id.raw)
+    }
+}
+
+priv fn bb_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn bb_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bb_draw)
+}
+
+priv fn bb_on_with(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
+                   clip: std.sync.Channel<str>) -> ui.Cmds<Msg> {
+    provide {
+        Clipboard.Capture(clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Noop,
+        std.sys.Clock.Fixed,
+    } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn bb_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input, clip: std.sync.Channel<str>) {
+    w.input_with(mut s, ev, bb_draw) { mut st, move msg, move cmds =>
+        bb_on_with(mut st, move msg, move cmds, clip)
+    }
+}
+
+priv fn bb_find_exact(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bb_find(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bb_click_node(mut w: ui.Scene<Msg>, mut s: RoomView, i: u64, clip: std.sync.Channel<str>) {
+    let r = w.slab.laid.target[i]
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    bb_input(mut w, mut s, .Down { x, y }, clip)
+    bb_input(mut w, mut s, .Up { x, y }, clip)
+}
+
+priv fn bb_room(workspace: str = "/workspace/demo") -> RoomView {
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: workspace.clone() }],
+        messages: [
+            kea.Message {
+                seq: 1,
+                sender: "bee",
+                author: "bee",
+                ms: 1_000_000,
+                body: "Check this snippet:\n```blood\nfn greet() -> str {\n    \"hello\"\n}\n```\nDone.",
+            },
+            kea.Message {
+                seq: 2,
+                sender: "me",
+                author: "local",
+                ms: 2_000_000,
+                body: "Looks sharp!",
+            },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+    ], "h")
+    d.live.seed([
+        kea.Session {
+            id: "bee",
+            handle: .Some("bee"),
+            driver: "pi",
+            model: .Some("claude-sonnet"),
+            status: "idle",
+            channel: .Some("h"),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 72_000, context_window: 100_000 }),
+        },
+        kea.Session {
+            id: "ant",
+            handle: .Some("ant"),
+            driver: "pi",
+            model: .Some("claude-opus"),
+            status: "running",
+            channel: .Some("h"),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 92_000, context_window: 100_000 }),
+            active_checkpoint_id: .Some("cp-1"),
+        },
+    ], 1)
+    d.live.agents[0].items.push(kea.ActivityItem {
+        row_id: 1,
+        summary: "Read plan.md",
+        tool_name: "read",
+        code: "read(\"plan.md\")",
+        output: "ok",
+        ms: 1000,
+    })
+    d.live.agents[0].items.push(kea.ActivityItem {
+        row_id: 2,
+        summary: "Edit gui/src/room.blood:42",
+        tool_name: "edit",
+        code: "edit(\"gui/src/room.blood\")",
+        output: "ok",
+        ms: 2000,
+    })
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 780.0 }, host: 1, now: 1_000_000_000 }
+    s.layout()
+    move s
+}
+
+test "bundle_b: fenced code-block card copy and message byline hover Copy/Quote" {
+    let s = bb_room()
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    bb_paint(mut w, s, mut sh)
+
+    // Fenced code-block card renders language badge, syntax-highlighted body, and Copy pill.
+    assert bb_find_exact(w, "blood").is_some()
+    assert bb_find(w, "greet").is_some()
+    let .Some(copy_idx) = bb_find_exact(w, "Copy") else { assert false; return }
+    bb_click_node(mut w, mut s, copy_idx, clip)
+    bb_paint(mut w, s, mut sh)
+    assert s.desk.status == "Copied code block"
+    assert clip.try_recv() is .Ok(copied) && copied == "fn greet() -> str {\n    \"hello\"\n}"
+
+    // Hovering a message byline reveals Copy and Quote pills.
+    assert bb_find_exact(w, "Quote").is_none()
+    let .Some(author_idx) = bb_find_exact(w, "@bee") else { assert false; return }
+    let ar = w.slab.laid.target[author_idx]
+    bb_input(mut w, mut s, .Move { x: ar.x + 6.0, y: ar.y + ar.h * 0.5 }, clip)
+    bb_paint(mut w, s, mut sh)
+    let .Some(quote_idx) = bb_find_exact(w, "Quote") else { assert false; return }
+
+    // Hovering over Copy pill on the byline and clicking copies the full message body.
+    let mut_copy: Option<u64> = .None
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let st = decl.text_at[i].to_u64()
+        let en = st + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[st..en]) == "Copy" {
+            let r = w.slab.laid.target[i]
+            if std.f32.abs(r.y - ar.y) < 16.0 { mut_copy = .Some(i); break }
+        }
+    }
+    let .Some(byline_copy_idx) = mut_copy else { assert false; return }
+    bb_click_node(mut w, mut s, byline_copy_idx, clip)
+    bb_paint(mut w, s, mut sh)
+    assert s.desk.status == "Copied message"
+    assert clip.try_recv() is .Ok(body) && body.contains("Check this snippet:")
+
+    // Hover again and click Quote -> enters Write mode with @bee in composer.
+    bb_input(mut w, mut s, .Move { x: ar.x + 6.0, y: ar.y + ar.h * 0.5 }, clip)
+    bb_paint(mut w, s, mut sh)
+    let .Some(quote_idx2) = bb_find_exact(w, "Quote") else { assert false; return }
+    bb_click_node(mut w, mut s, quote_idx2, clip)
+    bb_paint(mut w, s, mut sh)
+    assert s.desk.mode is .Write
+    assert s.desk.draft.text() == "@bee "
+    let _ = quote_idx
+}
+
+const BB_POOL_DIRTY: str = r#"{
+    "epoch":"bb-1","rev":3,"unavailableRepos":[],"repos":[{"id":"r1","repo":"/workspace/demo","vcs":"jj","limit":4,"baseRef":"main","sccache":"auto","overlay":[],"overlayEntries":[],"runCmd":[],"slots":[
+      {"id":"slot-leased","path":"/workspace/demo/s1","version":1,"busy":false,"sccache":"active","ahead":2,
+       "state":{"kind":"leased","owner":{"kind":"session","session_id":"bee","handle":"bee","channel_id":"h"},"task":"Work","base_ref":"main","base_rev":"r1","leased_at_ms":1}},
+      {"id":"slot-ready","path":"/workspace/demo/s2","version":2,"busy":false,"sccache":"off",
+       "state":{"kind":"ready_to_land","last_owner":{"kind":"external","client":"kea","run_id":"r2","expires_at_ms":9},"task":"Docs","base_ref":"main","head_rev":"r2","commit_count":1}},
+      {"id":"slot-dirty","path":"/workspace/demo/s3","version":3,"busy":false,"sccache":"off",
+       "state":{"kind":"dirty","last_owner":{"kind":"session","session_id":"ant"},"task":"Fix","reason":"edits"}}
+    ]}]
+}"#
+
+const BB_POOL_READY: str = r#"{
+    "epoch":"bb-2","rev":4,"unavailableRepos":[],"repos":[{"id":"r1","repo":"/workspace/demo","vcs":"jj","limit":4,"baseRef":"main","sccache":"auto","overlay":[],"overlayEntries":[],"runCmd":[],"slots":[
+      {"id":"slot-leased","path":"/workspace/demo/s1","version":1,"busy":false,"sccache":"active",
+       "state":{"kind":"leased","owner":{"kind":"session","session_id":"bee","handle":"bee","channel_id":"h"},"task":"Work","base_ref":"main","base_rev":"r1","leased_at_ms":1}},
+      {"id":"slot-ready","path":"/workspace/demo/s2","version":2,"busy":false,"sccache":"off",
+       "state":{"kind":"ready_to_land","last_owner":{"kind":"external","client":"kea","run_id":"r2","expires_at_ms":9},"task":"Docs","base_ref":"main","head_rev":"r2","commit_count":1}}
+    ]}]
+}"#
+
+const BB_POOL_LEASED: str = r#"{
+    "epoch":"bb-3","rev":5,"unavailableRepos":[],"repos":[{"id":"r1","repo":"/workspace/demo","vcs":"jj","limit":4,"baseRef":"main","sccache":"auto","overlay":[],"overlayEntries":[],"runCmd":[],"slots":[
+      {"id":"slot-leased","path":"/workspace/demo/s1","version":1,"busy":false,"sccache":"active",
+       "state":{"kind":"leased","owner":{"kind":"session","session_id":"bee","handle":"bee","channel_id":"h"},"task":"Work","base_ref":"main","base_rev":"r1","leased_at_ms":1}}
+    ]}]
+}"#
+
+test "bundle_b: ambient slot pill priority, agent cockpit meter, checkpoint, and tool-call File Peek" {
+    let s = bb_room()
+    s.desk.extensions.compaction = true
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    // 1. Leased only -> sky pill.
+    s.desk.pool.observe(std.json.decode(BB_POOL_LEASED)?)
+    s.layout()
+    bb_paint(mut w, s, mut sh)
+    assert bb_find_exact(w, "◉ 1 leased").is_some()
+
+    // 2. Ready + Leased -> mint ready wins.
+    s.desk.pool.observe(std.json.decode(BB_POOL_READY)?)
+    s.layout()
+    bb_paint(mut w, s, mut sh)
+    assert bb_find_exact(w, "✓ 1 ready").is_some()
+
+    // 3. Dirty + Ready + Leased -> rose dirty wins, and clicking jumps to w Slots focused on slot-dirty!
+    s.desk.pool.observe(std.json.decode(BB_POOL_DIRTY)?)
+    s.layout()
+    bb_paint(mut w, s, mut sh)
+    let .Some(pill_idx) = bb_find_exact(w, "✗ 1 dirty") else { assert false; return }
+    // Verify context-window percentage labels & checkpoint trigger on agent cards in sidebar.
+    assert bb_find_exact(w, "72%").is_some()
+    assert bb_find_exact(w, "92%").is_some()
+    assert bb_find_exact(w, "↻").is_some()
+    assert bb_find_exact(w, "slot · +2").is_some()
+
+    bb_click_node(mut w, mut s, pill_idx, clip)
+    bb_paint(mut w, s, mut sh)
+    assert s.desk.mode is .Slots
+    let rows = s.desk.pool_rows()
+    assert s.desk.pool.cursor < rows.len()
+    assert rows[s.desk.pool.cursor] is .Slot { repo, slot }
+        && s.desk.pool.snapshot.repos[repo].slots[slot].id == "slot-dirty"
+
+    // Return to Read and test clicking ↻ checkpoint indicator -> opens :checkpoint inspector.
+    s.desk.mode = .Read
+    s.layout()
+    bb_paint(mut w, s, mut sh)
+    let .Some(chk_idx) = bb_find_exact(w, "↻") else { assert false; return }
+    bb_click_node(mut w, mut s, chk_idx, clip)
+    bb_paint(mut w, s, mut sh)
+    assert s.desk.compaction.inspector.is_some()
+    s.desk.compaction.inspector = .None
+    s.layout()
+    bb_paint(mut w, s, mut sh)
+
+    // Clickable tool-call file path in agent card -> opens Split File Peek immediately!
+    let .Some(file_idx) = bb_find_exact(w, "room.blood:L42") else { assert false; return }
+    bb_click_node(mut w, mut s, file_idx, clip)
+    bb_paint(mut w, s, mut sh)
+    assert s.desk.peek.open && !s.desk.peek.floating
+    assert s.desk.peek.target is .Some(t) && t.path == "/workspace/demo/gui/src/room.blood" && t.start_line == 42
+
+    // Also test clicking a tool-call file path inside full-screen Activity History!
+    s.desk.peek.close()
+    s.desk.mode = .Context
+    s.desk.ctx.agent_id = "bee"
+    s.desk.ctx.in_history = true
+    s.layout()
+    bb_paint(mut w, s, mut sh)
+    let .Some(hist_file) = bb_find_exact(w, "plan.md") else { assert false; return }
+    bb_click_node(mut w, mut s, hist_file, clip)
+    bb_paint(mut w, s, mut sh)
+    assert !s.desk.ctx.in_history
+    assert s.desk.peek.open && s.desk.peek.target is .Some(t2) && t2.path == "/workspace/demo/plan.md"
+}
+
+test "bundle_b: Visual File Peek (PNG & SVG), media LRU cap, safety rejection, and inline_images toggle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-gui-bb-media")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // Generate a real 12x8 PNG on disk.
+        let pixels = Vec.with_capacity<u8>(12 * 8 * 4)
+        for _ in 0..(12 * 8) {
+            pixels.push(40u8); pixels.push(180u8); pixels.push(120u8); pixels.push(255u8)
+        }
+        let png_bytes = image.png_encode(image.Image { w: 12, h: 8, pixels: move pixels })?
+        let png_path = std.path.join(dir, "shot.png")
+        std.sys.Fs.write(png_path, png_bytes)?
+
+        // Generate a real SVG on disk.
+        let svg_path = std.path.join(dir, "icon.svg")
+        let svg_src = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24" viewBox="0 0 32 24"><rect x="2" y="2" width="28" height="20" fill="#44cc88"/></svg>"##
+        std.sys.Fs.write(svg_path, std.bytes.of_str(svg_src))?
+
+        // Generate a non-image text file.
+        let txt_path = std.path.join(dir, "notes.txt")
+        std.sys.Fs.write(txt_path, std.bytes.of_str("plain text"))?
+
+        // Safety checks: remote URLs and non-image extensions are rejected.
+        assert !is_supported_image_path("https://example.com/pic.png")
+        assert !is_supported_image_path("http://example.com/pic.svg")
+        assert !is_supported_image_path("data:image/png;base64,AAAA")
+        assert !is_supported_image_path(txt_path)
+        assert is_supported_image_path(png_path) && is_supported_image_path(svg_path)
+        assert decode_image_bytes("notes.txt", b"plain", 5, .Peek) is .Err(_)
+
+        // Test Visual File Peek on PNG and SVG + inline chat thumbnail + toggle.
+        let next_id = std.sync.Atomic.new<u32>(0u32)
+        let released = std.sync.Channel.unbounded<u32>()
+        defer std.sync.Channel.release(move released)
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+
+        provide { ImageHost.Fake(move next_id, released) } {
+            let s = bb_room(dir)
+            s.desk.room = .Some(kea.Room {
+                id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+                workspaces: [kea.ChannelWorkspace { path: dir.clone() }],
+                messages: [
+                    kea.Message {
+                        seq: 1, sender: "bee", author: "bee", ms: 1_000_000,
+                        body: "See shot.png and https://example.com/remote.png",
+                    },
+                ],
+            })
+            s.layout()
+            // Remote URL must NOT be extracted; only local workspace shot.png.
+            let .Some(room) = s.desk.room else { assert false; return }
+            let found = extract_message_image_targets(room, "See shot.png and https://example.com/remote.png", dir, "")
+            assert found.len() == 1 && found[0].path == png_path
+
+            // Load thumbnail via the production request/decode/finish pipeline and verify inline image renders when inline_images == true.
+            s.media.ensure(png_path, .Thumb)
+            for req in move s.media.take_requests() { s.media.finish(s.host, load_image_request(move req)) }
+            s.layout()
+            let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            bb_paint(mut w, s, mut sh)
+            assert w.slab.v.decl.images.len() == 1
+            assert bb_find(w, "Open in File Peek").is_some()
+
+            // Toggle inline_images off -> thumbnail card disappears cleanly!
+            let cmds = ui.Cmds.new<Msg>()
+            let _ = bb_on_with(mut s, .SetInlineImages(false), move cmds, clip)
+            bb_paint(mut w, s, mut sh)
+            assert !s.prefs.inline_images
+            assert w.slab.v.decl.images.is_empty()
+            assert bb_find(w, "Open in File Peek").is_none()
+
+            // Toggle inline_images back on and click thumbnail -> opens Visual File Peek!
+            let cmds2 = ui.Cmds.new<Msg>()
+            let _ = bb_on_with(mut s, .SetInlineImages(true), move cmds2, clip)
+            bb_paint(mut w, s, mut sh)
+            let .Some(open_idx) = bb_find_exact(w, "Open in File Peek") else { assert false; return }
+            bb_click_node(mut w, mut s, open_idx, clip)
+            assert s.desk.peek.open && s.desk.peek.target is .Some(pt) && pt.path == png_path
+            s.media.ensure(png_path, .Peek)
+            for req in move s.media.take_requests() { s.media.finish(s.host, load_image_request(move req)) }
+            // Simulate worker marking PNG as binary: Visual File Peek must STILL show the image, NOT "Binary file"!
+            s.desk.peek.apply_loaded(s.desk.peek.ticket, kea.FilePeekData { binary: true })
+            s.layout()
+            bb_paint(mut w, s, mut sh)
+            assert bb_find(w, "Binary file").is_none()
+            assert bb_find(w, "shot.png · 12×8").is_some()
+            assert w.slab.v.decl.images.len() >= 1
+
+            // Now open SVG in Visual File Peek and verify dimensions & image node!
+            let _ = s.desk.open_peek(kea.FileTarget { path: svg_path.clone(), label: "icon.svg" })
+            s.media.ensure(svg_path, .Peek)
+            for req in move s.media.take_requests() { s.media.finish(s.host, load_image_request(move req)) }
+            s.desk.peek.apply_loaded(s.desk.peek.ticket, kea.FilePeekData { lines: [svg_src] })
+            s.layout()
+            bb_paint(mut w, s, mut sh)
+            assert bb_find(w, "icon.svg · 32×24").is_some()
+            assert w.slab.v.decl.images.len() >= 1
+
+            // LRU eviction cap test: load MAX_CACHED_IMAGES + 2 entries and verify oldest are evicted & released.
+            let cache = MediaCache {}
+            let tiny_rgba: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+            for i in 0..(MAX_CACHED_IMAGES + 2) {
+                if i == MAX_CACHED_IMAGES {
+                    // Touch entry 0 so entry 0 becomes fresh and entries 1 & 2 get evicted instead!
+                    cache.ensure("/workspace/demo/img-0.png", .Peek)
+                }
+                cache.finish(1, MediaDecoded {
+                    key: "peek:/workspace/demo/img-$i.png",
+                    path: "/workspace/demo/img-$i.png",
+                    kind: .Peek,
+                    result: .Ok {
+                        image: DecodedImage { orig_w: 1, orig_h: 1, w: 1, h: 1, file_bytes: 4, rgba: tiny_rgba.clone() },
+                        stat: .None,
+                    },
+                })
+            }
+            assert cache.ready_count() == MAX_CACHED_IMAGES
+            assert cache.lookup("/workspace/demo/img-0.png", .Peek) is .Some(.Ready { .. })
+            assert cache.lookup("/workspace/demo/img-1.png", .Peek).is_none()
+            assert cache.lookup("/workspace/demo/img-2.png", .Peek).is_none()
+            let ev_count = 0u64
+            while released.try_recv() is .Ok(_) { ev_count += 1 }
+            assert ev_count == 2
+            cache.release_all(1)
+        }
+    }
+}
+
+test "bundle_b: live audio waveform ring buffer and canvas render during voice capture" {
+    let s = bb_room()
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    s.desk.voice.stage = .Listening
+    s.desk.voice.preview = "hello world"
+
+    // Feed 25 samples -> ring buffer caps cleanly at 20 samples.
+    for i in 0..25u64 {
+        s.desk.voice.level = .Some((i * 7) % 101)
+        let cmds = ui.Cmds.new<Msg>()
+        let _ = bb_on_with(mut s, .Pulse, move cmds, clip)
+    }
+    assert s.voice_levels.len() == VOICE_WAVE_SAMPLES
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    bb_paint(mut w, s, mut sh)
+    assert bb_find(w, "Voice · hello world").is_some()
+    assert !w.slab.v.decl.canvases.is_empty()
+
+    // Stopping voice capture clears the ring buffer cleanly on next Pulse.
+    s.desk.voice.stage = .Idle
+    let cmds2 = ui.Cmds.new<Msg>()
+    let _ = bb_on_with(mut s, .Pulse, move cmds2, clip)
+    assert s.voice_levels.is_empty()
+}

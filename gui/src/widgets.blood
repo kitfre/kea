@@ -135,6 +135,47 @@ fn pane_splitter(mut v: ui.View<Msg>, key: str, which: PaneSplitter, dragging: b
     cursor_hint_key(mut v, key, .ResizeEW)
 }
 
+const VOICE_WAVE_SAMPLES: u64 = 20
+
+fn voice_waveform(mut v: ui.View<Msg>, key: str, levels: Vec<f32>, c: kea.ThemeColors) needs { GuiScale } {
+    let w = 104.0f32
+    let h = std.num.max(22.0f32, line_h())
+    let rose = rgb(c.rose)
+    let mint = rgb(c.mint)
+    let n = levels.len()
+    v.canvas_static(key, ui.Size { w, h }) { mut ctx =>
+        let bars = VOICE_WAVE_SAMPLES
+        let slot_w = ctx.bounds.w / bars.to_f32()
+        let cy = ctx.bounds.h * 0.5
+        let max_half = std.num.max(3.0f32, (ctx.bounds.h - 6.0) * 0.5)
+        let floor_half = 2.0f32
+        let stroke_w = std.num.clamp(slot_w * 0.52, 2.0f32, 3.5f32)
+        for i in 0..bars {
+            let amp = if i < n { std.num.clamp(levels[i], 0.0f32, 1.0f32) } else { 0.0f32 }
+            let half = floor_half + (max_half - floor_half) * amp
+            let x = (i.to_f32() + 0.5) * slot_w
+            let ink = if amp >= 0.25 { ui.Color.mix_srgb(rose, mint, std.num.clamp((amp - 0.20) * 1.25, 0.0f32, 1.0f32)) } else { rose.with_alpha(0.72) }
+            let st = ui.canvas.StrokeStyle {
+                width: stroke_w,
+                ink,
+                caps: ui.CAP_ROUND,
+                drift: .Still,
+            }
+            ctx.line(ui.canvas.Pt.new(x, cy - half), ui.canvas.Pt.new(x, cy + half), st)
+        }
+    }
+    v.decorative()
+}
+
+fn capsule_rail(mut v: ui.View<Msg>, rail: ui.tokens.PackedColor, active: bool) {
+    let st = if active {
+        v.style(ui.Style { bg: .Some(rgb(rail)), radius: 2.0 })
+    } else {
+        ui.StyleId.none()
+    }
+    v.rect("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: st })
+}
+
 fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) needs { GuiScale } {
     let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 10.0, corners: .Capsule })
     v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 3.0), style }) { mut v =>
@@ -157,12 +198,37 @@ fn action_pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedCol
     cursor_hint_key(mut v, key, .Pointer)
 }
 
+fn compact_pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor, move msg: Msg) needs { GuiScale } {
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(bg)),
+        hover_bg: .Some(rgb(bg.tint(fg, 40))),
+        pressed_bg: .Some(rgb(bg.tint(fg, 76))),
+        radius: 6.0,
+        corners: .Squircle,
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(6.0, 2.0), style }) { mut v =>
+        label_cap(mut v, "lbl", text, fg, 11.0, FONT_BOLD)
+    }
+    v.on_click(move msg)
+    cursor_hint_key(mut v, key, .Pointer)
+}
+
+struct HeaderPill {
+    text: str,
+    tone: ui.tokens.PackedColor,
+    msg: Msg,
+}
+
 fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors,
-                copy: Option<CopyTarget> = .None, live_dot: bool = false) needs { GuiScale } {
+                copy: Option<CopyTarget> = .None, live_dot: bool = false, move extra_pill: Option<HeaderPill> = .None) needs { GuiScale } {
     let h = std.num.max(HEADER, line_h() + 24.0)
-    v.row("header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+    v.row("header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "title", title, c.ink, 16.0, FONT_BOLD, .Fill)
         if !subtitle.is_empty() { label(mut v, "subtitle", subtitle, c.sky, 13.0) }
+        match move extra_pill {
+            .Some(pill) => action_pill(mut v, "slot-pill", pill.text, pill.tone, c.base, move pill.msg),
+            .None => {},
+        }
         if copy is .Some(target) { action_pill(mut v, "copy-btn", "Copy", c.mint, c.base, .Copy(target)) }
         if !status.is_empty() {
             if live_dot {

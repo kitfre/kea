@@ -1,13 +1,185 @@
 namespace kea_gui
 
+const INLINE_THUMB_ROWS: u64 = 4
+
+struct CodeBlockInfo {
+    block_start: u64,
+    block_end: u64,
+    vis_start: u64,
+    vis_end: u64,
+    has_header: bool,
+    prefix_bytes: u64,
+    lang: str,
+    raw_code: str,
+}
+
+priv fn is_block_gap_row(row: kea.Row) -> bool {
+    row.at.offset == 0 && row.content is .Body(line) && line.text.is_empty()
+}
+
+priv fn parse_code_header(row: kea.Row, c: kea.ThemeColors) -> Option<(u64, str)> {
+    if row.at.block == 0 || row.at.offset > 1 || row.at.gap { return .None }
+    let .Body(line) = row.content else { return .None }
+    if line.runs.is_empty() { return .None }
+    let r = line.runs[line.runs.len() - 1]
+    if r.style.foreground != c.soft || r.style.bold || r.style.italic || r.style.underline || r.style.dim {
+        return .None
+    }
+    if r.end <= r.start || r.end > line.text.len() { return .None }
+    let seg = line.text[r.start..r.end]
+    if !seg.starts_with("▾ ") { return .None }
+    let rest = seg[4..seg.len()].trim()
+    let lang = if rest.is_empty() { "code" } else { rest }
+    .Some((r.start, move lang))
+}
+
+priv fn same_code_block(a: kea.Row, b: kea.Row) -> bool {
+    !b.at.gap && !is_block_gap_row(b) && b.at.seq == a.at.seq && b.at.block == a.at.block && b.content is .Body(_)
+}
+
+fn find_code_block(stream: kea.Stream, vis_i: u64, vis_end_bound: u64, c: kea.ThemeColors) -> Option<CodeBlockInfo> {
+    if vis_i >= stream.len() { return .None }
+    let row = stream.row(vis_i)
+    if row.at.block == 0 || row.at.gap || is_block_gap_row(row) || !(row.content is .Body(_)) { return .None }
+    let bs = vis_i
+    while bs > 0 && same_code_block(row, stream.row(bs - 1)) { bs -= 1 }
+    let hdr = parse_code_header(stream.row(bs), c)
+    if hdr.is_none() && bs + 1 <= vis_i && same_code_block(row, stream.row(bs + 1)) {
+        let next_hdr = parse_code_header(stream.row(bs + 1), c)
+        if next_hdr.is_some() {
+            bs += 1
+            hdr = move next_hdr
+        }
+    }
+    let .Some((prefix_bytes, lang)) = move hdr else { return .None }
+    let be = vis_i + 1
+    while be < stream.len() && same_code_block(row, stream.row(be)) { be += 1 }
+    let raw = ""
+    let has_prev = false
+    let prev_off = 0u64
+    let prev_len = 0u64
+    for j in (bs + 1)..be {
+        let r = stream.row(j)
+        let .Body(line) = r.content else { continue }
+        let start = std.num.min(prefix_bytes, line.text.len())
+        let seg = line.text[start..line.text.len()]
+        if has_prev && r.at.offset > prev_off + prev_len {
+            raw.push("\n")
+        }
+        raw.push(seg)
+        has_prev = true
+        prev_off = r.at.offset
+        prev_len = seg.len()
+    }
+    .Some(CodeBlockInfo {
+        block_start: bs,
+        block_end: be,
+        vis_start: vis_i,
+        vis_end: std.num.min(be, vis_end_bound),
+        has_header: vis_i == bs,
+        prefix_bytes,
+        lang: move lang,
+        raw_code: move raw,
+    })
+}
+
+priv fn rich_code_line(mut v: ui.View<Msg>, line: kea.RichLine, prefix_bytes: u64, c: kea.ThemeColors, selection: Option<(u64, u64)>) needs { GuiScale } {
+    if prefix_bytes == 0 || prefix_bytes >= line.text.len() {
+        rich(mut v, line, c, selection)
+        return
+    }
+    let pt = GuiScale.size()
+    for run in line.runs {
+        if run.end <= prefix_bytes { continue }
+        let pen = run.style
+        let fg = if pen.foreground.is_default() { c.ink } else { pen.foreground }
+        let face = if pen.italic { if pen.bold { FONT_BOLD_ITALIC } else { FONT_ITALIC } }
+                   else if pen.bold { FONT_BOLD } else { FONT_REGULAR }
+        let pos = std.num.max(run.start, prefix_bytes)
+        while pos < run.end {
+            let end = run.end
+            let selected = false
+            if selection is .Some((a, b)) {
+                if pos < a { end = std.num.min(end, a) }
+                else if pos < b { selected = true; end = std.num.min(end, b) }
+            }
+            let ink = if selected { c.base } else { fg }
+            let style = v.style(ui.Style {
+                font: ui.Font.sized(pt, face), color: .Some(rgb(ink)),
+                bg: if selected { .Some(rgb(c.sky)) } else if pen.background.is_default() { .None } else { .Some(rgb(pen.background)) },
+                opacity: if pen.dim && !selected { 0.65 } else { 1.0 },
+            })
+            v.col_ix(pos, ui.Box { w: .Hug }) { mut v =>
+                v.text("span", line.text[pos..end], style)
+                if pen.underline { v.rect("underline", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, ink) }) }
+            }
+            pos = end
+        }
+    }
+}
+
+priv fn code_block_card(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, info: CodeBlockInfo, cell: f32, c: kea.ThemeColors) needs { GuiScale } {
+    let i = info.vis_start
+    let count = info.vis_end - info.vis_start
+    let mine = stream.mine(i)
+    let lead = stream.lead(i)
+    let fresh = !mine && lead is .Some(first) && first.tail && stream.is_new(room.messages[first.index].seq)
+    let bg = if mine { c.mine_bg() } else { c.base }
+    let rail_active = mine || stream.visiting(i)
+    let rail = if mine { c.mint } else if stream.visiting(i) { c.lavender } else { bg }
+    let gutter = cell * (if mine { 9.0 } else { 4.0 })
+    let lh = line_h()
+    let card_style = v.style(ui.Style {
+        bg: .Some(rgb(c.panel)),
+        border: .Some(rgb(c.highlight)),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: .Squircle,
+        clip_children: true,
+    })
+    let hdr_bg = c.panel.tint(c.highlight, 48)
+    let hdr_style = fill(mut v, hdr_bg)
+    let lang_bg = v.style(ui.Style { bg: .Some(rgb(c.base)), radius: 6.0, corners: .Capsule })
+    v.row_ix(i, ui.Box { h: .Fixed { pt: count.to_f32() * lh }, style: fill(mut v, bg) }) { mut v =>
+        capsule_rail(mut v, rail, rail_active)
+        v.row("gutter", ui.Box { w: .Fixed { pt: gutter - 3.0 }, h: .Fixed { pt: lh }, align: .Center, justify: .Center }) { mut v =>
+            if lead is .Some(head) {
+                if mine && head.kind is .You { label(mut v, "you", "you", c.mint, 13.0, FONT_BOLD) }
+                else if head.kind is .Followup { label(mut v, "next", if fresh { "●" } else { "·" }, if fresh { c.mint } else { c.soft }) }
+            }
+        }
+        v.col("code-card", ui.Box { h: .Fill, style: card_style }) { mut v =>
+            let body_start = info.vis_start
+            if info.has_header {
+                body_start = info.vis_start + 1
+                v.row("code-hdr", ui.Box { h: .Fixed { pt: lh }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: hdr_style }) { mut v =>
+                    v.row("lang-pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(6.0, 1.0), style: lang_bg }) { mut v =>
+                        label_cap(mut v, "lang", info.lang, c.sky, 11.0, FONT_BOLD)
+                    }
+                    label(mut v, "sp", "", c.soft, 11.0, FONT_REGULAR, .Fill)
+                    compact_pill(mut v, "copy-block", "Copy", c.mint, c.base, .CopyBlock(info.raw_code.clone()))
+                }
+            }
+            for j in body_start..info.vis_end {
+                v.row_ix(j, ui.Box { h: .Fixed { pt: lh }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    if stream.row(j).content is .Body(line) {
+                        rich_code_line(mut v, line, info.prefix_bytes, c, stream.pick.span(j))
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, cell: f32, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let mine = stream.mine(i)
     let lead = stream.lead(i)
     let fresh = !mine && lead is .Some(first) && first.tail && stream.is_new(room.messages[first.index].seq)
     let bg = if mine { c.mine_bg() } else { c.base }
     v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, style: fill(mut v, bg) }) { mut v =>
+        let rail_active = mine || stream.visiting(i)
         let rail = if mine { c.mint } else if stream.visiting(i) { c.lavender } else { bg }
-        v.rect("rail", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: fill(mut v, rail) })
+        capsule_rail(mut v, rail, rail_active)
         let gutter = cell * (if mine { 9.0 } else { 4.0 })
         v.row("gutter", ui.Box { w: .Fixed { pt: gutter - 3.0 }, justify: .Center }) { mut v =>
             if stream.row(i).content is .Body(_) && lead is .Some(head) {
@@ -19,10 +191,22 @@ fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, c
             .Gap => {}
             .Byline(index) => {
                 let m = room.messages[index]
-                label(mut v, "author", if mine { "you" } else { "@${m.author}" }, if mine { c.mint } else { c.sky }, 14.0, FONT_BOLD)
-                if m.origin is .Some(origin) { label(mut v, "via", " · from #${origin.label()}", c.lavender) }
-                label(mut v, "time", "   ${kea.clock_label(m.ms)}", c.soft, 12.0)
-                if fresh { label(mut v, "new", "  ● NEW", c.mint, 11.0, FONT_BOLD) }
+                let byline_id = v.scope_id().child("byline")
+                let hovered = v.hover_within(byline_id)
+                v.row("byline", ui.Box { h: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    v.on_click(.Ignore)
+                    label(mut v, "author", if mine { "you" } else { "@${m.author}" }, if mine { c.mint } else { c.sky }, 14.0, FONT_BOLD)
+                    if m.origin is .Some(origin) { label(mut v, "via", " · from #${origin.label()}", c.lavender) }
+                    label(mut v, "time", "   ${kea.clock_label(m.ms)}", c.soft, 12.0)
+                    if fresh { label(mut v, "new", "  ● NEW", c.mint, 11.0, FONT_BOLD) }
+                    label(mut v, "sp", "", c.soft, 11.0, FONT_REGULAR, .Fill)
+                    if hovered {
+                        v.row("hover-bar", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                            compact_pill(mut v, "copy-msg", "Copy", c.ink, c.panel, .CopyMessage(m.body.clone()))
+                            compact_pill(mut v, "quote-msg", "Quote", c.sky, c.panel, .QuoteMessage(m.author.clone()))
+                        }
+                    }
+                }
             }
             .LiveByline(author) => {
                 label(mut v, "author", "@$author", c.sky, 14.0, FONT_BOLD)
@@ -32,6 +216,182 @@ fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, c
                 }
             }
             .Body(line) => rich(mut v, line, c, stream.pick.span(i)),
+        }
+    }
+}
+
+priv fn message_body_by_seq(room: kea.Room, seq: u64) -> Option<str> {
+    for m in room.messages {
+        if m.seq == seq { return .Some(m.body.clone()) }
+    }
+    .None
+}
+
+priv fn row_inline_targets(s: RoomView, room: kea.Room, i: u64, end_bound: u64) -> Vec<kea.FileTarget> {
+    if !s.prefs.inline_images || i >= s.desk.stream.len() { return [] }
+    let r = s.desk.stream.row(i)
+    if r.at.gap || r.at.seq >= kea.LIVE_SEQ_BASE { return [] }
+    if i + 1 < end_bound && s.desk.stream.row(i + 1).at.seq == r.at.seq && !s.desk.stream.row(i + 1).at.gap {
+        return []
+    }
+    if i + 1 < s.desk.stream.len() && s.desk.stream.row(i + 1).at.seq == r.at.seq && !s.desk.stream.row(i + 1).at.gap {
+        return []
+    }
+    let .Some(body) = message_body_by_seq(room, r.at.seq) else { return [] }
+    let found = extract_message_image_targets(room, body, s.desk.project_dir(), s.desk.home)
+    let visible = Vec.new<kea.FileTarget>()
+    for t in move found {
+        if s.media.lookup(t.path, .Thumb) is .Some(.Ready { .. }) | .Some(.Pending) {
+            visible.push(move t)
+        }
+    }
+    move visible
+}
+
+struct InlineThumbSlot {
+    after_row: u64,
+    targets: Vec<kea.FileTarget>,
+}
+
+struct StreamPlan {
+    vis_first: u64,
+    vis_end: u64,
+    thumbs: Vec<InlineThumbSlot>,
+}
+
+fn stream_visible_plan(s: RoomView, room: kea.Room) -> StreamPlan {
+    let d = s.desk
+    let first = d.stream.painted_top
+    let end = std.num.min(first + d.stream.height, d.stream.len())
+    if !s.prefs.inline_images || first >= end {
+        return StreamPlan { vis_first: first, vis_end: end, thumbs: [] }
+    }
+    let max_thumbs = std.num.max(1u64, d.stream.height / (INLINE_THUMB_ROWS + 2))
+    let all_thumbs = Vec.new<InlineThumbSlot>()
+    for i in first..end {
+        let ts = row_inline_targets(s, room, i, end)
+        if !ts.is_empty() {
+            all_thumbs.push(InlineThumbSlot { after_row: i, targets: move ts })
+        }
+    }
+    if all_thumbs.is_empty() {
+        return StreamPlan { vis_first: first, vis_end: end, thumbs: [] }
+    }
+    // Keep total visual row-units <= d.stream.height so scrolling never clips.
+    let following = end == d.stream.len()
+    let budget = d.stream.height
+    if following {
+        let kept = Vec.new<InlineThumbSlot>()
+        let idx = all_thumbs.len()
+        while idx > 0 && kept.len() < max_thumbs {
+            idx -= 1
+            kept.push(all_thumbs[idx].clone())
+        }
+        kept.reverse()
+        let extra = kept.len() * INLINE_THUMB_ROWS
+        let vis_first = if (end - first) + extra > budget {
+            let trim = ((end - first) + extra) - budget
+            std.num.min(end.saturating_sub(1), first + trim)
+        } else { first }
+        let final_thumbs = Vec.new<InlineThumbSlot>()
+        for slot in move kept {
+            if slot.after_row >= vis_first { final_thumbs.push(move slot) }
+        }
+        return StreamPlan { vis_first, vis_end: end, thumbs: move final_thumbs }
+    }
+    let used = 0u64
+    let vis_end = first
+    let kept = Vec.new<InlineThumbSlot>()
+    for i in first..end {
+        if used + 1 > budget { break }
+        used += 1
+        vis_end = i + 1
+        for slot in all_thumbs {
+            if slot.after_row == i && kept.len() < max_thumbs && used + INLINE_THUMB_ROWS <= budget {
+                used += INLINE_THUMB_ROWS
+                kept.push(slot.clone())
+                break
+            }
+        }
+    }
+    StreamPlan { vis_first: first, vis_end, thumbs: move kept }
+}
+
+fn stream_y_to_row(s: RoomView, local_y: f32) -> Option<u64> needs { GuiScale } {
+    let .Some(room) = s.desk.room else { return .None }
+    let plan = stream_visible_plan(s, room)
+    if plan.vis_first >= plan.vis_end { return .None }
+    let lh = line_h()
+    let y = std.num.max(0.0f32, local_y - 10.0)
+    let cur_y = 0.0f32
+    for i in plan.vis_first..plan.vis_end {
+        if y >= cur_y && y < cur_y + lh { return .Some(i) }
+        cur_y += lh
+        for slot in plan.thumbs {
+            if slot.after_row == i {
+                let th = INLINE_THUMB_ROWS.to_f32() * lh
+                if y >= cur_y && y < cur_y + th { return .None }
+                cur_y += th
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn inline_image_strip(mut v: ui.View<Msg>, s: RoomView, row_i: u64, targets: Vec<kea.FileTarget>, cell: f32, c: kea.ThemeColors) needs { GuiScale } {
+    let stream = s.desk.stream
+    let mine = stream.mine(row_i)
+    let bg = if mine { c.mine_bg() } else { c.base }
+    let rail_active = mine || stream.visiting(row_i)
+    let rail = if mine { c.mint } else if stream.visiting(row_i) { c.lavender } else { bg }
+    let gutter = cell * (if mine { 9.0 } else { 4.0 })
+    let lh = line_h()
+    let h = INLINE_THUMB_ROWS.to_f32() * lh
+    let thumb_h = std.num.max(24.0f32, h - 18.0)
+    let card_st = v.style(ui.Style {
+        bg: .Some(rgb(c.panel)),
+        hover_bg: .Some(rgb(c.highlight)),
+        border: .Some(rgb(c.highlight)),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: .Squircle,
+        clip_children: true,
+    })
+    v.row("img-strip-$row_i", ui.Box { h: .Fixed { pt: h }, align: .Center, style: fill(mut v, bg) }) { mut v =>
+        capsule_rail(mut v, rail, rail_active)
+        v.rect("gutter", ui.Box { w: .Fixed { pt: gutter - 3.0 }, h: .Fill })
+        v.row("cards", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            for idx in 0..targets.len() {
+                let target = targets[idx]
+                let key = "thumb-$row_i-$idx"
+                let name = std.path.file_name(target.path) ?? target.label
+                v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: h - 8.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: card_st }) { mut v =>
+                    match s.media.lookup(target.path, .Thumb) {
+                        .Some(.Ready { image, orig_w, orig_h, file_bytes, .. }) => {
+                            if !image.is_none() {
+                                let fit = fit_aspect(orig_w, orig_h, 128.0, thumb_h)
+                                v.image("img", fit, image)
+                                v.describe_image(name)
+                            }
+                            v.col("meta", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                label(mut v, "name", kea.make_preview(name, 26), c.ink, 12.0, FONT_BOLD)
+                                label(mut v, "dims", "${orig_w}×${orig_h} · ${format_bytes(file_bytes)}", c.soft, 11.0)
+                                label(mut v, "open", "Open in File Peek", c.sky, 11.0)
+                            }
+                        }
+                        _ => {
+                            gpu_spinner(mut v, "spin", 14.0, c.mint)
+                            v.col("meta", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                                label(mut v, "name", kea.make_preview(name, 26), c.ink, 12.0, FONT_BOLD)
+                                label(mut v, "load", "Loading image…", c.soft, 11.0)
+                            }
+                        }
+                    }
+                }
+                v.on_click(.OpenFilePeek(target.clone()))
+                cursor_hint_key(mut v, key, .Pointer)
+            }
         }
     }
 }
@@ -142,16 +502,12 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
         let more = if room.workspaces.len() > 1 { " +${room.workspaces.len() - 1}" } else { "" }
         "◆ ${kea.make_preview(room.workspaces[0].project_name(), 20)}$more"
     } else { "" }
-    panel_header(mut v, title, project, status, if d.online && !paused { c.mint } else { c.amber }, c, .None, is_live)
+    let slot_pill = room_slot_pill(d, room, c)
+    panel_header(mut v, title, project, status, if d.online && !paused { c.mint } else { c.amber }, c, .None, is_live, move slot_pill)
     v.on_click(.Tail)
     cursor_hint_key(mut v, "header", .Pointer)
     v.stack("timeline", ui.Box { h: .Fill, align: .End, style: fill(mut v, c.base) }) { mut v =>
-        v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
-            let first = d.stream.painted_top
-            let end = std.num.min(first + d.stream.height, d.stream.len())
-            if end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
-            for i in first..end { stream_row(mut v, d.stream, room, i, s.cell, c) }
-        }
+        v.rect("stream-hit", ui.Box.fill())
         v.on_input_masked(ui.InputMask.pointer()) { move event =>
             let x = event.x
             let y = event.y
@@ -165,7 +521,31 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             }
         }
         v.on_right_click(.StreamRightClick(s.size.w * 0.5, s.size.h * 0.4, 20.0))
-        cursor_hint_key(mut v, "stream", .Text)
+        cursor_hint_key(mut v, "stream-hit", .Text)
+        v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
+            let plan = stream_visible_plan(s, room)
+            if plan.vis_end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
+            let i = plan.vis_first
+            while i < plan.vis_end {
+                let next_i = i + 1
+                if find_code_block(d.stream, i, plan.vis_end, c) is .Some(cb) {
+                    let end_row = cb.vis_end
+                    code_block_card(mut v, d.stream, room, cb, s.cell, c)
+                    next_i = end_row
+                } else {
+                    stream_row(mut v, d.stream, room, i, s.cell, c)
+                }
+                for row_k in i..next_i {
+                    for slot in plan.thumbs {
+                        if slot.after_row == row_k {
+                            inline_image_strip(mut v, s, row_k, slot.targets, s.cell, c)
+                            break
+                        }
+                    }
+                }
+                i = next_i
+            }
+        }
         if d.stream.painted_top > 0 {
             let fade_st = v.style(ui.Style {
                 gradient: .Some(ui.Gradient {
@@ -185,9 +565,18 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
     v.col("compose", ui.Box { pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
         if d.mode is .Promote { text_box_view(mut v, "promote", d.ask.name, "Private room name", TextBoxOpts { active: true, cols: d.stream.width }, c) }
         else if d.voice.recording() {
-            v.row("voice-wrap", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let voice_st = v.style(ui.Style {
+                bg: .Some(rgb(c.panel)),
+                border: .Some(rgb(c.rose).with_alpha(0.45)),
+                border_w: 1.0,
+                radius: 8.0,
+                corners: .Squircle,
+            })
+            v.row("voice-wrap", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 5.0), style: voice_st }) { mut v =>
                 gpu_dot(mut v, "voice-dot", 12.0, c.rose, true)
-                label(mut v, "voice", "Voice · ${d.voice.preview}", c.rose)
+                voice_waveform(mut v, "voice-wave", s.voice_levels, c)
+                let preview = if d.voice.preview.is_empty() { "Listening…" } else { d.voice.preview }
+                label(mut v, "voice", "Voice · $preview", c.rose, 13.0, FONT_REGULAR, .Fill)
             }
         }
         else {
