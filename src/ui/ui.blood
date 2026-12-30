@@ -353,10 +353,14 @@ fn hints(d: Desk, narrow: bool, cols: u64 = std.u64.MAX) -> str {
         } else if narrow { "Enter send   Esc keep" }
         else { "Enter send    Alt+Enter newline    Esc keep draft" }
     } else if d.quick_topic() {
-        if narrow { "g channels   P keep   a live   n notes   i reply" }
-        else { "g channels   P keep   ? Ask   a live   n notes   o peek   : commands   i reply" }
+        if narrow { "g channels   P keep   a live   ; REPL   i reply" }
+        else { "g channels   P keep   ? Ask   a live   ; REPL   n notes   o peek   : commands   i reply" }
     } else if d.quick_chat() {
-        if d.ask.editor.is_empty() { "? new   P keep   Esc back" } else { "? draft   P keep   Esc back" }
+        let ask = if d.ask.editor.is_empty() { "? new" } else { "? draft" }
+        let wide = "$ask   a live   ; REPL   P keep   Esc back"
+        if !narrow && wide.len() + 1 <= cols { move wide }
+        else if cols >= 44 { "$ask  a live  ; REPL  P keep  Esc back" }
+        else { "$ask  a live  ; REPL  Esc back" }
     } else {
         let usage_hint = if d.extensions.enabled && d.extensions.error.is_empty() { "   u usage" } else { "" }
         if d.extensions.voice { usage_hint.push("   v voice") }
@@ -542,7 +546,12 @@ fn Desk.stage(d: Desk, cols: u16) -> Stage {
     if d.mode is .Slots { return .SlotsPage }
     if d.mode is .Ask { return .AskPage }
     if d.mode is .Context && d.ctx.in_history { return .ContextOnly }
-    if d.quick_chat() || d.peek_split(cols) { return .Conversation }
+    if d.quick_chat() {
+        if d.quick_context_shown(cols) { return .SplitRight }
+        if d.inspecting() { return .ContextOnly }
+        return .Conversation
+    }
+    if d.peek_split(cols) { return .Conversation }
     if d.room.is_none() { return .Channels }
     if cols >= 132 {
         if d.ctx.shown(cols) { return .ThreeCol }

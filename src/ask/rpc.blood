@@ -16,8 +16,19 @@ fn ask_slug(text: str) -> str {
     move out
 }
 
-priv fn ask_cwd(workspace: str) -> str {
-    if workspace.is_empty() { "/" } else { workspace.clone() }
+fn ask_scratch_cwd(home: str) -> str {
+    let h = home.trim()
+    if h.starts_with("/") && !h.contains("\0") && h.len() <= 3900 {
+        let base = h
+        while base.len() > 1 && base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+        if base != "/" { return "$base/.cache/kea/ask" }
+    }
+    "/tmp/kea-ask"
+}
+
+fn ask_cwd(workspace: str, home: str = "") -> str {
+    let path = workspace.trim()
+    if path.is_empty() { ask_scratch_cwd(home) } else { path.clone() }
 }
 
 priv fn Channel.private_room(ch: Channel, owner: str) -> bool {
@@ -42,9 +53,9 @@ priv fn Client.create_ask(client: Client, move name: Option<str>, workspace: str
     // Only create-only private rooms are safe. Some([]) explicitly opts out
     // of the daemon's default cwd mount.
     let reply = client.exchange(.ChannelOpenPrivate {
-        session_id: client.session.clone(), handle: client.handle.clone(), cwd: ask_cwd(path),
+        session_id: client.session.clone(), handle: client.handle.clone(), cwd: ask_cwd(path, client.home),
         name,
-        prompts: cant_client.RoomPrompts { steward: .Some("Answer directly and concisely. Only inspect a project if mounted in this room.") },
+        prompts: cant_client.RoomPrompts { steward: .Some("Answer directly and concisely. Your full Cant REPL is available for files, commands, HTTP, and tools; only inspect a project if mounted in this room.") },
         workspaces: .Some(channel_mounts(path)), ephemeral: true,
     }, SLOW_RPC_NS)?
     if reply is .ChannelOpened { channel, message } && message.is_none() && channel.ephemeral
@@ -58,7 +69,7 @@ priv fn Client.create_ask(client: Client, move name: Option<str>, workspace: str
 fn Client.start_ask(client: Client, id: str, workspace: str, profile: AskProfile) -> Session
     needs { Cant } fails { Problem } {
     if !id.starts_with("ch-") || id.len() <= 3 { fail Problem { reason: "Invalid quick chat ID" } }
-    let cwd = ask_cwd(workspace.trim())
+    let cwd = ask_cwd(workspace, client.home)
     let reply = client.exchange(.SessionStart {
         channel: .Some(id.clone()), cwd: cwd.clone(), driver: profile.driver.clone(), model: profile.model.clone(),
         handle: .Some(profile.handle.clone()), role: .Steward,

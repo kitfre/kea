@@ -1,7 +1,11 @@
 namespace kea
 
 fn Desk.quick_chat(d: Desk) -> bool {
-    d.ask.origin.is_some() && (d.mode is .Promote | .Read | .Write)
+    d.ask.origin.is_some() && (d.mode is .Promote | .Read | .Write | .Search | .Context | .PickModel | .SpawnAgent)
+}
+
+fn Desk.quick_context_shown(d: Desk, cols: u16) -> bool {
+    cols >= 100 && (d.ctx.dock is .Open || d.inspecting())
 }
 
 fn Desk.quick_title(d: Desk) -> str {

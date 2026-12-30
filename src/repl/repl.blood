@@ -32,7 +32,7 @@ fn ReplTarget.valid_guest(target: ReplTarget) -> bool {
 priv fn Desk.repl_target(d: Desk) -> Option<ReplTarget> {
     let .Some(room) = d.room else { return .None }
     let .Some(epoch) = room.repl_epoch else { return .None }
-    if room.ephemeral || room.id.is_empty() { return .None }
+    if room.id.is_empty() { return .None }
     let guest = if epoch.starts_with("mixed:") {
         if d.guest != "janet" { return .None }
         let .Some(backend) = mixed_repl_guest(epoch) else { return .None }
@@ -43,7 +43,12 @@ priv fn Desk.repl_target(d: Desk) -> Option<ReplTarget> {
             "janet" => ReplGuest.Janet, "monty" => ReplGuest.Monty, _ => return .None,
         }
     }
-    let cwd = d.project_dir()
+    let cwd = if room.ephemeral {
+        if !room.workspaces.is_empty() { room.workspaces[0].path.clone() }
+        else { ask_scratch_cwd(d.home) }
+    } else {
+        d.project_dir()
+    }
     if !cwd.starts_with("/") || cwd.len() > 4096 || cwd.contains("\0") { return .None }
     .Some(ReplTarget { room: room.id.clone(), epoch: epoch.clone(), cwd: move cwd, guest })
 }

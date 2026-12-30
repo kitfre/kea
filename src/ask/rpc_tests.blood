@@ -6,7 +6,7 @@ test "Ask RPC: explicit empty mounts, neutral cwd, steward options and daemon ti
     let replies = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move replies)
     provide { Cant.Scripted(calls, replies) } {
-        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/unrelated" }
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/unrelated", home: "/home/demo" }
         assert replies.try_send(r#"{"type":"channel_opened","channel":{"id":"ch-7","name":"why-now","kind":"room","closed":false,"visibility":"private","memberIds":["kea-you"],"ephemeral":true,"lastActivityMs":101,"expiresAtMs":86400101}}"#) is .Ok(_)
         let ch = client.open_ask("Why now?", "")?
         assert ch.ephemeral && ch.updated_ms == 101 && ch.expires_at_ms == .Some(86400101)
@@ -14,18 +14,20 @@ test "Ask RPC: explicit empty mounts, neutral cwd, steward options and daemon ti
         let req = std.json.Cursor.new(opened.line)
         assert req.field("type")?.as_str()? == "channel_open_private" && req.field("ephemeral")?.as_bool()?
         assert req.field("session_id")?.as_str()? == "kea-you" && req.field("handle")?.as_str()? == "you"
-        assert req.field("name")?.as_str()? == "why-now" && req.field("cwd")?.as_str()? == "/"
+        assert req.field("name")?.as_str()? == "why-now" && req.field("cwd")?.as_str()? == "/home/demo/.cache/kea/ask"
+        let steward_prompt = req.field("prompts")?.field("steward")?.as_str()?
+        assert steward_prompt.contains("Cant REPL") && steward_prompt.contains("only inspect a project if mounted")
         let mounts = req.field("workspaces")?
         assert mounts.next_elem()?.is_none() && req.get_field("message")?.is_none()
         assert !opened.line.contains("/unrelated")
 
-        assert replies.try_send(r#"{"type":"session_started","session":{"id":"s","status":"starting","channelId":"ch-7","driver":"pi","model":"small","handle":"guide","role":"steward","cwd":"/"}}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"session_started","session":{"id":"s","status":"starting","channelId":"ch-7","driver":"pi","model":"small","handle":"guide","role":"steward","cwd":"/home/demo/.cache/kea/ask"}}"#) is .Ok(_)
         let agent = client.start_ask(ch.id, "", AskProfile { driver: "pi", model: .Some("small"), handle: "guide" })?
         assert agent.id == "s" && agent.model is .Some("small")
         let .Ok(started) = calls.try_recv() else { assert false; return }
         let start = std.json.Cursor.new(started.line)
         assert start.field("type")?.as_str()? == "session_start" && start.field("channel")?.as_str()? == "ch-7"
-        assert start.field("cwd")?.as_str()? == "/" && start.field("role")?.as_str()? == "steward"
+        assert start.field("cwd")?.as_str()? == "/home/demo/.cache/kea/ask" && start.field("role")?.as_str()? == "steward"
         assert start.field("handle")?.as_str()? == "guide"
         assert start.field("model")?.as_str()? == "small" && start.field("driver")?.as_str()? == "pi"
         assert calls.try_recv() is .Err(.Empty)
@@ -39,6 +41,14 @@ test "Ask RPC: explicit empty mounts, neutral cwd, steward options and daemon ti
         assert retry.field("type")?.as_str()? == "channel_open_private" && retry.opt_str("name")?.is_none()
         let disconnected = try { let _ = client.open_ask("Why now?", "")?; false } catch { Problem { .. } => true }
         assert disconnected && calls.try_recv() is .Ok(_) && calls.try_recv() is .Err(.Empty)
+
+        // When HOME is unset, fall back to /tmp/kea-ask and never leak launch cwd.
+        let no_home = Client { socket: "fixture", handle: "you", session: "kea-you", cwd: "/unrelated", home: "" }
+        assert replies.try_send(r#"{"type":"channel_opened","channel":{"id":"ch-9","name":"fallback","kind":"room","closed":false,"visibility":"private","memberIds":["kea-you"],"ephemeral":true}}"#) is .Ok(_)
+        assert no_home.open_ask("fallback", "")?.id == "ch-9"
+        let .Ok(fb_call) = calls.try_recv() else { assert false; return }
+        let fb_req = std.json.Cursor.new(fb_call.line)
+        assert fb_req.field("cwd")?.as_str()? == "/tmp/kea-ask" && !fb_call.line.contains("/unrelated")
     }
 }
 

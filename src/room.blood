@@ -482,7 +482,35 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.mode = .Promote
             return .Stay
         }
-        if d.ask.active() { return d.read_key(key) }
+        if d.ask.active() {
+            if c == ';' && key.mods == 0 && key.kind == terminal.KEY_PRESS { d.open_repl(); return .Stay }
+            if c == '/' && key.mods == 0 {
+                d.search.notice = ""
+                d.search.filter(d.id())
+                d.mode = .Search
+                return .Stay
+            }
+            if c == 'a' && key.mods == 0 {
+                d.ctx.dock = .Open
+                d.ctx.notice = ""
+                d.ctx.focus_live(d.live, d.id())
+                d.mode = .Context
+                return .Stay
+            }
+            if (c == 'A' && (key.mods == 0 || key.mods == terminal.MOD_SHIFT))
+                || (c == 'a' && key.mods == terminal.MOD_SHIFT) {
+                if d.cols < 100 {
+                    d.ctx.dock = if d.ctx.dock is .Closed { .Auto } else { .Closed }
+                    return .Stay
+                }
+                let show = !(d.ctx.dock is .Open)
+                d.ctx.dock = if show { .Open } else { .Closed }
+                d.ctx.notice = ""
+                if show { d.ctx.clamp(d.live, d.id()) }
+                return .Stay
+            }
+            return d.read_key(key)
+        }
         if key.mods == 0 && c == 'g' { return d.browse_channels() }
     }
     if (c == 'n' || c == 'N') && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) && key.kind == terminal.KEY_PRESS {

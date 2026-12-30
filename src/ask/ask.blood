@@ -41,7 +41,8 @@ struct AskDrag { left: bool, right: bool, top: bool, bottom: bool }
 
 fn Desk.ask_resizable(d: Desk) -> bool {
     (d.ask.origin is .Some(.Read) || d.ask.origin is .Some(.Channels))
-        && (d.mode is .Ask || (d.quick_chat() && d.ask.parked.is_some() && !d.peek_visible()))
+        && (d.mode is .Ask || (d.quick_chat() && d.ask.parked.is_some() && !d.peek_visible()
+            && !d.quick_context_shown(d.cols) && !d.inspecting()))
         && d.cols >= 68 && d.rows >= 18
 }
 
@@ -195,7 +196,12 @@ priv fn Desk.restore_origin(mut d: Desk) {
     // There is only one Place (and one reply draft) for it.
     if target != d.id() {
         d.switch_place(target)
+        d.ctx.agent_id = ""
+        d.ctx.models = ModelPicker {}
+        d.ctx.reset_activity()
+        d.ctx.notice = ""
         d.room = std.mem.replace(mut d.ask.parked, .None)
+        d.sync_repl()
     } else { d.ask.parked = .None }
     d.ask.backdrop = Stream {}
 }
@@ -392,7 +398,13 @@ fn Desk.finish_ask(mut d: Desk, ticket: u64, move reply: AskReply, now_ns: u64) 
         return .Some(.Sync { active_room: d.id() })
     }
     d.ask.hidden = .None
-    if room.id != d.id() { d.switch_place(room.id) }
+    if room.id != d.id() {
+        d.switch_place(room.id)
+        d.ctx.agent_id = ""
+        d.ctx.models = ModelPicker {}
+        d.ctx.reset_activity()
+        d.ctx.notice = ""
+    }
     d.ask.parked = std.mem.replace(mut d.room, .None)
     d.refresh(move room)
     if delivery_failed { d.status = "Posted · assistant delivery failed" }

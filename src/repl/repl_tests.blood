@@ -261,3 +261,54 @@ test "PsychoScript colors draft and history and keeps completion and reset at 47
         assert d.key(tab) == .Stay && d.repl.editor.text() == "cant().fern.r"
     }
 }
+
+test "room REPL: ephemeral Quick Ask rooms resolve mounted workspace or scratch cwd, never launch repo" {
+    // 1. Ephemeral room with a mounted workspace uses workspaces[0].path.
+    let mounted = eval_room_fixture()
+    mounted.ephemeral = true
+    mounted.visibility = "private"
+    mounted.workspaces = [ChannelWorkspace { path: "/workspace/demo" }]
+    let d = Desk.new(.Some(move mounted), "/launch/repo")
+    d.home = "/home/demo"
+    d.online = true
+    d.open_repl()
+    assert d.mode is .Repl && d.repl.target is .Some(t1)
+        && t1.room == "ch-7" && t1.epoch == "route-A" && t1.cwd == "/workspace/demo"
+
+    // 2. Ephemeral room without workspaces uses ~/.cache/kea/ask (never /launch/repo).
+    let unmounted = eval_room_fixture()
+    unmounted.ephemeral = true
+    unmounted.visibility = "private"
+    unmounted.workspaces = []
+    d.open(move unmounted)
+    d.open_repl()
+    assert d.repl.target is .Some(t2)
+        && t2.room == "ch-7" && t2.epoch == "route-A" && t2.cwd == "/home/demo/.cache/kea/ask"
+
+    // 3. Unmounted ephemeral room without HOME falls back to /tmp/kea-ask.
+    d.home = ""
+    let unmounted2 = eval_room_fixture()
+    unmounted2.ephemeral = true
+    unmounted2.visibility = "private"
+    unmounted2.workspaces = []
+    unmounted2.repl_epoch = .Some("mixed:v1:psychoscript:ask:2")
+    d.open(move unmounted2)
+    d.open_repl()
+    assert d.repl.target is .Some(t3)
+        && t3.guest is .PsychoScript && t3.cwd == "/tmp/kea-ask"
+
+    // 4. Missing repl_epoch or invalid mount path is still rejected on ephemeral rooms.
+    let no_epoch = eval_room_fixture()
+    no_epoch.ephemeral = true
+    no_epoch.repl_epoch = .None
+    d.open(move no_epoch)
+    d.open_repl()
+    assert d.repl.target.is_none()
+
+    let bad_mount = eval_room_fixture()
+    bad_mount.ephemeral = true
+    bad_mount.workspaces = [ChannelWorkspace { path: "relative/path" }]
+    d.open(move bad_mount)
+    d.open_repl()
+    assert d.repl.target.is_none()
+}

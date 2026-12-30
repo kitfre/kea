@@ -15,9 +15,12 @@ enum AskReply {
 
 // Stop at the first uncertain step. In particular, a lost send acknowledgement
 // must never turn into a second post, or a read that looks like confirmation.
-fn Client.run_ask(client: Client, move job: AskJob) -> AskReply needs { Cant } {
+fn Client.run_ask(client: Client, move job: AskJob) -> AskReply needs { Cant, std.sys.Fs } {
     match move job {
         .Start { body, workspace, profile } => {
+            if workspace.trim().is_empty() {
+                let _ = std.sys.Fs.make_dir_all(ask_scratch_cwd(client.home)) ?? ()
+            }
             let channel = try { client.open_ask(body, workspace)? } catch {
                 Problem { reason } => return .Failed("No message sent · ${clean_one_line(reason)}"),
             }
@@ -35,6 +38,7 @@ fn Client.run_ask(client: Client, move job: AskJob) -> AskReply needs { Cant } {
                 id: channel.id, name, visibility: channel.visibility, ephemeral: channel.ephemeral,
                 topic: channel.topic ?? "", messages: [move msg], unread: channel.unread,
                 workspaces: channel.workspaces, prompts: channel.prompts ?? RoomPrompts {},
+                repl_epoch: if channel.closed || channel.archived_at.is_some() { .None } else { channel.repl_epoch },
             }
             .Started { room, session, sent }
         },

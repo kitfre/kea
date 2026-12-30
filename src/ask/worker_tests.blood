@@ -9,16 +9,18 @@ test "Ask worker: start only sends once, after opening the room and starting its
     defer std.sync.Channel.release(move calls)
     let replies = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move replies)
-    provide { Cant.Scripted(calls, replies) } {
-        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
-        let opened = r#"{"type":"channel_opened","channel":{"id":"ch-13","name":"hello","kind":"room","closed":false,"visibility":"private","ephemeral":true,"memberIds":["kea-you"],"workspaces":[]}}"#
-        let started = r#"{"type":"session_started","session":{"id":"agent","status":"idle","channelId":"ch-13","role":"steward","handle":"steward","cwd":"/","driver":"pi"}}"#
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", home: "/home/demo" }
+        let opened = r#"{"type":"channel_opened","channel":{"id":"ch-13","name":"hello","kind":"room","closed":false,"visibility":"private","ephemeral":true,"memberIds":["kea-you"],"workspaces":[],"replRouteEpoch":"mixed:v1:psychoscript:ask:1"}}"#
+        let started = r#"{"type":"session_started","session":{"id":"agent","status":"idle","channelId":"ch-13","role":"steward","handle":"steward","cwd":"/home/demo/.cache/kea/ask","driver":"pi"}}"#
         let sent = r#"{"type":"channel_sent","channel_id":"ch-13","message":{"seq":4,"from":"kea-you","fromHandle":"you","body":"hello","timestampMs":123},"deliveries":[{"peer":"agent","status":"enqueued"}]}"#
         assert replies.try_send(opened.clone()) is .Ok(_)
         assert replies.try_send(started.clone()) is .Ok(_)
         assert replies.try_send(move sent) is .Ok(_)
         let .Started { room, session, sent: ack } = client.run_ask(quick_question()) else { assert false; return }
+        assert std.sys.Fs.exists("/home/demo/.cache/kea/ask")?
         assert room.id == "ch-13" && room.ephemeral && room.visibility == "private" && session.id == "agent"
+        assert room.repl_epoch == .Some("mixed:v1:psychoscript:ask:1")
         assert room.messages.len() == 1 && room.messages[0].seq == 4 && room.messages[0].body == "hello"
         assert ack.message is .Some(m) && m.seq == 4 && ack.deliveries[0].peer == "agent"
         for kind in ["channel_open_private", "session_start", "channel_send"] {
@@ -51,7 +53,7 @@ test "Ask worker: a recent entry must still resolve to the same private ephemera
     defer std.sync.Channel.release(move calls)
     let replies = std.sync.Channel.unbounded<str>()
     defer std.sync.Channel.release(move replies)
-    provide { Cant.Scripted(calls, replies) } {
+    provide { Cant.Scripted(calls, replies), std.sys.MemFs } {
         let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
         for ch in [
             Channel { id: "other", name: .None, visibility: "private", ephemeral: true },

@@ -1,0 +1,280 @@
+namespace kea_gui
+
+priv fn ar_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn ar_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn ar_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, ar_draw)
+}
+
+priv fn ar_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, ar_draw, ar_on)
+}
+
+priv fn ar_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    ar_paint(mut w, s, mut sh)
+    ar_input(mut w, mut s, .Focus { id: ui.key("kea") })
+}
+
+priv fn ar_rect_of_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == id { return .Some(w.slab.laid.target[i]) }
+    }
+    .None
+}
+
+priv fn ar_find_rect(w: ui.Scene<Msg>, needle: str) -> Option<ui.Rect> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) {
+            return .Some(w.slab.laid.target[i])
+        }
+    }
+    .None
+}
+
+priv fn ar_has(w: ui.Scene<Msg>, needle: str) -> bool {
+    ar_find_rect(w, needle).is_some()
+}
+
+priv fn ar_click_rect(mut w: ui.Scene<Msg>, mut s: RoomView, r: ui.Rect) {
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    ar_input(mut w, mut s, .Down { x, y })
+    ar_input(mut w, mut s, .Up { x, y })
+}
+
+priv fn ar_quick_room(msg_count: u64 = 3, busy_steward: bool = false, parked: bool = true,
+                      w: f32 = 1280.0, h: f32 = 720.0) -> RoomView {
+    let msgs = Vec.new<kea.Message>()
+    for i in 1..msg_count + 1 {
+        msgs.push(kea.Message {
+            seq: i,
+            sender: if i % 2 == 1 { "me" } else { "s-steward" },
+            author: if i % 2 == 1 { "you" } else { "steward" },
+            ms: i * 1000,
+            body: "Quick Ask line $i for layout check.",
+        })
+    }
+    let ask_room = kea.Room {
+        id: "ch-ask",
+        name: "quick-check",
+        visibility: "private",
+        ephemeral: true,
+        repl_epoch: .Some("mixed:v1:psychoscript:ask:1"),
+        messages: move msgs,
+    }
+    let base_room = kea.Room {
+        id: "ch-main",
+        name: "orchard",
+        visibility: "public",
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [kea.Message { seq: 1, sender: "me", author: "you", ms: 500, body: "Main room baseline" }],
+    }
+    let d = kea.Desk.new(.Some(move ask_room), "/launch/repo")
+    d.home = "/home/demo"
+    d.local_session = "me"
+    d.online = true
+    d.ask.origin = .Some(if parked { .Read } else { .Channels })
+    if parked { d.ask.parked = .Some(move base_room) }
+    d.live.seed([kea.Session {
+        id: "s-steward",
+        handle: .Some("steward"),
+        driver: "pi",
+        role: "steward",
+        status: if busy_steward { "running" } else { "idle" },
+        cwd: "/home/demo/.cache/kea/ask",
+        channel: .Some("ch-ask"),
+    }], 1)
+    let s = RoomView { desk: move d, size: ui.Size { w, h }, now: 10 }
+    s.layout()
+    move s
+}
+
+test "ask_repl: non-floating, narrow, and maximized Quick Ask never overlaps header or clips message #1" {
+    // 1. Narrow non-floating window (520x360, cols < 68): header, timeline, message #1, compose, footer stay strictly stacked.
+    let s = ar_quick_room(3, false, true, 520.0, 360.0)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    ar_start(mut w, mut s, mut sh)
+    ar_paint(mut w, s, mut sh)
+
+    let chat_id = ui.key("kea").child("ask_chat")
+    let .Some(hdr) = ar_rect_of_id(w, chat_id.child("ask_chat_header")) else { assert false; return }
+    let .Some(tl) = ar_rect_of_id(w, chat_id.child("timeline")) else { assert false; return }
+    let .Some(comp) = ar_rect_of_id(w, chat_id.child("compose")) else { assert false; return }
+    let .Some(ftr) = ar_rect_of_id(w, chat_id.child("footer")) else { assert false; return }
+    let .Some(msg1) = ar_find_rect(w, "Quick Ask line 1") else { assert false; return }
+    assert hdr.y >= 0.0 && hdr.h >= HEADER
+    assert tl.y >= hdr.y + hdr.h - 0.5
+    assert msg1.y >= hdr.y + hdr.h - 0.5
+    assert msg1.y + msg1.h <= comp.y + 0.5
+    assert ftr.y + ftr.h <= s.size.h + 0.5
+
+    // 2. Wide maximized Quick Ask (1280x720, non-floating) also stacks cleanly with zero header overlap.
+    let s2 = ar_quick_room(4, false, true, 1280.0, 720.0)
+    s2.desk.ask.size.maximized = true
+    s2.layout()
+    let w2 = ui.Scene.open<Msg>(512, s2.size.w, s2.size.h)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    ar_start(mut w2, mut s2, mut sh2)
+    ar_paint(mut w2, s2, mut sh2)
+
+    let .Some(hdr2) = ar_rect_of_id(w2, chat_id.child("ask_chat_header")) else { assert false; return }
+    let .Some(tl2) = ar_rect_of_id(w2, chat_id.child("timeline")) else { assert false; return }
+    let .Some(msg1_2) = ar_find_rect(w2, "Quick Ask line 1") else { assert false; return }
+    assert hdr2.y >= 0.0 && tl2.y >= hdr2.y + hdr2.h - 0.5 && msg1_2.y >= hdr2.y + hdr2.h - 0.5
+
+    // 3. Unparked Quick Ask (opened from Channels, non-floating) stacks cleanly without overlap.
+    let s3 = ar_quick_room(3, false, false, 1100.0, 640.0)
+    let w3 = ui.Scene.open<Msg>(512, s3.size.w, s3.size.h)
+    w3.prefer(.Instant)
+    let sh3 = ui.FakeShell {}
+    ar_start(mut w3, mut s3, mut sh3)
+    ar_paint(mut w3, s3, mut sh3)
+    let .Some(hdr3) = ar_rect_of_id(w3, chat_id.child("ask_chat_header")) else { assert false; return }
+    let .Some(tl3) = ar_rect_of_id(w3, chat_id.child("timeline")) else { assert false; return }
+    let .Some(msg1_3) = ar_find_rect(w3, "Quick Ask line 1") else { assert false; return }
+    assert hdr3.y >= 0.0 && tl3.y >= hdr3.y + hdr3.h - 0.5 && msg1_3.y >= hdr3.y + hdr3.h - 0.5
+}
+
+test "ask_repl: floating Quick Ask card (including zoomed font) keeps header, message #1, composer, and footer unclipped" {
+    let s = ar_quick_room(3, false, true, 1280.0, 720.0)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    ar_start(mut w, mut s, mut sh)
+    ar_paint(mut w, s, mut sh)
+
+    let card_id = ui.key("kea").child("ask_floating").child("ask_scrim").child("ask_card")
+    let chat_id = card_id.child("ask_chat")
+    let .Some(card) = ar_rect_of_id(w, card_id) else { assert false; return }
+    let .Some(hdr) = ar_rect_of_id(w, chat_id.child("ask_chat_header")) else { assert false; return }
+    let .Some(tl) = ar_rect_of_id(w, chat_id.child("timeline")) else { assert false; return }
+    let .Some(comp) = ar_rect_of_id(w, chat_id.child("compose")) else { assert false; return }
+    let .Some(ftr) = ar_rect_of_id(w, chat_id.child("footer")) else { assert false; return }
+    let .Some(msg1) = ar_find_rect(w, "Quick Ask line 1") else { assert false; return }
+
+    assert hdr.y >= card.y - 0.5 && hdr.h >= HEADER
+    assert tl.y >= hdr.y + hdr.h - 0.5
+    assert msg1.y >= hdr.y + hdr.h - 0.5
+    assert comp.y >= tl.y + tl.h - 0.5
+    assert ftr.y + ftr.h <= card.y + card.h + 0.5
+
+    // Zoom up to 20pt: header grows with line_h()+24 and footer still fits inside the floating card.
+    let ctrl = ui.Mods { ctrl: true }
+    for _ in 0..6 { ar_input(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ctrl }) }
+    assert s.font_size == 20.0
+    ar_paint(mut w, s, mut sh)
+    let .Some(card_z) = ar_rect_of_id(w, card_id) else { assert false; return }
+    let .Some(hdr_z) = ar_rect_of_id(w, chat_id.child("ask_chat_header")) else { assert false; return }
+    let .Some(tl_z) = ar_rect_of_id(w, chat_id.child("timeline")) else { assert false; return }
+    let .Some(ftr_z) = ar_rect_of_id(w, chat_id.child("footer")) else { assert false; return }
+    assert hdr_z.y >= card_z.y - 0.5 && tl_z.y >= hdr_z.y + hdr_z.h - 0.5
+    assert ftr_z.y + ftr_z.h <= card_z.y + card_z.h + 0.5
+}
+
+test "ask_repl: smooth scroll, right Context rail (A/a/steward card click), ContextOnly history, and ReplPage from Quick Ask" {
+    // 1. Busy steward card is clickable in Quick Ask and opens Context rail focused on the steward.
+    let s = ar_quick_room(30, true, true, 1280.0, 720.0)
+    let w = ui.Scene.open<Msg>(768, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    ar_start(mut w, mut s, mut sh)
+    ar_paint(mut w, s, mut sh)
+
+    // Smooth wheel scroll up in Quick Ask stream preserves non-overlapping header.
+    ar_input(mut w, mut s, .Wheel { x: 640.0, y: 360.0, dx: 0.0, dy: -48.0 })
+    ar_paint(mut w, s, mut sh)
+    assert s.desk.stream.reading.is_some()
+    let float_chat = ui.key("kea").child("ask_floating").child("ask_scrim").child("ask_card").child("ask_chat")
+    let .Some(fhdr) = ar_rect_of_id(w, float_chat.child("ask_chat_header")) else { assert false; return }
+    let .Some(ftl) = ar_rect_of_id(w, float_chat.child("timeline")) else { assert false; return }
+    assert fhdr.y >= 0.0 && ftl.y >= fhdr.y + fhdr.h - 0.5
+
+    // Click the steward activity card -> focuses steward and opens right Context rail beside Quick Ask.
+    let .Some(card_r) = ar_rect_of_id(w, float_chat.child("s-steward")) else { assert false; return }
+    ar_click_rect(mut w, mut s, card_r)
+    ar_paint(mut w, s, mut sh)
+    assert s.desk.mode is .Context && s.context && s.desk.stage(s.desk.cols) is .SplitRight
+    let split_root = ui.key("kea").child("ask_workspace")
+    let .Some(chat_r) = ar_rect_of_id(w, split_root.child("ask_chat")) else { assert false; return }
+    let .Some(ctx_r) = ar_rect_of_id(w, split_root.child("context")) else { assert false; return }
+    let .Some(shdr) = ar_rect_of_id(w, split_root.child("ask_chat").child("ask_chat_header")) else { assert false; return }
+    let .Some(stl) = ar_rect_of_id(w, split_root.child("ask_chat").child("timeline")) else { assert false; return }
+    assert ctx_r.x >= chat_r.x + chat_r.w - 0.5 && ar_has(w, "PEERS")
+    assert shdr.y >= 0.0 && stl.y >= shdr.y + shdr.h - 0.5
+
+    // Enter from Context -> full-screen .ContextOnly activity history without header clipping; Esc twice returns to Quick Ask Read.
+    ar_input(mut w, mut s, .Key { key: .Enter })
+    ar_paint(mut w, s, mut sh)
+    assert s.desk.ctx.in_history && s.desk.stage(s.desk.cols) is .ContextOnly
+    let .Some(hist_ctx) = ar_rect_of_id(w, ui.key("kea").child("context")) else { assert false; return }
+    assert hist_ctx.y >= 0.0 && hist_ctx.w >= s.size.w - 1.0
+    ar_input(mut w, mut s, .Key { key: .Escape })
+    assert !s.desk.ctx.in_history && s.desk.mode is .Context
+    ar_input(mut w, mut s, .Key { key: .Escape })
+    assert s.desk.mode is .Read && s.desk.ask.active()
+
+    // 'A' hides and re-opens the right Context rail cleanly.
+    ar_input(mut w, mut s, .Key { key: .Char { ch: 'A' } })
+    ar_paint(mut w, s, mut sh)
+    assert !s.context && s.desk.stage(s.desk.cols) is .Conversation
+    ar_input(mut w, mut s, .Key { key: .Char { ch: 'A' } })
+    ar_paint(mut w, s, mut sh)
+    assert s.context && s.desk.stage(s.desk.cols) is .SplitRight
+
+    // ';' opens full-screen .ReplPage targeting the ephemeral Quick Ask scratch cwd without clipping header.
+    ar_input(mut w, mut s, .Key { key: .Char { ch: ';' } })
+    ar_paint(mut w, s, mut sh)
+    assert s.desk.mode is .Repl && s.desk.stage(s.desk.cols) is .ReplPage
+    assert s.desk.repl.target is .Some(rt) && rt.room == "ch-ask" && rt.cwd == "/home/demo/.cache/kea/ask"
+    let .Some(rhdr) = ar_rect_of_id(w, ui.key("kea").child("repl").child("header")) else { assert false; return }
+    assert rhdr.y >= 0.0 && ar_has(w, "PsychoScript REPL")
+
+    // Esc exits REPL -> back in Quick Ask; Esc again leaves Quick Ask -> restores parked room.
+    ar_input(mut w, mut s, .Key { key: .Escape })
+    assert s.desk.mode is .Read && s.desk.ask.active() && s.desk.id() == "ch-ask"
+    ar_input(mut w, mut s, .Key { key: .Escape })
+    assert !s.desk.ask.active() && s.desk.id() == "ch-main"
+
+    // 2. Idle steward header pill click opens right Context rail; narrow window 'a' enters .ContextOnly cleanly.
+    let s2 = ar_quick_room(3, false, true, 1280.0, 720.0)
+    let w2 = ui.Scene.open<Msg>(512, s2.size.w, s2.size.h)
+    w2.prefer(.Instant)
+    let sh2 = ui.FakeShell {}
+    ar_start(mut w2, mut s2, mut sh2)
+    ar_paint(mut w2, s2, mut sh2)
+    let pill_id = ui.key("kea").child("ask_floating").child("ask_scrim").child("ask_card").child("ask_chat").child("ask_chat_header").child("ask-agent")
+    let .Some(pill_r) = ar_rect_of_id(w2, pill_id) else { assert false; return }
+    ar_click_rect(mut w2, mut s2, pill_r)
+    ar_paint(mut w2, s2, mut sh2)
+    assert s2.desk.mode is .Context && s2.context && s2.desk.stage(s2.desk.cols) is .SplitRight
+
+    let s3 = ar_quick_room(3, false, true, 700.0, 480.0)
+    let w3 = ui.Scene.open<Msg>(512, s3.size.w, s3.size.h)
+    w3.prefer(.Instant)
+    let sh3 = ui.FakeShell {}
+    ar_start(mut w3, mut s3, mut sh3)
+    ar_input(mut w3, mut s3, .Key { key: .Char { ch: 'a' } })
+    ar_paint(mut w3, s3, mut sh3)
+    assert s3.desk.mode is .Context && s3.desk.stage(s3.desk.cols) is .ContextOnly
+    let .Some(narrow_ctx) = ar_rect_of_id(w3, ui.key("kea").child("context")) else { assert false; return }
+    assert narrow_ctx.y >= 0.0 && narrow_ctx.w >= s3.size.w - 1.0
+    ar_input(mut w3, mut s3, .Key { key: .Escape })
+    assert s3.desk.mode is .Read && s3.desk.ask.active()
+}

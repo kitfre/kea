@@ -464,3 +464,72 @@ test "Leaving a pinned topic removes its cached private search snippets and jump
     d.test_frame(mut app)
     assert app.contains("garden note") && !app.contains("private note")
 }
+
+test "Ask: unlocks REPL (;), agent introspection (a, A, m, history), search (/) while keeping Esc and P" {
+    provide { std.sys.Clock.Fixed } {
+        let parked = fixture(1)
+        let d = Desk.new(.Some(move parked), "/launch/repo")
+        d.home = "/home/demo"
+        d.online = true
+        d.cols = 140
+        d.rows = 30
+        d.draft.set_text("parked draft")
+
+        // Enter Quick Ask chat over parked room with a valid repl_epoch and steward agent.
+        let _ = d.open_ask()
+        d.ask.editor.set_text("Inspect this")
+        let .Some(.Ask { ticket, .. }) = d.plan_ask() else { assert false; return }
+        let room = quick_room()
+        room.repl_epoch = .Some("mixed:v1:psychoscript:ask:1")
+        let session = Session { id: "s-steward", channel: .Some("ch-9"), status: "idle",
+            driver: "pi", handle: .Some("steward"), role: "steward", cwd: "/home/demo/.cache/kea/ask" }
+        let sent = Sent { message: .Some(Message { seq: 1, sender: "you", author: "you", ms: 10, body: "Inspect this" }) }
+        let _ = d.apply(.Ask { ticket, reply: .Started { room: move room, session: move session, sent: move sent } }, 1)
+        assert d.ask.active() && d.quick_chat() && d.stage(140) is .Conversation
+
+        // Hints advertise a live and ; REPL while preserving ? new and P keep.
+        let h_wide = hints(d, false, 140)
+        assert h_wide.contains("a live") && h_wide.contains("; REPL") && h_wide.contains("? new") && h_wide.contains("P keep")
+        let h_narrow = hints(d, true, 50)
+        assert h_narrow.contains("a live") && h_narrow.contains("; REPL")
+
+        // ';' opens Room REPL targeting the ephemeral room scratch cwd; Esc returns to Quick Ask.
+        assert d.key(tui.KeyEvent { code: ';' }) == .Stay
+        assert d.mode is .Repl && d.stage(140) is .ReplPage
+        assert d.repl.target is .Some(t) && t.room == "ch-9" && t.cwd == "/home/demo/.cache/kea/ask"
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+        assert d.mode is .Read && d.ask.active() && d.id() == "ch-9"
+
+        // 'A' toggles the right Context rail on wide screens on the first press.
+        assert d.key(tui.KeyEvent { code: 'A' }) == .Stay
+        assert d.ctx.dock is .Open && d.stage(140) is .SplitRight
+        assert d.key(tui.KeyEvent { code: 'A' }) == .Stay
+        assert d.ctx.dock is .Closed && d.stage(140) is .Conversation
+
+        // 'a' focuses the steward in Context; narrow -> .ContextOnly, wide -> .SplitRight.
+        assert d.key(tui.KeyEvent { code: 'a' }) == .Stay
+        assert d.mode is .Context && d.quick_chat()
+        assert d.stage(140) is .SplitRight && d.stage(80) is .ContextOnly
+        // 'm' opens model picker from focused agent, Esc cancels back to .Context.
+        assert d.key(tui.KeyEvent { code: 'm' }) == .LoadModels && d.mode is .PickModel
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Context
+        // Enter opens full-screen activity history (.ContextOnly even at 140 cols).
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ENTER }) == .Stay
+        assert d.ctx.in_history && d.stage(140) is .ContextOnly
+        // Esc exits history -> .Context, next Esc returns to .Read in Quick Ask.
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && !d.ctx.in_history && d.mode is .Context
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Read && d.ask.active()
+
+        // '/' opens search inside Quick Ask; Esc returns to .Read in Quick Ask.
+        assert d.key(tui.KeyEvent { code: '/' }) == .Stay && d.mode is .Search && d.quick_chat()
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Read && d.ask.active()
+
+        // 'P' enters Promote; Esc cancels back to .Read in Quick Ask.
+        assert d.key(tui.KeyEvent { code: 'P' }) == .Stay && d.mode is .Promote
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay && d.mode is .Read && d.ask.active()
+
+        // Final Esc leaves Quick Ask and restores parked room and draft.
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .SyncRoom
+        assert !d.ask.active() && d.id() == "ch-7" && d.draft.text() == "parked draft"
+    }
+}
