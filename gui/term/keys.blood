@@ -1,0 +1,172 @@
+namespace kea_term
+
+priv fn xterm_mod_param(mods: u8) -> u64 {
+    let shift: u64 = if (mods & terminal.MOD_SHIFT) != 0 { 1 } else { 0 }
+    let alt: u64 = if (mods & terminal.MOD_ALT) != 0 { 2 } else { 0 }
+    let ctrl: u64 = if (mods & terminal.MOD_CTRL) != 0 { 4 } else { 0 }
+    1 + shift + alt + ctrl
+}
+
+priv fn push_csi_letter(mut out: std.bytes.Bytes, final_byte: u8, mod_param: u64) {
+    out.push_byte(0x1b)
+    out.push_byte('[')
+    if mod_param > 1 {
+        out.push_str("1;")
+        out.push_u64(mod_param)
+    }
+    out.push_byte(final_byte)
+}
+
+priv fn push_ss3_or_csi(mut out: std.bytes.Bytes, final_byte: u8, mod_param: u64) {
+    out.push_byte(0x1b)
+    if mod_param > 1 {
+        out.push_str("[1;")
+        out.push_u64(mod_param)
+        out.push_byte(final_byte)
+    } else {
+        out.push_byte('O')
+        out.push_byte(final_byte)
+    }
+}
+
+priv fn push_csi_tilde(mut out: std.bytes.Bytes, code_num: u64, mod_param: u64) {
+    out.push_byte(0x1b)
+    out.push_byte('[')
+    out.push_u64(code_num)
+    if mod_param > 1 {
+        out.push_byte(';')
+        out.push_u64(mod_param)
+    }
+    out.push_byte('~')
+}
+
+priv fn ctrl_byte(code: u32) -> Option<u8> {
+    if code >= 'a' && code <= 'z' { return .Some((code - 'a' + 1).to_u8()) }
+    if code >= 'A' && code <= 'Z' { return .Some((code - 'A' + 1).to_u8()) }
+    match code {
+        ' ' | '@' | '2' => .Some(0x00),
+        '[' | '3' => .Some(0x1b),
+        '\\' | '4' => .Some(0x1c),
+        ']' | '5' => .Some(0x1d),
+        '^' | '6' => .Some(0x1e),
+        '_' | '/' | '7' => .Some(0x1f),
+        '?' | '8' => .Some(0x7f),
+        _ => .None,
+    }
+}
+
+/// Encode a `tui.KeyEvent` into raw VT/xterm bytes suitable for writing to a PTY.
+/// Returns an empty buffer for key releases or unmapped functional keys.
+pub fn encode_key_bytes(key: tui.KeyEvent) -> buf<u8> {
+    let out = std.bytes.Bytes.new()
+    if key.kind == terminal.KEY_RELEASE { return std.bytes.Bytes.into_buf(move out) }
+
+    let shift = (key.mods & terminal.MOD_SHIFT) != 0
+    let alt = (key.mods & terminal.MOD_ALT) != 0
+    let ctrl = (key.mods & terminal.MOD_CTRL) != 0
+    let mod_param = xterm_mod_param(key.mods)
+    let code = key.code
+
+    if code == terminal.KEY_ENTER {
+        if alt { out.push_byte(0x1b) }
+        out.push_byte(0x0d)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_TAB {
+        if shift && !ctrl && !alt {
+            out.push_str("\x1b[Z")
+        } else {
+            if alt { out.push_byte(0x1b) }
+            out.push_byte(0x09)
+        }
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if alt { out.push_byte(0x1b) }
+        if ctrl { out.push_byte(0x08) } else { out.push_byte(0x7f) }
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_ESCAPE {
+        out.push_byte(0x1b)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_UP {
+        push_csi_letter(mut out, 'A', mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_DOWN {
+        push_csi_letter(mut out, 'B', mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_RIGHT {
+        push_csi_letter(mut out, 'C', mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_LEFT {
+        push_csi_letter(mut out, 'D', mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_HOME {
+        push_csi_letter(mut out, 'H', mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_END {
+        push_csi_letter(mut out, 'F', mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_INSERT {
+        push_csi_tilde(mut out, 2, mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_DELETE {
+        push_csi_tilde(mut out, 3, mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_PAGE_UP {
+        push_csi_tilde(mut out, 5, mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        push_csi_tilde(mut out, 6, mod_param)
+        return std.bytes.Bytes.into_buf(move out)
+    }
+
+    // Function keys F1..F12 (sequential from terminal.KEY_F1).
+    if code >= terminal.KEY_F1 && code <= terminal.KEY_F1 + 11 {
+        let idx = code - terminal.KEY_F1
+        match idx {
+            0 => push_ss3_or_csi(mut out, 'P', mod_param),
+            1 => push_ss3_or_csi(mut out, 'Q', mod_param),
+            2 => push_ss3_or_csi(mut out, 'R', mod_param),
+            3 => push_ss3_or_csi(mut out, 'S', mod_param),
+            4 => push_csi_tilde(mut out, 15, mod_param),
+            5 => push_csi_tilde(mut out, 17, mod_param),
+            6 => push_csi_tilde(mut out, 18, mod_param),
+            7 => push_csi_tilde(mut out, 19, mod_param),
+            8 => push_csi_tilde(mut out, 20, mod_param),
+            9 => push_csi_tilde(mut out, 21, mod_param),
+            10 => push_csi_tilde(mut out, 23, mod_param),
+            11 => push_csi_tilde(mut out, 24, mod_param),
+            _ => (),
+        }
+        return std.bytes.Bytes.into_buf(move out)
+    }
+
+    // Control chords (Ctrl+A..Z, Ctrl+Space, Ctrl+[, etc.).
+    if ctrl {
+        if ctrl_byte(code) is .Some(b) {
+            if alt { out.push_byte(0x1b) }
+            out.push_byte(b)
+        }
+        return std.bytes.Bytes.into_buf(move out)
+    }
+
+    // Printable Unicode scalars (reject control codes, surrogates, and Kitty PUA range).
+    if code >= 0x20 && code <= 0x10FFFF
+        && !(code >= 0xD800 && code <= 0xDFFF)
+        && !(code >= 0xE000 && code <= 0xF8FF) {
+        if alt { out.push_byte(0x1b) }
+        let _ = out.push_scalar(code)
+    }
+    std.bytes.Bytes.into_buf(move out)
+}

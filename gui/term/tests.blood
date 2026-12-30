@@ -1,0 +1,361 @@
+namespace kea_term
+
+priv fn encode_color(mut out: std.bytes.Bytes, color: TermColor) {
+    match color {
+        .Default => out.push_byte(0),
+        .Named(idx) => {
+            out.push_byte(1)
+            out.push_byte(idx)
+        },
+        .Indexed(idx) => {
+            out.push_byte(2)
+            out.push_byte(idx)
+        },
+        .Rgb(r, g, b) => {
+            out.push_byte(3)
+            out.push_byte(r)
+            out.push_byte(g)
+            out.push_byte(b)
+        },
+    }
+}
+
+priv fn encode_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn encode_snapshot(snap: TermSnapshot) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(SNAPSHOT_MAGIC)
+    out.push_u64_le(snap.gen)
+    out.push_u16_le(snap.cols)
+    out.push_u16_le(snap.rows)
+    out.push_u16_le(snap.cursor_col)
+    out.push_u16_le(snap.cursor_row)
+    let bits: u8 = (if snap.cursor_visible { 1u8 } else { 0u8 })
+        | (if snap.exited { 2u8 } else { 0u8 })
+        | (if snap.exit_code.is_some() { 4u8 } else { 0u8 })
+    out.push_byte(bits)
+    let exit_raw: i32 = match snap.exit_code { .Some(c) => c, .None => 0 }
+    out.push_u32_le(exit_raw.to_u32())
+    out.push_u32_le(snap.display_offset)
+    out.push_u32_le(snap.history_size)
+    encode_str(mut out, snap.title)
+    out.push_u16_le(snap.lines.len().to_u16())
+    for i in 0..snap.lines.len() {
+        let row = snap.lines[i]
+        out.push_u16_le(row.runs.len().to_u16())
+        for j in 0..row.runs.len() {
+            let run = row.runs[j]
+            encode_color(mut out, run.fg)
+            encode_color(mut out, run.bg)
+            out.push_u16_le(run.flags)
+            encode_str(mut out, run.text)
+        }
+    }
+    move out
+}
+
+priv fn decode_fails_bad(bytes: [u8]) -> bool fails { TermFault } {
+    try {
+        let _ = decode_snapshot(bytes)?
+        false
+    } catch {
+        TermFault.BadSnapshot => true,
+        _ => ?,
+    }
+}
+
+test "decode_snapshot round-trips colors, flags, metadata and rejects malformed frames" {
+    let expected = TermSnapshot {
+        gen: 42,
+        cols: 80,
+        rows: 2,
+        cursor_col: 5,
+        cursor_row: 1,
+        cursor_visible: true,
+        title: "kea-term",
+        display_offset: 3,
+        history_size: 120,
+        exited: true,
+        exit_code: .Some(0),
+        lines: [
+            TermRow {
+                runs: [
+                    TermRun {
+                        text: "hello",
+                        fg: .Named(2),
+                        bg: .Default,
+                        flags: FLAG_BOLD | FLAG_UNDERLINE,
+                    },
+                    TermRun {
+                        text: " world",
+                        fg: .Indexed(208),
+                        bg: .Rgb(10, 20, 30),
+                        flags: FLAG_ITALIC | FLAG_INVERSE,
+                    },
+                ],
+            },
+            TermRow { runs: [] },
+        ],
+    }
+
+    let encoded = encode_snapshot(expected)
+    let decoded = decode_snapshot(encoded)?
+    assert decoded == expected
+    assert decoded.row_text(0) == "hello world"
+    assert decoded.row_text(1) == ""
+    assert decoded.row_text(99) == ""
+
+    // Reject empty, truncated, bad magic, and trailing bytes.
+    assert decode_fails_bad(b"")?
+    assert decode_fails_bad(encoded.view_range(0, 10))?
+    let bad_magic = std.bytes.Bytes.new()
+    bad_magic.push_bytes(encoded)
+    bad_magic.set(0, 0xFF)
+    assert decode_fails_bad(bad_magic)?
+    let trailing = std.bytes.Bytes.new()
+    trailing.push_bytes(encoded)
+    trailing.push_byte(0x00)
+    assert decode_fails_bad(trailing)?
+}
+
+priv fn key_str(key: tui.KeyEvent) -> str fails { std.Malformed } {
+    let bytes = encode_key_bytes(key)
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+test "encode_key_bytes encodes printable UTF-8, arrows, nav, F-keys, Ctrl and Alt chords" {
+    // Printable ASCII & multi-byte UTF-8.
+    assert key_str(tui.KeyEvent { code: 'a' })? == "a"
+    assert key_str(tui.KeyEvent { code: 0x00E9 })? == "é"
+    assert key_str(tui.KeyEvent { code: 0x1F680 })? == "🚀"
+
+    // Key release produces no bytes.
+    assert encode_key_bytes(tui.KeyEvent { code: 'a', kind: terminal.KEY_RELEASE }).len() == 0
+
+    // Unhandled PUA functional key produces no bytes.
+    assert encode_key_bytes(tui.KeyEvent { code: terminal.KEY_MENU }).len() == 0
+
+    // Core control keys.
+    assert key_str(tui.KeyEvent { code: terminal.KEY_ENTER })? == "\r"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_ENTER, mods: terminal.MOD_ALT })? == "\x1b\r"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_TAB })? == "\t"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT })? == "\x1b[Z"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_ESCAPE })? == "\x1b"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_BACKSPACE })? == "\x7f"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_BACKSPACE, mods: terminal.MOD_CTRL })? == "\x08"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_BACKSPACE, mods: terminal.MOD_ALT })? == "\x1b\x7f"
+
+    // Arrows & navigation keys (plain and modified).
+    assert key_str(tui.KeyEvent { code: terminal.KEY_UP })? == "\x1b[A"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_DOWN })? == "\x1b[B"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_RIGHT })? == "\x1b[C"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_LEFT })? == "\x1b[D"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_LEFT, mods: terminal.MOD_CTRL })? == "\x1b[1;5D"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_RIGHT, mods: terminal.MOD_ALT })? == "\x1b[1;3C"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_UP, mods: terminal.MOD_SHIFT | terminal.MOD_CTRL })? == "\x1b[1;6A"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_HOME })? == "\x1b[H"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_END })? == "\x1b[F"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_INSERT })? == "\x1b[2~"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_DELETE })? == "\x1b[3~"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_PAGE_UP })? == "\x1b[5~"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_PAGE_DOWN })? == "\x1b[6~"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_PAGE_UP, mods: terminal.MOD_SHIFT })? == "\x1b[5;2~"
+
+    // Function keys F1..F12.
+    assert key_str(tui.KeyEvent { code: terminal.KEY_F1 })? == "\x1bOP"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_F1 + 3 })? == "\x1bOS"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_F1, mods: terminal.MOD_CTRL })? == "\x1b[1;5P"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_F1 + 4 })? == "\x1b[15~"
+    assert key_str(tui.KeyEvent { code: terminal.KEY_F1 + 11 })? == "\x1b[24~"
+
+    // Ctrl & Alt chords.
+    assert key_str(tui.KeyEvent { code: 'a', mods: terminal.MOD_CTRL })? == "\x01"
+    assert key_str(tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL })? == "\x03"
+    assert key_str(tui.KeyEvent { code: 'Z', mods: terminal.MOD_CTRL })? == "\x1a"
+    assert key_str(tui.KeyEvent { code: 'x', mods: terminal.MOD_ALT })? == "\x1bx"
+    assert key_str(tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL | terminal.MOD_ALT })? == "\x1b\x03"
+    let ctrl_space = encode_key_bytes(tui.KeyEvent { code: ' ', mods: terminal.MOD_CTRL })
+    assert ctrl_space.len() == 1 && ctrl_space[0] == 0
+}
+
+layer ScriptedHost: TerminalHost {
+    fn open(config: TermConfig) -> i64 fails { TermFault } {
+        if config.cols == 0 { fail .InvalidRequest }
+        7
+    }
+
+    fn write(handle: i64, bytes: [u8]) fails { TermFault } {
+        if handle != 7 { fail .InvalidHandle }
+        if bytes.is_empty() { return }
+    }
+
+    fn resize(handle: i64, _cols: u16, _rows: u16) fails { TermFault } {
+        if handle != 7 { fail .InvalidHandle }
+    }
+
+    fn scroll(handle: i64, _delta: i32) fails { TermFault } {
+        if handle != 7 { fail .InvalidHandle }
+    }
+
+    fn scroll_bottom(handle: i64) fails { TermFault } {
+        if handle != 7 { fail .InvalidHandle }
+    }
+
+    fn snapshot(handle: i64, since_gen: u64) -> Option<TermSnapshot> fails { TermFault } {
+        if handle != 7 { fail .InvalidHandle }
+        if since_gen >= 1 { return .None }
+        .Some(TermSnapshot {
+            gen: 1,
+            cols: 80,
+            rows: 24,
+            title: "scripted",
+            lines: [TermRow { runs: [TermRun { text: "mock-ready", fg: .Named(6) }] }],
+        })
+    }
+
+    fn wait_change(handle: i64, since_gen: u64, _timeout_ms: u32) -> bool fails { TermFault } {
+        if handle != 7 { fail .InvalidHandle }
+        since_gen == 0
+    }
+
+    fn close(_handle: i64) {}
+}
+
+test "TerminalHost swaps cleanly with a scripted test layer" {
+    provide { ScriptedHost } {
+        let h = TerminalHost.open(TermConfig { cols: 80, rows: 24 })?
+        assert h == 7
+        TerminalHost.write(h, b"ls\r")?
+        TerminalHost.resize(h, 100, 30)?
+        TerminalHost.scroll(h, 5)?
+        TerminalHost.scroll_bottom(h)?
+        assert TerminalHost.wait_change(h, 0, 10)?
+        let first = TerminalHost.snapshot(h, 0)?
+        assert first is .Some(snap) && snap.title == "scripted" && snap.row_text(0) == "mock-ready"
+        assert !TerminalHost.wait_change(h, 1, 10)?
+        let unchanged = TerminalHost.snapshot(h, 1)?
+        assert unchanged.is_none()
+        TerminalHost.close(h)
+    }
+}
+
+test "TerminalHost.Live spawns a real PTY, captures green ANSI hello, and closes cleanly" {
+    provide { TermFfi, TerminalHost.Live } {
+        let h = TerminalHost.open(TermConfig {
+            shell: "/bin/sh",
+            args: ["-c", "printf '\\033[32mhello\\033[0m\\n'"],
+            cols: 80,
+            rows: 24,
+            scrollback: 100,
+        })?
+        defer TerminalHost.close(h)
+
+        let last_gen: u64 = 0
+        let found_green_hello = false
+        let saw_exit = false
+
+        for _ in 0..50 {
+            if TerminalHost.snapshot(h, last_gen)? is .Some(snap) {
+                last_gen = snap.gen
+                if snap.lines.len() > 0 {
+                    let row0 = snap.lines[0]
+                    for j in 0..row0.runs.len() {
+                        let run = row0.runs[j]
+                        if run.text == "hello" && run.fg == .Named(2) && run.bg == .Default {
+                            found_green_hello = true
+                        }
+                    }
+                }
+                if snap.exited && snap.exit_code == .Some(0) {
+                    saw_exit = true
+                }
+                if found_green_hello && saw_exit { break }
+            }
+            let _ = TerminalHost.wait_change(h, last_gen, 200)?
+        }
+
+        assert found_green_hello
+        assert saw_exit
+
+        // Idle frame with matching generation returns .None (zero work).
+        let idle = TerminalHost.snapshot(h, last_gen)?
+        assert idle.is_none()
+
+        // Resize updates snapshot dimensions cleanly.
+        TerminalHost.resize(h, 96, 30)?
+        let resized = TerminalHost.snapshot(h, last_gen)?
+        assert resized is .Some(snap) && snap.cols == 96 && snap.rows == 30
+    }
+}
+
+priv fn snapshot_contains(snap: TermSnapshot, needle: str) -> bool {
+    for r in 0..snap.lines.len() {
+        if snap.row_text(r).contains(needle) { return true }
+    }
+    false
+}
+
+test "TerminalHost.Live writes encoded key bytes and supports scrollback" {
+    provide { TermFfi, TerminalHost.Live } {
+        let h = TerminalHost.open(TermConfig {
+            shell: "/bin/sh",
+            args: [
+                "-c",
+                "stty -echo; printf 'READY\\n'; read msg; i=1; while [ $$i -le 18 ]; do printf '%s-%02d\\n' \"$$msg\" $$i; i=$$((i+1)); done",
+            ],
+            cols: 40,
+            rows: 8,
+            scrollback: 100,
+        })?
+        defer TerminalHost.close(h)
+
+        let last_gen: u64 = 0
+        let ready = false
+        for _ in 0..50 {
+            if TerminalHost.snapshot(h, last_gen)? is .Some(snap) {
+                last_gen = snap.gen
+                if snapshot_contains(snap, "READY") {
+                    ready = true
+                    break
+                }
+            }
+            let _ = TerminalHost.wait_change(h, last_gen, 200)?
+        }
+        assert ready
+
+        // Feed "hi" + Enter through encode_key_bytes -> TerminalHost.write.
+        let k1 = encode_key_bytes(tui.KeyEvent { code: 'h' })
+        let k2 = encode_key_bytes(tui.KeyEvent { code: 'i' })
+        let k3 = encode_key_bytes(tui.KeyEvent { code: terminal.KEY_ENTER })
+        TerminalHost.write(h, k1.view_of())?
+        TerminalHost.write(h, k2.view_of())?
+        TerminalHost.write(h, k3.view_of())?
+
+        let saw_last = false
+        let hist: u32 = 0
+        for _ in 0..50 {
+            if TerminalHost.snapshot(h, last_gen)? is .Some(snap) {
+                last_gen = snap.gen
+                hist = snap.history_size
+                if snapshot_contains(snap, "hi-18") { saw_last = true }
+                if saw_last && snap.exited { break }
+            }
+            let _ = TerminalHost.wait_change(h, last_gen, 200)?
+        }
+
+        assert saw_last
+        assert hist >= 10
+
+        TerminalHost.scroll(h, SCROLL_TOP)?
+        let top = TerminalHost.snapshot(h, last_gen)?
+        assert top is .Some(ts) && ts.display_offset > 0 && snapshot_contains(ts, "hi-01")
+        let .Some(ts) = move top else { assert false; return }
+
+        TerminalHost.scroll_bottom(h)?
+        let bottom = TerminalHost.snapshot(h, ts.gen)?
+        assert bottom is .Some(bs) && bs.display_offset == 0 && snapshot_contains(bs, "hi-18")
+    }
+}

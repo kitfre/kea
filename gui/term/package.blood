@@ -1,0 +1,21 @@
+Package {
+    name: "kea_term"
+    ffi: Ffi {
+        symbols: [
+            "kea_term_open",
+            "kea_term_write",
+            "kea_term_resize",
+            "kea_term_scroll",
+            "kea_term_scroll_bottom",
+            "kea_term_snapshot",
+            "kea_term_wait",
+            "kea_term_close",
+        ]
+        linux: Link { lib_dirs: ["lib"], libs: ["kea_term", "dl", "pthread", "m"] }
+        macos: Link { lib_dirs: ["lib"], libs: ["kea_term"] }
+    }
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

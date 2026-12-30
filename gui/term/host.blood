@@ -1,0 +1,299 @@
+namespace kea_term
+
+const SNAPSHOT_MAGIC: u32 = 0x3154_4B00
+const INITIAL_SNAPSHOT_CAP: u64 = 65_536
+const MID_SNAPSHOT_CAP: u64 = 524_288
+const MAX_SNAPSHOT_CAP: u64 = 2_097_152
+
+pub const FLAG_BOLD: u16 = 1
+pub const FLAG_DIM: u16 = 2
+pub const FLAG_ITALIC: u16 = 4
+pub const FLAG_UNDERLINE: u16 = 8
+pub const FLAG_INVERSE: u16 = 16
+pub const FLAG_STRIKE: u16 = 32
+pub const FLAG_HIDDEN: u16 = 64
+
+pub const SCROLL_TOP: i32 = 2_147_483_647
+pub const SCROLL_BOTTOM: i32 = -2_147_483_648
+
+@derive(Copy, Eq, Show)
+pub enum TermFault {
+    InvalidRequest,
+    InvalidHandle,
+    BufferTooSmall,
+    Io,
+    Closed,
+    BadSnapshot,
+    Runtime,
+}
+
+fn fault(code: i64) -> TermFault {
+    match code {
+        -1 => .InvalidRequest,
+        -2 => .BufferTooSmall,
+        -3 => .Io,
+        -4 => .Closed,
+        -6 => .InvalidHandle,
+        _ => .Runtime,
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct TermConfig {
+    pub cwd: str = "",
+    pub shell: str = "",
+    pub args: Vec<str> = [],
+    pub cols: u16 = 80,
+    pub rows: u16 = 24,
+    pub scrollback: u32 = 10_000,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TermColor {
+    Default,
+    Named(u8),
+    Indexed(u8),
+    Rgb(u8, u8, u8),
+}
+
+@derive(Eq, Show)
+pub struct TermRun {
+    pub text: str,
+    pub fg: TermColor = .Default,
+    pub bg: TermColor = .Default,
+    pub flags: u16 = 0,
+}
+
+@derive(Eq, Show)
+pub struct TermRow {
+    pub runs: Vec<TermRun> = [],
+}
+
+pub fn TermRow.text(row: TermRow) -> str {
+    let out = ""
+    for i in 0..row.runs.len() {
+        out.push(row.runs[i].text)
+    }
+    move out
+}
+
+@derive(Eq, Show)
+pub struct TermSnapshot {
+    pub gen: u64 = 0,
+    pub cols: u16 = 0,
+    pub rows: u16 = 0,
+    pub cursor_col: u16 = 0,
+    pub cursor_row: u16 = 0,
+    pub cursor_visible: bool = true,
+    pub title: str = "",
+    pub display_offset: u32 = 0,
+    pub history_size: u32 = 0,
+    pub exited: bool = false,
+    pub exit_code: Option<i32> = .None,
+    pub lines: Vec<TermRow> = [],
+}
+
+pub fn TermSnapshot.row_text(snap: TermSnapshot, row: u64) -> str {
+    if row >= snap.lines.len() { return "" }
+    snap.lines[row].text()
+}
+
+pub shareable extern service TermFfi {
+    fn open(req: [u8]) -> i64 = "kea_term_open";
+    fn write(handle: i64, bytes: [u8]) -> i32 = "kea_term_write";
+    fn resize(handle: i64, cols: u32, rows: u32) -> i32 = "kea_term_resize";
+    fn scroll(handle: i64, delta: i32) -> i32 = "kea_term_scroll";
+    fn scroll_bottom(handle: i64) -> i32 = "kea_term_scroll_bottom";
+    fn snapshot(handle: i64, since_gen: u64, mut output: [u8]) -> i32 = "kea_term_snapshot";
+    fn wait_change(handle: i64, since_gen: u64, timeout_ms: u32) -> i32 = "kea_term_wait";
+    fn close(handle: i64) = "kea_term_close";
+}
+
+pub shareable service TerminalHost {
+    fn open(config: TermConfig) -> i64 fails { TermFault };
+    fn write(handle: i64, bytes: [u8]) fails { TermFault };
+    fn resize(handle: i64, cols: u16, rows: u16) fails { TermFault };
+    fn scroll(handle: i64, delta: i32) fails { TermFault };
+    fn scroll_bottom(handle: i64) fails { TermFault };
+    fn snapshot(handle: i64, since_gen: u64) -> Option<TermSnapshot> fails { TermFault };
+    fn wait_change(handle: i64, since_gen: u64, timeout_ms: u32) -> bool fails { TermFault };
+    fn close(handle: i64);
+}
+
+priv fn snapshot_into(handle: i64, since_gen: u64, cap: u64) -> Option<TermSnapshot>
+    needs { TermFfi } fails { TermFault } {
+    let out = std.bytes.Bytes.zeroed(cap)
+    let n = TermFfi.snapshot(handle, since_gen, mut out.slice_mut(0, out.len()))
+    if n == 0 { return .None }
+    if n < 0 { fail fault(n.to_i64()) }
+    if n.to_u64() > out.len() { fail .BadSnapshot }
+    let snap = decode_snapshot(out.view_range(0, n.to_u64()))?
+    .Some(move snap)
+}
+
+pub layer TerminalHost.Live: TerminalHost needs { TermFfi } {
+    fn open(config: TermConfig) -> i64 fails { TermFault } {
+        let req = std.json.encode(config)
+        let handle = TermFfi.open(req)
+        if handle <= 0 { fail fault(handle) }
+        handle
+    }
+
+    fn write(handle: i64, bytes: [u8]) fails { TermFault } {
+        let rc = TermFfi.write(handle, bytes)
+        if rc < 0 { fail fault(rc.to_i64()) }
+    }
+
+    fn resize(handle: i64, cols: u16, rows: u16) fails { TermFault } {
+        let rc = TermFfi.resize(handle, cols.to_u32(), rows.to_u32())
+        if rc < 0 { fail fault(rc.to_i64()) }
+    }
+
+    fn scroll(handle: i64, delta: i32) fails { TermFault } {
+        let rc = TermFfi.scroll(handle, delta)
+        if rc < 0 { fail fault(rc.to_i64()) }
+    }
+
+    fn scroll_bottom(handle: i64) fails { TermFault } {
+        let rc = TermFfi.scroll_bottom(handle)
+        if rc < 0 { fail fault(rc.to_i64()) }
+    }
+
+    fn snapshot(handle: i64, since_gen: u64) -> Option<TermSnapshot> fails { TermFault } {
+        try {
+            snapshot_into(handle, since_gen, INITIAL_SNAPSHOT_CAP)?
+        } catch {
+            TermFault.BufferTooSmall => try {
+                snapshot_into(handle, since_gen, MID_SNAPSHOT_CAP)?
+            } catch {
+                TermFault.BufferTooSmall => snapshot_into(handle, since_gen, MAX_SNAPSHOT_CAP)?,
+                _ => ?,
+            },
+            _ => ?,
+        }
+    }
+
+    fn wait_change(handle: i64, since_gen: u64, timeout_ms: u32) -> bool fails { TermFault } {
+        let rc = TermFfi.wait_change(handle, since_gen, timeout_ms)
+        if rc < 0 { fail fault(rc.to_i64()) }
+        rc != 0
+    }
+
+    fn close(handle: i64) {
+        TermFfi.close(handle)
+    }
+}
+
+priv fn read_u8(bytes: [u8], mut pos: u64) -> u8 fails { TermFault } {
+    if pos >= bytes.len() { fail .BadSnapshot }
+    let v = bytes[pos]
+    pos += 1
+    v
+}
+
+priv fn read_u16_le(bytes: [u8], mut pos: u64) -> u16 fails { TermFault } {
+    if pos + 2 > bytes.len() { fail .BadSnapshot }
+    let b0 = bytes[pos].to_u16()
+    let b1 = bytes[pos + 1].to_u16()
+    pos += 2
+    b0 | (b1 << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], mut pos: u64) -> u32 fails { TermFault } {
+    if pos + 4 > bytes.len() { fail .BadSnapshot }
+    let b0 = bytes[pos].to_u32()
+    let b1 = bytes[pos + 1].to_u32()
+    let b2 = bytes[pos + 2].to_u32()
+    let b3 = bytes[pos + 3].to_u32()
+    pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_i32_le(bytes: [u8], mut pos: u64) -> i32 fails { TermFault } {
+    let raw = read_u32_le(bytes, mut pos)?
+    raw.to_i32()
+}
+
+priv fn read_u64_le(bytes: [u8], mut pos: u64) -> u64 fails { TermFault } {
+    let lo = read_u32_le(bytes, mut pos)?.to_u64()
+    let hi = read_u32_le(bytes, mut pos)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn read_str(bytes: [u8], mut pos: u64) -> str fails { TermFault } {
+    let len = read_u32_le(bytes, mut pos)?.to_u64()
+    if pos + len > bytes.len() { fail .BadSnapshot }
+    let end = pos + len
+    let text = std.text.from_utf8_slice(bytes[pos..end]) ?? fail .BadSnapshot
+    pos = end
+    move text
+}
+
+priv fn read_color(bytes: [u8], mut pos: u64) -> TermColor fails { TermFault } {
+    let tag = read_u8(bytes, mut pos)?
+    match tag {
+        0 => .Default,
+        1 => .Named(read_u8(bytes, mut pos)?),
+        2 => .Indexed(read_u8(bytes, mut pos)?),
+        3 => {
+            let r = read_u8(bytes, mut pos)?
+            let g = read_u8(bytes, mut pos)?
+            let b = read_u8(bytes, mut pos)?
+            .Rgb(r, g, b)
+        },
+        _ => fail .BadSnapshot,
+    }
+}
+
+pub fn decode_snapshot(bytes: [u8]) -> TermSnapshot fails { TermFault } {
+    let pos: u64 = 0
+    let magic = read_u32_le(bytes, mut pos)?
+    if magic != SNAPSHOT_MAGIC { fail .BadSnapshot }
+
+    let gen = read_u64_le(bytes, mut pos)?
+    let cols = read_u16_le(bytes, mut pos)?
+    let rows = read_u16_le(bytes, mut pos)?
+    let cursor_col = read_u16_le(bytes, mut pos)?
+    let cursor_row = read_u16_le(bytes, mut pos)?
+    let state_bits = read_u8(bytes, mut pos)?
+    let exit_code_raw = read_i32_le(bytes, mut pos)?
+    let display_offset = read_u32_le(bytes, mut pos)?
+    let history_size = read_u32_le(bytes, mut pos)?
+    let title = read_str(bytes, mut pos)?
+    let line_count = read_u16_le(bytes, mut pos)?.to_u64()
+
+    let lines = Vec.with_capacity<TermRow>(line_count)
+    for _ in 0..line_count {
+        let run_count = read_u16_le(bytes, mut pos)?.to_u64()
+        let runs = Vec.with_capacity<TermRun>(run_count)
+        for _ in 0..run_count {
+            let fg = read_color(bytes, mut pos)?
+            let bg = read_color(bytes, mut pos)?
+            let flags = read_u16_le(bytes, mut pos)?
+            let text = read_str(bytes, mut pos)?
+            runs.push(TermRun { text: move text, fg, bg, flags })
+        }
+        lines.push(TermRow { runs: move runs })
+    }
+
+    if pos != bytes.len() { fail .BadSnapshot }
+
+    let cursor_visible = (state_bits & 1) != 0
+    let exited = (state_bits & 2) != 0
+    let exit_code: Option<i32> = if (state_bits & 4) != 0 { .Some(exit_code_raw) } else { .None }
+
+    TermSnapshot {
+        gen,
+        cols,
+        rows,
+        cursor_col,
+        cursor_row,
+        cursor_visible,
+        title: move title,
+        display_offset,
+        history_size,
+        exited,
+        exit_code,
+        lines: move lines,
+    }
+}
