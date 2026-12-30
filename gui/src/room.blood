@@ -772,7 +772,10 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                     s.key(tui.KeyEvent { code: 'i' })
                 }
             }
-            .Mention(i) => { s.mention = i; let _ = s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
+            .Mention(i) => {
+                if !covered(s.desk) { let _ = s.desk.apply_completion(i) }
+                s.mention = 0
+            }
             .Hit(i) => { s.term.focused = false; s.reset_main_scroll(); s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
             .Tail => {
                 s.term.focused = false

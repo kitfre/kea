@@ -11,7 +11,7 @@ priv fn ask_window_controls(mut v: ui.View<Msg>, d: kea.Desk, pill_bg: ui.tokens
 }
 
 priv fn ask_footer_bar(mut v: ui.View<Msg>, d: kea.Desk, notice: str, keys_hint: str, c: kea.ThemeColors) needs { GuiScale } {
-    let h = std.num.max(26.0f32, line_h() + 4.0)
+    let h = footer_bar_h()
     let resizable = d.ask_resizable() && !d.ask.size.maximized
     v.row("footer", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "hint", if notice.is_empty() { keys_hint } else { notice }, if notice.is_empty() { c.soft } else { c.amber }, 12.0, FONT_REGULAR, .Fill)
@@ -238,7 +238,8 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
             } else if d.voice.recording() {
                 label(mut v, "voice", "● Voice · ${d.voice.preview}", c.rose)
             } else {
-                text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c)
+                let draft_refs = kea.find_reference_spans(d.draft.text(), d.known_refs())
+                text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c, draft_refs)
                 v.on_click(.Compose)
             }
         }
@@ -322,7 +323,8 @@ priv fn ask_notebook(mut v: ui.View<Msg>, s: RoomView, pane_w: f32, pane_h: f32,
                 ask_window_controls(mut v, d, c.panel, c)
             }
         }
-        text_box_view(mut v, "ask_editor", a.editor, "Ask a question…", TextBoxOpts { active: focus, multiline: true, cols: cols.saturating_sub(2), max_rows: editor_rows }, c)
+        let ask_refs = kea.find_reference_spans(a.editor.text(), d.known_refs())
+        text_box_view(mut v, "ask_editor", a.editor, "Ask a question…", TextBoxOpts { active: focus, multiline: true, cols: cols.saturating_sub(2), max_rows: editor_rows }, c, ask_refs)
         v.row("project_toggle", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             label(mut v, "hotkey", "Ctrl+R", c.sky, 12.0, FONT_BOLD)
             label(mut v, "check", if included { "[x]" } else { "[ ]" }, if included { c.amber } else { c.soft }, 13.0, FONT_BOLD)

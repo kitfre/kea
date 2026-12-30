@@ -150,3 +150,177 @@ fn draw_wrapped_editor(mut v: tui.View<Intent>, state: tui.TextInputState, place
         for _ in end_row..start + h { v.text("", tui.TextOptions { height: .Fixed(1) }) }
     }
 }
+
+@derive(Copy, Eq)
+pub enum CompletionKind { Agent, Channel }
+
+pub struct ComposerCompletion {
+    pub kind: CompletionKind,
+    pub start: u64,
+    pub end: u64,
+    pub items: Vec<str>,
+}
+
+priv fn composer_completion_token(text: str, caret: u64) -> Option<(CompletionKind, u64, u64)> {
+    let end = std.num.min(caret, text.len())
+    let pos = end
+    let saw_slash = false
+    while pos > 0 {
+        let b = text.byte(pos - 1)
+        if is_handle_char(b) {
+            pos -= 1
+        } else if b == '/' {
+            saw_slash = true
+            pos -= 1
+        } else {
+            break
+        }
+    }
+    if pos == 0 { return .None }
+    let trigger = pos - 1
+    let sigil = text.byte(trigger)
+    let kind = if sigil == '@' {
+        if saw_slash { return .None }
+        CompletionKind.Agent
+    } else if sigil == '#' {
+        CompletionKind.Channel
+    } else {
+        return .None
+    }
+    if trigger > 0 {
+        let prev = text.byte(trigger - 1)
+        if is_handle_char(prev) || prev == '@' || prev == '#' { return .None }
+    }
+    if end < text.len() {
+        let next = text.byte(end)
+        if is_handle_char(next) || (kind is .Channel && next == '/') { return .None }
+    }
+    .Some((kind, pos, end))
+}
+
+priv fn push_unique_ci(mut out: Vec<str>, mut seen: Vec<str>, raw: str) {
+    let name = raw.trim()
+    if name.is_empty() { return }
+    let key = std.text.lower(name)
+    for existing in seen {
+        if existing == key { return }
+    }
+    seen.push(move key)
+    out.push(move name)
+}
+
+pub fn Desk.composer_completions(d: Desk) -> Option<ComposerCompletion> {
+    if !(d.mode is .Write) || d.voice.recording() { return .None }
+    let text = d.draft.text()
+    let .Some((kind, start, end)) = composer_completion_token(text, d.draft.caret()) else { return .None }
+    let prefix = std.text.lower(text[start..end])
+    let candidates = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let active = d.id()
+    match kind {
+        .Agent => {
+            for i in d.ctx.visible_agents(d.live, active) {
+                push_unique_ci(mut candidates, mut seen, agent_handle(d.live.agents[i].session))
+            }
+            for ch in d.nav.channels {
+                if ch.id == active {
+                    for h in ch.member_handles {
+                        push_unique_ci(mut candidates, mut seen, h)
+                    }
+                }
+            }
+        }
+        .Channel => {
+            for ch in d.nav.channels {
+                if ch.archived_at.is_some() || ch.closed || ch.ephemeral { continue }
+                let label = if ch.name is .Some(n) && !n.trim().is_empty() { n.clone() } else { ch.id.clone() }
+                push_unique_ci(mut candidates, mut seen, label)
+            }
+            if d.room is .Some(room) && !room.ephemeral && !room.name.trim().is_empty() {
+                push_unique_ci(mut candidates, mut seen, room.name)
+            }
+        }
+    }
+    let items = Vec.new<str>()
+    for cand in move candidates {
+        if std.text.lower(cand).starts_with(prefix) { items.push(move cand) }
+    }
+    if items.is_empty() { return .None }
+    items.sort_by { a, b =>
+        let la = std.text.lower(a)
+        let lb = std.text.lower(b)
+        if !prefix.is_empty() {
+            let ea = la == prefix
+            let eb = lb == prefix
+            if ea != eb { return if ea { .Less } else { .Greater } }
+        }
+        let ord = std.text.cmp(la, lb)
+        if ord is .Equal { std.text.cmp(a, b) } else { ord }
+    }
+    .Some(ComposerCompletion { kind, start, end, items: move items })
+}
+
+pub fn Desk.apply_completion(mut d: Desk, index: u64) -> bool {
+    let .Some(comp) = d.composer_completions() else { return false }
+    if comp.items.is_empty() { return false }
+    let pick = comp.items[index % comp.items.len()]
+    let _ = d.draft.replace_range(comp.start, comp.end, "$pick ")
+    d.completion_cursor = 0
+    d.status = ""
+    true
+}
+
+fn draw_completion_strip(mut v: tui.View<Intent>, comp: ComposerCompletion, cursor: u64, cols: u64) needs { ActiveTheme } {
+    if comp.items.is_empty() || cols == 0 { return }
+    let total = comp.items.len()
+    let selected = cursor % total
+    let sigil = if comp.kind is .Channel { "#" } else { "@" }
+    let accent = if comp.kind is .Channel { sky() } else { mint() }
+    let hint = "  ↑↓ select · Tab insert"
+    let hint_w = hint.str_width()
+    let lead = " "
+    let budget = cols.saturating_sub(lead.str_width())
+    let sel_w = comp.items[selected].str_width() + 3
+    let start = selected
+    let back_w = sel_w
+    while start > 0 {
+        let w = comp.items[start - 1].str_width() + 4
+        if back_w + w > budget { break }
+        back_w += w
+        start -= 1
+    }
+    let used = lead.str_width()
+    v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+        v.span(lead, tui.Style { foreground: soft(), background: panel() })
+        let shown = 0u64
+        let i = start
+        while i < total {
+            let item = "$sigil${terminal.sanitize(comp.items[i])}"
+            let label = " $item "
+            let lw = label.str_width()
+            if shown > 0 && used + lw + 1 > cols { break }
+            if shown > 0 {
+                v.span(" ", tui.Style { foreground: soft(), background: panel() })
+                used += 1
+            }
+            if i == selected {
+                v.span(label, tui.Style { foreground: base(), background: accent, bold: true })
+            } else {
+                v.span(label, tui.Style { foreground: accent, background: panel() })
+            }
+            used += lw
+            shown += 1
+            i += 1
+        }
+        if i < total {
+            let more = " +${total - i}"
+            if used + more.str_width() <= cols {
+                v.span(more, tui.Style { foreground: soft(), background: panel() })
+                used += more.str_width()
+            }
+        }
+        if used + hint_w <= cols {
+            v.span(hint, tui.Style { foreground: soft(), background: panel() })
+        }
+    }
+}

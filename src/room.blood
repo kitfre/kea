@@ -108,6 +108,7 @@ struct Desk {
     local_session: str = "",
     mode: Mode,
     draft: tui.TextInputState,
+    pub completion_cursor: u64 = 0,
     status: str = "",
     online: bool = false,
     feed_boundary_ns: u64 = 0,
@@ -198,7 +199,7 @@ fn Desk.seek_seq(mut d: Desk, seq: u64) {
     d.stream.reading = .Some(Anchor { seq, block: 0, offset: 0 })
 }
 
-fn Desk.known_refs(d: Desk) -> KnownRefs {
+pub fn Desk.known_refs(d: Desk) -> KnownRefs {
     let active = d.id()
     let handles = Vec.new<str>()
     for a in d.live.agents {
@@ -390,6 +391,7 @@ fn Desk.refresh(mut d: Desk, move snapshot: Room) {
 
 fn Desk.sent(mut d: Desk) {
     d.draft.clear()
+    d.completion_cursor = 0
     if d.mode is .Write { d.mode = .Read }
     d.stream.reading = .None
     d.status = ""
@@ -426,7 +428,8 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if d.status == NO_FILE_LINKS { d.status = "" }
-    if d.peek_visible() && (d.peek.focused || c == terminal.KEY_TAB) { return d.peek_key(key) }
+    let comp_tab = d.mode is .Write && !d.peek.focused && key.mods == 0 && c == terminal.KEY_TAB && d.composer_completions().is_some()
+    if d.peek_visible() && (d.peek.focused || (c == terminal.KEY_TAB && !comp_tab)) { return d.peek_key(key) }
     if (d.mode is .Read | .Channels) && !d.ask.active() && key.kind == terminal.KEY_PRESS
         && (key.mods == 0 || key.mods == terminal.MOD_SHIFT) {
         if c == ':' || (c == ';' && key.mods == terminal.MOD_SHIFT) {
@@ -465,13 +468,33 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Interrupt
     }
     if d.mode is .Write {
+        if d.composer_completions() is .Some(comp) && !comp.items.is_empty() {
+            if key.mods == 0 && c == terminal.KEY_TAB {
+                let _ = d.apply_completion(d.completion_cursor)
+                return .Stay
+            }
+            if key.mods == 0 && (c == terminal.KEY_UP || c == terminal.KEY_DOWN) {
+                let delta = if c == terminal.KEY_UP { comp.items.len() - 1 } else { 1u64 }
+                d.completion_cursor = (d.completion_cursor + delta) % comp.items.len()
+                return .Stay
+            }
+            if key.mods == terminal.MOD_SHIFT && c == terminal.KEY_TAB {
+                d.completion_cursor = (d.completion_cursor + 1) % comp.items.len()
+                return .Stay
+            }
+        }
         match d.draft.handle_key(key) {
-            .Cancel => d.mode = .Read,
+            .Cancel => { d.mode = .Read; d.completion_cursor = 0 },
             .Submit => {
+                d.completion_cursor = 0
                 if key.kind == terminal.KEY_PRESS && !d.draft.text().trim().is_empty() { return .Send }
             },
-            .Changed => d.status = "",
-            .None => {},
+            .Changed => { d.status = ""; d.completion_cursor = 0 },
+            .None => {
+                if c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT || c == terminal.KEY_HOME || c == terminal.KEY_END {
+                    d.completion_cursor = 0
+                }
+            },
         }
         return .Stay
     }

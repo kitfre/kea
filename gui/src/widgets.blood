@@ -8,14 +8,24 @@ fn fill(mut v: ui.View<Msg>, color: ui.tokens.PackedColor) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(rgb(color)), clip_children: true })
 }
 
+fn text_line_h(pt: f32) -> f32 {
+    std.num.min((pt * 1.55).ceil(), (pt * 2.0).floor())
+}
+
+fn footer_bar_h() -> f32 needs { GuiScale } {
+    std.num.max(26.0f32, std.num.max(line_h() + 4.0, text_line_h(font_pt(12.0)) + 8.0))
+}
+
 fn label(mut v: ui.View<Msg>, key: str, text: str, ink: ui.tokens.PackedColor,
          size: f32 = FONT_SIZE, face: u8 = FONT_REGULAR, w: ui.Sizing = .Hug) needs { GuiScale } {
-    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: ui.Font.sized(font_pt(size), face) })
-    v.text_box(key, text, w, .Hug, style)
+    let pt = font_pt(size)
+    let style = v.style(ui.Style { color: .Some(rgb(ink)), font: ui.Font.sized(pt, face) })
+    v.text_box(key, text, w, .Fixed { pt: text_line_h(pt) }, style)
 }
 
 fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: Option<(u64, u64)> = .None) needs { GuiScale } {
     let pt = GuiScale.size()
+    let lh = line_h()
     for run in line.runs {
         let pen = run.style
         let fg = if pen.foreground.is_default() { c.ink } else { pen.foreground }
@@ -41,8 +51,9 @@ fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: 
                 font: ui.Font.sized(pt, face), color: .Some(rgb(ink)),
                 opacity: if pen.dim && !selected { 0.65 } else { 1.0 },
             })
+            let span_h = std.num.min(text_line_h(pt), if pen.underline { std.num.max(1.0f32, lh - 1.0) } else { lh })
             v.col_ix(pos, ui.Box { w: .Hug, style: box_style }) { mut v =>
-                v.text("span", line.text[pos..end], style)
+                v.text_box("span", line.text[pos..end], .Hug, .Fixed { pt: span_h }, style)
                 if pen.underline { v.rect("underline", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, ink) }) }
             }
             pos = end
@@ -52,12 +63,12 @@ fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: 
 
 fn label_cap(mut v: ui.View<Msg>, key: str, text: str, ink: ui.tokens.PackedColor,
              size: f32 = FONT_SIZE, face: u8 = FONT_REGULAR, w: ui.Sizing = .Hug) needs { GuiScale } {
+    let pt = font_pt(size)
     let style = v.style(ui.Style {
         color: .Some(rgb(ink)),
-        font: ui.Font.sized(font_pt(size), face),
-        text_trim: .Cap,
+        font: ui.Font.sized(pt, face),
     })
-    v.text_box(key, text, w, .Hug, style)
+    v.text_box(key, text, w, .Fixed { pt: text_line_h(pt) }, style)
 }
 
 fn overlay_card_style(mut v: ui.View<Msg>, bg: ui.tokens.PackedColor, border: ui.tokens.PackedColor,
@@ -184,7 +195,7 @@ fn capsule_rail(mut v: ui.View<Msg>, rail: ui.tokens.PackedColor, active: bool) 
 
 fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) needs { GuiScale } {
     let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 10.0, corners: .Capsule })
-    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 3.0), style }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 2.0), style }) { mut v =>
         label_cap(mut v, "badge", text, fg, 12.0, FONT_BOLD)
     }
 }
@@ -197,7 +208,7 @@ fn action_pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedCol
         radius: 8.0,
         corners: .Squircle,
     })
-    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 3.0), style }) { mut v =>
         label_cap(mut v, "lbl", text, fg, 12.0, FONT_BOLD)
     }
     v.on_click(move msg)
@@ -212,7 +223,7 @@ fn compact_pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedCo
         radius: 6.0,
         corners: .Squircle,
     })
-    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(6.0, 2.0), style }) { mut v =>
+    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(6.0, 1.0), style }) { mut v =>
         label_cap(mut v, "lbl", text, fg, 11.0, FONT_BOLD)
     }
     v.on_click(move msg)
@@ -244,7 +255,7 @@ fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, sta
         if !status.is_empty() {
             if live_dot {
                 let st = v.style(ui.Style { bg: .Some(rgb(c.base)), radius: 10.0, corners: .Capsule })
-                v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 3.0), style: st }) { mut v =>
+                v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 2.0), style: st }) { mut v =>
                     gpu_dot(mut v, "live-dot", 12.0, status_tone, true)
                     label_cap(mut v, "badge", status, status_tone, 12.0, FONT_BOLD)
                 }
@@ -256,7 +267,7 @@ fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, sta
 }
 
 fn footer_bar(mut v: ui.View<Msg>, notice: str, keys_hint: str, c: kea.ThemeColors) needs { GuiScale } {
-    let h = std.num.max(26.0f32, line_h() + 4.0)
+    let h = footer_bar_h()
     v.row("footer", ui.Box { h: .Fixed { pt: h }, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "hint", if notice.is_empty() { keys_hint } else { notice }, if notice.is_empty() { c.soft } else { c.amber }, 12.0, FONT_REGULAR, .Fill)
     }
@@ -292,14 +303,41 @@ struct TextBoxOpts {
     max_rows: u64 = 6,
 }
 
-fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, opts: TextBoxOpts, c: kea.ThemeColors) needs { GuiScale } {
+priv fn text_box_slice(mut v: ui.View<Msg>, key_prefix: str, text: str, start: u64, end: u64,
+                       refs: Vec<kea.RefSpan>, c: kea.ThemeColors) needs { GuiScale } {
+    if start >= end { return }
+    if refs.is_empty() {
+        label(mut v, key_prefix, text[start..end], c.ink)
+        return
+    }
+    let pos = start
+    for r in refs {
+        if r.end <= pos { continue }
+        if r.start >= end { break }
+        if r.start > pos {
+            label(mut v, "${key_prefix}_p$pos", text[pos..r.start], c.ink)
+        }
+        let hi_start = std.num.max(pos, r.start)
+        let hi_end = std.num.min(end, r.end)
+        let tone = if r.channel { c.sky } else { c.mint }
+        label(mut v, "${key_prefix}_r$hi_start", text[hi_start..hi_end], tone, FONT_SIZE, FONT_BOLD)
+        pos = hi_end
+        if pos >= end { return }
+    }
+    if pos < end {
+        label(mut v, "${key_prefix}_t$pos", text[pos..end], c.ink)
+    }
+}
+
+fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, placeholder: str, opts: TextBoxOpts, c: kea.ThemeColors,
+                 refs: Vec<kea.RefSpan> = []) needs { GuiScale } {
     let pt = GuiScale.size()
     let lh = line_h()
     let cell = v.measure_text("MMMMMMMMMM", ui.Font.sized(pt, FONT_REGULAR)) / 10.0
     let width = if opts.cols > 0 { opts.cols } else { std.num.max(1.0f32, (v.width() - 64.0) / cell).to_u64() }
     let text = input.text()
     let lines = kea.wrap_editor_lines(text, width)
-    let caret = input.caret()
+    let caret = std.num.min(input.caret(), text.len())
     let row = kea.caret_visual_row(lines, caret, width)
     let count = if opts.multiline { std.num.min(lines.len(), opts.max_rows) } else { 1u64 }
     let start = page_start(row, lines.len(), count)
@@ -310,10 +348,13 @@ fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, place
             let line = lines[i]
             v.row_ix(i, ui.Box { h: .Fixed { pt: lh }, align: .Center }) { mut v =>
                 if opts.active && i == row {
-                    label(mut v, "before", text[line.start..caret], c.ink)
+                    let c_pos = std.num.clamp(caret, line.start, line.end)
+                    text_box_slice(mut v, "before", text, line.start, c_pos, refs, c)
                     v.rect("caret", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fixed { pt: font_pt(18.0) }, style: fill(mut v, c.mint) })
-                    label(mut v, "after", text[caret..line.end], c.ink)
-                } else { label(mut v, "text", text[line.start..line.end], c.ink) }
+                    text_box_slice(mut v, "after", text, c_pos, line.end, refs, c)
+                } else {
+                    text_box_slice(mut v, "text", text, line.start, line.end, refs, c)
+                }
                 if text.is_empty() { label(mut v, "placeholder", placeholder, c.soft) }
             }
         }

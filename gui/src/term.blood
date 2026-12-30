@@ -801,8 +801,9 @@ priv fn draw_term_span(mut v: ui.View<Msg>, key_ix: u64, piece: str, run: kea_te
         color: .Some(rgb(fg)),
         opacity: if dim && !selected { 0.62 } else { 1.0 },
     })
+    let span_h = if underline { std.num.max(1.0f32, lh - 1.0) } else { lh }
     v.col_ix(key_ix, ui.Box { w: .Hug, h: .Fixed { pt: lh }, style: box_st }) { mut v =>
-        v.text("s", piece, text_st)
+        v.text_box("s", piece, .Hug, .Fixed { pt: span_h }, text_st)
         if underline { v.rect("u", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, fg) }) }
     }
 }

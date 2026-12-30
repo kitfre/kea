@@ -1,0 +1,163 @@
+namespace kea
+
+priv fn completion_desk() -> Desk {
+    let room = Room {
+        id: "ch-1", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        messages: [Message { seq: 1, sender: "bee", author: "bee", body: "Hello from orchard.", ms: 1000 }],
+    }
+    let d = Desk.new(.Some(move room))
+    d.online = true
+    let archived = Channel { id: "ch-arch", name: .Some("old-orchard"), visibility: "private", archived_at: .Some(10) }
+    let closed = Channel { id: "ch-closed", name: .Some("orchard/closed"), visibility: "public", closed: true }
+    let eph = Channel { id: "ch-eph", name: .Some("orchard-tmp"), visibility: "private", ephemeral: true }
+    d.nav.update([
+        Channel {
+            id: "ch-1", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true,
+            member_handles: ["Steward", "bee", "owl"],
+        },
+        Channel { id: "ch-2", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard") },
+        Channel { id: "ch-3", name: .Some("orchard/plums"), visibility: "public", group: .Some("orchard") },
+        Channel { id: "ch-4", name: .Some("meadow"), visibility: "public" },
+        move archived,
+        move closed,
+        move eph,
+    ], "ch-1")
+    d.live.seed([
+        Session { id: "s-bee", handle: .Some("bee"), driver: "pi", status: "idle", channel: .Some("ch-1") },
+        Session { id: "s-beeper", handle: .Some("beeper"), driver: "pi", status: "running", channel: .Some("ch-1") },
+        Session { id: "s-stopped", handle: .Some("sleepy"), driver: "pi", role: "peer", status: "stopped", channel: .Some("ch-1") },
+    ], 1)
+    d.mode = .Write
+    move d
+}
+
+priv fn type_str(mut d: Desk, s: str) {
+    for ch in s.chars() {
+        let _ = d.key(tui.KeyEvent { code: ch })
+    }
+}
+
+test "completion: @agent lists active room agents and member handles, ranks exact matches, and ignores emails" {
+    let d = completion_desk()
+
+    // Bare "@" lists all active agents + member handles sorted and deduplicated (case-insensitively).
+    type_str(mut d, "@")
+    let .Some(all) = d.composer_completions() else { assert false; return }
+    assert all.kind == .Agent && all.start == 1 && all.end == 1
+    assert all.items == ["bee", "beeper", "owl", "Steward"]
+
+    // Exact match ranks ahead of longer prefix matches.
+    type_str(mut d, "bee")
+    let .Some(bees) = d.composer_completions() else { assert false; return }
+    assert bees.items == ["bee", "beeper"]
+
+    // Case-insensitive prefix match works for mixed-case handle.
+    d.draft.clear()
+    type_str(mut d, "Ask (@st")
+    let .Some(st) = d.composer_completions() else { assert false; return }
+    assert st.kind == .Agent && st.start == 6 && st.end == 8 && st.items == ["Steward"]
+
+    // Emails, inline words, double sigils, and slash tokens do not trigger @agent completion.
+    d.draft.clear()
+    type_str(mut d, "user@example")
+    assert d.composer_completions().is_none()
+
+    d.draft.clear()
+    type_str(mut d, "foo@b")
+    assert d.composer_completions().is_none()
+
+    d.draft.clear()
+    type_str(mut d, "@@b")
+    assert d.composer_completions().is_none()
+
+    d.draft.clear()
+    type_str(mut d, "@orchard/p")
+    assert d.composer_completions().is_none()
+}
+
+test "completion: #channel supports subchannels, skips archived/closed/ephemeral, and highlights subchannels" {
+    let d = completion_desk()
+
+    type_str(mut d, "#")
+    let .Some(all) = d.composer_completions() else { assert false; return }
+    assert all.kind == .Channel && all.start == 1 && all.end == 1
+    assert all.items == ["meadow", "orchard", "orchard/pears", "orchard/plums"]
+
+    // Subchannel prefix after slash.
+    type_str(mut d, "orchard/p")
+    let .Some(subs) = d.composer_completions() else { assert false; return }
+    assert subs.kind == .Channel && subs.start == 1 && subs.end == 10
+    assert subs.items == ["orchard/pears", "orchard/plums"]
+
+    // Inline foo#bar and markdown heading ##orch do not trigger completion.
+    d.draft.clear()
+    type_str(mut d, "foo#orch")
+    assert d.composer_completions().is_none()
+
+    d.draft.clear()
+    type_str(mut d, "##orch")
+    assert d.composer_completions().is_none()
+
+    // Live reference spans highlight full subchannel names like #orchard/pears.
+    let spans = find_reference_spans("See #orchard/pears and #meadow with @bee", d.known_refs())
+    assert spans.len() == 3
+    assert spans[0].channel && "See #orchard/pears and #meadow with @bee"[spans[0].start..spans[0].end] == "#orchard/pears"
+    assert spans[1].channel && "See #orchard/pears and #meadow with @bee"[spans[1].start..spans[1].end] == "#meadow"
+    assert !spans[2].channel && "See #orchard/pears and #meadow with @bee"[spans[2].start..spans[2].end] == "@bee"
+}
+
+test "completion: TUI Desk.key cycles Up/Down/Shift+Tab, accepts on Tab, keeps Escape, and beats unfocused Peek Tab" {
+    let d = completion_desk()
+    let tab = tui.KeyEvent { code: terminal.KEY_TAB }
+    let shift_tab = tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }
+    let down = tui.KeyEvent { code: terminal.KEY_DOWN }
+    let up = tui.KeyEvent { code: terminal.KEY_UP }
+
+    // Type "#orchard/" -> ["orchard/pears", "orchard/plums"]
+    type_str(mut d, "Check #orchard/")
+    assert d.completion_cursor == 0
+    assert d.key(down) == .Stay && d.completion_cursor == 1
+    assert d.key(up) == .Stay && d.completion_cursor == 0
+    assert d.key(shift_tab) == .Stay && d.completion_cursor == 1
+
+    // Even with File Peek visible (unfocused), Tab accepts the completion instead of focusing Peek.
+    d.cols = 140
+    d.peek.open = true
+    d.peek.focused = false
+    assert d.key(tab) == .Stay
+    assert d.draft.text() == "Check #orchard/plums "
+    assert d.completion_cursor == 0
+    assert !d.peek.focused
+
+    // Complete an @agent next.
+    type_str(mut d, "@be")
+    assert d.key(down) == .Stay && d.completion_cursor == 1
+    assert d.key(tab) == .Stay
+    assert d.draft.text() == "Check #orchard/plums @beeper "
+    assert d.completion_cursor == 0
+
+    // Escape still exits Write mode to Read mode cleanly even when completions are active.
+    type_str(mut d, "@o")
+    assert d.composer_completions().is_some()
+    assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+    assert d.mode is .Read && d.completion_cursor == 0
+}
+
+test "completion: TUI renders 1-line completion hint strip above composer without overflowing layout" {
+    provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
+        let d = completion_desk()
+        type_str(mut d, "Hi #orch")
+        let app = tui.TestApp.new<Intent>(100, 22)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("#orchard")
+        assert app.contains("#orchard/pears")
+        assert app.contains("Tab insert")
+
+        // Accepting clears the strip and leaves room composer intact.
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
+        assert d.draft.text() == "Hi #orchard "
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !app.contains("Tab insert")
+        assert app.contains("Hi #orchard")
+    }
+}

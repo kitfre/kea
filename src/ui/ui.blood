@@ -498,8 +498,10 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tok
     let show_queued = !rid.is_empty() && d.live.has_queued(rid)
     let search_h = search_panel_height(d)
     let show_older = d.has_older() && d.stream.reading.is_some() && d.stream.top() == 0
+    let comp: Option<ComposerCompletion> = if d.mode is .Write && !d.peek.focused { d.composer_completions() } else { .None }
     let extra_h = (if show_queued { 1u64 } else { 0u64 })
         + (if show_older { 1u64 } else { 0u64 })
+        + (if comp.is_some() { 1u64 } else { 0u64 })
         + search_h
     let width = std.num.max(1u64, cols.saturating_sub(6))
     let available = rows.saturating_sub(3 + input_h + extra_h)
@@ -529,6 +531,7 @@ fn conversation(mut v: tui.View<Intent>, mut d: Desk, session: str, pane: ui.tok
                 }
             }
         }
+        if comp is .Some(c) { draw_completion_strip(mut v, c, d.completion_cursor, cols) }
         composer(mut v, mut d, input_h, cols)
     }
 }

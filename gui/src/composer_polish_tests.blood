@@ -1,0 +1,254 @@
+namespace kea_gui
+
+priv fn cp_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn cp_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed, TermHostNoop } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn cp_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, cp_draw)
+}
+
+priv fn cp_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, cp_draw, cp_on)
+}
+
+priv fn cp_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    cp_paint(mut w, s, mut sh)
+    cp_input(mut w, mut s, .Focus { id: ui.key("kea") })
+}
+
+priv fn cp_room(win_w: f32 = 1280.0, win_h: f32 = 720.0) -> RoomView {
+    let room = kea.Room {
+        id: "ch-1", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [
+            kea.Message {
+                seq: 1, sender: "bee", author: "bee", ms: 1000,
+                body: "Check going to [guide](https://example.com) and:\n```go\nfunc go_log() {}\n```",
+            },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel {
+            id: "ch-1", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true,
+            member_handles: ["steward", "bee"],
+        },
+        kea.Channel { id: "ch-2", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard") },
+        kea.Channel { id: "ch-3", name: .Some("meadow"), visibility: "public" },
+        kea.Channel { id: "ch-arch", name: .Some("orchard-old"), visibility: "private", archived_at: .Some(1) },
+    ], "ch-1")
+    d.live.seed([
+        kea.Session { id: "s-bee", handle: .Some("bee"), driver: "pi", status: "idle", channel: .Some("ch-1") },
+        kea.Session { id: "s-beeper", handle: .Some("beeper"), driver: "pi", status: "running", channel: .Some("ch-1") },
+    ], 1)
+    let s = RoomView { desk: move d, size: ui.Size { w: win_w, h: win_h }, now: 1_000_000_000 }
+    s.layout()
+    move s
+}
+
+priv fn cp_find_exact_text(w: ui.Scene<Msg>, exact: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]) == exact { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cp_find_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+test "composer polish: text_line_h gives descender slack below single-line threshold, drops text_trim.Cap, and bounds footer_bar" {
+    for sz in 10..25u64 {
+        let pt = sz.to_f32()
+        let h = text_line_h(pt)
+        assert h > pt * 1.25
+        assert h < pt * 2.2
+        provide { GuiScale.With(pt) } {
+            let f11 = font_pt(11.0)
+            let h11 = text_line_h(f11)
+            assert h11 > f11 * 1.25 && h11 < f11 * 2.2
+            assert footer_bar_h() >= std.num.max(26.0f32, h11 + 8.0)
+        }
+    }
+
+    let s = cp_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    cp_start(mut w, mut s, mut sh)
+
+    // No rendered node should use text_trim: .Cap (which clips descenders on badges/pills).
+    let decl = w.slab.v.decl
+    for st in decl.styles {
+        assert !(st.text_trim is .Cap)
+    }
+
+    // Code block "Copy" pill, language label "go", rich span, and footer_bar all have descender-safe heights.
+    let .Some(copy_i) = cp_find_exact_text(w, "Copy") else { assert false; return }
+    let copy_rect = w.slab.laid.target[copy_i]
+    let copy_pt = decl.styles[decl.style[copy_i].to_u64()].font.size_pt
+    assert copy_rect.h >= text_line_h(copy_pt) - 0.5 && copy_rect.h < copy_pt * 2.2
+
+    let .Some(go_i) = cp_find_exact_text(w, "go") else { assert false; return }
+    let go_rect = w.slab.laid.target[go_i]
+    let go_pt = decl.styles[decl.style[go_i].to_u64()].font.size_pt
+    assert go_rect.h >= text_line_h(go_pt) - 0.5 && go_rect.h < go_pt * 2.2
+
+    let .Some(rich_i) = cp_find_exact_text(w, "guide") else { assert false; return }
+    let rich_rect = w.slab.laid.target[rich_i]
+    let rich_pt = decl.styles[decl.style[rich_i].to_u64()].font.size_pt
+    // Underlined rich span leaves 1px for the underline bar while staying taller than tight ascent+descent.
+    assert rich_rect.h >= rich_pt * 1.35 && rich_rect.h < rich_pt * 2.2
+
+    let ftr_id = ui.key("kea").child("workspace").child("center").child("footer")
+    let .Some(ftr_i) = cp_find_id(w, ftr_id) else { assert false; return }
+    let ftr_rect = w.slab.laid.target[ftr_i]
+    assert ftr_rect.h >= std.num.max(26.0f32, text_line_h(11.0) + 8.0)
+}
+
+test "composer polish: Usage body clips dense panels so footer_bar stays within tight viewport" {
+    let now = 86_400u64
+    let s = cp_room(800.0, 440.0)
+    s.desk.usage.now = now
+    s.desk.usage.loading = true
+    s.desk.usage.history = kea.UsageHistory {
+        now,
+        events: [
+            kea.UsageSample { at: now - 3600, model: "model-alpha", harness: "Pi", tokens: 60_000, turns: 4, cost_micros: .Some(300_000), cache_read: 20_000 },
+            kea.UsageSample { at: now, model: "model-beta", harness: "Codex", tokens: 40_000, turns: 2, cost_micros: .Some(200_000), cache_read: 10_000 },
+        ],
+    }
+    s.desk.usage.quotas = kea.Quotas {
+        codex: kea.Quota { status: .Live, at: now, windows: [kea.QuotaWindow { label: "5h", remaining: 70, reset: now + 3600 }] },
+        claude: kea.Quota { status: .Cached, at: now, windows: [kea.QuotaWindow { label: "Week", remaining: 40, reset: now + 86400 }] },
+    }
+    s.desk.usage.dashboard.page = .Overview
+    s.desk.usage.dashboard.panels = [.Quotas, .Activity, .Rankings, .Context, .Summary]
+    s.desk.usage.dashboard.split = false
+    s.desk.usage.project()
+    s.desk.mode = .Usage
+    s.layout()
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    cp_start(mut w, mut s, mut sh)
+
+    // "Refreshing…" badge has no Cap trim and descender-safe height.
+    let .Some(ref_i) = cp_find_exact_text(w, "Refreshing…") else { assert false; return }
+    let ref_st = w.slab.v.decl.styles[w.slab.v.decl.style[ref_i].to_u64()]
+    assert !(ref_st.text_trim is .Cap)
+    assert w.slab.laid.target[ref_i].h >= text_line_h(ref_st.font.size_pt) - 0.5
+
+    // Body clips children and never pushes footer off the bottom edge.
+    let body_id = ui.key("kea").child("usage").child("body")
+    let ftr_id = ui.key("kea").child("usage").child("footer")
+    let .Some(body_i) = cp_find_id(w, body_id) else { assert false; return }
+    let .Some(ftr_i) = cp_find_id(w, ftr_id) else { assert false; return }
+    let body_st = w.slab.v.decl.styles[w.slab.v.decl.style[body_i].to_u64()]
+    assert body_st.clip_children
+    let body_r = w.slab.laid.target[body_i]
+    let ftr_r = w.slab.laid.target[ftr_i]
+    assert ftr_r.y >= body_r.y + body_r.h - 0.5
+    assert ftr_r.y + ftr_r.h <= s.size.h + 0.5
+}
+
+test "composer polish: live #channel (sky bold) and @agent (mint bold) highlighting before and after caret" {
+    let s = cp_room()
+    let c = s.desk.cfg.active_theme_colors()
+    s.desk.mode = .Write
+    s.desk.draft.set_text("Ask @bee about #orchard/pears and #meadow")
+    // Place caret between "@bee" (before caret) and "#orchard/pears" / "#meadow" (after caret).
+    for _ in 0..26 { let _ = s.desk.draft.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT }) }
+    assert s.desk.draft.caret() == 15
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    cp_start(mut w, mut s, mut sh)
+
+    let decl = w.slab.v.decl
+    let draft_row = ui.key("kea").child("workspace").child("center").child("compose").child("draft").index(0)
+
+    let .Some(agent_i) = cp_find_id(w, draft_row.child("before_r4")) else { assert false; return }
+    let agent_st = decl.styles[decl.style[agent_i].to_u64()]
+    assert agent_st.color == .Some(rgb(c.mint)) && agent_st.font.face == FONT_BOLD
+
+    let .Some(sub_i) = cp_find_id(w, draft_row.child("after_r15")) else { assert false; return }
+    let sub_st = decl.styles[decl.style[sub_i].to_u64()]
+    assert sub_st.color == .Some(rgb(c.sky)) && sub_st.font.face == FONT_BOLD
+
+    let .Some(ch_i) = cp_find_id(w, draft_row.child("after_r34")) else { assert false; return }
+    let ch_st = decl.styles[decl.style[ch_i].to_u64()]
+    assert ch_st.color == .Some(rgb(c.sky)) && ch_st.font.face == FONT_BOLD
+
+    let .Some(plain_i) = cp_find_id(w, draft_row.child("before_p0")) else { assert false; return }
+    let plain_st = decl.styles[decl.style[plain_i].to_u64()]
+    assert plain_st.color == .Some(rgb(c.ink)) && plain_st.font.face == FONT_REGULAR
+}
+
+test "composer polish: GUI Tab-complete and click work for both @agent (mint) and #channel (sky) including subchannels" {
+    let s = cp_room()
+    let c = s.desk.cfg.active_theme_colors()
+    s.desk.mode = .Write
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    cp_start(mut w, mut s, mut sh)
+
+    // 1. @agent popup renders in mint bold; Down + Tab completes "@beeper ".
+    let popup_id = ui.key("kea").child("workspace").child("center").child("timeline").child("mentions")
+    s.desk.draft.set_text("Ping @be")
+    cp_paint(mut w, s, mut sh)
+    let .Some(m0) = cp_find_id(w, popup_id.child("mention0").child("handle")) else { assert false; return }
+    let m0_st = w.slab.v.decl.styles[w.slab.v.decl.style[m0].to_u64()]
+    assert m0_st.color == .Some(rgb(c.mint)) && m0_st.font.face == FONT_BOLD
+    assert cp_find_id(w, popup_id.child("mention1").child("handle")).is_some()
+
+    assert s.complete_mention(tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert s.desk.draft.text() == "Ping @beeper "
+
+    // 2. #channel popup renders in sky bold, supports subchannel "#orchard/pears", and completes via Tab.
+    s.desk.draft.set_text("Check #orch")
+    cp_paint(mut w, s, mut sh)
+    let .Some(c0) = cp_find_id(w, popup_id.child("mention0").child("handle")) else { assert false; return }
+    let c0_st = w.slab.v.decl.styles[w.slab.v.decl.style[c0].to_u64()]
+    assert c0_st.color == .Some(rgb(c.sky)) && c0_st.font.face == FONT_BOLD
+    assert cp_find_id(w, popup_id.child("mention1").child("handle")).is_some()
+    // Archived channel excluded.
+    assert cp_find_exact_text(w, "#orchard-old").is_none()
+
+    assert s.complete_mention(tui.KeyEvent { code: terminal.KEY_DOWN })
+    assert s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB })
+    assert s.desk.draft.text() == "Check #orchard/pears "
+
+    // 3. Clicking .Mention(i) applies channel completion directly.
+    s.desk.draft.set_text("Go #")
+    cp_paint(mut w, s, mut sh)
+    let _ = cp_on(mut s, .Mention(0), ui.Cmds.new<Msg>())
+    assert s.desk.draft.text() == "Go #meadow "
+
+    // 4. Inline foo@bar / foo#bar do not show completion popup.
+    s.desk.draft.set_text("mail foo@be and foo#orch")
+    cp_paint(mut w, s, mut sh)
+    assert cp_find_id(w, popup_id).is_none()
+}

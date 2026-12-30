@@ -89,6 +89,7 @@ priv fn rich_code_line(mut v: ui.View<Msg>, line: kea.RichLine, prefix_bytes: u6
         return
     }
     let pt = GuiScale.size()
+    let lh = line_h()
     for run in line.runs {
         if run.end <= prefix_bytes { continue }
         let pen = run.style
@@ -115,8 +116,9 @@ priv fn rich_code_line(mut v: ui.View<Msg>, line: kea.RichLine, prefix_bytes: u6
                 font: ui.Font.sized(pt, face), color: .Some(rgb(ink)),
                 opacity: if pen.dim && !selected { 0.65 } else { 1.0 },
             })
+            let span_h = std.num.min(text_line_h(pt), if pen.underline { std.num.max(1.0f32, lh - 1.0) } else { lh })
             v.col_ix(pos, ui.Box { w: .Hug, style: box_style }) { mut v =>
-                v.text("span", line.text[pos..end], style)
+                v.text_box("span", line.text[pos..end], .Hug, .Fixed { pt: span_h }, style)
                 if pen.underline { v.rect("underline", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, ink) }) }
             }
             pos = end
@@ -409,47 +411,43 @@ priv fn inline_image_strip(mut v: ui.View<Msg>, s: RoomView, row_i: u64, targets
     }
 }
 
-fn mentions(d: kea.Desk) -> Vec<str> {
-    if !(d.mode is .Write) || covered(d) { return [] }
-    let text = d.draft.text()
-    let end = d.draft.caret()
-    let at = end
-    while at > 0 && text.byte(at - 1) > 32 { at -= 1 }
-    if at == end || text.byte(at) != '@' { return [] }
-    let prefix = std.text.lower(text[at + 1..end])
-    let matches = Vec.new<str>()
-    for i in d.ctx.visible_agents(d.live, d.id()) {
-        let handle = kea.agent_handle(d.live.agents[i].session)
-        if std.text.lower(handle).starts_with(prefix) { matches.push(move handle) }
-    }
-    move matches
+fn active_completions(d: kea.Desk) -> Option<kea.ComposerCompletion> {
+    if covered(d) { return .None }
+    d.composer_completions()
 }
 
 fn RoomView.complete_mention(mut s: RoomView, key: tui.KeyEvent) -> bool {
-    if key.mods != 0 || (key.code != terminal.KEY_TAB && key.code != terminal.KEY_UP && key.code != terminal.KEY_DOWN) {
+    let is_tab = key.mods == 0 && key.code == terminal.KEY_TAB
+    let is_nav = key.mods == 0 && (key.code == terminal.KEY_UP || key.code == terminal.KEY_DOWN)
+    let is_shift_tab = key.code == terminal.KEY_TAB && key.mods == terminal.MOD_SHIFT
+    if !is_tab && !is_nav && !is_shift_tab {
         s.mention = 0
+        s.desk.completion_cursor = 0
         return false
     }
-    let options = mentions(s.desk)
-    if options.is_empty() { return false }
-    if key.code == terminal.KEY_TAB {
-        let end = s.desk.draft.caret()
-        let at = end
-        while at > 0 && s.desk.draft.text().byte(at - 1) != '@' { at -= 1 }
-        let _ = s.desk.draft.replace_range(at, end, "${options[s.mention % options.len()]} ")
+    let .Some(comp) = active_completions(s.desk) else { return false }
+    if comp.items.is_empty() { return false }
+    if is_tab {
+        let _ = s.desk.apply_completion(s.mention)
         s.mention = 0
+    } else if is_shift_tab {
+        s.mention = (s.mention + 1) % comp.items.len()
+        s.desk.completion_cursor = s.mention
     } else {
-        let delta = if key.code == terminal.KEY_UP { options.len() - 1 } else { 1u64 }
-        s.mention = (s.mention + delta) % options.len()
+        let delta = if key.code == terminal.KEY_UP { comp.items.len() - 1 } else { 1u64 }
+        s.mention = (s.mention + delta) % comp.items.len()
+        s.desk.completion_cursor = s.mention
     }
     true
 }
 
 fn completions(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
-    let options = mentions(s.desk)
-    if options.is_empty() { return }
-    let cursor = s.mention % options.len()
-    let start = page_start(cursor, options.len(), 4)
+    let .Some(comp) = active_completions(s.desk) else { return }
+    if comp.items.is_empty() { return }
+    let cursor = s.mention % comp.items.len()
+    let start = page_start(cursor, comp.items.len(), 4)
+    let sigil = if comp.kind is .Channel { "#" } else { "@" }
+    let tone = if comp.kind is .Channel { c.sky } else { c.mint }
     let animated = !(GuiScale.motion() is .Instant)
     let style = v.style(ui.Style {
         overlay: true,
@@ -469,9 +467,9 @@ fn completions(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { Gui
         transition: if animated { .Curve(motion.SWIFT.enter) } else { .Snap },
     })
     v.col("mentions", ui.Box { w: .Fixed { pt: 240.0 }, pad: ui.Insets.all(6.0), style }) { mut v =>
-        for i in start..std.num.min(start + 4, options.len()) {
+        for i in start..std.num.min(start + 4, comp.items.len()) {
             list_row(mut v, "mention$i", i == cursor, 26.0, c) { mut v =>
-                label(mut v, "handle", "@${options[i]}", c.mint, 14.0, FONT_BOLD, .Fill)
+                label(mut v, "handle", "$sigil${comp.items[i]}", tone, 14.0, FONT_BOLD, .Fill)
                 if i == cursor { label(mut v, "complete", "Tab", c.soft, 12.0) }
             }
             v.on_click(.Mention(i))
@@ -530,7 +528,7 @@ fn jump_to_live_pill(mut v: ui.View<Msg>, unread: u64, c: kea.ThemeColors, move 
         transition: if animated { .Curve(motion.SWIFT.enter) } else { .Snap },
     })
     let ink = if has_new { c.mint } else { c.ink }
-    v.row("jump-live-pill", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 6.0), style: pill_st }) { mut v =>
+    v.row("jump-live-pill", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 5.0), style: pill_st }) { mut v =>
         if has_new { gpu_dot(mut v, "jump-live-dot", 10.0, c.mint, true) }
         label_cap(mut v, "jump-live-lbl", text, ink, 12.0, FONT_BOLD)
     }
@@ -694,7 +692,8 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             }
         }
         else {
-            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c)
+            let draft_refs = kea.find_reference_spans(d.draft.text(), d.known_refs())
+            text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c, draft_refs)
             v.on_click(.Compose)
             bind_context_menu(mut v, .Composer)
         }

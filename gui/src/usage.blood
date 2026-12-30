@@ -1114,7 +1114,7 @@ fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.
             if d.usage.loading { badge(mut v, "loading", "Refreshing…", c.amber, c.base) }
             else { action_pill(mut v, "refresh", "r Refresh", c.sky, c.base, stroke('r')) }
         }
-        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0, style: fill(mut v, c.base) }) { mut v =>
+        v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0, style: fill(mut v, c.base) }) { mut v =>
             if !d.extensions.error.is_empty() {
                 label(mut v, "ext-err", d.extensions.error, c.rose, 13.0, FONT_REGULAR, .Fill)
             }

@@ -44,10 +44,10 @@ struct InlineText {
 }
 
 @derive(Copy, Eq)
-struct RefSpan { start: u64, end: u64, channel: bool }
+pub struct RefSpan { pub start: u64, pub end: u64, pub channel: bool }
 
 @derive(Eq)
-struct KnownRefs { handles: Vec<str> = [], channels: Vec<str> = [] }
+pub struct KnownRefs { handles: Vec<str> = [], channels: Vec<str> = [] }
 
 priv fn sorted_unique(move items: Vec<str>) -> Vec<str> {
     items.sort_by { a, b => std.text.cmp(a, b) }
@@ -124,6 +124,15 @@ priv fn match_reference(text: str, i: u64, prev_text: str, known: KnownRefs) -> 
         return .Some(RefSpan { start: i, end, channel: false })
     }
     if name.len() < 2 || !std.text.is_ascii_alpha(name.byte(0)) || line_anchor(name) { return .None }
+    if end + 1 < text.len() && text.byte(end) == '/' && std.text.is_ascii_alnum(text.byte(end + 1)) {
+        let sub_end = text.skip_bytes(end + 1, is_handle_char)
+        if sub_end - (end + 1) <= 32 {
+            let sub_name = text[start..sub_end]
+            if known.has_channel(sub_name) {
+                return .Some(RefSpan { start: i, end: sub_end, channel: true })
+            }
+        }
+    }
     if !known.has_channel(name) { return .None }
     .Some(RefSpan { start: i, end, channel: true })
 }
@@ -143,7 +152,7 @@ priv fn fence_open(text: str, line_start: u64) -> u64 {
 }
 
 // Scan raw composer text for known @handle and #channel spans, skipping Markdown code.
-fn find_reference_spans(text: str, known: KnownRefs) -> Vec<RefSpan> {
+pub fn find_reference_spans(text: str, known: KnownRefs) -> Vec<RefSpan> {
     if known.is_empty() { return [] }
     let out = Vec.new<RefSpan>()
     let i = 0u64
