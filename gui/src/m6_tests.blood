@@ -54,8 +54,7 @@ priv fn m6_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
 priv fn m6_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
     s.layout()
     m6_paint(mut w, s, mut sh)
-    w.input_with(mut s, .Down { x: 4.0, y: 4.0 }, m6_draw, m6_on)
-    w.input_with(mut s, .Up { x: 4.0, y: 4.0 }, m6_draw, m6_on)
+    w.input_with(mut s, .Focus { id: ui.key("kea") }, m6_draw, m6_on)
     m6_paint(mut w, s, mut sh)
 }
 

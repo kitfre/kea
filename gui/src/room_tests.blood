@@ -376,8 +376,9 @@ test "drag selects the same rich bytes that Ctrl+C writes, without interrupting"
     assert s.desk.stream.pick.text() == "Harvest"
     paint(mut w, s, mut sh)
     let .Some(selected) = find(w, "Harvest") else { assert false; return }
-    let style = w.slab.v.decl.styles[w.slab.v.decl.style[selected].to_u64()]
-    assert style.bg == .Some(rgb(s.desk.cfg.active_theme_colors().sky))
+    let parent = w.slab.v.decl.parent[selected].to_u64()
+    let parent_style = w.slab.v.decl.styles[w.slab.v.decl.style[parent].to_u64()]
+    assert parent_style.bg == .Some(rgb(s.desk.cfg.active_theme_colors().sky))
     key(mut w, mut s, .Char { ch: 'c' }, ui.Mods { cmd: true })
     assert s.desk.status == "Copied" && !s.desk.stream.pick.selected() && s.commands.is_empty()
 }
@@ -422,7 +423,11 @@ test "headless font registration and rich styles use the same four face slots" {
         let .Some(i) = find(w, name) else { assert false; return }
         let style = w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()]
         assert style.font.face == face
-        if face == FONT_BOLD_ITALIC { assert style.opacity < 1.0 && style.color == .Some(rgb(c.sky)) && style.bg == .Some(rgb(c.panel)) }
+        if face == FONT_BOLD_ITALIC {
+            let parent = w.slab.v.decl.parent[i].to_u64()
+            let parent_style = w.slab.v.decl.styles[w.slab.v.decl.style[parent].to_u64()]
+            assert style.opacity < 1.0 && style.color == .Some(rgb(c.sky)) && parent_style.bg == .Some(rgb(c.panel))
+        }
     }
 }
 

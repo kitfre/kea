@@ -100,6 +100,7 @@ fn context(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) nee
     let width = if full { s.size.w } else { right_w }
     let focused = d.mode is .Context
     v.col("context", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
+        v.on_click(.FocusPane(.Context))
         if focused && d.ctx.in_history && d.live.find_agent(d.ctx.agent_id) is .Some(idx) {
             history(mut v, s, room, d.live.agents[idx], c)
         } else {

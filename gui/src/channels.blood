@@ -51,6 +51,7 @@ fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) ne
     let width = if full { s.size.w } else { left_w }
     let cols = ((width - 46.0) / s.cell).to_u64()
     v.col("channels", ui.Box { w: .Fixed { pt: width }, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0, style: fill(mut v, c.panel) }) { mut v =>
+        v.on_click(.FocusPane(.Channels))
         v.row("brand", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             label(mut v, "wordmark", "kea", c.mint, 23.0, FONT_BOLD, .Fill)
             label(mut v, "scope", "CHANNELS", c.soft, 11.0, FONT_BOLD)

@@ -405,3 +405,62 @@ test "GUI: sidebar agent cards render tinted boxes and cleanly fit long summarie
         assert bc_find(w, "extremely-long-model-identifier-for-narrow-sidebar").is_none()
     }
 }
+
+test "GUI: text selection paints sky bg on the enclosing container (not Kind.Text)" {
+    provide { std.sys.Clock.Fixed, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, ImageHost.Noop } {
+        let s = bc_long_room(6)
+        s.layout()
+        let w = ui.Scene.open<Msg>(512, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        // Select across the first visible body row
+        let target_row = 0u64
+        for r in s.desk.stream.painted_top..s.desk.stream.len() {
+            if s.desk.stream.row(r).content is .Body(_) { target_row = r - s.desk.stream.painted_top; break }
+        }
+        s.desk.stream.pick_mouse(terminal.MOUSE_PRESS, 0, 4u32, target_row.to_u32())
+        s.desk.stream.pick_mouse(terminal.MOUSE_DRAG, 0, 14u32, target_row.to_u32())
+        s.desk.stream.pick_mouse(terminal.MOUSE_RELEASE, 0, 14u32, target_row.to_u32())
+        assert s.desk.stream.pick.selected()
+        bc_paint_win(mut w, .Main, s, mut sh)
+        let sky = rgb(s.desk.cfg.active_theme_colors().sky)
+        let decl = w.slab.v.decl
+        let found_container_bg = false
+        for i in 0..decl.len() {
+            let st = decl.styles[decl.style[i].to_u64()]
+            if st.bg == .Some(sky) {
+                assert !(decl.kind[i] is ui.engine.Kind.Text)
+                found_container_bg = true
+            }
+        }
+        assert found_container_bg
+    }
+}
+
+test "GUI: wheel scrolls hovered pane and clicking any pane focuses it" {
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    provide { std.sys.Clock.Fixed, Clipboard.Capture(clip), FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, ImageHost.Noop } {
+        let s = bc_long_room(40)
+        s.desk.mode = .Context
+        s.layout()
+        let w = ui.Scene.open<Msg>(512, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        bc_paint_win(mut w, .Main, s, mut sh)
+        assert s.context && s.left
+
+        // Wheel over the chat stream (x=600) scrolls chat even while Agent rail (.Context) is focused
+        let before_top = s.desk.stream.top()
+        bc_input_win(mut w, .Main, mut s, .Wheel { x: 600.0, y: 300.0, dy: -120.0 }, clip)
+        assert s.desk.stream.top() < before_top || s.scroll_px > 0.0
+
+        // Clicking chat exits .Context into .Read immediately
+        bc_dispatch(mut s, .Pick(terminal.MOUSE_PRESS, 120.0, 100.0, 1u32), clip)
+        assert s.desk.mode is .Read
+
+        // Clicking Channels sidebar focuses .Channels; clicking Context rail focuses .Context
+        bc_dispatch(mut s, .FocusPane(.Channels), clip)
+        assert s.desk.mode is .Channels
+        bc_dispatch(mut s, .FocusPane(.Context), clip)
+        assert s.desk.mode is .Context
+    }
+}
