@@ -175,12 +175,15 @@ fn context_meter(mut v: ui.View<Msg>, key: str, s: RoomView, a: kea.AgentState, 
                     clip_children: true,
                 })
                 let fill_st = v.style(ui.Style { bg: .Some(rgb(tone)), radius: 3.0 })
-                v.row("ctx-bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
-                    if fill_w > 0.0 {
-                        v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                v.row("ctx-hit", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                    v.row("ctx-bar", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 6.0 }, style: track_st }) { mut v =>
+                        if fill_w > 0.0 {
+                            v.rect("fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fill, style: fill_st })
+                        }
                     }
+                    label_cap(mut v, "ctx-pct", "$pct%", tone, 11.0, FONT_BOLD)
                 }
-                label_cap(mut v, "ctx-pct", "$pct%", tone, 11.0, FONT_BOLD)
+                bind_metric_hover(mut v, s, .SidebarContext(peer.id.clone()))
             }
         }
         if show_chk {

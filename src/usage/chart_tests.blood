@@ -85,4 +85,49 @@ test "usage chart saturates counters and tolerates out-of-calendar timestamps" {
     ] }
     let c = usage_chart(h, .Quarter, .Tokens, .Harness)
     assert c.total == std.u64.MAX && c.ranked[0].value == c.total && c.series[0].values[11] == c.total
+    assert c.bucket_tokens[11] == std.u64.MAX && c.bucket_turns[11] == 2 && c.bucket_priced[11]
+}
+
+test "usage chart populates per-bucket multi-metric totals and rank tokens" {
+    let now = 86_400u64
+    let a = UsageSample {
+        at: now - 7_200, model: "alpha", harness: "Pi",
+        tokens: 100_000, turns: 4, cost_micros: .Some(800_000), cache_read: 60_000,
+    }
+    let b = UsageSample {
+        at: now - 7_200, model: "beta", harness: "Codex",
+        tokens: 42_000, turns: 3, cost_micros: .Some(440_000), cache_read: 36_000,
+    }
+    let unpriced = UsageSample {
+        at: now, model: "alpha", harness: "Pi",
+        tokens: 20_000, turns: 2, cost_micros: .None, cache_read: 10_000,
+    }
+    let h = UsageHistory { now, events: [move a, move b, move unpriced] }
+    let c = usage_chart(h, .Day, .Tokens, .Model)
+    assert c.bucket_tokens.len() == 24 && c.bucket_turns.len() == 24
+    assert c.bucket_cost.len() == 24 && c.bucket_cache.len() == 24 && c.bucket_priced.len() == 24
+    // Bucket 21 is -2h: alpha + beta
+    assert c.labels[21] == "-2h"
+    assert c.bucket_tokens[21] == 142_000
+    assert c.bucket_turns[21] == 7
+    assert c.bucket_cost[21] == 1_240_000
+    assert c.bucket_cache[21] == 96_000
+    assert c.bucket_priced[21]
+    // Bucket 23 is now: unpriced sample still records tokens/turns/cache, priced=false
+    assert c.labels[23] == "now"
+    assert c.bucket_tokens[23] == 20_000
+    assert c.bucket_turns[23] == 2
+    assert c.bucket_cost[23] == 0
+    assert c.bucket_cache[23] == 10_000
+    assert !c.bucket_priced[23]
+    // Empty bucket stays zeroed
+    assert c.bucket_tokens[0] == 0 && c.bucket_turns[0] == 0 && !c.bucket_priced[0]
+    // Rankings carry tokens even when metric is Turns
+    let t = usage_chart(h, .Day, .Turns, .Model)
+    assert t.ranked[0].name == "alpha" && t.ranked[0].value == 6 && t.ranked[0].tokens == 120_000
+    assert t.ranked[1].name == "beta" && t.ranked[1].value == 3 && t.ranked[1].tokens == 42_000
+    // Cost metric preserves bucket tokens/turns/cache for unpriced buckets while skipping unpriced series
+    let cost_chart = usage_chart(h, .Day, .Cost, .Model)
+    assert cost_chart.bucket_tokens[23] == 20_000 && !cost_chart.bucket_priced[23]
+    assert cost_chart.bucket_cost[21] == 1_240_000 && cost_chart.bucket_priced[21]
 }

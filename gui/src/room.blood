@@ -71,6 +71,11 @@ struct RoomView {
     last_click_count: u8 = 0
     context_menu: Option<ContextMenuState> = .None
     context_menu_gen: u64 = 0
+    hover_tip: Option<MetricTooltip> = .None
+    usage_hover_bucket: Option<u64> = .None
+    usage_hover_series: Option<u64> = .None
+    usage_pinned_series: Option<u64> = .None
+    usage_hover_sig: u64 = 0
     media: MediaCache = MediaCache {}
     voice_levels: Vec<f32> = []
     resume_feed: bool = false
@@ -106,6 +111,11 @@ enum Msg {
     StreamRightClick(f32, f32, f32),
     ContextMenuPick(ContextAction),
     CloseContextMenu,
+    HoverMetric(HoverTarget, f32, f32),
+    ClearHover(HoverTarget),
+    UsageHoverSeries(Option<u64>),
+    UsageLeaveSeries(u64),
+    UsageTogglePinSeries(u64),
     ResumeFeed, Replies,
 }
 
@@ -247,7 +257,9 @@ fn RoomView.layout(mut s: RoomView) {
         if cur_room_id != s.last_room_id {
             s.last_room_id = cur_room_id
             s.reset_main_scroll()
+            s.clear_hover()
         }
+        s.sync_hover_state()
         match stage {
             .BookPage => { book_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
             .ConfigPage => { config_full_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
@@ -373,6 +385,10 @@ fn RoomView.sync_media_requests(mut s: RoomView) {
 fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if intent is .Quit { s.quit = true; return }
     if intent is .EditPeek { return }
+    if intent is .UsageEvent(.Select(_) | .CycleWindow | .CycleMetric | .CycleGrouping) {
+        s.clear_hover()
+        s.usage_pinned_series = .None
+    }
     if intent is .LoadExternalExt(_) | .ExternalEvent(_) | .ExternalKey(_) | .ToggleGuestPolicy(_)
         | .ToggleVoice | .Lifecycle(_) | .ReloadUsage | .ToggleCompaction | .ToggleUsage | .UsageEvent(_) {
         s.intents.push(move intent)
@@ -615,10 +631,22 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .Pulse => { s.sample_voice_level() }
             .Ignore => {}
             .Size(size) => {
-                if size.w != s.size.w || size.h != s.size.h { s.desk.invalidate_review() }
+                if size.w != s.size.w || size.h != s.size.h {
+                    s.desk.invalidate_review()
+                    s.clear_hover()
+                }
                 s.size = size
             }
-            .Key(ev) => s.key(ev)
+            .Key(ev) => {
+                if s.context_menu.is_none() && !s.is_covered()
+                    && s.desk.mode is .Usage && s.usage_pinned_series.is_some()
+                    && ev.code == terminal.KEY_ESCAPE && ev.kind == terminal.KEY_PRESS {
+                    s.usage_pinned_series = .None
+                    s.usage_hover_series = .None
+                } else {
+                    s.key(ev)
+                }
+            }
             .Paste(text) => s.paste(text)
             .Clipboard => {
                 if Clipboard.read(s.host) is .Some(text) { s.paste(text) }
@@ -677,8 +705,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.desk.stream.arrivals.pending.clear()
                 s.desk.mark_following_seen()
             }
-            .Wheel(dy) => s.wheel_scroll(dy)
-            .WheelAt(dy, at_x) => s.wheel_scroll(dy, at_x)
+            .Wheel(dy) => { s.clear_hover(); s.wheel_scroll(dy) }
+            .WheelAt(dy, at_x) => { s.clear_hover(); s.wheel_scroll(dy, at_x) }
             .FocusPane(pane) => {
                 s.context_menu = .None
                 if s.is_covered() { return }
@@ -1221,6 +1249,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 }
             }
             .OpenContextMenu { target, pos } => {
+                s.clear_hover()
                 let (x, y) = pos ?? (s.size.w * 0.5, s.size.h * 0.4)
                 s.context_menu_gen += 1
                 s.context_menu = .Some(ContextMenuState { target: move target, x, y, gen: s.context_menu_gen })
@@ -1283,6 +1312,38 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 }
             }
             .CloseContextMenu => { s.context_menu = .None }
+            .HoverMetric(target, x, y) => {
+                if !s.is_covered() && s.context_menu.is_none() {
+                    s.usage_hover_bucket = match target {
+                        .ActivityBucket(i) => .Some(i),
+                        _ => .None,
+                    }
+                    s.hover_tip = .Some(MetricTooltip { target: move target, x, y })
+                }
+            }
+            .ClearHover(target) => {
+                if s.hover_tip is .Some(cur) && cur.target == target {
+                    s.hover_tip = .None
+                }
+                if target is .ActivityBucket(i) && s.usage_hover_bucket == .Some(i) {
+                    s.usage_hover_bucket = .None
+                }
+            }
+            .UsageHoverSeries(series) => {
+                if s.desk.mode is .Usage && !s.is_covered() && s.context_menu.is_none() {
+                    s.usage_hover_series = series
+                }
+            }
+            .UsageLeaveSeries(i) => {
+                if s.usage_hover_series == .Some(i) {
+                    s.usage_hover_series = .None
+                }
+            }
+            .UsageTogglePinSeries(i) => {
+                if s.desk.mode is .Usage && i < s.desk.usage.chart.series.len() {
+                    s.usage_pinned_series = if s.usage_pinned_series == .Some(i) { .None } else { .Some(i) }
+                }
+            }
             .ContextMenuPick(action) => {
                 s.context_menu = .None
                 match move action {

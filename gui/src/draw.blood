@@ -101,6 +101,9 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
             } else if d.line.is_some() {
                 draw_command_line(mut v, s, c)
             }
+            if s.hover_tip is .Some(tip) && s.context_menu.is_none() && !s.is_covered() {
+                draw_hover_tooltip(mut v, s, tip, c)
+            }
             if s.context_menu is .Some(menu) {
                 draw_context_menu(mut v, s, menu, c)
             }

@@ -1,0 +1,430 @@
+namespace kea_gui
+
+priv fn uh_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn uh_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn uh_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, uh_draw)
+}
+
+priv fn uh_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
+    w.input_with(mut s, ev, uh_draw, uh_on)
+}
+
+priv fn uh_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+    uh_paint(mut w, s, mut sh)
+    uh_input(mut w, mut s, .Focus { id: ui.key("kea") })
+}
+
+priv fn uh_has_text(w: ui.Scene<Msg>, needle: str) -> bool {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return true }
+    }
+    false
+}
+
+priv fn uh_find_text_index(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn uh_find_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn uh_rect_of_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(i) = uh_find_id(w, id) else { return .None }
+    .Some(w.slab.laid.target[i])
+}
+
+priv fn uh_style_of_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Style> {
+    let .Some(i) = uh_find_id(w, id) else { return .None }
+    .Some(w.slab.v.decl.styles[w.slab.v.decl.style[i].to_u64()])
+}
+
+priv fn uh_usage_room(win_w: f32 = 1280.0, win_h: f32 = 760.0) -> RoomView {
+    let now = 86_400u64
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [kea.Message { seq: 1, sender: "bee", author: "bee", ms: 1000, body: "Ready." }],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+    ], "h")
+    d.live.seed([
+        kea.Session {
+            id: "bee", handle: .Some("bee"), driver: "pi", model: .Some("model-alpha"),
+            status: "running", channel: .Some("h"),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 120_000, context_window: 200_000, source: "exact" }),
+        },
+        kea.Session {
+            id: "owl", handle: .Some("owl"), driver: "codex", model: .Some("model-beta"),
+            status: "idle", channel: .Some("h"),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 25_000, context_window: 100_000, source: "estimated" }),
+        },
+    ], 1)
+
+    // Window totals: model-alpha = 150k (10 turns), model-beta = 92k (3 turns)
+    // Bucket 21 (-2h): model-beta = 92k (3 turns), model-alpha = 50k (4 turns) -> beta > alpha in this bucket!
+    // Bucket 22 (-1h): model-alpha = 80k (4 turns), priced
+    // Bucket 23 (now): model-alpha = 20k (2 turns), UNPRICED
+    // Bucket 0 (-23h): empty
+    d.usage.now = now
+    d.usage.history = kea.UsageHistory {
+        now,
+        events: [
+            kea.UsageSample {
+                at: now - 7_200, model: "model-alpha", harness: "Pi",
+                tokens: 50_000, turns: 4, cost_micros: .Some(440_000), cache_read: 36_000,
+            },
+            kea.UsageSample {
+                at: now - 7_200, model: "model-beta", harness: "Codex",
+                tokens: 92_000, turns: 3, cost_micros: .Some(800_000), cache_read: 60_000,
+            },
+            kea.UsageSample {
+                at: now - 3_600, model: "model-alpha", harness: "Pi",
+                tokens: 80_000, turns: 4, cost_micros: .Some(600_000), cache_read: 40_000,
+            },
+            kea.UsageSample {
+                at: now, model: "model-alpha", harness: "Pi",
+                tokens: 20_000, turns: 2, cost_micros: .None, cache_read: 10_000,
+            },
+        ],
+    }
+    d.usage.quotas = kea.Quotas {
+        codex: kea.Quota {
+            status: .Live, at: now,
+            windows: [kea.QuotaWindow { label: "5h", remaining: 72, reset: now + 7_200 }],
+        },
+        claude: kea.Quota {
+            status: .Cached, at: now - 300,
+            windows: [kea.QuotaWindow { label: "Week", remaining: 18, reset: now + 172_800 }],
+        },
+    }
+    d.usage.dashboard.page = .Overview
+    d.usage.dashboard.window = .Day
+    d.usage.dashboard.metric = .Tokens
+    d.usage.dashboard.grouping = .Model
+    d.usage.dashboard.panels = [.Quotas, .Activity, .Rankings, .Context, .Summary]
+    d.usage.dashboard.split = true
+    d.usage.project()
+    d.mode = .Usage
+
+    let s = RoomView { desk: move d, size: ui.Size { w: win_w, h: win_h }, now: 1_000_000_000 }
+    s.layout()
+    move s
+}
+
+priv fn uh_activity_bars_id(wide: bool) -> ui.Id {
+    let body = ui.key("kea").child("usage").child("body")
+    let act = if wide { body.child("split4").child("left").child("activity") }
+        else { body.child("activity") }
+    act.child("plot-wrap").child("bars")
+}
+
+priv fn uh_activity_legend_id(wide: bool) -> ui.Id {
+    let body = ui.key("kea").child("usage").child("body")
+    let act = if wide { body.child("split4").child("left").child("activity") }
+        else { body.child("activity") }
+    act.child("legend")
+}
+
+test "usage hover: Activity bar crosshair, Datadog tooltip breakdown, unpriced & empty buckets, and Leave clear" {
+    let s = uh_usage_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    uh_start(mut w, mut s, mut sh)
+
+    let bars_id = uh_activity_bars_id(true)
+    let bar21_id = bars_id.index(21)
+    let .Some(r21) = uh_rect_of_id(w, bar21_id) else { assert false; return }
+
+    // Move pointer over bucket 21 (-2h)
+    uh_input(mut w, mut s, .Move { x: r21.x + r21.w * 0.5, y: r21.y + r21.h * 0.5 })
+    assert s.usage_hover_bucket == .Some(21)
+    assert s.hover_tip is .Some(_)
+
+    uh_paint(mut w, s, mut sh)
+    // Floating tooltip layer exists with overlay: true, blocks_input: false
+    let tip_layer_id = ui.key("kea").child("hover-tooltip-layer")
+    let .Some(layer_st) = uh_style_of_id(w, tip_layer_id) else { assert false; return }
+    assert layer_st.overlay && !layer_st.blocks_input
+
+    // Visual crosshair top accent on hovered bar
+    assert uh_find_id(w, bar21_id.child("crosshair-top")).is_some()
+
+    // Datadog tooltip content: header, multi-metric subheader, sorted tag breakdown + % share
+    assert uh_has_text(w, "-2h")
+    assert uh_has_text(w, "142k tokens")
+    assert uh_has_text(w, "142k tok · 7 turns · $1.24 · 68% cache")
+    assert uh_has_text(w, "model: model-beta")
+    assert uh_has_text(w, "model: model-alpha")
+    assert uh_has_text(w, "65%")
+    assert uh_has_text(w, "35%")
+    // model-beta (92k) must appear BEFORE model-alpha (50k) in bucket breakdown
+    let .Some(beta_i) = uh_find_text_index(w, "model: model-beta") else { assert false; return }
+    let .Some(alpha_i) = uh_find_text_index(w, "model: model-alpha") else { assert false; return }
+    assert beta_i < alpha_i
+
+    // Move pointer to bucket 23 (now, unpriced): omits cost from subheader
+    let .Some(r23) = uh_rect_of_id(w, bars_id.index(23)) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: r23.x + r23.w * 0.5, y: r23.y + r23.h * 0.5 })
+    assert s.usage_hover_bucket == .Some(23)
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "20k tokens")
+    assert uh_has_text(w, "20k tok · 2 turns · 50% cache")
+    assert !uh_has_text(w, "$0.00")
+
+    // Move pointer to empty bucket 0 (-23h): shows empty message
+    let .Some(r0) = uh_rect_of_id(w, bars_id.index(0)) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: r0.x + r0.w * 0.5, y: r0.y + r0.h * 0.5 })
+    assert s.usage_hover_bucket == .Some(0)
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "No activity in this bucket")
+
+    // Move pointer outside plot triggers .Leave and clears tooltip & crosshair
+    uh_input(mut w, mut s, .Move { x: 4.0, y: 4.0 })
+    assert s.hover_tip.is_none()
+    assert s.usage_hover_bucket.is_none()
+    uh_paint(mut w, s, mut sh)
+    assert uh_find_id(w, tip_layer_id).is_none()
+}
+
+test "usage hover: tooltip viewport clamping and right/bottom edge flipping" {
+    let win = ui.Size { w: 800.0, h: 500.0 }
+    // Center: offset right/down by +14
+    let (cx, cy) = clamp_tooltip_pos(200.0, 150.0, 280.0, 120.0, win)
+    assert cx == 214.0 && cy == 164.0
+
+    // Right edge: flips left of cursor
+    let (rx, ry) = clamp_tooltip_pos(760.0, 150.0, 280.0, 120.0, win)
+    assert rx + 280.0 <= 760.0 && rx >= TOOLTIP_MARGIN && rx + 280.0 <= win.w - TOOLTIP_MARGIN
+    assert ry == 164.0
+
+    // Bottom edge: flips above cursor
+    let (bx, by) = clamp_tooltip_pos(200.0, 470.0, 280.0, 120.0, win)
+    assert bx == 214.0
+    assert by + 120.0 <= 470.0 && by >= TOOLTIP_MARGIN && by + 120.0 <= win.h - TOOLTIP_MARGIN
+
+    // Bottom-right corner: flips both left and above and stays clamped on-screen
+    let (kx, ky) = clamp_tooltip_pos(790.0, 490.0, 280.0, 120.0, win)
+    assert kx >= TOOLTIP_MARGIN && kx + 280.0 <= win.w - TOOLTIP_MARGIN
+    assert ky >= TOOLTIP_MARGIN && ky + 120.0 <= win.h - TOOLTIP_MARGIN
+
+    // Tiny window clamp: never overflows negative or beyond bounds
+    let tiny = ui.Size { w: 260.0, h: 150.0 }
+    let (tx, ty) = clamp_tooltip_pos(250.0, 140.0, 240.0, 120.0, tiny)
+    assert tx >= TOOLTIP_MARGIN && ty >= TOOLTIP_MARGIN
+
+    // Rendered end-to-end edge flip near right edge in a narrower window
+    let s = uh_usage_room(720.0, 640.0)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    uh_start(mut w, mut s, mut sh)
+    let bars_id = uh_activity_bars_id(false)
+    let .Some(r23) = uh_rect_of_id(w, bars_id.index(23)) else { assert false; return }
+    let mx = r23.x + r23.w * 0.5
+    let my = r23.y + r23.h * 0.5
+    uh_input(mut w, mut s, .Move { x: mx, y: my })
+    uh_paint(mut w, s, mut sh)
+    let card_id = ui.key("kea").child("hover-tooltip-layer").child("hover-tooltip-card")
+    let .Some(card_r) = uh_rect_of_id(w, card_id) else { assert false; return }
+    assert card_r.x >= 0.0 && card_r.x + card_r.w <= s.size.w
+    assert card_r.y >= 0.0 && card_r.y + card_r.h <= s.size.h
+    // Flipped to the left of the rightmost bar's cursor
+    assert card_r.x + card_r.w <= mx
+}
+
+test "usage hover: legend hover highlights series, click pins solo, toggle/Esc/metric change clears" {
+    let s = uh_usage_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    uh_start(mut w, mut s, mut sh)
+
+    let leg_id = uh_activity_legend_id(true)
+    let bars_id = uh_activity_bars_id(true)
+    let leg0_id = leg_id.child("leg0")
+    let leg1_id = leg_id.child("leg1")
+    let .Some(r_leg0) = uh_rect_of_id(w, leg0_id) else { assert false; return }
+    let .Some(r_leg1) = uh_rect_of_id(w, leg1_id) else { assert false; return }
+
+    // Hover legend chip 0 (model-alpha): highlights s0 and dims s1
+    uh_input(mut w, mut s, .Move { x: r_leg0.x + r_leg0.w * 0.5, y: r_leg0.y + r_leg0.h * 0.5 })
+    assert s.usage_hover_series == .Some(0)
+    uh_paint(mut w, s, mut sh)
+    let .Some(st_s0) = uh_style_of_id(w, bars_id.index(21).child("s0")) else { assert false; return }
+    let .Some(st_s1) = uh_style_of_id(w, bars_id.index(21).child("s1")) else { assert false; return }
+    assert st_s0.opacity > 0.9 && st_s1.opacity < 0.5
+
+    // Leave legend chip restores full opacity
+    uh_input(mut w, mut s, .Move { x: 4.0, y: 4.0 })
+    assert s.usage_hover_series.is_none()
+    uh_paint(mut w, s, mut sh)
+    let .Some(st_s1_full) = uh_style_of_id(w, bars_id.index(21).child("s1")) else { assert false; return }
+    assert st_s1_full.opacity > 0.9
+
+    // Click legend chip 1 (model-beta) pins solo focus
+    let cx1 = r_leg1.x + r_leg1.w * 0.5
+    let cy1 = r_leg1.y + r_leg1.h * 0.5
+    uh_input(mut w, mut s, .Down { x: cx1, y: cy1 })
+    uh_input(mut w, mut s, .Up { x: cx1, y: cy1 })
+    assert s.usage_pinned_series == .Some(1)
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "solo")
+    let .Some(st_s0_dim) = uh_style_of_id(w, bars_id.index(21).child("s0")) else { assert false; return }
+    let .Some(st_s1_hi) = uh_style_of_id(w, bars_id.index(21).child("s1")) else { assert false; return }
+    assert st_s0_dim.opacity < 0.5 && st_s1_hi.opacity > 0.9
+
+    // Clicking the same chip toggles solo off
+    uh_input(mut w, mut s, .Down { x: cx1, y: cy1 })
+    uh_input(mut w, mut s, .Up { x: cx1, y: cy1 })
+    assert s.usage_pinned_series.is_none()
+
+    // Pin chip 0, then Esc clears pin without leaving Usage page
+    let cx0 = r_leg0.x + r_leg0.w * 0.5
+    let cy0 = r_leg0.y + r_leg0.h * 0.5
+    uh_input(mut w, mut s, .Down { x: cx0, y: cy0 })
+    uh_input(mut w, mut s, .Up { x: cx0, y: cy0 })
+    assert s.usage_pinned_series == .Some(0)
+    uh_input(mut w, mut s, .Key { key: .Escape })
+    assert s.usage_pinned_series.is_none()
+    assert s.desk.mode is .Usage
+
+    // Pin chip 0, then metric change clears pin and hover cleanly
+    uh_input(mut w, mut s, .Down { x: cx0, y: cy0 })
+    uh_input(mut w, mut s, .Up { x: cx0, y: cy0 })
+    assert s.usage_pinned_series == .Some(0)
+    s.desk.usage.dashboard.metric = .Turns
+    s.desk.usage.project()
+    s.layout()
+    assert s.usage_pinned_series.is_none()
+    assert s.usage_hover_series.is_none()
+    assert s.hover_tip.is_none()
+}
+
+test "usage hover: quota row, ranking row, live context row, and sidebar agent context bar tooltips" {
+    let s = uh_usage_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    uh_start(mut w, mut s, mut sh)
+
+    let body = ui.key("kea").child("usage").child("body")
+
+    // 1. Live Codex quota row hover
+    let codex_row = body.child("quotas").child("q-cards").child("codex").index(0)
+    let .Some(rq_codex) = uh_rect_of_id(w, codex_row) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: rq_codex.x + rq_codex.w * 0.5, y: rq_codex.y + rq_codex.h * 0.5 })
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "Codex · 5h")
+    assert uh_has_text(w, "72% left")
+    assert uh_has_text(w, "28% used")
+    assert uh_has_text(w, "↻ 2h")
+    assert uh_has_text(w, "live")
+
+    // Cached Claude quota row hover
+    let claude_row = body.child("quotas").child("q-cards").child("claude").index(0)
+    let .Some(rq_claude) = uh_rect_of_id(w, claude_row) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: rq_claude.x + rq_claude.w * 0.5, y: rq_claude.y + rq_claude.h * 0.5 })
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "Claude · Week")
+    assert uh_has_text(w, "18% left")
+    assert uh_has_text(w, "82% used")
+    assert uh_has_text(w, "cached 5m")
+
+    // 2. Ranking row hover (model-alpha: 150k / 242k = 62%, 10 turns, 15k tok/turn)
+    let rank0 = body.child("split4").child("right").child("rankings").index(0)
+    let .Some(rr0) = uh_rect_of_id(w, rank0) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: rr0.x + rr0.w * 0.5, y: rr0.y + rr0.h * 0.5 })
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "model: model-alpha")
+    assert uh_has_text(w, "62%")
+    assert uh_has_text(w, "10 turns")
+    assert uh_has_text(w, "15k tok/turn")
+
+    // 3. Live context row hover (@bee: 120k / 200k tokens, 60% full, model-alpha · pi, #orchard, running)
+    let ctx0 = body.child("split4").child("right").child("top-context").index(0)
+    let .Some(rc0) = uh_rect_of_id(w, ctx0) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: rc0.x + rc0.w * 0.5, y: rc0.y + rc0.h * 0.5 })
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "@bee")
+    assert uh_has_text(w, "120k / 200k tokens")
+    assert uh_has_text(w, "60% full")
+    assert uh_has_text(w, "model-alpha · pi")
+    assert uh_has_text(w, "#orchard")
+    assert uh_has_text(w, "running")
+
+    // Leave clears tooltip
+    uh_input(mut w, mut s, .Move { x: 4.0, y: 4.0 })
+    assert s.hover_tip.is_none()
+
+    // 4. Sessions page row hover (@owl: 25k / 100k tokens, 25% full, model-beta · codex, #orchard, idle)
+    s.desk.usage.dashboard.page = .Sessions
+    s.desk.usage.dashboard.panels = [.Context]
+    s.layout()
+    uh_paint(mut w, s, mut sh)
+    let sess1 = body.child("sessions").child("sess1")
+    let .Some(rs1) = uh_rect_of_id(w, sess1) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: rs1.x + rs1.w * 0.5, y: rs1.y + rs1.h * 0.5 })
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "@owl")
+    assert uh_has_text(w, "25k / 100k tokens")
+    assert uh_has_text(w, "25% full")
+    assert uh_has_text(w, "model-beta · codex")
+    assert uh_has_text(w, "#orchard")
+    assert uh_has_text(w, "idle")
+
+    // 5. Sidebar agent context bar hover in Read mode (gui/src/activity.blood)
+    s.desk.mode = .Read
+    s.layout()
+    // Switching out of Usage mode automatically cleared the stale Sessions hover tooltip
+    assert s.hover_tip.is_none()
+    assert s.context
+    uh_paint(mut w, s, mut sh)
+    let sidebar_hit = ui.key("kea").child("workspace").child("context")
+        .child("bee").child("box").child("meta-row").child("meter").child("ctx-hit")
+    let .Some(rsb) = uh_rect_of_id(w, sidebar_hit) else { assert false; return }
+    uh_input(mut w, mut s, .Move { x: rsb.x + rsb.w * 0.5, y: rsb.y + rsb.h * 0.5 })
+    assert s.hover_tip is .Some(_)
+    uh_paint(mut w, s, mut sh)
+    assert uh_has_text(w, "@bee")
+    assert uh_has_text(w, "120k / 200k tokens")
+    assert uh_has_text(w, "60% full")
+    assert uh_has_text(w, "model-alpha · pi")
+    assert uh_has_text(w, "#orchard")
+    assert uh_has_text(w, "running")
+
+    // Leave sidebar context bar clears tooltip
+    uh_input(mut w, mut s, .Move { x: 4.0, y: 4.0 })
+    assert s.hover_tip.is_none()
+    uh_paint(mut w, s, mut sh)
+    assert uh_find_id(w, ui.key("kea").child("hover-tooltip-layer")).is_none()
+}

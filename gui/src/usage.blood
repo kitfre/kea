@@ -1,5 +1,462 @@
 namespace kea_gui
 
+const TOOLTIP_OFFSET: f32 = 14.0
+const TOOLTIP_MARGIN: f32 = 8.0
+const TOOLTIP_MIN_W: f32 = 250.0
+const TOOLTIP_MAX_W: f32 = 344.0
+
+@derive(Eq)
+enum HoverTarget {
+    ActivityBucket(u64)
+    QuotaRow { provider: str, idx: u64 }
+    RankRow(u64)
+    TopContext(str)
+    SessionRow(str)
+    SidebarContext(str)
+}
+
+struct MetricTooltip {
+    target: HoverTarget
+    x: f32
+    y: f32
+}
+
+priv struct MetricTooltipRow {
+    dot: Option<ui.tokens.PackedColor> = .None
+    label: str
+    value: str
+    detail: str = ""
+    tone: Option<ui.tokens.PackedColor> = .None
+    dim: bool = false
+}
+
+priv struct TooltipCard {
+    title: str
+    value: str = ""
+    value_tone: Option<ui.tokens.PackedColor> = .None
+    badge: str = ""
+    badge_tone: Option<ui.tokens.PackedColor> = .None
+    subtitle: str = ""
+    rows: Vec<MetricTooltipRow> = []
+    empty_note: str = ""
+}
+
+priv fn quantize_hover(v: f32) -> f32 {
+    (v * 0.5).round() * 2.0
+}
+
+priv fn usage_hover_signature(d: kea.Desk) -> u64 {
+    let in_usage: u64 = if d.mode is .Usage { 1 } else { 0 }
+    let dash = d.usage.dashboard
+    let page: u64 = match dash.page { .Overview => 0, .Models => 1, .Sessions => 2 }
+    let win: u64 = match dash.window { .Day => 0, .Fortnight => 1, .Quarter => 2 }
+    let met: u64 = match dash.metric { .Tokens => 0, .Turns => 1, .Cost => 2 }
+    let grp: u64 = match dash.grouping { .Harness => 0, .Model => 1, .Language => 2, .Channel => 3 }
+    (in_usage << 16) | (page << 12) | (win << 8) | (met << 4) | grp
+}
+
+fn RoomView.clear_hover(mut s: RoomView) {
+    s.hover_tip = .None
+    s.usage_hover_bucket = .None
+    s.usage_hover_series = .None
+}
+
+fn RoomView.sync_hover_state(mut s: RoomView) {
+    let sig = usage_hover_signature(s.desk)
+    if sig != s.usage_hover_sig {
+        s.usage_hover_sig = sig
+        s.clear_hover()
+        s.usage_pinned_series = .None
+    }
+    if s.is_covered() || s.context_menu.is_some() {
+        s.clear_hover()
+    }
+    if s.hover_tip is .Some(tip) {
+        let is_sidebar = tip.target is .SidebarContext(_)
+        let in_usage = s.desk.mode is .Usage
+        if in_usage && is_sidebar { s.clear_hover() }
+        else if !in_usage && !is_sidebar { s.clear_hover() }
+    }
+    let n_series = s.desk.usage.chart.series.len()
+    if s.usage_pinned_series is .Some(p) && p >= n_series { s.usage_pinned_series = .None }
+    if s.usage_hover_series is .Some(h) && h >= n_series { s.usage_hover_series = .None }
+    let n_buckets = std.num.min(s.desk.usage.chart.labels.len(), 24u64)
+    if s.usage_hover_bucket is .Some(b) && b >= n_buckets {
+        s.usage_hover_bucket = .None
+        if s.hover_tip is .Some(t) && t.target is .ActivityBucket(_) { s.hover_tip = .None }
+    }
+}
+
+fn bind_metric_hover(mut v: ui.View<Msg>, s: RoomView, target: HoverTarget) {
+    let same = s.hover_tip is .Some(cur) && cur.target == target
+    let cur_x = if same { if s.hover_tip is .Some(cur) { cur.x } else { -9999.0f32 } } else { -9999.0f32 }
+    let cur_y = if same { if s.hover_tip is .Some(cur) { cur.y } else { -9999.0f32 } } else { -9999.0f32 }
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+        match ev.kind {
+            .Move => {
+                let wx = quantize_hover(ev.rect.x + ev.x)
+                let wy = quantize_hover(ev.rect.y + ev.y)
+                if same && wx == cur_x && wy == cur_y { .Pass }
+                else { .Send(.HoverMetric(target.clone(), wx, wy)) }
+            }
+            .Leave => .Send(.ClearHover(target.clone())),
+            _ => .Pass,
+        }
+    }
+}
+
+fn clamp_tooltip_pos(x: f32, y: f32, tip_w: f32, tip_h: f32, win: ui.Size) -> (f32, f32) {
+    let px = x + TOOLTIP_OFFSET
+    if px + tip_w + TOOLTIP_MARGIN > win.w {
+        px = x - TOOLTIP_OFFSET - tip_w
+    }
+    let py = y + TOOLTIP_OFFSET
+    if py + tip_h + TOOLTIP_MARGIN > win.h {
+        py = y - TOOLTIP_OFFSET - tip_h
+    }
+    let max_x = std.num.max(TOOLTIP_MARGIN, win.w - tip_w - TOOLTIP_MARGIN)
+    let max_y = std.num.max(TOOLTIP_MARGIN, win.h - tip_h - TOOLTIP_MARGIN)
+    (std.num.clamp(px, TOOLTIP_MARGIN, max_x), std.num.clamp(py, TOOLTIP_MARGIN, max_y))
+}
+
+priv fn format_metric_total(value: u64, metric: kea_ext.Metric) -> str {
+    match metric {
+        .Tokens => "${kea.token_label(value)} tokens",
+        .Turns => if value == 1 { "1 turn" } else { "$value turns" },
+        .Cost => kea.usage_value(value, .Cost),
+    }
+}
+
+priv fn active_focus_series(s: RoomView) -> Option<u64> {
+    if s.usage_hover_series.is_some() { s.usage_hover_series } else { s.usage_pinned_series }
+}
+
+priv fn grouping_tag_name(grouping: kea_ext.Grouping) -> str {
+    match grouping {
+        .Harness => "harness",
+        .Model => "model",
+        .Language => "language",
+        .Channel => "channel",
+    }
+}
+
+priv fn build_activity_tooltip(s: RoomView, bar_i: u64, c: kea.ThemeColors) -> Option<TooltipCard> {
+    let chart = s.desk.usage.chart
+    let d = s.desk.usage.dashboard
+    let buckets = chart.labels.len()
+    let max_bars = std.num.min(buckets, 24u64)
+    if bar_i >= max_bars || buckets == 0 { return .None }
+    let start = bar_i * buckets / max_bars
+    let end = (bar_i + 1) * buckets / max_bars
+    if start >= end { return .None }
+
+    let title = if start + 1 < end {
+        "${chart.labels[start]}–${chart.labels[end - 1]}"
+    } else {
+        chart.labels[start].clone()
+    }
+
+    let colors = Vec.new<ui.tokens.PackedColor>()
+    provide { kea.ActiveTheme.With(c) } {
+        for i in 0..chart.series.len() {
+            colors.push(kea.usage_tint(chart.series[i].name, i, d.grouping))
+        }
+    }
+
+    let btotal = 0u64
+    let items = Vec.new<(u64, u64)>()
+    for si in 0..chart.series.len() {
+        let ser = chart.series[si]
+        let v_sum = 0u64
+        for b in start..end {
+            if b < ser.values.len() { v_sum = v_sum.saturating_add(ser.values[b]) }
+        }
+        btotal = btotal.saturating_add(v_sum)
+        if v_sum > 0 { items.push((si, v_sum)) }
+    }
+
+    let has_buckets = chart.bucket_tokens.len() >= buckets
+        && chart.bucket_turns.len() >= buckets
+        && chart.bucket_cost.len() >= buckets
+        && chart.bucket_cache.len() >= buckets
+        && chart.bucket_priced.len() >= buckets
+    let btok = 0u64
+    let bturns = 0u64
+    let bcost = 0u64
+    let bcache = 0u64
+    let bpriced = false
+    if has_buckets {
+        for b in start..end {
+            btok = btok.saturating_add(chart.bucket_tokens[b])
+            bturns = bturns.saturating_add(chart.bucket_turns[b])
+            bcost = bcost.saturating_add(chart.bucket_cost[b])
+            bcache = bcache.saturating_add(chart.bucket_cache[b])
+            if chart.bucket_priced[b] { bpriced = true }
+        }
+    } else {
+        match d.metric {
+            .Tokens => { btok = btotal }
+            .Turns => { bturns = btotal }
+            .Cost => { bcost = btotal; bpriced = btotal > 0 }
+        }
+    }
+
+    let subtitle = ""
+    if btok > 0 || bturns > 0 || bpriced {
+        let tok_s = "${kea.token_label(btok)} tok"
+        let turn_s = if bturns == 1 { "1 turn" } else { "$bturns turns" }
+        let share = std.num.min(bcache, btok).to_f64() / std.num.max(btok, 1u64).to_f64()
+        let cache_pct = (100.0 * share + 0.5).to_u64()
+        subtitle = if bpriced {
+            "$tok_s · $turn_s · ${kea.usage_value(bcost, .Cost)} · $cache_pct% cache"
+        } else {
+            "$tok_s · $turn_s · $cache_pct% cache"
+        }
+    }
+
+    let rows = Vec.new<MetricTooltipRow>()
+    let empty_note = ""
+    if btotal == 0 {
+        empty_note = "No activity in this bucket"
+    } else {
+        items.sort_by { a, b =>
+            if a.1 != b.1 { return if a.1 > b.1 { .Less } else { .Greater } }
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        let group = grouping_tag_name(d.grouping)
+        let focus_series = active_focus_series(s)
+        for pair in items {
+            let si = pair.0
+            let val = pair.1
+            let share_pct = (val.to_f64() * 100.0 / btotal.to_f64() + 0.5).to_u64()
+            let dim = focus_series is .Some(fi) && fi != si
+            rows.push(MetricTooltipRow {
+                dot: .Some(colors[si]),
+                label: "$group: ${kea.clean_one_line(chart.series[si].name)}",
+                value: kea.usage_value(val, d.metric),
+                detail: "${share_pct}%",
+                dim,
+            })
+        }
+    }
+
+    .Some(TooltipCard {
+        title,
+        value: format_metric_total(btotal, d.metric),
+        value_tone: .Some(if btotal > 0 { c.mint } else { c.soft }),
+        subtitle,
+        rows,
+        empty_note,
+    })
+}
+
+priv fn build_quota_tooltip(s: RoomView, provider: str, idx: u64, c: kea.ThemeColors) -> Option<TooltipCard> needs { std.sys.Clock } {
+    let quotas = s.desk.usage.quotas
+    let name = if provider == "codex" { "Codex" }
+        else if provider == "claude" { "Claude" }
+        else if provider == "agy" { "Antigravity" }
+        else { return .None }
+    let q = if provider == "codex" { quotas.codex }
+        else if provider == "claude" { quotas.claude }
+        else { quotas.agy }
+    if idx >= q.windows.len() { return .None }
+    let now = usage_now(s.desk)
+    let win = q.windows[idx]
+    let expired = win.reset > 0 && win.reset <= now
+    let pct = std.num.min(100u64, win.remaining)
+    let used = 100u64.saturating_sub(pct)
+    let tone = if expired { c.amber } else if pct <= 10 { c.rose } else if pct <= 25 { c.amber } else { c.mint }
+    let age_badge = kea.quota_badge(q, now).trim()
+    let is_cached = q.status is .Cached
+    let status_badge = if is_cached {
+        if age_badge.is_empty() { "cached" } else { age_badge }
+    } else {
+        if age_badge.is_empty() { "live" } else { "live · $age_badge" }
+    }
+    let reset_str = if expired { "reset passed" } else { "↻ ${kea.quota_reset(win, now)}" }
+    .Some(TooltipCard {
+        title: "$name · ${kea.clean_one_line(win.label)}",
+        value: if expired { "reset passed" } else { "$pct% left" },
+        value_tone: .Some(tone),
+        badge: status_badge,
+        badge_tone: .Some(if is_cached { c.amber } else { c.mint }),
+        rows: [
+            MetricTooltipRow { label: "Usage", value: "$pct% left", detail: "$used% used", tone: .Some(tone) },
+            MetricTooltipRow { label: "Resets", value: reset_str, tone: .Some(if expired { c.amber } else { c.sky }) },
+        ],
+    })
+}
+
+priv fn build_rank_tooltip(s: RoomView, idx: u64, c: kea.ThemeColors) -> Option<TooltipCard> {
+    let chart = s.desk.usage.chart
+    let dash = s.desk.usage.dashboard
+    if idx >= chart.ranked.len() { return .None }
+    let item = chart.ranked[idx]
+    let tag_kind = match dash.grouping {
+        .Language => "language",
+        .Channel => "channel",
+        _ => "model",
+    }
+    let share_pct = if chart.total > 0 {
+        (item.value.to_f64() * 100.0 / chart.total.to_f64() + 0.5).to_u64()
+    } else { 0u64 }
+    let turns_str = if item.turns == 1 { "1 turn" } else { "${item.turns} turns" }
+    let tok_total = if item.tokens > 0 { item.tokens } else if dash.metric is .Tokens { item.value } else { 0u64 }
+    let avg_str = if item.turns > 0 && tok_total > 0 {
+        "${kea.token_label(tok_total / item.turns)} tok/turn"
+    } else { "—" }
+    .Some(TooltipCard {
+        title: "$tag_kind: ${kea.clean_one_line(item.name)}",
+        value: kea.usage_value(item.value, dash.metric),
+        value_tone: .Some(c.mint),
+        rows: [
+            MetricTooltipRow {
+                label: "Window share",
+                value: "${share_pct}%",
+                detail: "of ${kea.usage_value(chart.total, dash.metric)}",
+                tone: .Some(c.sky),
+            },
+            MetricTooltipRow { label: "Turns", value: turns_str },
+            MetricTooltipRow { label: "Avg tokens/turn", value: avg_str },
+        ],
+    })
+}
+
+priv fn build_session_tooltip(s: RoomView, session_id: str, c: kea.ThemeColors) -> Option<TooltipCard> {
+    let found: Option<u64> = .None
+    for i in 0..s.desk.live.agents.len() {
+        if s.desk.live.agents[i].session.id == session_id {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .None }
+    let sess = s.desk.live.agents[idx].session
+    let pct = kea.session_usage_pct(sess)
+    let win = sess.effective_window()
+    let tone = provide { kea.ActiveTheme.With(c) } { kea.occupancy_color(pct) }
+    let busy = kea.busy_status(sess.status)
+    let status_tint = if busy { c.lavender }
+        else if sess.status == "idle" { c.mint }
+        else if sess.status == "error" { c.rose }
+        else { c.soft }
+    let used_str = if sess.context_usage is .Some(u) {
+        if win > 0 { "${kea.token_label(u.used_tokens)} / ${kea.token_label(win)} tokens" }
+        else { "${kea.token_label(u.used_tokens)} tokens" }
+    } else { "No context reported" }
+    let pct_str = if sess.context_usage is .Some(_) && win > 0 { "$pct% full" } else { "—" }
+    let model_str = if sess.model is .Some(m) && !m.is_empty() {
+        if m == sess.driver || sess.driver.is_empty() { m.clone() } else { "$m · ${sess.driver}" }
+    } else { sess.driver.clone() }
+    let room = if sess.channel is .Some(cid) { "#${kea.channel_name_for(s.desk, cid)}" } else { "(unbound)" }
+    .Some(TooltipCard {
+        title: "@${kea.agent_handle(sess)}",
+        value: pct_str,
+        value_tone: .Some(tone),
+        badge: sess.status.clone(),
+        badge_tone: .Some(status_tint),
+        subtitle: used_str,
+        rows: [
+            MetricTooltipRow { label: "Model", value: model_str },
+            MetricTooltipRow { label: "Room", value: room },
+        ],
+    })
+}
+
+fn draw_hover_tooltip(mut v: ui.View<Msg>, s: RoomView, tip: MetricTooltip, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
+    let card_opt: Option<TooltipCard> = match tip.target {
+        .ActivityBucket(i) => build_activity_tooltip(s, i, c),
+        .QuotaRow { provider, idx } => build_quota_tooltip(s, provider, idx, c),
+        .RankRow(i) => build_rank_tooltip(s, i, c),
+        .TopContext(sid) | .SessionRow(sid) | .SidebarContext(sid) => build_session_tooltip(s, sid, c),
+    }
+    let .Some(card) = card_opt else { return }
+
+    let chars = card.title.str_width() + card.value.str_width() + card.badge.str_width() + 8
+    chars = std.num.max(chars, card.subtitle.str_width() + 4)
+    chars = std.num.max(chars, card.empty_note.str_width() + 4)
+    for row in card.rows {
+        let rw = row.label.str_width() + row.value.str_width() + row.detail.str_width() + 8
+        chars = std.num.max(chars, rw)
+    }
+    let est_w = chars.to_f32() * std.num.max(7.0f32, s.cell * 0.92) + 28.0
+    let max_w = std.num.min(TOOLTIP_MAX_W, std.num.max(180.0f32, s.size.w - 16.0))
+    let min_w = std.num.min(TOOLTIP_MIN_W, max_w)
+    let tip_w = std.num.clamp(est_w, min_w, max_w)
+
+    let lh = line_h()
+    let tip_h = 20.0 + lh + 2.0
+    if !card.subtitle.is_empty() { tip_h += lh + 4.0 }
+    if !card.rows.is_empty() {
+        tip_h += 8.0 + card.rows.len().to_f32() * (lh + 2.0)
+    } else if !card.empty_note.is_empty() {
+        tip_h += 8.0 + lh
+    }
+
+    let (px, py) = clamp_tooltip_pos(tip.x, tip.y, tip_w, tip_h, s.size)
+    let backdrop = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card_st = v.style(ui.Style {
+        bg: .Some(rgb(c.panel)),
+        border: .Some(rgb(c.highlight)),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: .Squircle,
+        clip_children: true,
+        shadow_blur: 18.0,
+        shadow_dy: 6.0,
+        shadow_alpha: if c.light { 0.14 } else { 0.30 },
+    })
+    v.col("hover-tooltip-layer", ui.Box {
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 },
+        style: backdrop,
+    }) { mut v =>
+        v.col("hover-tooltip-card", ui.Box {
+            w: .Fixed { pt: tip_w },
+            pad: ui.Insets.xy(12.0, 10.0),
+            gap: 5.0,
+            style: card_st,
+        }) { mut v =>
+            v.row("tip-head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                label(mut v, "tip-title", card.title, c.ink, 13.0, FONT_BOLD, .Fill)
+                if !card.badge.is_empty() {
+                    badge(mut v, "tip-badge", card.badge, card.badge_tone ?? c.soft, c.base)
+                }
+                if !card.value.is_empty() {
+                    label(mut v, "tip-val", card.value, card.value_tone ?? c.mint, 13.0, FONT_BOLD)
+                }
+            }
+            if !card.subtitle.is_empty() {
+                label(mut v, "tip-sub", card.subtitle, c.soft, 11.5, FONT_REGULAR, .Fill)
+            }
+            if !card.rows.is_empty() || !card.empty_note.is_empty() {
+                v.rect("tip-div", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, c.highlight) })
+            }
+            if !card.empty_note.is_empty() {
+                label(mut v, "tip-empty", card.empty_note, c.soft, 12.0, FONT_REGULAR, .Fill)
+            } else {
+                for i in 0..card.rows.len() {
+                    let row = card.rows[i]
+                    let row_st = if row.dim { v.style(ui.Style { opacity: 0.45 }) } else { ui.StyleId.none() }
+                    v.row_ix(i, ui.Box { align: .Center, gap: 6.0, style: row_st }) { mut v =>
+                        if row.dot is .Some(dot_c) {
+                            let sw = v.style(ui.Style { bg: .Some(rgb(dot_c)), radius: 4.0 })
+                            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: sw })
+                        }
+                        label(mut v, "lbl", row.label, if row.dot.is_some() { c.ink } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
+                        label(mut v, "val", row.value, row.tone ?? c.ink, 12.0, FONT_BOLD)
+                        if !row.detail.is_empty() {
+                            label(mut v, "det", row.detail, c.soft, 11.5)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn usage_now(d: kea.Desk) -> u64 needs { std.sys.Clock } {
     if d.usage.now > 0 { return d.usage.now }
     std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
@@ -74,7 +531,7 @@ priv fn progress_bar(mut v: ui.View<Msg>, key: str, value: u64, peak: u64, width
     }
 }
 
-priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea.Quota, now: u64,
+priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, s: RoomView, key: str, name: str, q: kea.Quota, now: u64,
                                 bar_w: f32, c: kea.ThemeColors, mut missing: str) needs { GuiScale } {
     if q.windows.is_empty() {
         let reason = match q.status {
@@ -89,6 +546,7 @@ priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea
     let age_badge = kea.quota_badge(q, now).trim()
     let cached = q.status is .Cached
     let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let row_hover = v.style(ui.Style { hover_bg: .Some(rgb(c.highlight)), radius: 4.0 })
     v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), gap: 6.0, style: card_style }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             label(mut v, "name", name, c.ink, 14.0, FONT_BOLD, .Fill)
@@ -101,7 +559,7 @@ priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea
             let expired = win.reset > 0 && win.reset <= now
             let pct = std.num.min(100u64, win.remaining)
             let tone = if pct <= 10 { c.rose } else if pct <= 25 { c.amber } else { c.mint }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 10.0 }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, pad: ui.Insets.xy(4.0, 0.0), align: .Center, gap: 10.0, style: row_hover }) { mut v =>
                 label(mut v, "lbl", kea.clean_one_line(win.label), c.soft, 13.0, FONT_REGULAR, .Fill)
                 if expired {
                     label(mut v, "expired", "reset passed", c.amber, 13.0, FONT_BOLD)
@@ -111,11 +569,12 @@ priv fn draw_quota_provider_gui(mut v: ui.View<Msg>, key: str, name: str, q: kea
                     label(mut v, "reset", "↻ ${kea.quota_reset(win, now)}", c.soft, 12.0)
                 }
             }
+            bind_metric_hover(mut v, s, .QuotaRow { provider: key.clone(), idx: i })
         }
     }
 }
 
-priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide: bool, c: kea.ThemeColors) needs { GuiScale } {
+priv fn draw_quotas_gui(mut v: ui.View<Msg>, s: RoomView, quotas: kea.Quotas, now: u64, wide: bool, c: kea.ThemeColors) needs { GuiScale } {
     v.col("quotas", ui.Box { gap: 8.0 }) { mut v =>
         v.row("q-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             label(mut v, "title", "Remaining", c.ink, 15.0, FONT_BOLD)
@@ -125,15 +584,15 @@ priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide:
         let bar_w = if wide { 120.0f32 } else { 96.0f32 }
         if wide {
             v.row("q-cards", ui.Box { gap: 10.0 }) { mut v =>
-                draw_quota_provider_gui(mut v, "codex", "Codex", quotas.codex, now, bar_w, c, mut missing)
-                draw_quota_provider_gui(mut v, "claude", "Claude", quotas.claude, now, bar_w, c, mut missing)
-                draw_quota_provider_gui(mut v, "agy", "Antigravity", quotas.agy, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, s, "codex", "Codex", quotas.codex, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, s, "claude", "Claude", quotas.claude, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, s, "agy", "Antigravity", quotas.agy, now, bar_w, c, mut missing)
             }
         } else {
             v.col("q-cards", ui.Box { gap: 8.0 }) { mut v =>
-                draw_quota_provider_gui(mut v, "codex", "Codex", quotas.codex, now, bar_w, c, mut missing)
-                draw_quota_provider_gui(mut v, "claude", "Claude", quotas.claude, now, bar_w, c, mut missing)
-                draw_quota_provider_gui(mut v, "agy", "Antigravity", quotas.agy, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, s, "codex", "Codex", quotas.codex, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, s, "claude", "Claude", quotas.claude, now, bar_w, c, mut missing)
+                draw_quota_provider_gui(mut v, s, "agy", "Antigravity", quotas.agy, now, bar_w, c, mut missing)
             }
         }
         if !missing.is_empty() {
@@ -142,7 +601,7 @@ priv fn draw_quotas_gui(mut v: ui.View<Msg>, quotas: kea.Quotas, now: u64, wide:
     }
 }
 
-priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.UsageState, c: kea.ThemeColors) needs { GuiScale } {
+priv fn draw_activity_gui(mut v: ui.View<Msg>, s: RoomView, chart: kea.UsageChart, dash: kea.UsageState, c: kea.ThemeColors) needs { GuiScale } {
     let d = dash.dashboard
     let window = match d.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
     let metric = match d.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
@@ -165,10 +624,10 @@ priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.
         let end = (i + 1) * buckets / max_bars
         let col_vals = Vec.new<u64>()
         let sum = 0u64
-        for s in chart.series {
+        for ser in chart.series {
             let v_sum = 0u64
             for b in start..end {
-                if b < s.values.len() { v_sum = v_sum.saturating_add(s.values[b]) }
+                if b < ser.values.len() { v_sum = v_sum.saturating_add(ser.values[b]) }
             }
             sum = sum.saturating_add(v_sum)
             col_vals.push(v_sum)
@@ -192,6 +651,8 @@ priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.
             return
         }
         let plot_h = 128.0f32
+        let bar_budget = plot_h - 4.0
+        let focus_series = active_focus_series(s)
         v.row("plot-wrap", ui.Box { h: .Fixed { pt: plot_h + 12.0 }, gap: 8.0 }) { mut v =>
             v.col("y-axis", ui.Box { w: .Fixed { pt: 54.0 }, h: .Fill, justify: .SpaceBetween, align: .End }) { mut v =>
                 label(mut v, "ymax", kea.usage_value(peak, d.metric), c.soft, 11.0)
@@ -199,45 +660,119 @@ priv fn draw_activity_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, dash: kea.
                 label(mut v, "ymin", "0", c.soft, 11.0)
             }
             let plot_style = v.style(ui.Style { bg: .Some(rgb(c.base)), radius: 6.0, clip_children: true })
+            let hover_col_st = v.style(ui.Style {
+                bg: .Some(rgb(c.base.tint(c.sky, 28))),
+                border: .Some(rgb(c.sky)),
+                border_w: 1.0,
+                radius: 4.0,
+                clip_children: true,
+            })
             v.row("bars", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0, align: .End, style: plot_style }) { mut v =>
                 for i in 0..max_bars {
-                    v.col_ix(i, ui.Box { w: .Fill, h: .Fill, justify: .End, align: .Center }) { mut v =>
+                    let hovered = s.usage_hover_bucket == .Some(i)
+                    let col_st = if hovered { hover_col_st } else { ui.StyleId.none() }
+                    v.col_ix(i, ui.Box { w: .Fill, h: .Fill, align: .Center, style: col_st }) { mut v =>
+                        if hovered {
+                            v.rect("crosshair-top", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: fill(mut v, c.sky) })
+                        }
+                        v.col("push", ui.Box { w: .Fill, h: .Fill }) { mut _v => }
                         if totals[i] == 0 {
-                            v.rect("zero", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: fill(mut v, c.highlight) })
+                            v.rect("zero", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: fill(mut v, if hovered { c.sky } else { c.highlight }) })
                         } else {
                             let s_count = segs[i].len()
                             for k in 0..s_count {
                                 let idx = s_count - 1 - k
                                 let val = segs[i][idx]
                                 if val == 0 { continue }
-                                let seg_h = std.num.max(2.0f32, val.to_f32() / peak.to_f32() * plot_h)
-                                v.rect("s$idx", ui.Box { w: .Fill, h: .Fixed { pt: seg_h }, style: fill(mut v, colors[idx]) })
+                                let seg_h = std.num.max(2.0f32, val.to_f32() / peak.to_f32() * bar_budget)
+                                let dimmed = focus_series is .Some(fi) && fi != idx
+                                let seg_col = if hovered && !dimmed { colors[idx].tint(c.ink, 36) } else { colors[idx] }
+                                let seg_st = v.style(ui.Style { bg: .Some(rgb(seg_col)), opacity: if dimmed { 0.22 } else { 1.0 } })
+                                v.rect("s$idx", ui.Box { w: .Fill, h: .Fixed { pt: seg_h }, style: seg_st })
                             }
                         }
                     }
+                    bind_metric_hover(mut v, s, .ActivityBucket(i))
                 }
             }
         }
         let ticks = std.num.min(buckets, 6u64)
-        v.row("x-ticks", ui.Box { pad: ui.Insets { left: 62.0, right: 8.0 }, justify: .SpaceBetween }) { mut v =>
+        let active_tick: Option<u64> = .None
+        if s.usage_hover_bucket is .Some(hb) && ticks > 0 && max_bars > 0 {
+            let hb_idx = std.num.min(buckets - 1, hb * buckets / max_bars)
+            let best_i = 0u64
+            let best_d = buckets
+            for ti in 0..ticks {
+                let tidx = if ticks == 1 { buckets - 1 } else { ti * (buckets - 1) / (ticks - 1) }
+                let diff = if tidx > hb_idx { tidx - hb_idx } else { hb_idx - tidx }
+                if diff < best_d { best_d = diff; best_i = ti }
+            }
+            active_tick = .Some(best_i)
+        }
+        let tick_hl_st = v.style(ui.Style { bg: .Some(rgb(c.highlight)), radius: 3.0 })
+        v.row("x-ticks", ui.Box { pad: ui.Insets { left: 62.0, right: 8.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
             for i in 0..ticks {
                 let idx = if ticks == 1 { buckets - 1 } else { i * (buckets - 1) / (ticks - 1) }
-                label(mut v, "t$i", chart.labels[idx], c.soft, 11.0)
+                if active_tick == .Some(i) && s.usage_hover_bucket is .Some(hb) {
+                    let hb_idx = std.num.min(buckets - 1, hb * buckets / max_bars)
+                    v.row("t$i-hl", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 1.0), style: tick_hl_st }) { mut v =>
+                        label(mut v, "t$i", chart.labels[hb_idx], c.sky, 11.0, FONT_BOLD)
+                    }
+                } else {
+                    label(mut v, "t$i", chart.labels[idx], c.soft, 11.0)
+                }
             }
         }
-        v.row("legend", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+        v.row("legend", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             for i in 0..chart.series.len() {
-                v.row_ix(i, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                let pinned = s.usage_pinned_series == .Some(i)
+                let hovered_chip = s.usage_hover_series == .Some(i)
+                let dimmed = focus_series is .Some(fi) && fi != i
+                let chip_bg: Option<ui.Color> = if pinned {
+                    .Some(rgb(c.base.tint(colors[i], 38)))
+                } else if hovered_chip {
+                    .Some(rgb(c.highlight))
+                } else {
+                    .None
+                }
+                let chip_border: Option<ui.Color> = if pinned {
+                    .Some(rgb(colors[i]))
+                } else if hovered_chip {
+                    .Some(rgb(c.highlight))
+                } else {
+                    .None
+                }
+                let chip_st = v.style(ui.Style {
+                    bg: chip_bg,
+                    hover_bg: .Some(rgb(c.highlight)),
+                    border: chip_border,
+                    border_w: if pinned { 1.5 } else if hovered_chip { 1.0 } else { 0.0 },
+                    radius: 5.0,
+                    opacity: if dimmed { 0.45 } else { 1.0 },
+                })
+                v.row("leg$i", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 2.0), gap: 5.0, align: .Center, style: chip_st }) { mut v =>
                     let sw = v.style(ui.Style { bg: .Some(rgb(colors[i])), radius: 2.0 })
                     v.rect("swatch", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: sw })
                     label(mut v, "name", kea.clean_one_line(chart.series[i].name), colors[i], 12.0, FONT_BOLD)
+                    if pinned {
+                        label(mut v, "pin", "solo", c.ink, 10.0, FONT_BOLD)
+                    }
                 }
+                v.on_click(.UsageTogglePinSeries(i))
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+                    match ev.kind {
+                        .Move => if hovered_chip { .Pass } else { .Send(.UsageHoverSeries(.Some(i))) },
+                        .Leave => .Send(.UsageLeaveSeries(i)),
+                        _ => .Pass,
+                    }
+                }
+                cursor_hint_key(mut v, "leg$i", .Pointer)
             }
         }
     }
 }
 
-priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.UsageState, count: u64, c: kea.ThemeColors) needs { GuiScale } {
+priv fn draw_rankings_gui(mut v: ui.View<Msg>, s: RoomView, chart: kea.UsageChart, u: kea.UsageState, count: u64, c: kea.ThemeColors) needs { GuiScale } {
     let dash = u.dashboard
     let title = match dash.grouping {
         .Language => "Top languages", .Channel => "Top channels",
@@ -261,12 +796,13 @@ priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.Usa
             label(mut v, "empty", "No ranking data", c.soft, 13.0)
             return
         }
+        let row_hover = v.style(ui.Style { hover_bg: .Some(rgb(c.highlight)), radius: 4.0 })
         for i in 0..count {
             let item = chart.ranked[i]
             let color = provide { kea.ActiveTheme.With(c) } {
                 if i < 5 { kea.usage_tint(item.name, i, .Model) } else { c.soft }
             }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, pad: ui.Insets.xy(4.0, 0.0), align: .Center, gap: 8.0, style: row_hover }) { mut v =>
                 label(mut v, "name", kea.clean_one_line(item.name), if i == 0 { c.ink } else { c.soft }, 13.0,
                     if i == 0 { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                 if compare {
@@ -278,12 +814,14 @@ priv fn draw_rankings_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, u: kea.Usa
                 }
                 label(mut v, "val", kea.usage_value(item.value, dash.metric), c.ink, 13.0, FONT_BOLD)
             }
+            bind_metric_hover(mut v, s, .RankRow(i))
         }
     }
 }
 
-priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c: kea.ThemeColors) needs { GuiScale } {
+priv fn draw_top_context_gui(mut v: ui.View<Msg>, s: RoomView, live: kea.Live, count: u64, c: kea.ThemeColors) needs { GuiScale } {
     let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let row_hover = v.style(ui.Style { hover_bg: .Some(rgb(c.highlight)), radius: 4.0 })
     v.col("top-context", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
         label(mut v, "title", "Live context · ${live.agents.len()} sessions", c.ink, 15.0, FONT_BOLD)
         if count == 0 {
@@ -295,12 +833,13 @@ priv fn draw_top_context_gui(mut v: ui.View<Msg>, live: kea.Live, count: u64, c:
             let sess = live.agents[order[i]].session
             let pct = kea.session_usage_pct(sess)
             let tone = provide { kea.ActiveTheme.With(c) } { kea.occupancy_color(pct) }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, pad: ui.Insets.xy(4.0, 0.0), align: .Center, gap: 8.0, style: row_hover }) { mut v =>
                 label(mut v, "handle", "@${kea.agent_handle(sess)}", c.soft, 13.0, FONT_REGULAR, .Fill)
                 progress_bar(mut v, "bar", pct, 100, 110.0, 8.0, tone, c.base)
                 label(mut v, "pct", kea.context_value(sess, false), c.ink, 13.0, FONT_BOLD)
             }
             v.on_click(stroke('3'))
+            bind_metric_hover(mut v, s, .TopContext(sess.id.clone()))
         }
     }
 }
@@ -352,6 +891,7 @@ priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
                     if !metric.is_empty() { label(mut v, "metric", metric, c.soft, 11.0) }
                 }
                 v.on_click(.UsageSession(i))
+                bind_metric_hover(mut v, s, .SessionRow(sess.id.clone()))
             }
         }
         let rollups = kea.build_model_rollups(d.live)
@@ -426,11 +966,11 @@ fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.
                     if skipped >= scroll_skip || i >= dash.panels.len() {
                         v.row("split$i", ui.Box { gap: 12.0 }) { mut v =>
                             v.col("left", ui.Box { w: .Fill }) { mut v =>
-                                draw_activity_gui(mut v, chart, d.usage, c)
+                                draw_activity_gui(mut v, s, chart, d.usage, c)
                             }
                             v.col("right", ui.Box { w: .Fixed { pt: s.size.w * 0.40 }, gap: 10.0 }) { mut v =>
-                                draw_rankings_gui(mut v, chart, d.usage, ranks, c)
-                                if with_ctx { draw_top_context_gui(mut v, d.live, sessions, c) }
+                                draw_rankings_gui(mut v, s, chart, d.usage, ranks, c)
+                                if with_ctx { draw_top_context_gui(mut v, s, d.live, sessions, c) }
                             }
                         }
                     }
@@ -440,11 +980,11 @@ fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.
                 let panel_h = match part { .Quotas => 6u64, .Activity => 10u64, .Rankings => 6u64, .Context => 8u64, .Summary => 2u64 }
                 if skipped + panel_h > scroll_skip || part is .Summary {
                     match part {
-                        .Quotas => draw_quotas_gui(mut v, d.usage.quotas, now, wide, c),
-                        .Activity => draw_activity_gui(mut v, chart, d.usage, c),
-                        .Rankings => draw_rankings_gui(mut v, chart, d.usage, ranks, c),
+                        .Quotas => draw_quotas_gui(mut v, s, d.usage.quotas, now, wide, c),
+                        .Activity => draw_activity_gui(mut v, s, chart, d.usage, c),
+                        .Rankings => draw_rankings_gui(mut v, s, chart, d.usage, ranks, c),
                         .Context => if page is .Sessions { draw_sessions_gui(mut v, s, c) }
-                                    else { draw_top_context_gui(mut v, d.live, sessions, c) },
+                                    else { draw_top_context_gui(mut v, s, d.live, sessions, c) },
                         .Summary => if !chart.summary.is_empty() {
                             v.row("summary", ui.Box { pad: ui.Insets.xy(12.0, 8.0), style: fill(mut v, c.panel) }) { mut v =>
                                 label(mut v, "totals", "Totals   ${chart.summary}", c.mint, 14.0, FONT_BOLD, .Fill)
