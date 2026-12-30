@@ -30,6 +30,8 @@ enum ContextAction {
     ChannelOpen(str)
     ChannelPopOut { id: str, name: str }
     ChannelFold(str)
+    ChannelMarkRead { id: str, folded: bool }
+    ChannelMarkAllRead
     ChannelSettings(str)
     CopyText { text: str, notice: str }
     AgentInspect(str)
@@ -155,6 +157,20 @@ fn context_menu_items(s: RoomView, target: ContextTarget) -> Vec<ContextItem> {
                     label: if folded { "Unfold" } else { "Fold" },
                     shortcut: "Space",
                     action: .ChannelFold(id.clone()),
+                })
+            }
+            if s.desk.channel_unread_count(id, is_hub && folded) > 0 {
+                items.push(ContextItem {
+                    label: "Mark read",
+                    shortcut: "m",
+                    action: .ChannelMarkRead { id: id.clone(), folded: is_hub && folded },
+                })
+            }
+            if s.desk.any_channel_unread() {
+                items.push(ContextItem {
+                    label: "Mark all read",
+                    shortcut: "M",
+                    action: .ChannelMarkAllRead,
                 })
             }
             items.push(ContextItem { label: "Room Settings", shortcut: ",", action: .ChannelSettings(id.clone()) })

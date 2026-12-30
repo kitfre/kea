@@ -1,0 +1,128 @@
+namespace kea
+
+const SEEN_VERSION: u32 = 1
+const MAX_SEEN_BYTES: u64 = 262_144
+
+@derive(std.Json, Eq)
+pub struct SeenEntry {
+    channel: str
+    seen: u64
+}
+
+@derive(std.Json, Eq)
+pub struct SeenState {
+    version: u32 = SEEN_VERSION
+    initialized: bool = false
+    entries: Vec<SeenEntry> = []
+}
+
+pub fn SeenState.normalized(s: SeenState) -> SeenState {
+    let by_id = Map.new<str, u64>()
+    for entry in s.entries {
+        if entry.channel.trim().is_empty() { continue }
+        let prev = by_id.lookup(entry.channel) ?? 0
+        if entry.seen >= prev { by_id.insert(entry.channel.clone(), entry.seen) }
+    }
+    let out = Vec.new<SeenEntry>()
+    for k in by_id.keys_view() {
+        out.push(SeenEntry { channel: k.clone(), seen: by_id.lookup(k) ?? 0 })
+    }
+    out.sort_by { a, b => std.text.cmp(a.channel, b.channel) }
+    SeenState { version: SEEN_VERSION, initialized: s.initialized, entries: move out }
+}
+
+pub fn SeenState.from_map(seen: Map<str, u64>, initialized: bool) -> SeenState {
+    let entries = Vec.new<SeenEntry>()
+    for k in seen.keys_view() {
+        if k.trim().is_empty() { continue }
+        entries.push(SeenEntry { channel: k.clone(), seen: seen.lookup(k) ?? 0 })
+    }
+    entries.sort_by { a, b => std.text.cmp(a.channel, b.channel) }
+    SeenState { version: SEEN_VERSION, initialized, entries: move entries }
+}
+
+pub fn SeenState.to_json(s: SeenState) -> str {
+    std.json.encode(s.normalized())
+}
+
+pub fn SeenState.from_json(raw: str) -> Result<SeenState, str> {
+    try {
+        let parsed = std.json.decode<SeenState>(raw)?
+        if parsed.version != SEEN_VERSION { return .Err("unsupported seen.json version") }
+        .Ok(parsed.normalized())
+    } catch {
+        std.json.Bad { .. } => .Err("invalid seen.json")
+    }
+}
+
+priv fn seen_state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) && xdg.starts_with("/") {
+        return .Some("$xdg/kea")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return .Some("$home/.local/state/kea")
+    }
+    .None
+}
+
+pub service SeenStore default SeenStore.Noop {
+    fn load() -> SeenState
+    fn save(state: SeenState) -> Result<(), str>
+}
+
+pub layer SeenStore.Noop: SeenStore {
+    fn load() -> SeenState { SeenState {} }
+    fn save(_state: SeenState) -> Result<(), str> { .Ok(()) }
+}
+
+pub layer SeenStore.Live: SeenStore needs { std.sys.Env, std.sys.Fs } {
+    fn load() -> SeenState {
+        let .Some(dir) = seen_state_dir() else { return SeenState {} }
+        let path = "$dir/seen.json"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_SEEN_BYTES) ?? return SeenState {}
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        match SeenState.from_json(text) {
+            .Ok(state) => move state,
+            .Err(_) => SeenState {},
+        }
+    }
+
+    fn save(state: SeenState) -> Result<(), str> {
+        let .Some(dir) = seen_state_dir() else { return .Err("HOME unset") }
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            let path = "$dir/seen.json"
+            let body = "${state.to_json()}\n"
+            let file = std.sys.AtomicFile.create(path, 0o600)?
+            try { file.write_all(body)? } catch {
+                e => { std.sys.AtomicFile.abort(move file); fail e },
+            }
+            std.sys.AtomicFile.commit(move file)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { .. } => .Err("failed to write seen.json")
+        }
+    }
+}
+
+pub fn Desk.load_seen(mut d: Desk) needs { SeenStore } {
+    let state = SeenStore.load()
+    d.nav.seen = Map.new<str, u64>()
+    for entry in state.entries {
+        if !entry.channel.trim().is_empty() {
+            d.nav.seen.insert(entry.channel.clone(), entry.seen)
+        }
+    }
+    d.nav.seen_initialized = state.initialized
+    d.nav.seen_dirty = false
+    if d.room is .Some(room) {
+        d.nav.reconcile(room.id, room.unread)
+    }
+}
+
+pub fn Desk.flush_seen(mut d: Desk) needs { SeenStore } {
+    if !d.nav.seen_dirty { return }
+    d.nav.seen_dirty = false
+    let state = SeenState.from_map(d.nav.seen, d.nav.seen_initialized)
+    let _ = SeenStore.save(state)
+}

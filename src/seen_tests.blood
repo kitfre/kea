@@ -1,0 +1,207 @@
+namespace kea
+
+priv fn seen_ch(id: str, name: str, unread: u64, hub: bool = false, group: Option<str> = .None) -> Channel {
+    Channel { id: id.clone(), name: .Some(name.clone()), visibility: "public", group: group.clone(), hub, unread }
+}
+
+priv fn seen_room(id: str, name: str, unread: u64, seq: u64) -> Room {
+    Room {
+        id: id.clone(), name: name.clone(), visibility: "public", unread,
+        messages: [Message { seq, sender: "peer-1", author: "wren", body: "hello", ms: 1000 }],
+    }
+}
+
+test "SeenStore.Live persists atomically under XDG_STATE_HOME and falls back to HOME/.local/state/kea" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SeenStore.Live } {
+        std.sys.Env.Test.set("HOME", "/workspace/demo-home")
+        std.sys.Env.Test.unset("XDG_STATE_HOME")
+
+        // Missing file returns uninitialized empty state.
+        let empty = SeenStore.load()
+        assert !empty.initialized && empty.entries.is_empty() && empty.version == 1
+
+        // Unsorted + duplicate entries normalize deterministically on save.
+        let saved = SeenState {
+            initialized: true,
+            entries: [
+                SeenEntry { channel: "ch-9", seen: 21 },
+                SeenEntry { channel: "ch-2", seen: 151 },
+                SeenEntry { channel: "ch-9", seen: 25 },
+                SeenEntry { channel: "ch-1", seen: 265 },
+            ],
+        }
+        assert SeenStore.save(saved) is .Ok(_)
+        let raw = std.sys.Fs.read_text("/workspace/demo-home/.local/state/kea/seen.json")?
+        assert raw.contains("\"version\":1") && raw.contains("\"initialized\":true")
+
+        let loaded = SeenStore.load()
+        assert loaded.initialized && loaded.entries == [
+            SeenEntry { channel: "ch-1", seen: 265 },
+            SeenEntry { channel: "ch-2", seen: 151 },
+            SeenEntry { channel: "ch-9", seen: 25 },
+        ]
+
+        // Relative XDG_STATE_HOME is ignored in favor of HOME fallback.
+        std.sys.Env.Test.set("XDG_STATE_HOME", "relative/state")
+        assert SeenStore.load() == loaded
+
+        // Absolute XDG_STATE_HOME takes precedence and stores its own seen.json.
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/workspace/demo-xdg")
+        assert !SeenStore.load().initialized
+        let xdg_state = SeenState {
+            initialized: true,
+            entries: [SeenEntry { channel: "ch-7", seen: 42 }],
+        }
+        assert SeenStore.save(xdg_state) is .Ok(_)
+        let xdg_raw = std.sys.Fs.read_text("/workspace/demo-xdg/kea/seen.json")?
+        assert xdg_raw.contains("ch-7")
+        assert SeenStore.load() == xdg_state
+
+        // Corrupt JSON degrades cleanly to uninitialized empty state.
+        std.sys.Fs.write("/workspace/demo-xdg/kea/seen.json", [123u8, 120u8])?
+        let corrupt = SeenStore.load()
+        assert !corrupt.initialized && corrupt.entries.is_empty()
+    }
+}
+
+test "first-run baseline zeroes historical counts and shows only new deltas across restart" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SeenStore.Live } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/workspace/demo-state")
+
+        // First startup: seen.json does not exist yet.
+        let d1 = Desk.new()
+        d1.load_seen()
+        assert !d1.nav.seen_initialized && !d1.nav.seen_dirty
+
+        // Empty list does not mark initialized.
+        d1.nav.update([], "")
+        assert !d1.nav.seen_initialized
+
+        // First non-empty channel list baselines every channel to 0 displayed unread.
+        d1.nav.update([
+            seen_ch("ch-1", "garden", 265),
+            seen_ch("ch-2", "woods", 151),
+            seen_ch("ch-3", "brook", 21),
+        ], "")
+        assert d1.nav.seen_initialized && d1.nav.seen_dirty
+        assert d1.nav.unread("ch-1", 265) == 0
+        assert d1.nav.unread("ch-2", 151) == 0
+        assert d1.nav.unread("ch-3", 21) == 0
+        d1.flush_seen()
+        assert !d1.nav.seen_dirty
+
+        // Second startup after 3 new messages arrived in ch-1 while Kea was closed.
+        let d2 = Desk.new()
+        d2.load_seen()
+        assert d2.nav.seen_initialized
+        d2.nav.update([
+            seen_ch("ch-1", "garden", 268),
+            seen_ch("ch-2", "woods", 151),
+            seen_ch("ch-3", "brook", 21),
+        ], "")
+        assert d2.nav.unread("ch-1", 268) == 3
+        assert d2.nav.unread("ch-2", 151) == 0
+        assert d2.nav.unread("ch-3", 21) == 0
+    }
+}
+
+test "reading/following, live active-room chat, and channel reset reconciliation persist cleanly" {
+    provide { std.sys.Env.Test, std.sys.MemFs, SeenStore.Live } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/workspace/demo-state")
+
+        // Seed initial persisted baseline (ch-1: 10, ch-2: 20).
+        let d1 = Desk.new()
+        d1.load_seen()
+        d1.nav.update([seen_ch("ch-1", "garden", 10), seen_ch("ch-2", "woods", 20)], "")
+        d1.flush_seen()
+
+        // Reopen with 3 new messages in ch-1 (total 13), open ch-1, and follow it.
+        let d2 = Desk.new()
+        d2.load_seen()
+        d2.nav.update([seen_ch("ch-1", "garden", 13), seen_ch("ch-2", "woods", 20)], "")
+        assert d2.nav.unread("ch-1", 13) == 3
+        d2.open(seen_room("ch-1", "garden", 13, 50))
+        d2.mark_following_seen()
+        assert d2.nav.unread("ch-1", 13) == 0 && d2.nav.seen_dirty
+        d2.flush_seen()
+
+        // Live message arrives in active ch-1 -> feed signals history -> refresh delivers unread 14 -> followed & flushed.
+        let feed = Changes {}
+        let live_ev = r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-1","unread":0},"last_message":{"seq":51,"from":"peer-1","fromHandle":"wren","body":"live ping","timestampMs":2000}}}"#
+        feed.frame(live_ev, mut d2, "kea-you", 0)?
+        assert feed.history
+        d2.refresh(seen_room("ch-1", "garden", 14, 51))
+        assert d2.nav.unread("ch-1", 14) == 1
+        d2.mark_following_seen()
+        assert d2.nav.unread("ch-1", 14) == 0 && d2.nav.seen_dirty
+        d2.flush_seen()
+
+        // Restart Kea: live chat message read in active room stays 0 unread.
+        let d3 = Desk.new()
+        d3.load_seen()
+        d3.nav.update([seen_ch("ch-1", "garden", 14), seen_ch("ch-2", "woods", 20)], "")
+        assert d3.nav.unread("ch-1", 14) == 0
+        assert d3.nav.unread("ch-2", 20) == 0
+
+        // Channel reset lowers daemon unread for ch-2 from 20 -> 0 -> reconcile lowers seen & marks dirty.
+        d3.apply_room_reset("ch-2", 100)
+        assert d3.nav.seen_dirty
+        assert (d3.nav.seen.lookup("ch-2") ?? 999) == 0
+        d3.flush_seen()
+
+        // Restart after reset: a single new message in ch-2 (total 1) shows 1 unread.
+        let d4 = Desk.new()
+        d4.load_seen()
+        d4.nav.update([seen_ch("ch-1", "garden", 14), seen_ch("ch-2", "woods", 1)], "")
+        assert d4.nav.unread("ch-2", 1) == 1
+    }
+}
+
+test "Channels keys m and M mark single channel, folded hub with children, open paused room, and all channels read" {
+    let paused = seen_room("ch-1", "garden", 5, 10)
+    let d = Desk.new(.Some(move paused))
+    d.stream.reading = .Some(Anchor { seq: 10, block: 0, offset: 0 })
+    d.nav.update([
+        seen_ch("ch-1", "garden", 5),
+        seen_ch("ch-hub", "orchard", 1, true, .Some("orchard")),
+        seen_ch("ch-sub", "orchard/pears", 4, false, .Some("orchard")),
+        seen_ch("ch-2", "woods", 6),
+    ], "ch-1")
+    d.mode = .Channels
+
+    // Fold the hub and press 'm' on it: clears both the hub (1) and its hidden child (4).
+    d.nav.filter("ch-hub")
+    let _ = d.key(tui.KeyEvent { code: 'h', kind: terminal.KEY_PRESS })
+    assert d.nav.folded.contains("ch-hub")
+    assert d.channel_unread_count("ch-hub", true) == 5
+    assert d.key(tui.KeyEvent { code: 'm', kind: terminal.KEY_PRESS }) == .Stay
+    assert d.nav.unread("ch-hub", 1) == 0
+    assert d.nav.unread("ch-sub", 4) == 0
+    assert d.nav.unread("ch-1", 5) == 5
+    assert d.nav.unread("ch-2", 6) == 6
+    assert d.nav.notice == "Marked #orchard read"
+    assert d.nav.seen_dirty
+
+    // Select the currently open (paused) room ch-1 and press 'm': clears both rail and room unread.
+    d.nav.seen_dirty = false
+    d.nav.filter("ch-1")
+    assert d.key(tui.KeyEvent { code: 'm', kind: terminal.KEY_PRESS }) == .Stay
+    assert d.nav.unread("ch-1", 5) == 0
+    assert d.room is .Some(r) && d.nav.unread(r.id, r.unread) == 0
+    assert d.nav.notice == "Marked #garden read"
+    assert d.nav.seen_dirty
+
+    // Press 'M' (both plain uppercase and Shift+m) to mark all remaining channels read.
+    d.nav.seen_dirty = false
+    assert d.key(tui.KeyEvent { code: 'M', kind: terminal.KEY_PRESS }) == .Stay
+    assert d.nav.unread("ch-2", 6) == 0
+    assert !d.any_channel_unread()
+    assert d.nav.notice == "Marked all channels read"
+    assert d.nav.seen_dirty
+
+    // Shift+m variant also triggers mark_all_read when new unreads exist.
+    d.nav.seen_dirty = false
+    d.nav.channels[0].unread = 9
+    assert d.key(tui.KeyEvent { code: 'm', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }) == .Stay
+    assert !d.any_channel_unread() && d.nav.seen_dirty
+}

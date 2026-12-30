@@ -222,6 +222,7 @@ fn Desk.known_refs(d: Desk) -> KnownRefs {
 pub fn Desk.mark_following_seen(mut d: Desk) {
     if d.room is .Some(room) && d.stream.reading.is_none() && d.nav.unread(room.id, room.unread) > 0 {
         d.nav.seen.insert(room.id.clone(), room.unread)
+        d.nav.seen_dirty = true
     }
 }
 

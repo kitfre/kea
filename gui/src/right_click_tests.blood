@@ -806,3 +806,104 @@ test "right_click: full EV_DOWN(Right) -> EV_UP(Right) -> EV_MOVE -> EV_DOWN(Lef
     assert s.context_menu.is_none()
     assert clip.try_recv() == .Ok("beta")
 }
+
+test "right_click: Channel Mark read and Mark all read (single channel, folded hub, keyboard m/M, persistence)" {
+    provide { std.sys.Env.Test, std.sys.MemFs, kea.SeenStore.Live } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/workspace/demo-state")
+        let room = kea.Room {
+            id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+            messages: [kea.Message { seq: 1, sender: "bee", author: "bee", ms: 1000, body: "Ready" }],
+            unread: 0,
+        }
+        let d = kea.Desk.new(.Some(move room))
+        d.local_session = "me"
+        d.online = true
+        d.nav.update([
+            kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true, unread: 0 },
+            kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard"), unread: 4 },
+            kea.Channel { id: "m", name: .Some("meadow"), visibility: "public", unread: 7 },
+        ], "h")
+        let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 760.0 }, now: 1_000_000_000 }
+        s.layout()
+
+        // Unfolded hub with 0 own unread: no "Mark read", but "Mark all read" is shown because other channels have unread.
+        let unfolded_hub_items = context_menu_items(s, .Channel { id: "h", name: "orchard", is_hub: true, folded: false })
+        let has_mark_read = false
+        let has_mark_all = false
+        for item in unfolded_hub_items {
+            if item.label == "Mark read" { has_mark_read = true }
+            if item.label == "Mark all read" && item.shortcut == "M" { has_mark_all = true }
+        }
+        assert !has_mark_read && has_mark_all
+
+        // Fold the hub so child "orchard/pears" (4 unread) rolls up onto #orchard.
+        let _ = s.desk.nav.folded.insert("h")
+        s.desk.nav.filter("h")
+        let folded_hub_items = context_menu_items(s, .Channel { id: "h", name: "orchard", is_hub: true, folded: true })
+        let folded_mark_read = false
+        for item in folded_hub_items {
+            if item.label == "Mark read" && item.shortcut == "m" { folded_mark_read = true }
+        }
+        assert folded_mark_read
+
+        // Right-click the folded hub and pick "Mark read" -> clears hidden child "p" too, leaving "m" intact.
+        let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+
+        rc_paint(mut w, s, mut sh)
+        let .Some(hub_i) = rc_find_exact(w, "orchard") else { assert false; return }
+        let hub_r = w.slab.laid.target[hub_i]
+        rc_right_click(mut w, mut s, hub_r.x + 8.0, hub_r.y + hub_r.h * 0.5, 10, clip)
+        assert s.context_menu is .Some(ContextMenuState { target: .Channel { id: "h", folded: true, .. }, .. })
+        rc_paint(mut w, s, mut sh)
+        let .Some(mr_i) = rc_find_exact(w, "Mark read") else { assert false; return }
+        rc_click_rect(mut w, mut s, w.slab.laid.target[mr_i], clip)
+        assert s.context_menu.is_none()
+        assert s.desk.nav.unread("p", 4) == 0
+        assert s.desk.nav.unread("m", 7) == 7
+        assert s.desk.nav.notice == "Marked #orchard read"
+        assert s.desk.nav.seen_dirty
+        s.desk.flush_seen()
+
+        // Right-click #meadow and pick "Mark all read" -> clears remaining channel and hides both items next time.
+        rc_paint(mut w, s, mut sh)
+        let .Some(m_i) = rc_find_exact(w, "meadow") else { assert false; return }
+        let m_r = w.slab.laid.target[m_i]
+        rc_right_click(mut w, mut s, m_r.x + 8.0, m_r.y + m_r.h * 0.5, 20, clip)
+        rc_paint(mut w, s, mut sh)
+        let .Some(ma_i) = rc_find_exact(w, "Mark all read") else { assert false; return }
+        rc_click_rect(mut w, mut s, w.slab.laid.target[ma_i], clip)
+        assert s.desk.nav.unread("m", 7) == 0
+        assert s.desk.nav.notice == "Marked all channels read"
+        assert !s.desk.any_channel_unread()
+        let empty_items = context_menu_items(s, .Channel { id: "m", name: "meadow", is_hub: false, folded: false })
+        for item in empty_items {
+            assert item.label != "Mark read" && item.label != "Mark all read"
+        }
+
+        // Keyboard shortcuts m / M in GUI Channels focus also work and persist via SeenStore.
+        s.desk.nav.channels[0].unread = 9
+        s.desk.nav.channels[2].unread = 10
+        s.desk.mode = .Channels
+        s.desk.nav.filter("m")
+        let cmds = ui.Cmds.new<Msg>()
+        let _ = rc_on_with(mut s, .Key(tui.KeyEvent { code: 'm', kind: terminal.KEY_PRESS }), move cmds, clip, "")
+        assert s.desk.nav.unread("m", 9) == 0
+        assert s.desk.nav.unread("p", 10) == 6
+        let cmds2 = ui.Cmds.new<Msg>()
+        let _ = rc_on_with(mut s, .Key(tui.KeyEvent { code: 'M', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS }), move cmds2, clip, "")
+        assert !s.desk.any_channel_unread()
+        s.desk.flush_seen()
+
+        // Reload into a fresh Desk and verify persisted cursors.
+        let fresh = kea.Desk.new()
+        fresh.load_seen()
+        assert fresh.nav.unread("m", 9) == 0
+        assert fresh.nav.unread("p", 10) == 0
+        assert fresh.nav.unread("p", 12) == 2
+    }
+}
+

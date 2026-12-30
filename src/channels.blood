@@ -55,6 +55,8 @@ struct Navigator {
     previous: Option<str> = .None,
     notice: str = "",
     seen: Map<str, u64>,
+    seen_initialized: bool = true,
+    seen_dirty: bool = false,
     last_seq: Map<str, u64>,
     working: Vec<str> = [],
 }
@@ -67,7 +69,10 @@ fn Navigator.unread(n: Navigator, id: str, total: u64) -> u64 {
 
 fn Navigator.reconcile(mut n: Navigator, id: str, total: u64) {
     // A reset or a cursor advanced elsewhere can lower the daemon's total.
-    if (n.seen.lookup(id) ?? 0) > total { n.seen.insert(id.clone(), total) }
+    if (n.seen.lookup(id) ?? 0) > total {
+        n.seen.insert(id.clone(), total)
+        n.seen_dirty = true
+    }
 }
 
 fn Navigator.observe(mut n: Navigator, id: str, total: u64) -> bool {
@@ -214,6 +219,13 @@ fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) 
         let order = std.text.cmp(std.text.lower(a.label()), std.text.lower(b.label()))
         if order is .Equal { std.text.cmp(a.id, b.id) } else { order }
     }
+    if !n.seen_initialized && !channels.is_empty() {
+        for ch in channels {
+            n.seen.insert(ch.id.clone(), ch.unread)
+        }
+        n.seen_initialized = true
+        n.seen_dirty = true
+    }
     for ch in channels {
         n.reconcile(ch.id, ch.unread)
         if !known && ch.id == active { selected = active.clone() }
@@ -229,7 +241,7 @@ fn Navigator.remove(mut n: Navigator, id: str) {
     n.channels.retain { ch => ch.id != id }
     n.working.retain { room => room != id }
     let _ = n.folded.remove(id)
-    let _ = n.seen.remove(id)
+    if n.seen.remove(id).is_some() { n.seen_dirty = true }
     let _ = n.last_seq.remove(id)
     if n.previous is .Some(old) && old == id { n.previous = .None }
     n.filter(selected)
@@ -294,6 +306,104 @@ fn Desk.rail_click(mut d: Desk, col: u32, row: u32) -> Option<Intent> {
 
 fn Desk.browsing(d: Desk) -> bool { d.mode is .Channels | .Filter | .NewRoom }
 
+priv fn Desk.channel_total(d: Desk, ch: Channel) -> u64 {
+    let total = ch.unread
+    if d.room is .Some(room) && room.id == ch.id && room.unread > total {
+        total = room.unread
+    }
+    total
+}
+
+priv fn Desk.mark_channel_index_read(mut d: Desk, index: u64) -> bool {
+    if index >= d.nav.channels.len() { return false }
+    let id = d.nav.channels[index].id.clone()
+    let total = d.channel_total(d.nav.channels[index])
+    if d.nav.channels[index].unread < total { d.nav.channels[index].unread = total }
+    if d.nav.unread(id, total) == 0 { return false }
+    d.nav.seen.insert(move id, total)
+    d.nav.seen_dirty = true
+    true
+}
+
+pub fn Desk.channel_unread_count(d: Desk, id: str, include_folded_children: bool) -> u64 {
+    let total = 0u64
+    for row in d.nav.visible {
+        if row is .Room(i, branch) && d.nav.channels[i].id == id {
+            let ch = d.nav.channels[i]
+            total += d.nav.unread(ch.id, d.channel_total(ch))
+            if include_folded_children && branch is .Hub { children, folded: true } {
+                for cidx in children {
+                    let cch = d.nav.channels[cidx]
+                    total += d.nav.unread(cch.id, d.channel_total(cch))
+                }
+            }
+            return total
+        }
+    }
+    for ch in d.nav.channels {
+        if ch.id == id { return d.nav.unread(ch.id, d.channel_total(ch)) }
+    }
+    if d.room is .Some(room) && room.id == id { return d.nav.unread(room.id, room.unread) }
+    0u64
+}
+
+pub fn Desk.any_channel_unread(d: Desk) -> bool {
+    for ch in d.nav.channels {
+        if d.nav.unread(ch.id, d.channel_total(ch)) > 0 { return true }
+    }
+    if d.room is .Some(room) && d.nav.unread(room.id, room.unread) > 0 { return true }
+    false
+}
+
+pub fn Desk.mark_channel_read(mut d: Desk, id: str, include_folded_children: bool) -> bool {
+    let target_idx: Option<u64> = .None
+    let child_indices = Vec.new<u64>()
+    for row in d.nav.visible {
+        if row is .Room(i, branch) && d.nav.channels[i].id == id {
+            target_idx = .Some(i)
+            if include_folded_children && branch is .Hub { children, folded: true } {
+                child_indices = children.clone()
+            }
+            break
+        }
+    }
+    if target_idx.is_none() {
+        for i in 0..d.nav.channels.len() {
+            if d.nav.channels[i].id == id { target_idx = .Some(i); break }
+        }
+    }
+    let .Some(i) = target_idx else { return false }
+    let name = d.nav.channels[i].label().to_owned()
+    let changed = d.mark_channel_index_read(i)
+    for cidx in child_indices {
+        if d.mark_channel_index_read(cidx) { changed = true }
+    }
+    if changed { d.nav.notice = "Marked #$name read" }
+    changed
+}
+
+pub fn Desk.mark_selected_read(mut d: Desk) -> bool {
+    if d.nav.visible.is_empty() { return false }
+    let .Room(i, branch) = d.nav.visible[d.nav.cursor] else { return false }
+    let id = d.nav.channels[i].id.clone()
+    let folded_hub = branch is .Hub { folded: true, .. }
+    d.mark_channel_read(id, folded_hub)
+}
+
+pub fn Desk.mark_all_read(mut d: Desk) -> bool {
+    let changed = false
+    for i in 0..d.nav.channels.len() {
+        if d.mark_channel_index_read(i) { changed = true }
+    }
+    if d.room is .Some(room) && d.nav.unread(room.id, room.unread) > 0 {
+        d.nav.seen.insert(room.id.clone(), room.unread)
+        d.nav.seen_dirty = true
+        changed = true
+    }
+    if changed { d.nav.notice = "Marked all channels read" }
+    changed
+}
+
 fn Desk.browse_channels(mut d: Desk) -> Intent {
     d.mode = .Channels
     d.nav.filter(d.id())
@@ -356,14 +466,19 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if c == terminal.KEY_UP || c == terminal.KEY_DOWN { d.nav.step(c == terminal.KEY_DOWN); return .Stay }
     if typing {
         if d.nav.query.handle_key(key) is .Changed { d.nav.filter("") }
-    } else if key.mods == 0 {
-        if c == 'q' { return .Quit }
-        if c == 'r' { return .Reload }
-        if c == 'j' || c == 'k' { d.nav.step(c == 'j') }
-        if c == '/' { d.mode = .Filter }
-        if c == 'h' || c == terminal.KEY_LEFT { d.nav.fold(true) }
-        if c == 'l' || c == terminal.KEY_RIGHT { d.nav.fold(false) }
-        if (c == 'n' || c == 's') && key.kind == terminal.KEY_PRESS && !d.nav.creating {
+    } else {
+        let mark_all = (c == 'M' && key.mods == 0) || (key.mods == terminal.MOD_SHIFT && (c == 'm' || c == 'M'))
+        if mark_all && key.kind == terminal.KEY_PRESS {
+            let _ = d.mark_all_read()
+        } else if key.mods == 0 {
+            if c == 'q' { return .Quit }
+            if c == 'r' { return .Reload }
+            if c == 'j' || c == 'k' { d.nav.step(c == 'j') }
+            if c == '/' { d.mode = .Filter }
+            if c == 'h' || c == terminal.KEY_LEFT { d.nav.fold(true) }
+            if c == 'l' || c == terminal.KEY_RIGHT { d.nav.fold(false) }
+            if c == 'm' && key.kind == terminal.KEY_PRESS { let _ = d.mark_selected_read() }
+            if (c == 'n' || c == 's') && key.kind == terminal.KEY_PRESS && !d.nav.creating {
             d.nav.new_parent = .None
             if c == 's' {
                 if d.nav.selected().is_empty() { return .Stay }
@@ -377,6 +492,7 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             d.nav.new_field = 0
             d.nav.notice = ""
             d.mode = .NewRoom
+            }
         }
     }
     .Stay

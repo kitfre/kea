@@ -1492,6 +1492,12 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                             }
                         }
                     }
+                    .ChannelMarkRead { id, folded } => {
+                        let _ = s.desk.mark_channel_read(id, folded)
+                    }
+                    .ChannelMarkAllRead => {
+                        let _ = s.desk.mark_all_read()
+                    }
                     .ChannelSettings(id) => {
                         if !(s.desk.room is .Some(r) && r.id == id) {
                             for i in 0..s.desk.nav.channels.len() {

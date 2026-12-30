@@ -78,8 +78,8 @@ fn channel_help(d: Desk, narrow: bool) -> str {
     if d.nav.on_quick() && !d.ask.failed_questions.is_empty() { return "Enter recover draft   j/k select" }
     let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
     let sub = d.sub_hint()
-    if narrow { "↑↓ ↵ / ←→ fold ${sub}n new $leave" }
-    else { "j/k select   Enter open   / filter   ←→ fold   ${sub}n new   r refresh   $leave" }
+    if narrow { "↑↓ ↵ / ←→ fold ${sub}n new m/M read $leave" }
+    else { "j/k select   Enter open   / filter   ←→ fold   ${sub}n new   m/M read   r refresh   $leave" }
 }
 
 priv fn Desk.sub_hint(d: Desk) -> str {
@@ -254,7 +254,9 @@ fn channels(mut v: tui.View<Intent>, mut d: Desk, width: u16, docked: bool) need
                    else if !focused { "[] cycle  Tab last room" }
                    else if d.nav.on_quick() && !d.ask.failed_questions.is_empty() { "Enter · recover draft" }
                    else if d.nav.on_quick() { "Enter · new question" }
-                   else if count == 0 { "n new" } else { "←→ fold  ${d.sub_hint()}n new" }
+                   else if count == 0 { "n new" }
+                   else if d.any_channel_unread() { "m/M read  ${d.sub_hint()}n new" }
+                   else { "←→ fold  ${d.sub_hint()}n new" }
         v.text_untrusted(" $help", tui.TextOptions { width: .Fill, height: .Fixed(1),
             foreground: if !d.nav.notice.is_empty() { amber() } else if d.mode is .NewRoom { mint() } else { soft() },
         })

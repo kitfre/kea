@@ -5,7 +5,7 @@ pub fn main() -> u8 {
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live, FontMetrics.Live,
         ThemePersist.Live, GuiPrefsStore.Live, PointerCursorHost.Live(move last_cursor), ImageHost.Live,
-        kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
+        kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live, kea.SeenStore.Live,
         kea_host.Wasm, kea.VoiceIO, kea.Voice.Live, kea_term.TermFfi, kea_term.TerminalHost.Live,
     } {
         let usage = "usage: kea_gui [--url http://HOST:PORT | --socket PATH] [attach [channel-name-or-id]]"
@@ -83,7 +83,7 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
             kea_host.Wasm, kea.Voice,
             std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost, kea_term.TerminalHost } fails { std.os.Errno, kea.Problem } {
+            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost, kea_term.TerminalHost, kea.SeenStore } fails { std.os.Errno, kea.Problem } {
     let (rx, tx) = std.os.unix_pair_nonblocking()?
     defer std.os.close_quiet(move rx)
     defer std.os.close_quiet(move tx)
@@ -149,10 +149,11 @@ fn listen(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, client: kea.Cl
           pinned_reqs: std.sync.Channel<PinnedRoomRequest>, pinned_done: std.sync.Channel<PinnedRoomLoaded>,
           rx: std.os.Fd)
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost, kea_term.TerminalHost } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost, kea_term.TerminalHost, kea.SeenStore } {
     let runtime = kea.ExtensionRuntime.new()
     defer kea.ExtensionRuntime.close(move runtime)
     defer kea.Voice.shutdown()
+    defer s.desk.flush_seen()
     defer s.close_terminal()
     defer s.media.release_all(s.host)
     defer s.peek_media.release_all(s.peek_host)
@@ -254,7 +255,7 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
         pinned_reqs: std.sync.Channel<PinnedRoomRequest>, pinned_done: std.sync.Channel<PinnedRoomLoaded>,
         rx: std.os.Fd, until: kea.Until) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost, kea_term.TerminalHost } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost, kea_term.TerminalHost, kea.SeenStore } {
     let dirty = true
     let wake = rx.borrow().raw_fd()
     loop {
@@ -333,6 +334,7 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
             s.sync_term_size()
             runner.invalidate_all()
         }
+        s.desk.flush_seen()
         if s.host != 0 {
             for req in move s.media.take_requests() {
                 let _ = media_reqs.try_send(move req)
@@ -404,6 +406,7 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
         if !s.commands.is_empty() {
             for command in move std.mem.replace(mut s.commands, []) { kea.dispatch(commands, move command) }
         }
+        s.desk.flush_seen()
         if s.replies_ready {
             s.replies_ready = false
             let buf: [u8; 256] = [0; 256]
