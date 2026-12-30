@@ -68,6 +68,7 @@ struct GuiPrefs {
     right_width: f32 = RIGHT_DEFAULT
     peek_ratio: f32 = PEEK_RATIO_DEFAULT
     inline_images: bool = true
+    smooth_scroll: bool = true
 }
 
 priv fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
@@ -83,6 +84,7 @@ fn GuiPrefs.clamped(p: GuiPrefs) -> GuiPrefs {
         right_width: finite_clamp(p.right_width, RIGHT_MIN, RIGHT_MAX, RIGHT_DEFAULT),
         peek_ratio: finite_clamp(p.peek_ratio, PEEK_RATIO_MIN, PEEK_RATIO_MAX, PEEK_RATIO_DEFAULT),
         inline_images: p.inline_images,
+        smooth_scroll: p.smooth_scroll,
     }
 }
 
@@ -166,13 +168,14 @@ layer PointerCursorHost.Noop: PointerCursorHost {
     fn set(_host: u64, _cursor: ui.PointerCursor) {}
 }
 
-layer PointerCursorHost.Live(move last: std.sync.Atomic<u32>): PointerCursorHost needs { ui.WindowHost } {
+layer PointerCursorHost.Live(move last: std.sync.Atomic<u64>): PointerCursorHost needs { ui.WindowHost } {
     fn set(host: u64, cursor: ui.PointerCursor) {
         if host == 0 { return }
         let raw = cursor.raw()
-        if last.load(.Relaxed) == raw { return }
+        let key = (host << 8) ^ raw.to_u64()
+        if last.load(.Relaxed) == key { return }
         if ui.WindowHost.set_cursor(host, raw) == 1u64 {
-            last.store(raw, .Relaxed)
+            last.store(key, .Relaxed)
         }
     }
 }

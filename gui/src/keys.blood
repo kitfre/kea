@@ -83,13 +83,14 @@ priv fn join_lines(lines: view Vec<str>) -> str {
 fn RoomView.copy_surface(mut s: RoomView, target: CopyTarget) needs { Clipboard } {
     match target {
         .Peek => {
-            if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty()
+            if !((s.desk.peek_visible() || s.peek_popout_open()) && s.desk.peek.picker.is_empty()
                 && !s.desk.peek.loading && s.desk.peek.error.is_empty() && !s.desk.peek.binary) {
                 return
             }
+            let host = if s.peek_popout_open() && s.peek_host != 0 { s.peek_host } else { s.host }
             let text = join_lines(s.desk.peek.visible_lines())
             if text.is_empty() { s.desk.peek_notice = "Nothing to copy" }
-            else if Clipboard.write(s.host, text) { s.desk.peek_notice = "Copied file" }
+            else if Clipboard.write(host, text) { s.desk.peek_notice = "Copied file" }
             else { s.desk.peek_notice = "Clipboard unavailable" }
         }
         .SlotsDiff => {
@@ -173,13 +174,13 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
     // or a copy selection handle Ctrl+C first, then copy non-chat readable surfaces,
     // otherwise interrupt without quitting.
     let cancel = key.code == 'c' && key.mods == terminal.MOD_CTRL
-    if cancel && !s.desk.voice.recording() && !ext_close && !(chat && copy && !covered(s.desk)) {
+    if cancel && !s.desk.voice.recording() && !ext_close && !(chat && copy && !s.is_covered()) {
         if key.kind == terminal.KEY_PRESS {
-            if ctrl_c_copy_target(s.desk) is .Some(target) {
+            if !s.peek_popout_open() && ctrl_c_copy_target(s.desk) is .Some(target) {
                 s.copy_surface(target)
                 return
             }
-            if !covered(s.desk) {
+            if !s.is_covered() {
                 if chat { s.plan(.Interrupt) }
                 else if s.desk.mode is .Context { s.plan(.CancelAgent) }
             }
@@ -188,13 +189,25 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
     }
     // GUI punts external editor launch from File Peek: ignore plain 'e' when
     // File Peek owns keyboard input outside its inline find bar.
-    let peek_active = s.desk.peek_visible() && s.desk.peek.picker.is_empty() && !s.desk.peek.searching
+    let peek_active = s.peek_inline_active() && s.desk.peek.picker.is_empty() && !s.desk.peek.searching
         && (!s.desk.peek_split(s.desk.cols) || s.desk.peek.focused)
         && !s.desk.confirm_quit && s.desk.approval.is_none() && s.desk.reset.is_none()
         && !s.desk.voice.recording() && s.desk.runner.phase is .Closed
         && s.desk.compaction.inspector.is_none() && s.desk.colon.is_none() && s.desk.line.is_none()
     if peek_active && key.mods == 0 && key.code == 'e' { return }
     if s.complete_mention(key) { return }
+    if s.peek_popout_open() {
+        s.desk.peek.focused = false
+        if key.code == terminal.KEY_TAB && key.mods == 0 { return }
+    }
+    let was_read = s.desk.mode is .Read && !s.is_covered()
+    if was_read && key.kind != terminal.KEY_RELEASE && key.mods == 0
+        && (key.code == 'j' || key.code == 'k' || key.code == 'g' || key.code == 't'
+            || key.code == terminal.KEY_UP || key.code == terminal.KEY_DOWN
+            || key.code == terminal.KEY_PAGE_UP || key.code == terminal.KEY_PAGE_DOWN
+            || key.code == terminal.KEY_HOME || key.code == terminal.KEY_END) {
+        s.reset_main_scroll()
+    }
     let intent = s.desk.key(key)
     if intent is .CopySelection {
         let text = s.desk.stream.pick.text()

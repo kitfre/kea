@@ -83,9 +83,13 @@ drag-resize), File Peek (`o` / split & overlay), Slots & Overlays (`w`), Board &
 Frictions (`b` / `F`), Notes (`n`), Config / Projects / Hooks / Extensions /
 Theme (`,` / `f`), Usage (`u`), REPL (`;`), Book (`:book`), Command palette
 (`:`), Checkpoints (`:checkpoint`), Approvals, Resets, and Wasm extension panels
-— alongside mouse wheel scrolling, click navigation, `Ctrl+`/`-`/`0` font zoom,
-and `Ctrl+C` copy. By default it loads `CaskaydiaCove Nerd Font Mono` (falling
-back to `monospace`; override with `KEA_GUI_FONT`).
+— alongside pixel-smooth scrolling with a floating Jump-to-Live pill, universal
+double-click and right-click context menus, draggable pane splitters, code-block
+copy cards, visual PNG/SVG File Peek, multi-window pop-outs (`↗` for File Peek,
+Slot Diffs, and pinned rooms), persisted GUI appearance settings under `,`
+Config → Theme, `Ctrl+`/`-`/`0` font zoom, and `Ctrl+C` copy. By default it
+loads `CaskaydiaCove Nerd Font Mono` (falling back to `monospace`; override with
+`KEA_GUI_FONT`).
 
 ## Connecting to Cant
 

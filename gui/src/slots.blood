@@ -376,6 +376,7 @@ priv fn draw_slot_diff(mut v: ui.View<Msg>, s: RoomView, title: str, lines: Vec<
     v.col("diff-wrap", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0), gap: 8.0 }) { mut v =>
         v.row("diff-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             label(mut v, "diff-title", "${flag}Diff · ${kea.clean_one_line(title)}", if truncated { c.amber } else { c.sky }, 13.0, FONT_BOLD, .Fill)
+            action_pill(mut v, "popout-diff", "↗", c.sky, c.panel, .PopOutDiff)
             action_pill(mut v, "copy-diff", "Copy", c.mint, c.panel, .Copy(.SlotsDiff))
             action_pill(mut v, "diff-back", "Esc back", c.soft, c.panel, stroke(terminal.KEY_ESCAPE))
         }

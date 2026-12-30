@@ -1,0 +1,375 @@
+namespace kea_gui
+
+priv fn bc_draw_win(win_id: WinId, state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw_window(win_id, state, mut v) }
+}
+
+priv fn bc_draw(state: RoomView, mut v: ui.View<Msg>) {
+    bc_draw_win(.Main, state, mut v)
+}
+
+priv fn bc_paint_win(mut w: ui.Scene<Msg>, win_id: WinId, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}) { st, mut v => bc_draw_win(win_id, st, mut v) }
+}
+
+priv fn bc_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    bc_paint_win(mut w, .Main, s, mut sh)
+}
+
+priv fn bc_on_with(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
+                   clip: std.sync.Channel<str>) -> ui.Cmds<Msg> {
+    provide {
+        Clipboard.Capture(clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Noop,
+        std.sys.Clock.Fixed,
+    } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn bc_input_win(mut w: ui.Scene<Msg>, win_id: WinId, mut s: RoomView, ev: ui.Input, clip: std.sync.Channel<str>) {
+    w.input_with(mut s, ev, |st, mut v| { bc_draw_win(win_id, st, mut v) }) { mut st, move msg, move cmds =>
+        bc_on_with(mut st, move msg, move cmds, clip)
+    }
+}
+
+priv fn bc_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input, clip: std.sync.Channel<str>) {
+    bc_input_win(mut w, .Main, mut s, ev, clip)
+}
+
+priv fn bc_dispatch(mut s: RoomView, move msg: Msg, clip: std.sync.Channel<str>) {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = bc_on_with(mut s, move msg, move cmds, clip)
+}
+
+priv fn bc_find_exact(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bc_find(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bc_click_node_win(mut w: ui.Scene<Msg>, win_id: WinId, mut s: RoomView, i: u64, clip: std.sync.Channel<str>) {
+    let r = w.slab.laid.target[i]
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    bc_input_win(mut w, win_id, mut s, .Down { x, y }, clip)
+    bc_input_win(mut w, win_id, mut s, .Up { x, y }, clip)
+}
+
+priv fn bc_click_node(mut w: ui.Scene<Msg>, mut s: RoomView, i: u64, clip: std.sync.Channel<str>) {
+    bc_click_node_win(mut w, .Main, mut s, i, clip)
+}
+
+priv fn bc_long_room(count: u64 = 40, has_older: bool = false) -> RoomView {
+    let msgs = Vec.new<kea.Message>()
+    for i in 1..=count {
+        let body = if i == count - 4 {
+            "Snippet:\n```blood\nfn ping() -> u64 { 42 }\n```"
+        } else {
+            "Message row #$i in orchard conversation."
+        }
+        msgs.push(kea.Message {
+            seq: i,
+            sender: if i % 2 == 0 { "me" } else { "bee" },
+            author: if i % 2 == 0 { "local" } else { "bee" },
+            ms: i * 1000,
+            body,
+        })
+    }
+    let room = kea.Room {
+        id: "h",
+        name: "orchard",
+        visibility: "public",
+        hub: true,
+        group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: move msgs,
+        older_cursor: if has_older { .Some(1u64) } else { .None },
+    }
+    let desk = kea.Desk.new(.Some(move room))
+    desk.local_session = "me"
+    desk.online = true
+    desk.home = "/workspace/demo-home"
+    desk.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", hub: true, group: .Some("orchard") },
+        kea.Channel { id: "c2", name: .Some("meadow"), visibility: "public" },
+    ], "h")
+    let s = RoomView { desk: move desk, size: ui.Size { w: 1280.0, h: 720.0 } }
+    s.layout()
+    s
+}
+
+test "bundle_c: pixel-smooth sub-line scrolling, momentum decay, boundary clamp, prefs toggle, and mid-line hit-testing" {
+    // 1. GuiPrefs smooth_scroll JSON round-trip and default-true backwards compatibility
+    let off_prefs = GuiPrefs { smooth_scroll: false }
+    let .Ok(rt) = GuiPrefs.from_json(off_prefs.to_json()) else { assert false; return }
+    assert !rt.smooth_scroll
+    let .Ok(legacy) = GuiPrefs.from_json(r#"{"font_size":15.0}"#) else { assert false; return }
+    assert legacy.smooth_scroll
+
+    // 2. Sub-line accumulation, boundary crossing, momentum decay, and top/bottom clamping
+    let s = bc_long_room(45, true)
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    bc_paint(mut w, s, mut sh)
+
+    let lh = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+    let bottom = s.desk.stream.bottom()
+    assert bottom > 10
+    assert s.desk.stream.top() == bottom
+    assert s.scroll_px == 0.0
+
+    // Small upward wheel delta (< line_h) scrolls smoothly sub-line into row (bottom - 1)
+    let delta_up = -6.0f32
+    bc_dispatch(mut s, .Wheel(delta_up), clip)
+    assert s.desk.stream.top() == bottom - 1
+    assert s.desk.stream.reading.is_some()
+    assert std.f32.abs(s.scroll_px - (lh - 6.0f32)) < 0.05f32
+    // Full motion mode seeds gentle momentum velocity
+    assert s.scroll_vel < 0.0
+    assert s.scroll_animating()
+
+    // Momentum ticks decay velocity smoothly toward rest
+    let prev_vel = std.f32.abs(s.scroll_vel)
+    s.now = 1_000_000_000
+    s.scroll_last_ns = s.now
+    for step_i in 1..=30u64 {
+        s.now += 16_000_000
+        bc_dispatch(mut s, .ScrollTick, clip)
+    }
+    assert std.f32.abs(s.scroll_vel) < prev_vel
+    assert !s.scroll_animating()
+
+    // Mid-line stream_y_to_row hit-testing stays pixel-accurate
+    s.desk.stream.seek(10)
+    s.scroll_px = lh * 0.5
+    s.scroll_vel = 0.0
+    s.layout()
+    let painted_top = s.desk.stream.painted_top
+    provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } {
+        // Row painted_top spans content_y [0, lh), which corresponds to local_y [10.0, 10.0 + lh * 0.5)
+        assert stream_y_to_row(s, 10.0 + 2.0) == .Some(painted_top)
+        // Past the remaining half of painted_top hits painted_top + 1
+        assert stream_y_to_row(s, 10.0 + lh * 0.5 + 2.0) == .Some(painted_top + 1)
+    }
+
+    // Crossing boundary downward carries remainder cleanly
+    bc_dispatch(mut s, .Wheel(lh * 0.75), clip)
+    assert s.desk.stream.top() == painted_top + 1
+    assert std.f32.abs(s.scroll_px - (lh * 0.25)) < 0.1f32
+
+    // Scrolling past bottom clamps scroll_px == 0.0 and returns to live tail
+    bc_dispatch(mut s, .Wheel(10000.0), clip)
+    assert s.desk.stream.top() == s.desk.stream.bottom()
+    assert s.desk.stream.reading.is_none()
+    assert s.scroll_px == 0.0 && s.scroll_vel == 0.0
+
+    // Scrolling to top clamps scroll_px == 0.0, and scrolling further up requests LoadOlder
+    bc_dispatch(mut s, .Wheel(-10000.0), clip)
+    assert s.desk.stream.top() == 0 && s.scroll_px == 0.0 && s.scroll_vel == 0.0
+    s.commands.clear()
+    bc_dispatch(mut s, .Wheel(-12.0), clip)
+    assert s.scroll_px == 0.0
+    assert s.commands.len() == 1 && s.commands[0] is .LoadOlder { .. }
+
+    // 3. Config -> Theme -> Smooth Scroll toggle disables sub-line offset immediately
+    bc_dispatch(mut s, .Settings(.Theme, 0), clip)
+    bc_paint(mut w, s, mut sh)
+    assert bc_find(w, "Smooth Scroll").is_some()
+    let .Some(off_idx) = bc_find_exact(w, "Off") else { assert false; return }
+    // Find the Off button on the Smooth Scroll row (last "Off" in appearance card)
+    let smooth_off = off_idx
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let a = decl.text_at[i].to_u64()
+        let b = a + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[a..b]) == "Off" { smooth_off = i }
+    }
+    bc_click_node(mut w, mut s, smooth_off, clip)
+    assert !s.prefs.smooth_scroll
+    // Back to chat: small wheel delta does not produce fractional scroll_px when smooth_scroll is false
+    bc_dispatch(mut s, stroke(terminal.KEY_ESCAPE), clip)
+    bc_dispatch(mut s, .Tail, clip)
+    bc_dispatch(mut s, .Wheel(-6.0), clip)
+    assert s.scroll_px == 0.0 && s.scroll_vel == 0.0
+}
+
+test "bundle_c: floating Jump-to-Live pill shows paused state, unread badge, and clicks back to live tail" {
+    let s = bc_long_room(45, false)
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+
+    // Live at bottom: pill is hidden
+    bc_paint(mut w, s, mut sh)
+    assert bc_find(w, "Jump to live").is_none()
+    assert bc_find(w, "new · Live").is_none()
+
+    // Scroll up: pill appears showing "↓ Jump to live"
+    bc_dispatch(mut s, .Wheel(-80.0), clip)
+    s.scroll_vel = 0.0
+    bc_paint(mut w, s, mut sh)
+    assert s.desk.stream.reading.is_some()
+    assert bc_find(w, "↓ Jump to live").is_some()
+
+    // Unread arrivals while paused update pill to "↓ N new · Live"
+    let _ = s.desk.stream.arrivals.pending.insert(46)
+    let _ = s.desk.stream.arrivals.pending.insert(47)
+    bc_paint(mut w, s, mut sh)
+    let .Some(pill_i) = bc_find(w, "↓ 2 new · Live") else { assert false; return }
+
+    // Clicking the floating pill jumps to bottom, zeroes scroll_px/vel, marks arrivals seen, and hides pill
+    bc_click_node(mut w, mut s, pill_i, clip)
+    assert s.desk.stream.reading.is_none()
+    assert s.scroll_px == 0.0 && s.scroll_vel == 0.0
+    assert s.desk.stream.arrivals.pending.len() == 0
+    bc_paint(mut w, s, mut sh)
+    assert bc_find(w, "Jump to live").is_none()
+    assert bc_find(w, "new · Live").is_none()
+}
+
+test "bundle_c: multi-window pop-outs for File Peek, Slot Diff, and Pinned Room with independent close & Focus in Main" {
+    let s = bc_long_room(30, false)
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w_main = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let w_peek = ui.Scene.open<Msg>(1024, s.peek_win_size.w, s.peek_win_size.h)
+    let w_diff = ui.Scene.open<Msg>(1024, s.diff_win_size.w, s.diff_win_size.h)
+    let w_room = ui.Scene.open<Msg>(1024, 720.0, 640.0)
+    let sh = ui.FakeShell {}
+
+    // 1. Pop-Out File Peek
+    let target = kea.FileTarget { path: "/workspace/demo/demo.blood", start_line: 1, label: "demo.blood" }
+    s.desk.peek.open = true
+    s.desk.peek.loading = false
+    s.desk.peek.target = .Some(target)
+    s.desk.peek.lines = ["fn main() {", "    let x = 1", "    let y = 2", "}"]
+    s.desk.peek.focused = true
+    s.layout()
+    bc_paint(mut w_main, s, mut sh)
+    // Inline peek shows ↗ pop-out trigger
+    let .Some(pop_peek_btn) = bc_find_exact(w_main, "↗") else { assert false; return }
+    assert pop_peek_btn > 0
+    bc_dispatch(mut s, .PopOutPeek, clip)
+    assert s.peek_popout_open()
+    assert !s.peek_inline_active()
+
+    // Render WinId.Peek cleanly and verify Copy + Dock + Close controls
+    bc_paint_win(mut w_peek, .Peek, s, mut sh)
+    assert bc_find(w_peek, "demo.blood").is_some()
+    assert bc_find_exact(w_peek, "↙ Dock").is_some()
+    assert bc_find_exact(w_peek, "Copy").is_some()
+    // Copy inside pop-out Peek writes file contents to Clipboard
+    let .Some(copy_i) = bc_find_exact(w_peek, "Copy") else { assert false; return }
+    bc_click_node_win(mut w_peek, .Peek, mut s, copy_i, clip)
+    let copied_peek = match clip.try_recv() { .Ok(t) => t, .Err(_) => "" }
+    assert copied_peek.contains("fn main()")
+
+    // Dock returns Peek inline without closing it
+    let .Some(dock_i) = bc_find_exact(w_peek, "↙ Dock") else { assert false; return }
+    bc_click_node_win(mut w_peek, .Peek, mut s, dock_i, clip)
+    assert !s.peek_popout_open() && s.desk.peek_visible()
+
+    // Re-pop-out Peek and close WinId.Peek -> Main stays alive!
+    bc_dispatch(mut s, .PopOutPeek, clip)
+    assert s.peek_popout_open()
+    bc_dispatch(mut s, .CloseWindow(.Peek), clip)
+    assert !s.peek_popout_open() && !s.quit
+
+    // 2. Pop-Out Slot Diff
+    s.desk.mode = .Slots
+    s.desk.pool.panel = .Diff {
+        title: "slot-1 · main",
+        lines: ["diff --git a/a.blood b/a.blood", "@@ -1 +1 @@", "-let old = 1", "+let fresh = 2"],
+        truncated: false,
+    }
+    s.layout()
+    bc_dispatch(mut s, .PopOutDiff, clip)
+    assert s.popout_diff.is_some()
+    // Leave Slots back to chat in Main -> WinId.Diff stays live side-by-side!
+    s.desk.mode = .Read
+    s.layout()
+    bc_paint_win(mut w_diff, .Diff, s, mut sh)
+    assert bc_find(w_diff, "Diff · slot-1 · main").is_some()
+    assert bc_find(w_diff, "+let fresh = 2").is_some()
+    assert bc_find_exact(w_diff, "↙ Dock").is_some()
+    let .Some(copy_d) = bc_find_exact(w_diff, "Copy") else { assert false; return }
+    bc_click_node_win(mut w_diff, .Diff, mut s, copy_d, clip)
+    let copied_diff = match clip.try_recv() { .Ok(t) => t, .Err(_) => "" }
+    assert copied_diff.contains("+let fresh = 2")
+    // Closing Diff keeps Main alive
+    bc_dispatch(mut s, .CloseWindow(.Diff), clip)
+    assert s.popout_diff.is_none() && !s.quit
+
+    // 3. Pop-Out Pinned Room (WinId.Room(0)) + live refresh + Focus in Main + window declarations
+    bc_dispatch(mut s, .ContextMenuPick(.ChannelPopOut { id: "c2", name: "meadow" }), clip)
+    assert s.pinned_rooms.len() == 1
+    assert s.pinned_rooms[0].slot == 0u64 && s.pinned_rooms[0].loading
+    let reqs = s.take_pinned_requests()
+    assert reqs.len() == 1 && reqs[0].channel_id == "c2"
+
+    // Deliver loaded room snapshot
+    let meadow_room = kea.Room {
+        id: "c2",
+        name: "meadow",
+        visibility: "public",
+        messages: [
+            kea.Message { seq: 1, sender: "sage", author: "sage", ms: 1000, body: "Hello from meadow!" },
+            kea.Message { seq: 2, sender: "sage", author: "sage", ms: 2000, body: "```blood\nlet ok = true\n```" },
+        ],
+    }
+    assert s.apply_pinned_room(PinnedRoomLoaded { slot: 0, channel_id: "c2", result: .Ok(move meadow_room) })
+    s.layout()
+
+    // Channel update notification queues live refresh for pinned room
+    s.refresh_pinned_channels(["c2"], false)
+    let live_reqs = s.take_pinned_requests()
+    assert live_reqs.len() == 1 && live_reqs[0].channel_id == "c2"
+
+    // Render WinId.Room(0) and verify theme-synced stream + Focus in Main + Close
+    bc_paint_win(mut w_room, .Room(0), s, mut sh)
+    assert bc_find(w_room, "#meadow · public").is_some()
+    assert bc_find(w_room, "Hello from meadow!").is_some()
+    assert bc_find_exact(w_room, "Focus in Main").is_some()
+    assert bc_find_exact(w_room, "Close").is_some()
+
+    // Verify declare_windows registers Main + Room(0) as Standard windows
+    let shell_sink = ui.app.Shell.new<WinId, Msg>()
+    declare_windows(s, mut shell_sink)
+    assert shell_sink.len() == 2u64
+
+    // Clicking "Focus in Main" plans .Open for meadow (channel index 1)
+    s.commands.clear()
+    let .Some(focus_i) = bc_find_exact(w_room, "Focus in Main") else { assert false; return }
+    bc_click_node_win(mut w_room, .Room(0), mut s, focus_i, clip)
+    assert s.commands.len() == 1 && s.commands[0] is .ReadRoom { id: "c2", open: true }
+
+    // Closing WinId.Room(0) closes only the pinned room, keeping Main alive
+    bc_dispatch(mut s, .CloseWindow(.Room(0)), clip)
+    assert s.pinned_rooms.is_empty() && !s.quit
+
+    // Closing WinId.Main requests app quit cleanly
+    bc_dispatch(mut s, .CloseWindow(.Main), clip)
+    assert s.quit
+}

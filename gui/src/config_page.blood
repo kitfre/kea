@@ -800,6 +800,10 @@ priv fn draw_gui_appearance_prefs(mut v: ui.View<Msg>, s: RoomView, c: kea.Theme
             pref_pill(mut v, "mot-full", "Full", s.prefs.motion is .Full, c, .SetMotion(.Full))
             pref_pill(mut v, "mot-reduced", "Reduced", s.prefs.motion is .Reduced, c, .SetMotion(.Reduced))
             pref_pill(mut v, "mot-instant", "Instant", s.prefs.motion is .Instant, c, .SetMotion(.Instant))
+            label(mut v, "sp", "", c.soft, 12.0, FONT_REGULAR, .Fill)
+            label(mut v, "smooth-lbl", "Smooth Scroll", c.soft, 12.0, FONT_BOLD)
+            pref_pill(mut v, "smooth-on", "On", s.prefs.smooth_scroll, c, .SetSmoothScroll(true))
+            pref_pill(mut v, "smooth-off", "Off", !s.prefs.smooth_scroll, c, .SetSmoothScroll(false))
         }
     }
 }

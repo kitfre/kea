@@ -100,6 +100,7 @@ struct MediaRequest {
     key: str,
     path: str,
     kind: MediaKind,
+    for_peek_win: bool = false,
 }
 
 enum MediaDecodeResult {
@@ -112,6 +113,7 @@ struct MediaDecoded {
     key: str,
     path: str,
     kind: MediaKind,
+    for_peek_win: bool = false,
     result: MediaDecodeResult,
 }
 
@@ -206,20 +208,20 @@ fn decode_image_bytes(path: str, bytes: [u8], file_bytes: u64, kind: MediaKind) 
 fn load_image_request(move req: MediaRequest) -> MediaDecoded needs { std.sys.Fs } {
     if !is_supported_image_path(req.path) {
         return MediaDecoded {
-            key: req.key, path: req.path, kind: req.kind,
+            key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
             result: .Err("Unsupported image format"),
         }
     }
     let fd = try { std.sys.Fs.open(req.path, .ReadNonBlock)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => {
             return MediaDecoded {
-                key: req.key, path: req.path, kind: req.kind,
+                key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
                 result: .Missing,
             }
         }
         _ => {
             return MediaDecoded {
-                key: req.key, path: req.path, kind: req.kind,
+                key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
                 result: .Err("Cannot open image file"),
             }
         }
@@ -227,19 +229,19 @@ fn load_image_request(move req: MediaRequest) -> MediaDecoded needs { std.sys.Fs
     defer std.sys.Fs.close_quiet(move fd)
     let meta = std.sys.Fs.stat_fd(fd) ?? {
         return MediaDecoded {
-            key: req.key, path: req.path, kind: req.kind,
+            key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
             result: .Err("Cannot inspect image file"),
         }
     }
     if !(meta.kind is .File) {
         return MediaDecoded {
-            key: req.key, path: req.path, kind: req.kind,
+            key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
             result: .Err("Not a regular file"),
         }
     }
     if meta.len > MAX_IMAGE_FILE_BYTES {
         return MediaDecoded {
-            key: req.key, path: req.path, kind: req.kind,
+            key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
             result: .Err("Image exceeds 12 MiB limit"),
         }
     }
@@ -248,7 +250,7 @@ fn load_image_request(move req: MediaRequest) -> MediaDecoded needs { std.sys.Fs
         let remaining = MAX_IMAGE_FILE_BYTES + 1 - buf.len()
         let n = std.sys.Fs.read_some_max(fd, mut buf, remaining) ?? {
             return MediaDecoded {
-                key: req.key, path: req.path, kind: req.kind,
+                key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
                 result: .Err("Cannot read image file"),
             }
         }
@@ -256,7 +258,7 @@ fn load_image_request(move req: MediaRequest) -> MediaDecoded needs { std.sys.Fs
     }
     if buf.len() > MAX_IMAGE_FILE_BYTES {
         return MediaDecoded {
-            key: req.key, path: req.path, kind: req.kind,
+            key: req.key, path: req.path, kind: req.kind, for_peek_win: req.for_peek_win,
             result: .Err("Image exceeds 12 MiB limit"),
         }
     }
@@ -268,6 +270,7 @@ fn load_image_request(move req: MediaRequest) -> MediaDecoded needs { std.sys.Fs
         key: req.key,
         path: req.path,
         kind: req.kind,
+        for_peek_win: req.for_peek_win,
         result: move res,
     }
 }
@@ -293,7 +296,7 @@ fn MediaCache.ready_count(m: MediaCache) -> u64 {
     n
 }
 
-fn MediaCache.ensure(mut m: MediaCache, path: str, kind: MediaKind) {
+fn MediaCache.ensure_for(mut m: MediaCache, path: str, kind: MediaKind, for_peek_win: bool) {
     if !is_supported_image_path(path) { return }
     let key = media_key(path, kind)
     m.tick += 1
@@ -308,7 +311,11 @@ fn MediaCache.ensure(mut m: MediaCache, path: str, kind: MediaKind) {
         last_used: m.tick,
         state: .Pending,
     })
-    m.queued.push(MediaRequest { key, path: path.clone(), kind })
+    m.queued.push(MediaRequest { key, path: path.clone(), kind, for_peek_win })
+}
+
+fn MediaCache.ensure(mut m: MediaCache, path: str, kind: MediaKind) {
+    m.ensure_for(path, kind, false)
 }
 
 fn MediaCache.take_requests(mut m: MediaCache) -> Vec<MediaRequest> {

@@ -32,6 +32,12 @@ fn peek_layout(mut s: RoomView) needs { GuiScale } {
         s.desk.peek.focused = true
         return
     }
+    if s.peek_popout_open() {
+        let pcols = std.num.max(16.0f32, (s.peek_win_size.w - 32.0) / s.cell).to_u64()
+        let prows = std.num.max(1.0f32, (s.peek_win_size.h - HEADER - 40.0) / line_h()).to_u64()
+        s.desk.peek.layout(pcols, prows)
+        return
+    }
     if s.desk.peek_split(cols) {
         let (left_px, _, right_cols) = peek_split_widths(s)
         let peek_rows = std.num.max(1.0f32, (s.size.h - HEADER - 40.0) / line_h()).to_u64()
@@ -76,7 +82,7 @@ priv fn peek_header_text(p: kea.FilePeek, target: kea.FileTarget, cols: u64) -> 
     "$title$mode$tail"
 }
 
-priv fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTarget, c: kea.ThemeColors) needs { GuiScale } {
+fn peek_body_view(mut v: ui.View<Msg>, p: kea.FilePeek, target: kea.FileTarget, c: kea.ThemeColors) needs { GuiScale } {
     let mark = if p.hit < p.hits.len() { p.hits[p.hit] } else { kea.MAX_U64 }
     let lines = p.visible_lines()
     let spans = p.visible_spans()
@@ -175,11 +181,11 @@ priv fn peek_hints_text(p: kea.FilePeek, width: u64, split: bool, wide: bool) ->
     move hint
 }
 
-priv fn peek_is_visual(p: kea.FilePeek, target: kea.FileTarget) -> bool {
+fn peek_is_visual(p: kea.FilePeek, target: kea.FileTarget) -> bool {
     is_supported_image_path(target.path) && !p.diff_mode && !p.raw
 }
 
-priv fn peek_title_text(s: RoomView, p: kea.FilePeek, target: kea.FileTarget, cols: u64) -> str {
+fn peek_title_text(s: RoomView, p: kea.FilePeek, target: kea.FileTarget, cols: u64) -> str {
     if peek_is_visual(p, target) {
         let name = std.path.file_name(target.path) ?? kea.peek_label(target, true)
         if s.media.lookup(target.path, .Peek) is .Some(.Ready { orig_w, orig_h, file_bytes, .. }) {
@@ -217,9 +223,9 @@ priv fn peek_footer_view(mut v: ui.View<Msg>, d: kea.Desk, cols: u64, split: boo
     }
 }
 
-priv fn peek_visual_body(mut v: ui.View<Msg>, s: RoomView, target: kea.FileTarget, avail_w: f32, avail_h: f32, c: kea.ThemeColors) needs { GuiScale } {
+fn peek_visual_body(mut v: ui.View<Msg>, media: MediaCache, target: kea.FileTarget, avail_w: f32, avail_h: f32, c: kea.ThemeColors) needs { GuiScale } {
     v.col("visual_peek", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(14.0), style: fill(mut v, c.base) }) { mut v =>
-        match s.media.lookup(target.path, .Peek) {
+        match media.lookup(target.path, .Peek) {
             .Some(.Ready { image, orig_w, orig_h, .. }) => {
                 if image.is_none() {
                     v.row("img-loading", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
@@ -265,7 +271,7 @@ priv fn peek_content(mut v: ui.View<Msg>, s: RoomView, cols: u64, avail_w: f32, 
     let visual = peek_is_visual(p, target)
     v.col("peek_body_wrap", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         if visual {
-            peek_visual_body(mut v, s, target, avail_w, avail_h, c)
+            peek_visual_body(mut v, s.media, target, avail_w, avail_h, c)
         } else if p.loading {
             v.col("loading", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
                 label(mut v, "msg", "Loading…", c.soft, 14.0)
@@ -297,6 +303,7 @@ fn draw_peek_split(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs {
     v.col("peek_split", ui.Box { w: .Fixed { pt: right_px }, h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         v.row("peek_header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
             label(mut v, "title", title, if d.peek.focused { c.mint } else { c.soft }, 14.0, FONT_BOLD, .Fill)
+            action_pill(mut v, "popout_peek", "↗", c.sky, c.base, .PopOutPeek)
             if d.peek.focused {
                 action_pill(mut v, "float_btn", "| float", c.soft, c.base, stroke('|'))
                 action_pill(mut v, "close_btn", "Esc", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
@@ -346,7 +353,19 @@ fn draw_peek_overlay(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs
     let (w, h, cols, _) = peek_overlay_dims(s)
     let title = peek_title_text(s, d.peek, target, cols)
     let body_h = std.num.max(80.0f32, h - 96.0)
-    modal_frame(mut v, "file_peek", title, w, h, c) { mut v =>
-        peek_content(mut v, s, cols, w - 32.0, body_h, false, c)
+    let backdrop = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 0.58)) })
+    let card = overlay_card_style(mut v, c.panel, c.highlight, 1.0, 12.0, c)
+    let mw = std.num.min(w, v.width() - 24.0)
+    let mh = std.num.min(h, v.height() - 24.0)
+    v.col("file_peek", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.on_click(stroke(terminal.KEY_ESCAPE))
+        v.col("card", ui.Box { w: .Fixed { pt: mw }, h: .Fixed { pt: mh }, pad: ui.Insets.all(16.0), gap: 6.0, style: card }) { mut v =>
+            v.on_click(.Ignore)
+            v.row("peek_ov_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "title", title, c.mint, 16.0, FONT_BOLD, .Fill)
+                action_pill(mut v, "popout_peek", "↗", c.sky, c.base, .PopOutPeek)
+            }
+            peek_content(mut v, s, cols, mw - 32.0, body_h, false, c)
+        }
     }
 }

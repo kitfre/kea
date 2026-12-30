@@ -1,7 +1,7 @@
 namespace kea_gui
 
 pub fn main() -> u8 {
-    let last_cursor = std.sync.Atomic.new<u32>(0u32)
+    let last_cursor = std.sync.Atomic.new<u64>(0u64)
     provide {
         std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live, FontMetrics.Live,
         ThemePersist.Live, GuiPrefsStore.Live, PointerCursorHost.Live(move last_cursor), ImageHost.Live,
@@ -60,6 +60,25 @@ fn media_worker(reqs: std.sync.Channel<MediaRequest>, done: std.sync.Channel<Med
     }
 }
 
+fn pinned_room_worker(client: kea.Client, reqs: std.sync.Channel<PinnedRoomRequest>,
+                      done: std.sync.Channel<PinnedRoomLoaded>, wake: std.os.Fd)
+    needs { kea.Cant, std.os.Libc } {
+    loop {
+        let req = reqs.recv() ?? return
+        let result: Result<kea.Room, str> = try {
+            .Ok(client.read(req.channel_id)?)
+        } catch {
+            kea.Problem { reason } => .Err(kea.clean_one_line(reason)),
+        }
+        let _ = done.try_send(PinnedRoomLoaded {
+            slot: req.slot,
+            channel_id: req.channel_id,
+            result: move result,
+        })
+        let _ = std.os.send(wake, "!") ?? 0
+    }
+}
+
 fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
             kea_host.Wasm, kea.Voice,
@@ -80,7 +99,11 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     defer std.sync.Channel.release(move media_reqs)
     let media_done = std.sync.Channel.unbounded<MediaDecoded>()
     defer std.sync.Channel.release(move media_done)
-    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+    let pinned_reqs = std.sync.Channel.unbounded<PinnedRoomRequest>()
+    defer std.sync.Channel.release(move pinned_reqs)
+    let pinned_done = std.sync.Channel.unbounded<PinnedRoomLoaded>()
+    defer std.sync.Channel.release(move pinned_done)
+    let runner = ui.app.Runner.open<WinId, Msg>()
     defer runner.close()
     register_fonts(mut runner)
     let saved_prefs = GuiPrefsStore.load().clamped()
@@ -100,11 +123,14 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
         let results = loader.results
         let compiler = fork { compiler_worker(loads, results, tx) }
         let media = fork { media_worker(media_reqs, media_done, tx) }
-        listen(mut runner, mut state, client, commands, replies, answers, loader, media_reqs, media_done, rx)
+        let pinned = fork { pinned_room_worker(client, pinned_reqs, pinned_done, tx) }
+        listen(mut runner, mut state, client, commands, replies, answers, loader, media_reqs, media_done, pinned_reqs, pinned_done, rx)
+        std.sync.Channel.close(pinned_reqs)
         std.sync.Channel.close(media_reqs)
         std.sync.Channel.close(loader.loads)
         std.sync.Channel.close(answers)
         std.sync.Channel.close(commands)
+        std.tasks.Task.join_ok(move pinned)
         std.tasks.Task.join_ok(move media)
         std.tasks.Task.join_ok(move compiler)
         std.tasks.Task.join_ok(move adapter)
@@ -116,16 +142,19 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     0u8
 }
 
-fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: kea.Client,
+fn listen(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, client: kea.Client,
           commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
           answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader,
-          media_reqs: std.sync.Channel<MediaRequest>, media_done: std.sync.Channel<MediaDecoded>, rx: std.os.Fd)
+          media_reqs: std.sync.Channel<MediaRequest>, media_done: std.sync.Channel<MediaDecoded>,
+          pinned_reqs: std.sync.Channel<PinnedRoomRequest>, pinned_done: std.sync.Channel<PinnedRoomLoaded>,
+          rx: std.os.Fd)
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
             kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost } {
     let runtime = kea.ExtensionRuntime.new()
     defer kea.ExtensionRuntime.close(move runtime)
     defer kea.Voice.shutdown()
     defer s.media.release_all(s.host)
+    defer s.peek_media.release_all(s.peek_host)
     s.desk.reload_usage(mut runtime)
     s.desk.prepare_guest_policy(mut runtime, loader)
     let cursor = kea.FeedCursor {}
@@ -143,13 +172,16 @@ fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: 
                 }
                 if changes.synced && s.desk.pool.refresh() is .Some(cmd) { kea.dispatch(commands, move cmd) }
                 if changes.refresh_board(mut s.desk) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                if !changes.updated_channels.is_empty() || changes.resync {
+                    s.refresh_pinned_channels(changes.updated_channels, changes.resync)
+                }
                 s.desk.check_approval()
                 s.desk.check_colon()
                 if changes.disconnected { fail std.sys.IoError { kind: .UnexpectedEof, path: "Cant" } }
-                if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, media_reqs, media_done, rx, .Feed(feed.borrow())) { return }
+                if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, media_reqs, media_done, pinned_reqs, pinned_done, rx, .Feed(feed.borrow())) { return }
             }
         } catch { std.sys.IoError { .. } => s.desk.feed_lost() }
-        if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, media_reqs, media_done, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
+        if !pump(mut runner, mut s, mut runtime, commands, replies, answers, loader, media_reqs, media_done, pinned_reqs, pinned_done, rx, .Retry(std.sys.Clock.now() + 1_500_000_000)) { return }
     }
 }
 
@@ -214,10 +246,11 @@ priv fn min_deadline(a: u64, b: u64) -> u64 {
 // Keep the window alive across disconnects. Only the socket watches and
 // scheduled retry/service deadlines can wake an idle window for network or
 // background extension/voice/hook work.
-fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtime: kea.ExtensionRuntime,
+fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea.ExtensionRuntime,
         commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
         answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader,
         media_reqs: std.sync.Channel<MediaRequest>, media_done: std.sync.Channel<MediaDecoded>,
+        pinned_reqs: std.sync.Channel<PinnedRoomRequest>, pinned_done: std.sync.Channel<PinnedRoomLoaded>,
         rx: std.os.Fd, until: kea.Until) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
             kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost, ImageHost } {
@@ -231,11 +264,19 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
             s.desk.runner.flush_rpcs(commands)
             dirty = true
         }
-        if s.host != 0 {
-            while media_done.try_recv() is .Ok(decoded) {
+        while media_done.try_recv() is .Ok(decoded) {
+            if decoded.for_peek_win {
+                if s.peek_host != 0 {
+                    s.peek_media.finish(s.peek_host, move decoded)
+                    dirty = true
+                }
+            } else if s.host != 0 {
                 s.media.finish(s.host, move decoded)
                 dirty = true
             }
+        }
+        while pinned_done.try_recv() is .Ok(loaded) {
+            if s.apply_pinned_room(move loaded) { dirty = true }
         }
         let retry_at = if until is .Retry(at) { at } else { 0u64 }
         let service_at = 0u64
@@ -295,15 +336,21 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
                 let _ = media_reqs.try_send(move req)
             }
         }
+        if s.peek_host != 0 {
+            for req in move s.peek_media.take_requests() {
+                let _ = media_reqs.try_send(move req)
+            }
+        }
+        for req in move s.take_pinned_requests() {
+            let _ = pinned_reqs.try_send(move req)
+        }
         if s.desk.card_history() is .Some(command) { kea.dispatch(commands, move command) }
         if !runner.next(mut s, |state, mut sh| {
-            sh.window_with(ui.app.MAIN, window_title(state.desk), ui.app.WindowSpec {
-                theme: if state.desk.cfg.active_theme_colors().light { .Light } else { .Dark },
-                motion: state.prefs.motion.ui_pref(),
-                kind: .Standard { initial_size: state.size, min: .Some(ui.Size { w: 660.0, h: 380.0 }) },
-            })
-            sh.on_change { info => .Size(ui.Size { w: info.w, h: info.h }) }
+            declare_windows(state, mut sh)
             if state.host == 0 { sh.at("initialize", 1, .Pulse) }
+            if state.scroll_animating() {
+                sh.every("scroll", std.time.Duration { ns: 16_000_000 }, .ScrollTick)
+            }
             if state.pulsing() {
                 sh.every("pulse", std.time.Duration { ns: kea.PULSE_NS.to_i64() }, .Pulse)
             }
@@ -311,13 +358,24 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
             if until is .Feed(feed) { sh.fd(feed.raw_fd(), .ResumeFeed) }
             if retry_at != 0 { sh.at("retry", retry_at, .ResumeFeed) }
             if service_at != 0 { sh.at("service", service_at, .Pulse) }
-        }, |_id, state, mut v| { draw(state, mut v) }, on) || runner.open_error_count() > 0 { return false }
+        }, |wid, state, mut v| { draw_window(wid, state, mut v) }, on) || runner.open_error_count() > 0 { return false }
         s.now = std.sys.Clock.now()
-        let host = runner.window_handle(ui.app.MAIN)
+        let host = runner.window_handle(.Main)
         if host != 0 && host != s.host {
             s.host = host
             s.cell = advance(host, s.font_size)
-            let _ = runner.send(mut s, ui.app.MAIN, .Pulse, on)
+            let _ = runner.send(mut s, .Main, .Pulse, on)
+        }
+        let peek_h = runner.window_handle(.Peek)
+        if peek_h != s.peek_host {
+            if s.peek_host != 0 { s.peek_media.release_all(s.peek_host) }
+            s.peek_host = peek_h
+            if peek_h != 0 { dirty = true }
+        }
+        s.diff_host = runner.window_handle(.Diff)
+        for i in 0..s.pinned_rooms.len() {
+            let slot = s.pinned_rooms[i].slot
+            s.set_pinned_host(slot, runner.window_handle(.Room(slot)))
         }
         s.desk.cfg.resolve_theme()
         s.desk.resolve_default()

@@ -118,7 +118,7 @@ priv fn rich_code_line(mut v: ui.View<Msg>, line: kea.RichLine, prefix_bytes: u6
     }
 }
 
-priv fn code_block_card(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, info: CodeBlockInfo, cell: f32, c: kea.ThemeColors) needs { GuiScale } {
+fn code_block_card(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, info: CodeBlockInfo, cell: f32, c: kea.ThemeColors) needs { GuiScale } {
     let i = info.vis_start
     let count = info.vis_end - info.vis_start
     let mine = stream.mine(i)
@@ -256,15 +256,21 @@ struct InlineThumbSlot {
 struct StreamPlan {
     vis_first: u64,
     vis_end: u64,
+    render_end: u64,
     thumbs: Vec<InlineThumbSlot>,
+}
+
+priv fn stream_overscan_end(stream_len: u64, vis_end: u64, scroll_px: f32) -> u64 {
+    if scroll_px > 0.01 && vis_end < stream_len { vis_end + 1 } else { vis_end }
 }
 
 fn stream_visible_plan(s: RoomView, room: kea.Room) -> StreamPlan {
     let d = s.desk
     let first = d.stream.painted_top
     let end = std.num.min(first + d.stream.height, d.stream.len())
+    let overscan = stream_overscan_end(d.stream.len(), end, s.scroll_px)
     if !s.prefs.inline_images || first >= end {
-        return StreamPlan { vis_first: first, vis_end: end, thumbs: [] }
+        return StreamPlan { vis_first: first, vis_end: end, render_end: overscan, thumbs: [] }
     }
     let max_thumbs = std.num.max(1u64, d.stream.height / (INLINE_THUMB_ROWS + 2))
     let all_thumbs = Vec.new<InlineThumbSlot>()
@@ -275,7 +281,7 @@ fn stream_visible_plan(s: RoomView, room: kea.Room) -> StreamPlan {
         }
     }
     if all_thumbs.is_empty() {
-        return StreamPlan { vis_first: first, vis_end: end, thumbs: [] }
+        return StreamPlan { vis_first: first, vis_end: end, render_end: overscan, thumbs: [] }
     }
     // Keep total visual row-units <= d.stream.height so scrolling never clips.
     let following = end == d.stream.len()
@@ -297,7 +303,7 @@ fn stream_visible_plan(s: RoomView, room: kea.Room) -> StreamPlan {
         for slot in move kept {
             if slot.after_row >= vis_first { final_thumbs.push(move slot) }
         }
-        return StreamPlan { vis_first, vis_end: end, thumbs: move final_thumbs }
+        return StreamPlan { vis_first, vis_end: end, render_end: stream_overscan_end(d.stream.len(), end, s.scroll_px), thumbs: move final_thumbs }
     }
     let used = 0u64
     let vis_end = first
@@ -314,17 +320,17 @@ fn stream_visible_plan(s: RoomView, room: kea.Room) -> StreamPlan {
             }
         }
     }
-    StreamPlan { vis_first: first, vis_end, thumbs: move kept }
+    StreamPlan { vis_first: first, vis_end, render_end: stream_overscan_end(d.stream.len(), vis_end, s.scroll_px), thumbs: move kept }
 }
 
 fn stream_y_to_row(s: RoomView, local_y: f32) -> Option<u64> needs { GuiScale } {
     let .Some(room) = s.desk.room else { return .None }
     let plan = stream_visible_plan(s, room)
-    if plan.vis_first >= plan.vis_end { return .None }
+    if plan.vis_first >= plan.render_end { return .None }
     let lh = line_h()
-    let y = std.num.max(0.0f32, local_y - 10.0)
+    let y = std.num.max(0.0f32, local_y - 10.0) + std.num.max(0.0f32, s.scroll_px)
     let cur_y = 0.0f32
-    for i in plan.vis_first..plan.vis_end {
+    for i in plan.vis_first..plan.render_end {
         if y >= cur_y && y < cur_y + lh { return .Some(i) }
         cur_y += lh
         for slot in plan.thumbs {
@@ -491,6 +497,40 @@ fn search(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale
     }
 }
 
+fn jump_to_live_pill(mut v: ui.View<Msg>, unread: u64, c: kea.ThemeColors, move msg: Msg) needs { GuiScale } {
+    let animated = !(GuiScale.motion() is .Instant)
+    let has_new = unread > 0
+    let accent = if has_new { c.mint } else { c.lavender }
+    let bg = if has_new { c.panel.tint(c.mint, 26) } else { c.panel.tint(c.lavender, 18) }
+    let hover = if has_new { c.panel.tint(c.mint, 52) } else { c.panel.tint(c.lavender, 44) }
+    let pressed = if has_new { c.panel.tint(c.mint, 78) } else { c.panel.tint(c.lavender, 72) }
+    let text = if has_new { "↓ $unread new · Live" } else { "↓ Jump to live" }
+    let pill_st = v.style(ui.Style {
+        bg: .Some(rgb(bg)),
+        hover_bg: .Some(rgb(hover)),
+        pressed_bg: .Some(rgb(pressed)),
+        border: .Some(rgb(accent).with_alpha(if has_new { 0.80 } else { 0.55 })),
+        border_w: 1.0,
+        radius: 14.0,
+        corners: .Squircle,
+        clip_children: true,
+        shadow_blur: 16.0,
+        shadow_dy: 6.0,
+        shadow_alpha: if c.light { 0.14 } else { 0.28 },
+        fade_enter: animated,
+        fade_exit: animated,
+        enter_dy: if animated { 8.0 } else { 0.0 },
+        transition: if animated { .Curve(motion.SWIFT.enter) } else { .Snap },
+    })
+    let ink = if has_new { c.mint } else { c.ink }
+    v.row("jump-live-pill", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 6.0), style: pill_st }) { mut v =>
+        if has_new { gpu_dot(mut v, "jump-live-dot", 10.0, c.mint, true) }
+        label_cap(mut v, "jump-live-lbl", text, ink, 12.0, FONT_BOLD)
+    }
+    v.on_click(move msg)
+    cursor_hint_key(mut v, "jump-live-pill", .Pointer)
+}
+
 fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let paused = d.stream.reading.is_some()
@@ -503,9 +543,12 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
         "◆ ${kea.make_preview(room.workspaces[0].project_name(), 20)}$more"
     } else { "" }
     let slot_pill = room_slot_pill(d, room, c)
-    panel_header(mut v, title, project, status, if d.online && !paused { c.mint } else { c.amber }, c, .None, is_live, move slot_pill)
+    panel_header(mut v, title, project, status, if d.online && !paused { c.mint } else { c.amber }, c, .None, is_live, move slot_pill, .Some(.PopOutRoom(room.id.clone())))
     v.on_click(.Tail)
     cursor_hint_key(mut v, "header", .Pointer)
+    let scroll_px = std.num.max(0.0f32, s.scroll_px)
+    let away = paused || scroll_px > 0.5
+    let unread_arrivals = d.stream.arrivals.pending.len()
     v.stack("timeline", ui.Box { h: .Fill, align: .End, style: fill(mut v, c.base) }) { mut v =>
         v.rect("stream-hit", ui.Box.fill())
         v.on_input_masked(ui.InputMask.pointer()) { move event =>
@@ -522,13 +565,21 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
         }
         v.on_right_click(.StreamRightClick(s.size.w * 0.5, s.size.h * 0.4, 20.0))
         cursor_hint_key(mut v, "stream-hit", .Text)
-        v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
-            let plan = stream_visible_plan(s, room)
-            if plan.vis_end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
+        let plan = stream_visible_plan(s, room)
+        let at = ui.ListAt {
+            first: plan.vis_first,
+            end: plan.render_end,
+            anchor: plan.vis_first,
+            top: -scroll_px,
+            sticky: .None,
+            count: d.stream.len(),
+        }
+        v.list("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }, at) { mut v =>
+            if plan.render_end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
             let i = plan.vis_first
-            while i < plan.vis_end {
+            while i < plan.render_end {
                 let next_i = i + 1
-                if find_code_block(d.stream, i, plan.vis_end, c) is .Some(cb) {
+                if find_code_block(d.stream, i, plan.render_end, c) is .Some(cb) {
                     let end_row = cb.vis_end
                     code_block_card(mut v, d.stream, room, cb, s.cell, c)
                     next_i = end_row
@@ -546,7 +597,7 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
                 i = next_i
             }
         }
-        if d.stream.painted_top > 0 {
+        if d.stream.painted_top > 0 || scroll_px > 0.5 {
             let fade_st = v.style(ui.Style {
                 gradient: .Some(ui.Gradient {
                     from: rgb(c.base),
@@ -556,6 +607,16 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             })
             v.col("timeline-fade-wrap", ui.Box { h: .Fill }) { mut v =>
                 v.rect("timeline-top-fade", ui.Box { h: .Fixed { pt: 12.0 }, style: fade_st })
+            }
+        }
+        if away {
+            v.col("jump-live-wrap", ui.Box {
+                h: .Fill,
+                align: .End,
+                justify: .End,
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 14.0 },
+            }) { mut v =>
+                jump_to_live_pill(mut v, unread_arrivals, c, .Tail)
             }
         }
         completions(mut v, s, c)

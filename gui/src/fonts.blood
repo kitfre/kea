@@ -87,7 +87,7 @@ fn font_file(family: str, weight: str, slant: str) -> str needs { std.sys.Proces
     std.text.from_utf8(out.stdout) ?? "monospace"
 }
 
-fn register_fonts(mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Process } {
+fn register_fonts<W>(mut runner: ui.app.Runner<W, Msg>) needs { ui.WindowHost, std.sys.Env, std.sys.Process } {
     let family = active_font_family()
     runner.font(FONT_REGULAR, font_file(family, "regular", "roman"))
     runner.font(FONT_BOLD, font_file(family, "bold", "roman"), 3)

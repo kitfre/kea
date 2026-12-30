@@ -13,6 +13,7 @@ enum ContextTarget {
 
 enum ContextAction {
     ChannelOpen(str)
+    ChannelPopOut { id: str, name: str }
     ChannelFold(str)
     ChannelSettings(str)
     CopyText { text: str, notice: str }
@@ -55,6 +56,7 @@ fn context_menu_items(target: ContextTarget) -> Vec<ContextItem> {
     match target {
         .Channel { id, name, is_hub, folded } => {
             items.push(ContextItem { label: "Open", shortcut: "Enter", action: .ChannelOpen(id.clone()) })
+            items.push(ContextItem { label: "↗ Pop out room", action: .ChannelPopOut { id: id.clone(), name: name.clone() } })
             if is_hub {
                 items.push(ContextItem {
                     label: if folded { "Unfold" } else { "Fold" },

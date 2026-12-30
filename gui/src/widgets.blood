@@ -220,13 +220,18 @@ struct HeaderPill {
 }
 
 fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors,
-                copy: Option<CopyTarget> = .None, live_dot: bool = false, move extra_pill: Option<HeaderPill> = .None) needs { GuiScale } {
+                copy: Option<CopyTarget> = .None, live_dot: bool = false, move extra_pill: Option<HeaderPill> = .None,
+                move popout: Option<Msg> = .None) needs { GuiScale } {
     let h = std.num.max(HEADER, line_h() + 24.0)
     v.row("header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "title", title, c.ink, 16.0, FONT_BOLD, .Fill)
         if !subtitle.is_empty() { label(mut v, "subtitle", subtitle, c.sky, 13.0) }
         match move extra_pill {
             .Some(pill) => action_pill(mut v, "slot-pill", pill.text, pill.tone, c.base, move pill.msg),
+            .None => {},
+        }
+        match move popout {
+            .Some(msg) => compact_pill(mut v, "popout-room", "↗", c.soft, c.base, move msg),
             .None => {},
         }
         if copy is .Some(target) { action_pill(mut v, "copy-btn", "Copy", c.mint, c.base, .Copy(target)) }

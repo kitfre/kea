@@ -42,6 +42,21 @@ struct RoomView {
     context: bool = false
     left: bool = false
     wheel: f32 = 0.0
+    scroll_px: f32 = 0.0
+    scroll_vel: f32 = 0.0
+    scroll_last_ns: u64 = 0
+    last_room_id: str = ""
+    popout_peek: bool = false
+    peek_win_size: ui.Size = ui.Size { w: 860.0, h: 680.0 }
+    peek_win_wheel: f32 = 0.0
+    peek_host: u64 = 0
+    peek_media: MediaCache = MediaCache {}
+    popout_diff: Option<PopoutDiff> = .None
+    diff_win_size: ui.Size = ui.Size { w: 860.0, h: 680.0 }
+    diff_host: u64 = 0
+    pinned_rooms: Vec<PinnedRoom> = []
+    pinned_requests: Vec<PinnedRoomRequest> = []
+    pinned_hosts: Vec<(u64, u64)> = []
     history: kea.ActivityPage = kea.ActivityPage {}
     agents: Vec<u64> = []
     activity: u64 = 0
@@ -75,7 +90,12 @@ enum Msg {
     PeekPick(u64), BookChapter(u64), UsageSession(u64),
     AskDrag(ui.DragKind, f32, f32),
     PaneDrag(PaneSplitter, ui.DragKind, f32),
-    SetDensity(Density), SetMotion(MotionMode), SetInlineImages(bool), ResetPaneWidths,
+    SetDensity(Density), SetMotion(MotionMode), SetInlineImages(bool), SetSmoothScroll(bool), ResetPaneWidths,
+    ScrollTick,
+    WinSize(WinId, ui.Size), CloseWindow(WinId),
+    PopOutPeek, DockPeek, PeekWinWheel(f32), PeekWinKey(tui.KeyEvent),
+    PopOutDiff, DockDiff, DiffWinWheel(f32), DiffWinKey(tui.KeyEvent), CopyPopoutDiff,
+    PopOutRoom(str), FocusPinnedRoom(u64), PinnedRoomWheel(u64, f32), PinnedRoomTail(u64), PinnedRoomKey(u64, tui.KeyEvent),
     HistoryCall(u64),
     CopyBlock(str), CopyMessage(str), QuoteMessage(str),
     OpenSlot(str), OpenCheckpoint(str), OpenFilePeek(kea.FileTarget),
@@ -107,6 +127,14 @@ fn modal_covered(d: kea.Desk) -> bool {
 
 fn covered(d: kea.Desk) -> bool {
     modal_covered(d) || (d.peek_visible() && d.peek.focused)
+}
+
+fn RoomView.is_covered(s: RoomView) -> bool {
+    let d = s.desk
+    let peek_blocks = s.peek_inline_active() && (!d.peek_split(d.cols) || d.peek.focused)
+    d.confirm_quit || peek_blocks
+        || d.line.is_some() || d.colon.is_some() || d.reset.is_some() || d.approval.is_some()
+        || d.compaction.inspector.is_some() || !(d.runner.phase is .Closed) || d.voice.recording()
 }
 
 fn RoomView.apply_prefs(mut s: RoomView, prefs: GuiPrefs) needs { FontMetrics } {
@@ -153,7 +181,7 @@ fn RoomView.pane_widths(s: RoomView) -> (f32, f32, f32) {
         240.0f32,
         win_w - (if s.left { left_w + SPLITTER_W } else { 0.0 }) - (if s.context { right_w + SPLITTER_W } else { 0.0 })
     )
-    if s.desk.peek_split(s.desk.cols) {
+    if s.peek_inline_active() && s.desk.peek_split(s.desk.cols) {
         let avail = std.num.max(220.0f32, center_total - SPLITTER_W)
         let max_p = std.num.max(220.0f32, avail - 240.0)
         peek_w = std.num.clamp(avail * s.prefs.peek_ratio, 220.0, max_p)
@@ -212,27 +240,39 @@ fn RoomView.layout(mut s: RoomView) {
         s.desk.ctx.next_history = .None
         if s.context { s.context_layout() }
         if !s.desk.ctx.in_history { s.history = kea.ActivityPage {} }
+        let cur_room_id = s.desk.id()
+        if cur_room_id != s.last_room_id {
+            s.last_room_id = cur_room_id
+            s.reset_main_scroll()
+        }
         match stage {
-            .BookPage => { book_layout(mut s); s.agents.clear(); return }
-            .ConfigPage => { config_full_layout(mut s); s.agents.clear(); return }
-            .UsagePage => { usage_layout(mut s); s.agents.clear(); return }
-            .ReplPage => { repl_layout(mut s); s.agents.clear(); return }
-            .NotesPage => { notes_layout(mut s); s.agents.clear(); return }
-            .BoardPage => { board_layout(mut s); s.agents.clear(); return }
-            .SlotsPage => { slots_layout(mut s); s.agents.clear(); return }
-            .AskPage => { ask_layout(mut s); s.agents.clear(); return }
-            .Channels | .ContextOnly => { s.agents.clear(); return }
+            .BookPage => { book_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .ConfigPage => { config_full_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .UsagePage => { usage_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .ReplPage => { repl_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .NotesPage => { notes_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .BoardPage => { board_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .SlotsPage => { slots_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .AskPage => { ask_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
+            .Channels | .ContextOnly => { s.agents.clear(); s.layout_popouts(); return }
             .ThreeCol | .SplitRight | .SplitLeft | .Conversation => {}
         }
         if s.desk.quick_chat() {
             ask_layout(mut s)
+            s.layout_popouts()
             return
         }
         if s.desk.peek_visible() {
             peek_layout(mut s)
-            if s.desk.peek_split(cols) {
+            if s.peek_inline_active() && s.desk.peek_split(cols) {
+                if s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom() {
+                    s.reset_main_scroll()
+                } else if s.scroll_px >= lh {
+                    s.scroll_px = std.num.max(0.0f32, lh - 0.01f32)
+                }
                 s.desk.mark_following_seen()
                 s.sync_media_requests()
+                s.layout_popouts()
                 return
             }
         }
@@ -253,10 +293,16 @@ fn RoomView.layout(mut s: RoomView) {
         // Stream subtracts the extra five cells for local messages itself.
         s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, rows.saturating_sub(s.activity)), session)
         s.desk.stream.pick_view(0, 0, cells)
-        if !(s.desk.peek_visible() && s.desk.peek.picker.is_empty() && cols < 76) {
+        if s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom() {
+            s.reset_main_scroll()
+        } else if s.scroll_px >= lh {
+            s.scroll_px = std.num.max(0.0f32, lh - 0.01f32)
+        }
+        if !(s.peek_inline_active() && s.desk.peek.picker.is_empty() && cols < 76) {
             s.desk.mark_following_seen()
         }
         s.sync_media_requests()
+        s.layout_popouts()
     }
 }
 
@@ -295,8 +341,11 @@ fn RoomView.focus_slot_by_id(mut s: RoomView, slot_id: str) {
 }
 
 fn RoomView.sync_media_requests(mut s: RoomView) {
-    if s.desk.peek_visible() && s.desk.peek.target is .Some(target) && is_supported_image_path(target.path) {
+    if (s.desk.peek_visible() || s.peek_popout_open()) && s.desk.peek.target is .Some(target) && is_supported_image_path(target.path) {
         s.media.ensure(target.path, .Peek)
+        if s.peek_popout_open() && s.peek_host != 0 {
+            s.peek_media.ensure_for(target.path, .Peek, true)
+        }
     }
     if s.prefs.inline_images && s.desk.room is .Some(room) {
         let first = s.desk.stream.painted_top
@@ -333,24 +382,45 @@ fn RoomView.wheel_scroll(mut s: RoomView, dy: f32) needs { GuiScale, Clipboard }
     if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.voice.recording() || s.desk.mode is .SpawnAgent {
         return
     }
-    if (s.wheel > 0.0 && dy < 0.0) || (s.wheel < 0.0 && dy > 0.0) { s.wheel = 0.0 }
     let step_px = line_h()
+
+    let modal = s.desk.approval.is_some() || s.desk.colon.is_some() || s.desk.compaction.inspector.is_some()
+        || !(s.desk.runner.phase is .Closed) || s.desk.line.is_some() || s.desk.mode is .PickModel
+    let inline_peek = s.peek_inline_active() && (!s.desk.peek_split(s.desk.cols) || s.desk.peek.focused)
+
+    // True pixel-smooth scrolling on the main conversation stream.
+    if !modal && !inline_peek && s.desk.mode is .Read | .Write {
+        let res = step_stream_wheel(
+            mut s.desk.stream,
+            s.scroll_px,
+            s.scroll_vel,
+            s.wheel,
+            dy,
+            scroll_behavior(s.prefs),
+            step_px,
+        )
+        s.scroll_px = res.scroll_px
+        s.scroll_vel = res.scroll_vel
+        s.wheel = res.wheel
+        if std.f32.abs(res.scroll_vel) >= 6.0f32 { s.scroll_last_ns = s.now }
+        if res.hit_top && s.desk.has_older() { s.plan(.LoadOlder) }
+        return
+    }
+
+    if (s.wheel > 0.0 && dy < 0.0) || (s.wheel < 0.0 && dy > 0.0) { s.wheel = 0.0 }
     s.wheel += dy
     let rows = (std.f32.abs(s.wheel) / step_px).to_u64()
     if rows == 0 { return }
     let down = s.wheel > 0.0
     s.wheel -= rows.to_f32() * (if down { step_px } else { -step_px })
 
-    // Modals and overlays take priority over underlying views.
-    if s.desk.approval.is_some() || s.desk.colon.is_some() || s.desk.compaction.inspector.is_some()
-        || !(s.desk.runner.phase is .Closed) || s.desk.line.is_some() || s.desk.mode is .PickModel {
+    if modal {
         let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
         for _ in 0..rows { s.key(tui.KeyEvent { code }) }
         return
     }
 
-    // File Peek overlay or focused split pane scrolls Peek; unfocused split scrolls chat below.
-    if s.desk.peek_visible() && (!s.desk.peek_split(s.desk.cols) || s.desk.peek.focused) {
+    if inline_peek {
         if !s.desk.peek.picker.is_empty() {
             let code = if down { terminal.KEY_DOWN } else { terminal.KEY_UP }
             for _ in 0..rows { s.key(tui.KeyEvent { code }) }
@@ -403,13 +473,7 @@ fn RoomView.wheel_scroll(mut s: RoomView, dy: f32) needs { GuiScale, Clipboard }
                 }
             }
         }
-        .Read | .Write => {
-            let top = s.desk.stream.top()
-            s.desk.stream.deselect()
-            if !down && top == 0 && s.desk.has_older() { s.plan(.LoadOlder) }
-            else { s.desk.stream.seek(if down { top + rows } else { top.saturating_sub(rows) }) }
-        }
-        .Filter | .NewRoom | .Promote | .PickModel | .SpawnAgent => {}
+        .Read | .Write | .Filter | .NewRoom | .Promote | .PickModel | .SpawnAgent => {}
     }
 }
 
@@ -556,25 +620,132 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 }
             }
             .Compose => {
-                if !covered(s.desk) && s.desk.mode is .Read | .Context | .Channels | .Search {
+                if !s.is_covered() && s.desk.mode is .Read | .Context | .Channels | .Search {
                     s.desk.mode = .Read
                     s.key(tui.KeyEvent { code: 'i' })
                 }
             }
             .Mention(i) => { s.mention = i; let _ = s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
-            .Hit(i) => { s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
-            .Tail => { s.wheel = 0.0; s.desk.stream.seek(s.desk.stream.bottom()) }
+            .Hit(i) => { s.reset_main_scroll(); s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+            .Tail => {
+                s.reset_main_scroll()
+                s.desk.stream.seek(s.desk.stream.bottom())
+                s.desk.stream.arrivals.pending.clear()
+                s.desk.mark_following_seen()
+            }
             .Wheel(dy) => s.wheel_scroll(dy)
+            .ScrollTick => {
+                let clock_ns = std.sys.Clock.now()
+                let now = if clock_ns == 0 && s.now > 0 { s.now } else { clock_ns }
+                s.tick_scroll_momentum(now)
+            }
+            .WinSize(win_id, size) => {
+                match win_id {
+                    .Main => {
+                        if size.w != s.size.w || size.h != s.size.h { s.desk.invalidate_review() }
+                        s.size = size
+                    }
+                    .Peek => { s.peek_win_size = size }
+                    .Diff => { s.diff_win_size = size }
+                    .Room(slot) => {
+                        if s.find_pinned_index(slot) is .Some(idx) {
+                            s.pinned_rooms[idx].size = size
+                        }
+                    }
+                }
+            }
+            .CloseWindow(win_id) => {
+                match win_id {
+                    .Main => { s.quit = true }
+                    .Peek => {
+                        s.popout_peek = false
+                        s.desk.peek.close()
+                    }
+                    .Diff => { s.popout_diff = .None }
+                    .Room(slot) => s.close_pinned_room(slot)
+                }
+            }
+            .PopOutPeek => {
+                s.context_menu = .None
+                if s.desk.peek_visible() && s.desk.peek.picker.is_empty() {
+                    s.popout_peek = true
+                    s.desk.peek.focused = false
+                    s.desk.peek.floating = false
+                }
+            }
+            .DockPeek => {
+                s.popout_peek = false
+                if s.desk.peek_visible() { s.desk.peek.focused = true }
+            }
+            .PeekWinWheel(dy) => s.wheel_peek_window(dy)
+            .PeekWinKey(ev) => s.key_peek_window(ev)
+            .PopOutDiff => {
+                s.context_menu = .None
+                if s.desk.pool.panel is .Diff { title, lines, truncated } {
+                    s.popout_diff = .Some(PopoutDiff {
+                        title: title.clone(),
+                        lines: lines.clone(),
+                        truncated,
+                        scroll: s.desk.pool.scroll,
+                        page: std.num.max(1u64, s.desk.pool.page),
+                    })
+                }
+            }
+            .DockDiff => {
+                if s.popout_diff is .Some(diff) {
+                    s.desk.pool.panel = .Diff {
+                        title: diff.title.clone(),
+                        lines: diff.lines.clone(),
+                        truncated: diff.truncated,
+                    }
+                    s.desk.pool.scroll = diff.scroll
+                    s.desk.mode = .Slots
+                }
+                s.popout_diff = .None
+            }
+            .DiffWinWheel(dy) => s.wheel_diff_window(dy)
+            .DiffWinKey(ev) => s.key_diff_window(ev)
+            .CopyPopoutDiff => s.copy_popout_diff()
+            .PopOutRoom(id) => {
+                s.context_menu = .None
+                s.open_pinned_room(id)
+            }
+            .FocusPinnedRoom(slot) => {
+                if s.find_pinned_index(slot) is .Some(idx) {
+                    let target_id = s.pinned_rooms[idx].channel_id.clone()
+                    if s.desk.id() == target_id {
+                        s.desk.mode = .Read
+                    } else {
+                        for i in 0..s.desk.nav.channels.len() {
+                            if s.desk.nav.channels[i].id == target_id {
+                                s.plan(.Open(i))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            .PinnedRoomWheel(slot, dy) => s.scroll_pinned_room(slot, dy)
+            .PinnedRoomTail(slot) => {
+                if s.find_pinned_index(slot) is .Some(idx) {
+                    s.pinned_rooms[idx].scroll_px = 0.0
+                    s.pinned_rooms[idx].scroll_vel = 0.0
+                    s.pinned_rooms[idx].wheel = 0.0
+                    s.pinned_rooms[idx].stream.seek(s.pinned_rooms[idx].stream.bottom())
+                    s.pinned_rooms[idx].stream.arrivals.pending.clear()
+                }
+            }
+            .PinnedRoomKey(slot, ev) => s.key_pinned_room(slot, ev)
             .CancelPick => s.desk.stream.deselect()
             .Pick(kind, x, y, ui_clicks) => {
                 s.context_menu = .None
-                if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
+                if !(s.desk.mode is .Read | .Write) || s.is_covered() { return }
                 let col = std.num.max(0.0f32, (x - 16.0) / s.cell).to_u32()
                 let mapped = stream_y_to_row(s, y)
                 if kind == terminal.MOUSE_PRESS && mapped.is_none() { return }
                 let row = match mapped {
                     .Some(abs_row) => abs_row.saturating_sub(s.desk.stream.painted_top).to_u32(),
-                    .None => std.num.max(0.0f32, (y - 10.0) / line_h()).to_u32(),
+                    .None => std.num.max(0.0f32, (y - 10.0 + s.scroll_px) / line_h()).to_u32(),
                 }
                 if kind == terminal.MOUSE_PRESS {
                     let local_clicks = s.record_click("stream:$row").to_u32()
@@ -902,12 +1073,35 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .SetMotion(m) => {
                 if s.prefs.motion != m {
                     s.prefs.motion = m
+                    if m is .Instant {
+                        s.reset_main_scroll()
+                        for i in 0..s.pinned_rooms.len() {
+                            s.pinned_rooms[i].scroll_px = 0.0
+                            s.pinned_rooms[i].scroll_vel = 0.0
+                        }
+                    } else if m is .Reduced {
+                        s.scroll_vel = 0.0
+                        for i in 0..s.pinned_rooms.len() { s.pinned_rooms[i].scroll_vel = 0.0 }
+                    }
                     s.save_prefs()
                 }
             }
             .SetInlineImages(enabled) => {
                 if s.prefs.inline_images != enabled {
                     s.prefs.inline_images = enabled
+                    s.save_prefs()
+                }
+            }
+            .SetSmoothScroll(enabled) => {
+                if s.prefs.smooth_scroll != enabled {
+                    s.prefs.smooth_scroll = enabled
+                    if !enabled {
+                        s.reset_main_scroll()
+                        for i in 0..s.pinned_rooms.len() {
+                            s.pinned_rooms[i].scroll_px = 0.0
+                            s.pinned_rooms[i].scroll_vel = 0.0
+                        }
+                    }
                     s.save_prefs()
                 }
             }
@@ -957,7 +1151,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .QuoteMessage(author) => {
                 s.context_menu = .None
-                if !covered(s.desk) {
+                if !s.is_covered() {
                     if !(s.desk.mode is .Write) {
                         s.desk.mode = .Read
                         s.key(tui.KeyEvent { code: 'i' })
@@ -990,7 +1184,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.plan(intent)
             }
             .StreamRightClick(wx, wy, local_y) => {
-                if !(s.desk.mode is .Read | .Write) || covered(s.desk) { return }
+                if !(s.desk.mode is .Read | .Write) || s.is_covered() { return }
                 let row = stream_y_to_row(s, local_y) ?? return
                 if stream_message_at(s, row) is .Some((author, body)) {
                     s.context_menu_gen += 1
@@ -1010,6 +1204,9 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         for i in 0..s.desk.nav.channels.len() {
                             if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
                         }
+                    }
+                    .ChannelPopOut { id, .. } => {
+                        s.open_pinned_room(id)
                     }
                     .ChannelFold(id) => {
                         for row in 0..s.desk.nav.visible.len() {
@@ -1044,7 +1241,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         if s.select_agent(id) { s.key(tui.KeyEvent { code: 'x', mods: terminal.MOD_CTRL }) }
                     }
                     .MessageQuote(author) => {
-                        if !covered(s.desk) {
+                        if !s.is_covered() {
                             if !(s.desk.mode is .Write) {
                                 s.desk.mode = .Read
                                 s.key(tui.KeyEvent { code: 'i' })
@@ -1053,8 +1250,10 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         }
                     }
                     .JumpBottom => {
-                        s.wheel = 0.0
+                        s.reset_main_scroll()
                         s.desk.stream.seek(s.desk.stream.bottom())
+                        s.desk.stream.arrivals.pending.clear()
+                        s.desk.mark_following_seen()
                     }
                     .SlotKey { row_idx, code } => {
                         if s.desk.mode is .Slots && s.desk.pool.panel is .List | .Confirm { .. } {

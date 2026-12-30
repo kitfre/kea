@@ -1,20 +1,36 @@
 namespace kea_gui
 
-priv fn draw_with_cursor(s: RoomView, mut v: ui.View<Msg>, cursor_slot: std.sync.Atomic<u32>) needs { std.sys.Clock, PointerCursorHost } {
+priv fn draw_with_cursor(win_id: WinId, s: RoomView, mut v: ui.View<Msg>, cursor_slot: std.sync.Atomic<u32>) needs { std.sys.Clock, PointerCursorHost } {
     let scale = s.font_size
     let density = s.prefs.density
     let mot = s.prefs.motion
-    provide { GuiScale.Frame(scale, density, mot, cursor_slot) } { draw_scaled(s, mut v) }
+    provide { GuiScale.Frame(scale, density, mot, cursor_slot) } {
+        match win_id {
+            .Main => draw_scaled(s, mut v),
+            .Peek => draw_peek_window(s, mut v),
+            .Diff => draw_diff_window(s, mut v),
+            .Room(slot) => draw_pinned_room_window(s, slot, mut v),
+        }
+    }
     if !v.is_probe {
-        let raw = if s.pane_drag.is_some() { ui.PointerCursor.ResizeEW.raw() } else { cursor_slot.load(.Relaxed) }
+        let raw = if win_id is .Main && s.pane_drag.is_some() { ui.PointerCursor.ResizeEW.raw() } else { cursor_slot.load(.Relaxed) }
         let resolved = ui.PointerCursor.from_raw(raw) ?? .Default
-        PointerCursorHost.set(s.host, resolved)
+        PointerCursorHost.set(s.host_for_window(win_id), resolved)
     }
 }
 
 fn draw(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, PointerCursorHost } {
     let cursor_slot = std.sync.Atomic.new<u32>(0u32)
-    draw_with_cursor(s, mut v, cursor_slot)
+    draw_with_cursor(.Main, s, mut v, cursor_slot)
+}
+
+fn draw_window(win_id: WinId, s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, PointerCursorHost } {
+    if win_id is .Main {
+        draw(s, mut v)
+        return
+    }
+    let cursor_slot = std.sync.Atomic.new<u32>(0u32)
+    draw_with_cursor(win_id, s, mut v, cursor_slot)
 }
 
 priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, GuiScale } {
@@ -54,7 +70,7 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                                     v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
                                         if d.room is .Some(room) { conversation(mut v, s, room, c) }
                                     }
-                                    if d.peek_split(d.cols) {
+                                    if s.peek_inline_active() && d.peek_split(d.cols) {
                                         pane_splitter(mut v, "split-peek", .Peek, drag_peek, c)
                                         draw_peek_split(mut v, s, c)
                                     }
@@ -66,7 +82,7 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                             }
                         }
                     }
-                    if d.peek_visible() && !d.peek_split(d.cols)
+                    if s.peek_inline_active() && !d.peek_split(d.cols)
                         && stage is .ThreeCol | .SplitLeft | .SplitRight | .Conversation {
                         draw_peek_overlay(mut v, s, c)
                     }

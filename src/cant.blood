@@ -602,6 +602,15 @@ struct Changes {
     synced: bool = false, disconnected: bool = false,
     history: bool = false, rail: bool = false, live: bool = false,
     resync: bool = false, notes: bool = false, board: bool = false,
+    updated_channels: Vec<str> = [],
+}
+
+priv fn note_updated_channel(mut changes: Changes, id: str) {
+    if id.is_empty() { return }
+    for existing in changes.updated_channels {
+        if existing == id { return }
+    }
+    changes.updated_channels.push(id.clone())
 }
 
 priv fn affects_board(key: str) -> bool {
@@ -683,6 +692,7 @@ priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, 
     if event == "channel_updated" || event == "channel_reset" {
         if json.get_field("channel")? is .Some(ch) {
             let id = ch.field("id")?.as_str()?
+            note_updated_channel(mut changes, id)
             // Revoke immediately, but never pair a new epoch with the old mounts.
             // Only a complete room snapshot can establish the replacement route.
             if id == active {

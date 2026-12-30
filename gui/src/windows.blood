@@ -1,0 +1,819 @@
+namespace kea_gui
+
+const MAX_PINNED_ROOMS: u64 = 2
+
+@derive(Copy, Eq, Hash)
+enum WinId { Main, Peek, Diff, Room(u64) }
+
+struct PopoutDiff {
+    title: str = ""
+    lines: Vec<str> = []
+    truncated: bool = false
+    scroll: u64 = 0
+    page: u64 = 24
+    wheel: f32 = 0.0
+    notice: str = ""
+}
+
+struct PinnedRoom {
+    slot: u64
+    channel_id: str
+    title_fallback: str = ""
+    room: Option<kea.Room> = .None
+    stream: kea.Stream = kea.Stream {}
+    scroll_px: f32 = 0.0
+    scroll_vel: f32 = 0.0
+    wheel: f32 = 0.0
+    size: ui.Size = ui.Size { w: 720.0, h: 640.0 }
+    loading: bool = false
+    error: str = ""
+}
+
+struct PinnedRoomRequest {
+    slot: u64
+    channel_id: str
+}
+
+struct PinnedRoomLoaded {
+    slot: u64
+    channel_id: str
+    result: Result<kea.Room, str>
+}
+
+@derive(Copy, Eq)
+enum ScrollBehavior { Snap, Smooth, Momentum }
+
+fn scroll_behavior(prefs: GuiPrefs) -> ScrollBehavior {
+    if !prefs.smooth_scroll || prefs.motion is .Instant { .Snap }
+    else if prefs.motion is .Full { .Momentum }
+    else { .Smooth }
+}
+
+@derive(Copy)
+struct SmoothScrollResult {
+    scroll_px: f32
+    scroll_vel: f32
+    wheel: f32
+    hit_top: bool
+}
+
+priv fn apply_smooth_px(mut stream: kea.Stream, scroll_px: f32, delta_px: f32, lh: f32) -> (f32, bool, bool) {
+    let bottom = stream.bottom()
+    let top = stream.top()
+    if bottom == 0 {
+        return (0.0f32, true, top == 0 && delta_px < 0.0)
+    }
+    let pos = top.to_f32() * lh + scroll_px + delta_px
+    let max_pos = bottom.to_f32() * lh
+    if pos <= 0.0 {
+        if top > 0 { stream.seek(0) }
+        return (0.0f32, true, top == 0 && delta_px < 0.0)
+    }
+    if pos >= max_pos {
+        stream.seek(bottom)
+        return (0.0f32, true, false)
+    }
+    let next_top = (pos / lh).floor().to_u64()
+    if next_top >= bottom {
+        stream.seek(bottom)
+        return (0.0f32, true, false)
+    }
+    let rem = std.num.clamp(pos - next_top.to_f32() * lh, 0.0f32, std.num.max(0.0f32, lh - 0.01f32))
+    stream.seek(next_top)
+    (rem, false, false)
+}
+
+fn step_stream_wheel(mut stream: kea.Stream, scroll_px: f32, scroll_vel: f32, wheel: f32,
+                     dy: f32, behavior: ScrollBehavior, lh: f32) -> SmoothScrollResult {
+    stream.deselect()
+    if behavior is .Snap {
+        let next_w = if (wheel > 0.0 && dy < 0.0) || (wheel < 0.0 && dy > 0.0) { dy } else { wheel + dy }
+        let rows = (std.f32.abs(next_w) / lh).to_u64()
+        if rows == 0 {
+            return SmoothScrollResult { scroll_px: 0.0, scroll_vel: 0.0, wheel: next_w, hit_top: false }
+        }
+        let down = next_w > 0.0
+        next_w -= rows.to_f32() * (if down { lh } else { -lh })
+        let top = stream.top()
+        if !down && top == 0 {
+            return SmoothScrollResult { scroll_px: 0.0, scroll_vel: 0.0, wheel: next_w, hit_top: true }
+        }
+        stream.seek(if down { top + rows } else { top.saturating_sub(rows) })
+        return SmoothScrollResult { scroll_px: 0.0, scroll_vel: 0.0, wheel: next_w, hit_top: false }
+    }
+    let (next_px, clamped, hit_top) = apply_smooth_px(mut stream, scroll_px, dy, lh)
+    let next_vel = 0.0f32
+    if behavior is .Momentum && !clamped {
+        let base_vel = if (scroll_vel > 0.0 && dy < 0.0) || (scroll_vel < 0.0 && dy > 0.0) { 0.0f32 } else { scroll_vel }
+        next_vel = std.num.clamp(base_vel * 0.45f32 + dy * 4.5f32, -600.0f32, 600.0f32)
+        if std.f32.abs(next_vel) < 6.0f32 { next_vel = 0.0f32 }
+    }
+    SmoothScrollResult { scroll_px: next_px, scroll_vel: next_vel, wheel: 0.0, hit_top }
+}
+
+fn decay_stream_momentum(mut stream: kea.Stream, scroll_px: f32, scroll_vel: f32, dt_s: f32, lh: f32) -> (f32, f32) {
+    if std.f32.abs(scroll_vel) < 6.0f32 { return (scroll_px, 0.0f32) }
+    let step = scroll_vel * dt_s
+    let (next_px, clamped, _) = apply_smooth_px(mut stream, scroll_px, step, lh)
+    if clamped { return (next_px, 0.0f32) }
+    let decay = std.num.clamp(1.0f32 - 10.0f32 * dt_s, 0.0f32, 0.96f32)
+    let next_vel = scroll_vel * decay
+    if std.f32.abs(next_vel) < 6.0f32 { next_vel = 0.0f32 }
+    (next_px, next_vel)
+}
+
+fn RoomView.peek_popout_open(s: RoomView) -> bool {
+    s.popout_peek && s.desk.peek.open && s.desk.peek.picker.is_empty()
+}
+
+fn RoomView.peek_inline_active(s: RoomView) -> bool {
+    s.desk.peek_visible() && !s.peek_popout_open()
+}
+
+fn RoomView.scroll_animating(s: RoomView) -> bool {
+    if !s.prefs.smooth_scroll || !(s.prefs.motion is .Full) { return false }
+    if std.f32.abs(s.scroll_vel) >= 6.0f32 { return true }
+    for pr in s.pinned_rooms {
+        if std.f32.abs(pr.scroll_vel) >= 6.0f32 { return true }
+    }
+    false
+}
+
+fn RoomView.reset_main_scroll(mut s: RoomView) {
+    s.wheel = 0.0
+    s.scroll_px = 0.0
+    s.scroll_vel = 0.0
+}
+
+fn RoomView.host_for_window(s: RoomView, win_id: WinId) -> u64 {
+    match win_id {
+        .Main => s.host,
+        .Peek => s.peek_host,
+        .Diff => s.diff_host,
+        .Room(slot) => {
+            for entry in s.pinned_hosts {
+                if entry.0 == slot { return entry.1 }
+            }
+            0u64
+        }
+    }
+}
+
+fn RoomView.set_pinned_host(mut s: RoomView, slot: u64, host: u64) {
+    for i in 0..s.pinned_hosts.len() {
+        if s.pinned_hosts[i].0 == slot {
+            s.pinned_hosts[i] = (slot, host)
+            return
+        }
+    }
+    if host != 0 { s.pinned_hosts.push((slot, host)) }
+}
+
+fn RoomView.find_pinned_index(s: RoomView, slot: u64) -> Option<u64> {
+    for i in 0..s.pinned_rooms.len() {
+        if s.pinned_rooms[i].slot == slot { return .Some(i) }
+    }
+    .None
+}
+
+fn RoomView.find_pinned_by_channel(s: RoomView, channel_id: str) -> Option<u64> {
+    for i in 0..s.pinned_rooms.len() {
+        if s.pinned_rooms[i].channel_id == channel_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn channel_label_for_id(d: kea.Desk, channel_id: str) -> str {
+    if d.room is .Some(r) && r.id == channel_id && !r.name.is_empty() {
+        return r.name.clone()
+    }
+    for ch in d.nav.channels {
+        if ch.id == channel_id { return ch.label().to_owned() }
+    }
+    channel_id.clone()
+}
+
+fn RoomView.open_pinned_room(mut s: RoomView, channel_id: str) {
+    if channel_id.is_empty() { return }
+    if s.find_pinned_by_channel(channel_id) is .Some(idx) {
+        let slot = s.pinned_rooms[idx].slot
+        s.pinned_requests.push(PinnedRoomRequest { slot, channel_id: channel_id.clone() })
+        return
+    }
+    let free_slot: Option<u64> = .None
+    for cand in 0..MAX_PINNED_ROOMS {
+        if s.find_pinned_index(cand).is_none() {
+            free_slot = .Some(cand)
+            break
+        }
+    }
+    let .Some(slot) = free_slot else {
+        s.desk.status = "At most 2 popped-out rooms open"
+        return
+    }
+    let fallback = channel_label_for_id(s.desk, channel_id)
+    let seeded: Option<kea.Room> = if s.desk.room is .Some(cur) && cur.id == channel_id {
+        .Some(cur.clone())
+    } else {
+        .None
+    }
+    let stream = kea.Stream {}
+    if seeded is .Some(r) {
+        let _ = stream.arrivals.observe(r.messages)
+        stream.arrivals.pending.clear()
+    }
+    let loading = seeded.is_none()
+    s.pinned_rooms.push(PinnedRoom {
+        slot,
+        channel_id: channel_id.clone(),
+        title_fallback: move fallback,
+        room: move seeded,
+        stream: move stream,
+        loading,
+    })
+    s.pinned_requests.push(PinnedRoomRequest { slot, channel_id: channel_id.clone() })
+}
+
+fn RoomView.close_pinned_room(mut s: RoomView, slot: u64) {
+    if s.find_pinned_index(slot) is .Some(idx) {
+        match try s.pinned_rooms.remove(idx) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    for i in 0..s.pinned_hosts.len() {
+        if s.pinned_hosts[i].0 == slot {
+            match try s.pinned_hosts.remove(i) { .Ok(_) => {}, .Err(_) => {} }
+            break
+        }
+    }
+}
+
+fn RoomView.refresh_pinned_channels(mut s: RoomView, updated: Vec<str>, resync: bool) {
+    for i in 0..s.pinned_rooms.len() {
+        let id = s.pinned_rooms[i].channel_id
+        let hit = resync
+        if !hit {
+            for cid in updated {
+                if cid == id { hit = true; break }
+            }
+        }
+        if hit {
+            s.pinned_requests.push(PinnedRoomRequest { slot: s.pinned_rooms[i].slot, channel_id: id.clone() })
+        }
+    }
+}
+
+fn RoomView.apply_pinned_room(mut s: RoomView, move loaded: PinnedRoomLoaded) -> bool {
+    let .Some(idx) = s.find_pinned_index(loaded.slot) else { return false }
+    if s.pinned_rooms[idx].channel_id != loaded.channel_id { return false }
+    s.pinned_rooms[idx].loading = false
+    match move loaded.result {
+        .Ok(room) => {
+            let had_room = s.pinned_rooms[idx].room.is_some()
+            let _ = s.pinned_rooms[idx].stream.arrivals.observe(room.messages)
+            if !had_room || s.pinned_rooms[idx].stream.reading.is_none() {
+                s.pinned_rooms[idx].stream.arrivals.pending.clear()
+            }
+            s.pinned_rooms[idx].title_fallback = room.name.clone()
+            s.pinned_rooms[idx].room = .Some(move room)
+            s.pinned_rooms[idx].error = ""
+            s.pinned_rooms[idx].stream.width = 0
+            s.pinned_rooms[idx].stream.live_dirty = true
+            true
+        }
+        .Err(reason) => {
+            s.pinned_rooms[idx].error = move reason
+            true
+        }
+    }
+}
+
+fn RoomView.take_pinned_requests(mut s: RoomView) -> Vec<PinnedRoomRequest> {
+    std.mem.replace(mut s.pinned_requests, [])
+}
+
+fn RoomView.sync_popout_diff_from_desk(mut s: RoomView) {
+    if s.desk.pool.panel is .Diff { title, lines, truncated } {
+        if s.popout_diff is .Some(diff) {
+            let next_scroll = std.num.min(diff.scroll, lines.len().saturating_sub(std.num.max(1u64, diff.page)))
+            s.popout_diff = .Some(PopoutDiff {
+                title: title.clone(),
+                lines: lines.clone(),
+                truncated,
+                scroll: next_scroll,
+                page: diff.page,
+                wheel: diff.wheel,
+                notice: diff.notice.clone(),
+            })
+        }
+    }
+}
+
+fn RoomView.layout_popouts(mut s: RoomView) needs { GuiScale } {
+    let lh = line_h()
+    let colors = s.desk.cfg.active_theme_colors()
+    if !s.desk.peek.open || !s.desk.peek.picker.is_empty() {
+        s.popout_peek = false
+    } else if s.peek_popout_open() {
+        let pcols = std.num.max(16.0f32, (s.peek_win_size.w - 32.0) / s.cell).to_u64()
+        let prows = std.num.max(1.0f32, (s.peek_win_size.h - HEADER - 40.0) / lh).to_u64()
+        s.desk.peek.layout(pcols, prows)
+    }
+    s.sync_popout_diff_from_desk()
+    if move std.mem.replace(mut s.popout_diff, .None) is .Some(diff) {
+        let body = std.num.max(lh, s.diff_win_size.h - HEADER - 56.0)
+        let page = std.num.max(1u64, ((body - 20.0) / lh).to_u64())
+        let scroll = std.num.min(diff.scroll, diff.lines.len().saturating_sub(page))
+        s.popout_diff = .Some(PopoutDiff { page, scroll, ..move diff })
+    }
+    let session = s.desk.local_session.clone()
+    let known = s.desk.known_refs()
+    for i in 0..s.pinned_rooms.len() {
+        if s.pinned_rooms[i].room is .Some(room) {
+            let sz = s.pinned_rooms[i].size
+            let cells = std.num.max(8.0f32, (sz.w - 32.0) / s.cell).to_u64()
+            let width = std.num.max(1u64, cells.saturating_sub(4))
+            let fixed = std.num.max(HEADER, lh + 24.0) + 20.0 + std.num.max(26.0f32, lh + 4.0)
+            let rows = std.num.max(1.0f32, (sz.h - fixed) / lh).to_u64()
+            s.pinned_rooms[i].stream.layout(room, width, rows, s.desk.live.replies, session, colors, known)
+            if s.pinned_rooms[i].stream.reading.is_none()
+                || s.pinned_rooms[i].stream.top() >= s.pinned_rooms[i].stream.bottom() {
+                s.pinned_rooms[i].scroll_px = 0.0
+                s.pinned_rooms[i].scroll_vel = 0.0
+                s.pinned_rooms[i].stream.acknowledge()
+            } else if s.pinned_rooms[i].scroll_px >= lh {
+                s.pinned_rooms[i].scroll_px = std.num.max(0.0f32, lh - 0.01f32)
+            }
+        }
+    }
+}
+
+fn RoomView.tick_scroll_momentum(mut s: RoomView, now_ns: u64) needs { GuiScale } {
+    if !s.prefs.smooth_scroll || !(s.prefs.motion is .Full) {
+        s.scroll_vel = 0.0
+        for i in 0..s.pinned_rooms.len() { s.pinned_rooms[i].scroll_vel = 0.0 }
+        s.scroll_last_ns = now_ns
+        return
+    }
+    let dt_s = if s.scroll_last_ns > 0 && now_ns > s.scroll_last_ns {
+        std.num.clamp((now_ns - s.scroll_last_ns).to_f32() / 1_000_000_000.0f32, 0.004f32, 0.05f32)
+    } else {
+        0.016f32
+    }
+    s.scroll_last_ns = now_ns
+    let lh = line_h()
+    if std.f32.abs(s.scroll_vel) >= 6.0f32 {
+        let (px, vel) = decay_stream_momentum(mut s.desk.stream, s.scroll_px, s.scroll_vel, dt_s, lh)
+        s.scroll_px = px
+        s.scroll_vel = vel
+    } else {
+        s.scroll_vel = 0.0
+    }
+    for i in 0..s.pinned_rooms.len() {
+        if std.f32.abs(s.pinned_rooms[i].scroll_vel) >= 6.0f32 {
+            let (px, vel) = decay_stream_momentum(
+                mut s.pinned_rooms[i].stream,
+                s.pinned_rooms[i].scroll_px,
+                s.pinned_rooms[i].scroll_vel,
+                dt_s,
+                lh,
+            )
+            s.pinned_rooms[i].scroll_px = px
+            s.pinned_rooms[i].scroll_vel = vel
+        } else {
+            s.pinned_rooms[i].scroll_vel = 0.0
+        }
+    }
+}
+
+fn RoomView.scroll_pinned_room(mut s: RoomView, slot: u64, dy: f32) needs { GuiScale } {
+    let .Some(idx) = s.find_pinned_index(slot) else { return }
+    let res = step_stream_wheel(
+        mut s.pinned_rooms[idx].stream,
+        s.pinned_rooms[idx].scroll_px,
+        s.pinned_rooms[idx].scroll_vel,
+        s.pinned_rooms[idx].wheel,
+        dy,
+        scroll_behavior(s.prefs),
+        line_h(),
+    )
+    s.pinned_rooms[idx].scroll_px = res.scroll_px
+    s.pinned_rooms[idx].scroll_vel = res.scroll_vel
+    s.pinned_rooms[idx].wheel = res.wheel
+    if std.f32.abs(res.scroll_vel) >= 6.0f32 { s.scroll_last_ns = s.now }
+}
+
+fn RoomView.key_pinned_room(mut s: RoomView, slot: u64, key: tui.KeyEvent) {
+    if key.kind == terminal.KEY_RELEASE { return }
+    if key.code == terminal.KEY_ESCAPE && key.mods == 0 {
+        s.close_pinned_room(slot)
+        return
+    }
+    let .Some(idx) = s.find_pinned_index(slot) else { return }
+    let top = s.pinned_rooms[idx].stream.top()
+    let page = std.num.max(1u64, s.pinned_rooms[idx].stream.height)
+    let c = key.code
+    let moved = true
+    if c == 'j' || c == terminal.KEY_DOWN {
+        s.pinned_rooms[idx].stream.seek(top + 1)
+    } else if c == 'k' || c == terminal.KEY_UP {
+        s.pinned_rooms[idx].stream.seek(top.saturating_sub(1))
+    } else if c == terminal.KEY_PAGE_DOWN {
+        s.pinned_rooms[idx].stream.seek(top + page)
+    } else if c == terminal.KEY_PAGE_UP {
+        s.pinned_rooms[idx].stream.seek(top.saturating_sub(page))
+    } else if c == 'g' || c == terminal.KEY_HOME {
+        s.pinned_rooms[idx].stream.seek(0)
+    } else if c == 't' || c == 'G' || c == terminal.KEY_END {
+        s.pinned_rooms[idx].stream.seek(s.pinned_rooms[idx].stream.bottom())
+        s.pinned_rooms[idx].stream.arrivals.pending.clear()
+    } else {
+        moved = false
+    }
+    if moved {
+        s.pinned_rooms[idx].scroll_px = 0.0
+        s.pinned_rooms[idx].scroll_vel = 0.0
+        s.pinned_rooms[idx].wheel = 0.0
+    }
+}
+
+fn RoomView.wheel_peek_window(mut s: RoomView, dy: f32) needs { GuiScale } {
+    if !s.peek_popout_open() { return }
+    if s.desk.peek.loading || !s.desk.peek.error.is_empty() || s.desk.peek.binary { return }
+    let step_px = line_h()
+    if (s.peek_win_wheel > 0.0 && dy < 0.0) || (s.peek_win_wheel < 0.0 && dy > 0.0) { s.peek_win_wheel = 0.0 }
+    s.peek_win_wheel += dy
+    let rows = (std.f32.abs(s.peek_win_wheel) / step_px).to_u64()
+    if rows == 0 { return }
+    let down = s.peek_win_wheel > 0.0
+    s.peek_win_wheel -= rows.to_f32() * (if down { step_px } else { -step_px })
+    s.desk.peek.seek(if down { s.desk.peek.scroll + rows } else { s.desk.peek.scroll.saturating_sub(rows) })
+}
+
+fn RoomView.key_peek_window(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
+    if key.kind == terminal.KEY_RELEASE { return }
+    if key.code == 'c' && key.mods == terminal.MOD_CTRL {
+        s.copy_surface(.Peek)
+        return
+    }
+    if key.code == terminal.KEY_ESCAPE && key.mods == 0 && !s.desk.peek.searching {
+        s.popout_peek = false
+        s.desk.peek.close()
+        return
+    }
+    if key.mods == 0 && key.code == 'e' && !s.desk.peek.searching { return }
+    let prev_focus = s.desk.peek.focused
+    s.desk.peek.focused = true
+    let intent = s.desk.key(key)
+    s.plan(intent)
+    if !s.desk.peek.open { s.popout_peek = false }
+    else { s.desk.peek.focused = prev_focus }
+}
+
+fn RoomView.wheel_diff_window(mut s: RoomView, dy: f32) needs { GuiScale } {
+    let .Some(diff) = move std.mem.replace(mut s.popout_diff, .None) else { return }
+    let step_px = line_h()
+    let w = if (diff.wheel > 0.0 && dy < 0.0) || (diff.wheel < 0.0 && dy > 0.0) { dy } else { diff.wheel + dy }
+    let rows = (std.f32.abs(w) / step_px).to_u64()
+    if rows == 0 {
+        s.popout_diff = .Some(PopoutDiff { wheel: w, ..move diff })
+        return
+    }
+    let down = w > 0.0
+    w -= rows.to_f32() * (if down { step_px } else { -step_px })
+    let max_scroll = diff.lines.len().saturating_sub(std.num.max(1u64, diff.page))
+    let scroll = if down {
+        std.num.min(max_scroll, diff.scroll.saturating_add(rows))
+    } else {
+        diff.scroll.saturating_sub(rows)
+    }
+    s.popout_diff = .Some(PopoutDiff { scroll, wheel: w, ..move diff })
+}
+
+fn RoomView.key_diff_window(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
+    if key.kind == terminal.KEY_RELEASE { return }
+    if key.code == terminal.KEY_ESCAPE && key.mods == 0 {
+        s.popout_diff = .None
+        return
+    }
+    if key.code == 'c' && key.mods == terminal.MOD_CTRL {
+        s.copy_popout_diff()
+        return
+    }
+    let .Some(diff) = move std.mem.replace(mut s.popout_diff, .None) else { return }
+    let page = std.num.max(1u64, diff.page)
+    let max_scroll = diff.lines.len().saturating_sub(page)
+    let c = key.code
+    let scroll = if c == 'j' || c == terminal.KEY_DOWN {
+        std.num.min(max_scroll, diff.scroll.saturating_add(1))
+    } else if c == 'k' || c == terminal.KEY_UP {
+        diff.scroll.saturating_sub(1)
+    } else if c == terminal.KEY_PAGE_DOWN {
+        std.num.min(max_scroll, diff.scroll.saturating_add(page))
+    } else if c == terminal.KEY_PAGE_UP {
+        diff.scroll.saturating_sub(page)
+    } else if c == 'g' || c == terminal.KEY_HOME {
+        0u64
+    } else if c == 'G' || c == terminal.KEY_END {
+        max_scroll
+    } else {
+        diff.scroll
+    }
+    s.popout_diff = .Some(PopoutDiff { scroll, ..move diff })
+}
+
+fn RoomView.copy_popout_diff(mut s: RoomView) needs { Clipboard } {
+    let .Some(diff) = move std.mem.replace(mut s.popout_diff, .None) else { return }
+    let out = ""
+    for i in 0..diff.lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(diff.lines[i])
+    }
+    let host = if s.diff_host != 0 { s.diff_host } else { s.host }
+    let notice = if out.is_empty() { "Nothing to copy" }
+        else if Clipboard.write(host, out) { "Copied diff" }
+        else { "Clipboard unavailable" }
+    s.popout_diff = .Some(PopoutDiff { notice, ..move diff })
+}
+
+priv fn secondary_key_msg(move event: ui.InputEvent, on_key: |tui.KeyEvent| -> Msg) -> ui.Reply<Msg> {
+    match keyboard(move event) {
+        .Send(.Key(ev)) => .Send(on_key(ev)),
+        .Send(.Zoom(d)) => .Send(.Zoom(d)),
+        .Send(.ZoomReset) => .Send(.ZoomReset),
+        _ => .Pass,
+    }
+}
+
+fn peek_window_title(s: RoomView) -> str {
+    if s.desk.peek.target is .Some(target) {
+        "Kea Peek — ${kea.peek_label(target, true)}"
+    } else {
+        "Kea Peek"
+    }
+}
+
+fn diff_window_title(s: RoomView) -> str {
+    if s.popout_diff is .Some(diff) && !diff.title.is_empty() {
+        "Kea Diff — ${kea.clean_one_line(diff.title)}"
+    } else {
+        "Kea Diff"
+    }
+}
+
+fn pinned_room_window_title(pr: PinnedRoom) -> str {
+    let name = if pr.room is .Some(r) && !r.name.is_empty() { r.name } else { pr.title_fallback }
+    if name.is_empty() { "Kea Room" } else { "Kea — #$name" }
+}
+
+fn draw_peek_window(s: RoomView, mut v: ui.View<Msg>) needs { GuiScale } {
+    let c = s.desk.cfg.active_theme_colors()
+    let d = s.desk
+    let p = d.peek
+    let h = std.num.max(HEADER, line_h() + 24.0)
+    let footer_h = std.num.max(26.0f32, line_h() + 4.0)
+    let cols = std.num.max(16.0f32, (s.peek_win_size.w - 32.0) / s.cell).to_u64()
+    v.col("peek-win", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        v.on_click(.Ignore)
+        v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
+            if event.kind is .Wheel { dy, .. } { return .Send(.PeekWinWheel(dy)) }
+            secondary_key_msg(move event) { ev => .PeekWinKey(ev) }
+        }
+        let .Some(target) = p.target else {
+            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+                label(mut v, "msg", "No active file peek", c.soft, 14.0)
+            }
+            return
+        }
+        let visual = peek_is_visual(p, target)
+        let title = peek_title_text(s, p, target, cols)
+        let copyable = !visual && !p.loading && p.error.is_empty() && !p.binary
+        v.row("peek-win-header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "title", title, c.mint, 14.0, FONT_BOLD, .Fill)
+            if copyable { action_pill(mut v, "copy-peek", "Copy", c.mint, c.base, .Copy(.Peek)) }
+            action_pill(mut v, "dock-peek", "↙ Dock", c.sky, c.base, .DockPeek)
+            action_pill(mut v, "close-peek", "Close", c.soft, c.base, .CloseWindow(.Peek))
+        }
+        let avail_w = std.num.max(80.0f32, s.peek_win_size.w)
+        let avail_h = std.num.max(80.0f32, s.peek_win_size.h - h - footer_h)
+        v.col("peek-win-body", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+            if visual {
+                let media = if s.peek_host != 0 { s.peek_media } else { s.media }
+                peek_visual_body(mut v, media, target, avail_w, avail_h, c)
+            } else if p.loading {
+                v.col("loading", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                    label(mut v, "msg", "Loading…", c.soft, 14.0)
+                }
+            } else if !p.error.is_empty() {
+                v.col("error", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                    label(mut v, "msg", p.error, c.amber, 14.0)
+                }
+            } else if p.binary {
+                v.col("binary", ui.Box { h: .Fill, pad: ui.Insets.all(12.0) }) { mut v =>
+                    label(mut v, "msg", "Binary file", c.soft, 14.0)
+                }
+            } else {
+                v.col("lines", ui.Box { h: .Fill }) { mut v =>
+                    peek_body_view(mut v, p, target, c)
+                }
+            }
+        }
+        let hint = if visual { "↙ Dock inline   Esc close" }
+            else { "Wheel / j k scroll   d diff   Ctrl+C copy   ↙ Dock   Esc close" }
+        footer_bar(mut v, d.peek_notice, hint, c)
+    }
+}
+
+fn draw_diff_window(s: RoomView, mut v: ui.View<Msg>) needs { GuiScale } {
+    let c = s.desk.cfg.active_theme_colors()
+    let h = std.num.max(HEADER, line_h() + 24.0)
+    v.col("diff-win", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        v.on_click(.Ignore)
+        v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
+            if event.kind is .Wheel { dy, .. } { return .Send(.DiffWinWheel(dy)) }
+            secondary_key_msg(move event) { ev => .DiffWinKey(ev) }
+        }
+        let .Some(diff) = s.popout_diff else {
+            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+                label(mut v, "msg", "No slot diff open", c.soft, 14.0)
+            }
+            return
+        }
+        let flag = if diff.truncated { "Truncated · " } else { "" }
+        let page = std.num.max(1u64, diff.page)
+        let scroll = std.num.min(diff.scroll, diff.lines.len().saturating_sub(page))
+        v.row("diff-win-header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "diff-title", "${flag}Diff · ${kea.clean_one_line(diff.title)}", if diff.truncated { c.amber } else { c.sky }, 14.0, FONT_BOLD, .Fill)
+            action_pill(mut v, "copy-diff", "Copy", c.mint, c.base, .CopyPopoutDiff)
+            action_pill(mut v, "dock-diff", "↙ Dock", c.sky, c.base, .DockDiff)
+            action_pill(mut v, "close-diff", "Close", c.soft, c.base, .CloseWindow(.Diff))
+        }
+        let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
+        v.col("diff-win-body", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0) }) { mut v =>
+            v.col("diff-lines", ui.Box { h: .Fill, pad: ui.Insets.all(10.0), gap: 2.0, style: card }) { mut v =>
+                if diff.lines.is_empty() {
+                    label(mut v, "empty", "Clean working copy", c.soft, 13.0)
+                }
+                for i in scroll..std.num.min(diff.lines.len(), scroll + page) {
+                    let text = diff.lines[i]
+                    let tone = if text.starts_with("+") { c.mint } else if text.starts_with("-") { c.rose }
+                        else if text.starts_with("@@") { c.sky } else if text.starts_with("diff --git") { c.lavender }
+                        else if i == 0 || text.contains(" | ") { c.soft } else { c.ink }
+                    label(mut v, "d$i", text, tone, 13.0, FONT_REGULAR, .Fill)
+                }
+            }
+        }
+        footer_bar(mut v, diff.notice, "j/k or wheel scroll   PgUp/Dn   g/G top/bottom   Ctrl+C copy   ↙ Dock   Esc close", c)
+    }
+}
+
+fn draw_pinned_room_window(s: RoomView, slot: u64, mut v: ui.View<Msg>) needs { std.sys.Clock, GuiScale } {
+    let c = s.desk.cfg.active_theme_colors()
+    let h = std.num.max(HEADER, line_h() + 24.0)
+    v.col("room-win-$slot", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
+        v.on_click(.Ignore)
+        v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
+            if event.kind is .Wheel { dy, .. } { return .Send(.PinnedRoomWheel(slot, dy)) }
+            secondary_key_msg(move event) { ev => .PinnedRoomKey(slot, ev) }
+        }
+        let .Some(idx) = s.find_pinned_index(slot) else {
+            v.col("empty", ui.Box { h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
+                label(mut v, "msg", "Room window closed", c.soft, 14.0)
+            }
+            return
+        }
+        let pr = s.pinned_rooms[idx]
+        let paused = pr.stream.reading.is_some()
+        let scroll_px = std.num.max(0.0f32, pr.scroll_px)
+        let away = paused || scroll_px > 0.5
+        let title = if pr.room is .Some(room) {
+            "#${room.name} · ${room.visibility}"
+        } else if !pr.title_fallback.is_empty() {
+            "#${pr.title_fallback}"
+        } else {
+            "Room"
+        }
+        v.row("pinned-header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+            label(mut v, "title", title, c.ink, 15.0, FONT_BOLD, .Fill)
+            if s.desk.online && !away {
+                let st = v.style(ui.Style { bg: .Some(rgb(c.base)), radius: 10.0, corners: .Capsule })
+                v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 3.0), style: st }) { mut v =>
+                    gpu_dot(mut v, "live-dot", 10.0, c.mint, true)
+                    label_cap(mut v, "badge", "Live", c.mint, 11.0, FONT_BOLD)
+                }
+            }
+            action_pill(mut v, "focus-main", "Focus in Main", c.mint, c.base, .FocusPinnedRoom(slot))
+            action_pill(mut v, "close-room", "Close", c.soft, c.base, .CloseWindow(.Room(slot)))
+        }
+        v.stack("pinned-timeline", ui.Box { h: .Fill, align: .End, style: fill(mut v, c.base) }) { mut v =>
+            match pr.room {
+                .Some(room) => {
+                    let first = pr.stream.painted_top
+                    let vis_end = std.num.min(first + pr.stream.height, pr.stream.len())
+                    let render_end = if scroll_px > 0.01 && vis_end < pr.stream.len() { vis_end + 1 } else { vis_end }
+                    let at = ui.ListAt {
+                        first,
+                        end: render_end,
+                        anchor: first,
+                        top: -scroll_px,
+                        sticky: .None,
+                        count: pr.stream.len(),
+                    }
+                    v.list("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }, at) { mut v =>
+                        if render_end == 0 { label(mut v, "empty", "No messages yet.", c.soft) }
+                        let i = first
+                        while i < render_end {
+                            let next_i = i + 1
+                            if find_code_block(pr.stream, i, render_end, c) is .Some(cb) {
+                                let end_row = cb.vis_end
+                                code_block_card(mut v, pr.stream, room, cb, s.cell, c)
+                                next_i = end_row
+                            } else {
+                                stream_row(mut v, pr.stream, room, i, s.cell, c)
+                            }
+                            i = next_i
+                        }
+                    }
+                    if first > 0 || scroll_px > 0.5 {
+                        let fade_st = v.style(ui.Style {
+                            gradient: .Some(ui.Gradient {
+                                from: rgb(c.base),
+                                to: rgb(c.base).with_alpha(0.0),
+                                vertical: true,
+                            }),
+                        })
+                        v.col("timeline-fade-wrap", ui.Box { h: .Fill }) { mut v =>
+                            v.rect("timeline-top-fade", ui.Box { h: .Fixed { pt: 12.0 }, style: fade_st })
+                        }
+                    }
+                    if away {
+                        v.col("jump-live-wrap", ui.Box {
+                            h: .Fill,
+                            align: .End,
+                            justify: .End,
+                            pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 14.0 },
+                        }) { mut v =>
+                            jump_to_live_pill(mut v, pr.stream.arrivals.pending.len(), c, .PinnedRoomTail(slot))
+                        }
+                    }
+                }
+                .None => {
+                    v.col("state-wrap", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), align: .Center, justify: .Center }) { mut v =>
+                        if pr.loading {
+                            v.row("loading", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                                gpu_spinner(mut v, "spin", 14.0, c.mint)
+                                label(mut v, "msg", "Loading room…", c.soft, 14.0)
+                            }
+                        } else if !pr.error.is_empty() {
+                            label(mut v, "err", pr.error, c.amber, 14.0)
+                        } else {
+                            label(mut v, "empty", "No messages yet.", c.soft, 14.0)
+                        }
+                    }
+                }
+            }
+        }
+        footer_bar(mut v, pr.error, "Wheel / j k scroll   t live   Focus in Main to compose   Esc close", c)
+    }
+}
+
+fn declare_windows(state: RoomView, mut sh: ui.app.Shell<WinId, Msg>) {
+    let theme: ui.tokens.Theme = if state.desk.cfg.active_theme_colors().light { .Light } else { .Dark }
+    let mot = state.prefs.motion.ui_pref()
+    sh.window_with(.Main, window_title(state.desk), ui.app.WindowSpec {
+        theme,
+        motion: mot,
+        kind: .Standard { initial_size: state.size, min: .Some(ui.Size { w: 660.0, h: 380.0 }), close: .Ask },
+    })
+    sh.on_change { info => .WinSize(.Main, ui.Size { w: info.w, h: info.h }) }
+    sh.on_close(.CloseWindow(.Main))
+
+    if state.peek_popout_open() {
+        sh.window_with(.Peek, peek_window_title(state), ui.app.WindowSpec {
+            theme,
+            motion: mot,
+            kind: .Standard { initial_size: state.peek_win_size, min: .Some(ui.Size { w: 460.0, h: 320.0 }), close: .Ask },
+        })
+        sh.on_change { info => .WinSize(.Peek, ui.Size { w: info.w, h: info.h }) }
+        sh.on_close(.CloseWindow(.Peek))
+    }
+
+    if state.popout_diff.is_some() {
+        sh.window_with(.Diff, diff_window_title(state), ui.app.WindowSpec {
+            theme,
+            motion: mot,
+            kind: .Standard { initial_size: state.diff_win_size, min: .Some(ui.Size { w: 480.0, h: 320.0 }), close: .Ask },
+        })
+        sh.on_change { info => .WinSize(.Diff, ui.Size { w: info.w, h: info.h }) }
+        sh.on_close(.CloseWindow(.Diff))
+    }
+
+    for pr in state.pinned_rooms {
+        let slot = pr.slot
+        sh.window_with(.Room(slot), pinned_room_window_title(pr), ui.app.WindowSpec {
+            theme,
+            motion: mot,
+            kind: .Standard { initial_size: pr.size, min: .Some(ui.Size { w: 440.0, h: 320.0 }), close: .Ask },
+        })
+        sh.on_change { info => .WinSize(.Room(slot), ui.Size { w: info.w, h: info.h }) }
+        sh.on_close(.CloseWindow(.Room(slot)))
+    }
+}

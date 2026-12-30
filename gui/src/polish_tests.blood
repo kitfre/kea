@@ -155,13 +155,13 @@ test "polish: wheel scrolling works smoothly across Chat, Slots, Board, Notes, C
     let sh = ui.FakeShell {}
     polish_start(mut w, mut s, mut sh)
 
-    // 1. Main Chat stream (smooth accumulation + scroll up/down)
+    // 1. Main Chat stream (pixel-smooth sub-line scrolling + multi-row scroll)
     let bottom = s.desk.stream.top()
     assert bottom > 3
     polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: -10.0 })
-    assert s.desk.stream.top() == bottom
+    assert s.desk.stream.top() == bottom - 1 && s.scroll_px > 0.0
     polish_input(mut w, mut s, .Wheel { x: 500.0, y: 300.0, dy: -56.0 })
-    assert s.desk.stream.top() < bottom
+    assert s.desk.stream.top() < bottom - 1
 
     // 2. Slots
     s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
