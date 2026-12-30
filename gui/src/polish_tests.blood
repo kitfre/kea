@@ -42,7 +42,7 @@ priv fn polish_draw(state: RoomView, mut v: ui.View<Msg>) {
 }
 
 priv fn polish_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed, TermHostNoop } {
         on(mut state, move msg, mut cmds)
     }
     move cmds
@@ -344,13 +344,13 @@ test "polish: sidebar theme click persists via ThemePersist and syncs saved indi
     let x = rect.x + 4.0
     let y = rect.y + 4.0
     w.input_with(mut s, .Down { x, y }, polish_draw) { mut st, move msg, move cmds =>
-        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, ""), GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, ""), GuiPrefsStore.Noop, std.sys.Clock.Fixed, TermHostNoop } {
             on(mut st, move msg, mut cmds)
         }
         move cmds
     }
     w.input_with(mut s, .Up { x, y }, polish_draw) { mut st, move msg, move cmds =>
-        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, ""), GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, ""), GuiPrefsStore.Noop, std.sys.Clock.Fixed, TermHostNoop } {
             on(mut st, move msg, mut cmds)
         }
         move cmds
@@ -363,7 +363,7 @@ test "polish: sidebar theme click persists via ThemePersist and syncs saved indi
     // Failure path keeps preview active, does not overwrite saved index, and sets status notice
     let after_ok = s.desk.cfg.theme.saved
     let cmds = ui.Cmds.new<Msg>()
-    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, "disk full"), GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Capture(saved_ch, "disk full"), GuiPrefsStore.Noop, std.sys.Clock.Fixed, TermHostNoop } {
         on(mut s, .Theme, mut cmds)
     }
     assert s.desk.cfg.theme_cursor == (expected_next + 1) % s.desk.cfg.theme.entries.len()
@@ -420,7 +420,7 @@ layer Clipboard.Capture(copied: std.sync.Channel<str>): Clipboard {
 
 priv fn polish_input_clip(mut w: ui.Scene<Msg>, mut s: RoomView, clip_ch: std.sync.Channel<str>, ev: ui.Input) {
     w.input_with(mut s, ev, polish_draw) { mut st, move msg, move cmds =>
-        provide { Clipboard.Capture(clip_ch), FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } {
+        provide { Clipboard.Capture(clip_ch), FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed, TermHostNoop } {
             on(mut st, move msg, mut cmds)
         }
         move cmds

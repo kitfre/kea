@@ -69,7 +69,8 @@ blood build --release -o kea
 install -m 0755 ./kea ~/.local/bin/kea
 
 # Build and install the companion GPU GUI binary
-(cd gui && blood build -o kea-gui)
+./gui/term/build.sh
+(cd gui && blood build --release -o kea-gui)
 install -m 0755 ./gui/kea-gui ~/.local/bin/kea-gui
 
 # Launch the native GUI

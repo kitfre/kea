@@ -13,7 +13,7 @@ layer Clipboard.Live: Clipboard needs { ui.WindowHost } {
 // Linux emits EV_TEXT *or* EV_KEY. Host scalars and Commit arrive as
 // Text, whereas Scene.input_with's synthetic Char arrives as Key. Both
 // carry the typed scalar; never bind the same shortcuts via View.key.
-fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
+fn keyboard(move event: ui.InputEvent, term_focused: bool = false) -> ui.Reply<Msg> {
     let m = event.mods
     let mods = if m.opt { terminal.MOD_ALT } else { 0u8 }
     if m.cmd || m.ctrl { mods |= terminal.MOD_CTRL }
@@ -22,7 +22,8 @@ fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
             if text.is_empty() { return .Take }
             let ch = std.text.decode_char(text, 0)
             if ch.len != text.len() { return .Send(.Paste(move text)) }
-            if (m.cmd || m.ctrl) && !m.opt {
+            if m.shift && (m.cmd || m.ctrl) { mods |= terminal.MOD_SHIFT }
+            if !term_focused && (m.cmd || m.ctrl) && !m.opt {
                 if ch.c == '+' || ch.c == '=' { return .Send(.Zoom(1.0)) }
                 if ch.c == '-' || ch.c == '_' { return .Send(.Zoom(-1.0)) }
                 if ch.c == '0' { return .Send(.ZoomReset) }
@@ -40,9 +41,10 @@ fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
                 .Left => terminal.KEY_LEFT, .Right => terminal.KEY_RIGHT,
                 .Home => terminal.KEY_HOME, .End => terminal.KEY_END,
                 .PageUp => terminal.KEY_PAGE_UP, .PageDown => terminal.KEY_PAGE_DOWN,
+                .F { n } => if n >= 1u8 && n <= 12u8 { terminal.KEY_F1 + (n - 1u8).to_u32() } else { return .Pass },
                 _ => return .Pass,
             }
-            if (m.cmd || m.ctrl) && !m.opt {
+            if !term_focused && (m.cmd || m.ctrl) && !m.opt {
                 if code == 'v' || code == 'V' {
                     return if repeat { .Take } else { .Send(.Clipboard) }
                 }
@@ -59,8 +61,12 @@ fn keyboard(move event: ui.InputEvent) -> ui.Reply<Msg> {
 
 fn stroke(code: u32) -> Msg { .Key(tui.KeyEvent { code }) }
 
-fn RoomView.paste(mut s: RoomView, text: str) {
+fn RoomView.paste(mut s: RoomView, text: str) needs { kea_term.TerminalHost } {
     if text.is_empty() { return }
+    if s.term.open && s.term.focused && !s.is_covered() && s.context_menu.is_none() {
+        s.term_paste_text(text)
+        return
+    }
     // Desk.input owns all paste filtering, modal guards and mode transitions.
     let span = std.bytes.Span { off: 0, len: text.len().to_u32() }
     let intent = s.desk.input(.Paste { span }, text)
@@ -161,9 +167,46 @@ priv fn ctrl_c_copy_target(d: kea.Desk) -> Option<CopyTarget> {
     }
 }
 
-fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
+fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_term.TerminalHost } {
     if s.context_menu.is_some() && key.code == terminal.KEY_ESCAPE && key.kind == terminal.KEY_PRESS {
         s.context_menu = .None
+        return
+    }
+    if s.term.chord_open {
+        if key.kind != terminal.KEY_PRESS { return }
+        let no_ca = (key.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+        if key.code == terminal.KEY_ESCAPE {
+            s.term.chord_open = false
+            return
+        }
+        if no_ca {
+            if key.code == 'h' || key.code == 'H' {
+                s.open_or_switch_term(.Horizontal)
+                return
+            }
+            if key.code == 'v' || key.code == 'V' {
+                s.open_or_switch_term(.Vertical)
+                return
+            }
+            if key.code == 'f' || key.code == 'F' {
+                s.open_or_switch_term(.Float)
+                return
+            }
+            if key.code == 'x' || key.code == 'X' {
+                s.close_terminal()
+                return
+            }
+        }
+        return
+    }
+    if s.term.open && s.term.focused && !s.is_covered() && s.context_menu.is_none() {
+        s.term_key(key)
+        return
+    }
+    if key.kind == terminal.KEY_PRESS && key.code == 'T'
+        && (key.mods == 0 || key.mods == terminal.MOD_SHIFT)
+        && s.desk.mode is .Read && !s.is_covered() && s.context_menu.is_none() {
+        s.term.chord_open = true
         return
     }
     let copy = s.desk.stream.pick.selected()
@@ -218,17 +261,19 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
     } else { s.plan(intent) }
 }
 
-fn bind_keyboard(mut v: ui.View<Msg>, d: kea.Desk) {
+fn bind_keyboard(mut v: ui.View<Msg>, s: RoomView) {
+    let d = s.desk
+    let term_focused = s.term.open && s.term.focused && !s.is_covered() && s.context_menu.is_none()
     // on_click makes the root an admitted focus target even before the
     // first pointer event. Restore it after clicking any child control.
     v.on_click(.Ignore)
     v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
         if event.kind is .Wheel { dy, .. } { return .Send(.WheelAt(dy, event.rect.x + event.x)) }
         let plain = event.mods == ui.Mods {}
-        if d.mode is .PickModel && plain && !covered(d)
+        if !term_focused && d.mode is .PickModel && plain && !covered(d)
             && ((!d.ctx.models.confirm && event.kind is .Key { key: .Enter, repeat: false })
                 || (d.ctx.models.confirm && event.kind is .Text { text: "y" } | .Key { key: .Char { ch: 'y' }, repeat: false })) {
             .Pass
-        } else { keyboard(move event) }
+        } else { keyboard(move event, term_focused) }
     }
 }

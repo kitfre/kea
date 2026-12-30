@@ -27,6 +27,7 @@ priv fn rc_on_with(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
         ThemePersist.Noop,
         GuiPrefsStore.Noop,
         std.sys.Clock.Fixed,
+        TermHostNoop,
     } {
         on(mut state, move msg, mut cmds)
     }
@@ -191,7 +192,8 @@ test "right_click: Bucket 1 — code block, text selection, Peek, and composer m
     assert s.desk.mode is .Ask
     assert s.desk.ask.editor.text().contains("fn greet() -> i32 { 42 }")
 
-    // Esc back to Read
+    // Repaint to unmount closed modal context menu, then Esc back to Read
+    rc_paint(mut w, s, mut sh)
     rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
     assert s.desk.mode is .Read
 
@@ -249,6 +251,7 @@ test "right_click: Bucket 1 — code block, text selection, Peek, and composer m
     assert rc_find_exact(w, "Quick Ask about selection").is_some()
     rc_click_exact(mut w, mut s, "Quick Ask about selection", clip)
     assert s.desk.mode is .Ask && s.desk.ask.editor.text() == "beta"
+    rc_paint(mut w, s, mut sh)
     rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
     s.desk.stream.deselect()
 
@@ -582,7 +585,8 @@ test "right_click: Bucket 3 — Board bindings, Frictions, Notes, and REPL menus
     rc_click_exact(mut w, mut s, "Open / Inspect", clip)
     assert s.desk.notes.mode is .Edit
 
-    // Esc back to Cards and test Delete / Done routes through existing d keybind
+    // Repaint to unmount closed modal context menu, then Esc back to Cards
+    rc_paint(mut w, s, mut sh)
     rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
     assert s.desk.notes.mode is .Cards
     s.commands.clear()
@@ -650,6 +654,7 @@ test "right_click: Bucket 4 — Agent card (Checkpoint, inactive-only Remove pee
 
     rc_click_exact(mut w, mut s, "Checkpoint / Compact", clip)
     assert s.desk.compaction.inspector.is_some()
+    rc_paint(mut w, s, mut sh)
     rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
     assert s.desk.compaction.inspector.is_none()
 
@@ -673,6 +678,7 @@ test "right_click: Bucket 4 — Agent card (Checkpoint, inactive-only Remove pee
     rc_click_exact(mut w, mut s, "Remove peer", clip)
     assert s.desk.reset is .Some(p) && p.request.target is .Remove { session: "owl", .. }
     assert s.commands.is_empty()
+    rc_paint(mut w, s, mut sh)
     rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
     assert s.desk.reset.is_none()
     s.desk.mode = .Read
@@ -714,4 +720,89 @@ test "right_click: Bucket 4 — Agent card (Checkpoint, inactive-only Remove pee
     rc_paint(mut w, s, mut sh)
     rc_click_exact(mut w, mut s, "↗ Pop out room", clip)
     assert s.pinned_rooms.len() == 1
+}
+
+priv fn rc_host_ev(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.engine.HostEvent,
+                   clip: std.sync.Channel<str>, paste_text: str = "") {
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut s, rc_draw) { mut st, move msg, move cmds =>
+        rc_on_with(mut st, move msg, move cmds, clip, paste_text)
+    }
+}
+
+test "right_click: full EV_DOWN(Right) -> EV_UP(Right) -> EV_MOVE -> EV_DOWN(Left) -> EV_UP(Left) copies selection cleanly" {
+    let s = rc_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    rc_paint(mut w, s, mut sh)
+    rc_step(mut w, mut s, .Focus { id: ui.key("kea") }, clip)
+
+    // Double-click "beta" to establish a stream text selection.
+    let .Some(msg_i) = rc_find(w, "Alpha beta gamma") else { assert false; return }
+    let msgr = w.slab.laid.target[msg_i]
+    let wx = msgr.x + s.cell * 8.0
+    let wy = msgr.y + msgr.h * 0.5
+    s.now += 500_000_000
+    rc_step(mut w, mut s, .Down { x: wx, y: wy }, clip)
+    rc_step(mut w, mut s, .Up { x: wx, y: wy }, clip)
+    s.now += 100_000_000
+    rc_step(mut w, mut s, .Down { x: wx, y: wy }, clip)
+    rc_step(mut w, mut s, .Up { x: wx, y: wy }, clip)
+    assert s.has_selection() && s.selected_text() == "beta"
+    rc_paint(mut w, s, mut sh)
+
+    // Full native right-click: EV_DOWN(Right) then EV_UP(Right).
+    let right_mods = 1u32 << ui.engine.BUTTON_SHIFT
+    rc_host_ev(mut w, mut s, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods: right_mods,
+        a: (wx * 16.0).to_i32(),
+        b: (wy * 16.0).to_i32(),
+        t_ns: 10u64,
+    }, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .Selection { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+
+    rc_host_ev(mut w, mut s, ui.engine.HostEvent {
+        kind: ui.engine.EV_UP,
+        mods: right_mods,
+        a: (wx * 16.0).to_i32(),
+        b: (wy * 16.0).to_i32(),
+        t_ns: 20u64,
+    }, clip)
+    // Single right-click release MUST leave the context menu open!
+    assert s.context_menu is .Some(ContextMenuState { target: .Selection { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+
+    // Move to "Copy selection" and perform EV_DOWN(Left) -> EV_UP(Left).
+    let .Some(copy_i) = rc_find_exact(w, "Copy selection") else { assert false; return }
+    let cr = w.slab.laid.target[copy_i]
+    let cx = cr.x + cr.w * 0.5
+    let cy = cr.y + cr.h * 0.5
+    rc_host_ev(mut w, mut s, ui.engine.HostEvent {
+        kind: ui.engine.EV_MOVE,
+        mods: 0u32,
+        a: (cx * 16.0).to_i32(),
+        b: (cy * 16.0).to_i32(),
+        t_ns: 30u64,
+    }, clip)
+    rc_host_ev(mut w, mut s, ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods: 0u32,
+        a: (cx * 16.0).to_i32(),
+        b: (cy * 16.0).to_i32(),
+        t_ns: 40u64,
+    }, clip)
+    rc_host_ev(mut w, mut s, ui.engine.HostEvent {
+        kind: ui.engine.EV_UP,
+        mods: 0u32,
+        a: (cx * 16.0).to_i32(),
+        b: (cy * 16.0).to_i32(),
+        t_ns: 50u64,
+    }, clip)
+    assert s.context_menu.is_none()
+    assert clip.try_recv() == .Ok("beta")
 }

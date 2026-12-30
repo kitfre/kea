@@ -1,0 +1,615 @@
+namespace kea_gui
+
+struct ScriptedTermState {
+    next_handle: i64 = 100,
+    opens: Vec<kea_term.TermConfig> = [],
+    writes: Vec<(i64, str)> = [],
+    resizes: Vec<(i64, u16, u16)> = [],
+    scrolls: Vec<(i64, i32)> = [],
+    scroll_bottoms: Vec<i64> = [],
+    closes: Vec<i64> = [],
+    snap: kea_term.TermSnapshot = kea_term.TermSnapshot {},
+}
+
+layer ScriptedTermHost(state: std.sync.Mutex<ScriptedTermState>): kea_term.TerminalHost {
+    fn open(config: kea_term.TermConfig) -> i64 fails { kea_term.TermFault } {
+        state.with { mut st =>
+            st.next_handle += 1
+            let h = st.next_handle
+            st.opens.push(kea_term.TermConfig {
+                cwd: config.cwd.clone(),
+                shell: config.shell.clone(),
+                args: config.args.clone(),
+                cols: config.cols,
+                rows: config.rows,
+                scrollback: config.scrollback,
+            })
+            st.snap.cols = config.cols
+            st.snap.rows = config.rows
+            st.snap.gen += 1
+            h
+        }
+    }
+    fn write(handle: i64, bytes: [u8]) fails { kea_term.TermFault } {
+        let text = std.text.from_utf8_lossy(bytes)
+        state.with { mut st =>
+            st.writes.push((handle, move text))
+            st.snap.gen += 1
+        }
+    }
+    fn resize(handle: i64, cols: u16, rows: u16) fails { kea_term.TermFault } {
+        state.with { mut st =>
+            st.resizes.push((handle, cols, rows))
+            st.snap.cols = cols
+            st.snap.rows = rows
+            st.snap.gen += 1
+        }
+    }
+    fn scroll(handle: i64, delta: i32) fails { kea_term.TermFault } {
+        state.with { mut st =>
+            st.scrolls.push((handle, delta))
+            let cur = st.snap.display_offset.to_i64() + delta.to_i64()
+            st.snap.display_offset = std.num.clamp(cur, 0i64, 500i64).to_u32()
+            st.snap.gen += 1
+        }
+    }
+    fn scroll_bottom(handle: i64) fails { kea_term.TermFault } {
+        state.with { mut st =>
+            st.scroll_bottoms.push(handle)
+            st.snap.display_offset = 0
+            st.snap.gen += 1
+        }
+    }
+    fn snapshot(_handle: i64, since_gen: u64) -> Option<kea_term.TermSnapshot> fails { kea_term.TermFault } {
+        state.with { st =>
+            if st.snap.gen == since_gen { .None } else { .Some(st.snap.clone()) }
+        }
+    }
+    fn wait_change(_handle: i64, since_gen: u64, _timeout_ms: u32) -> bool fails { kea_term.TermFault } {
+        state.with { st => st.snap.gen != since_gen }
+    }
+    fn close(handle: i64) {
+        state.with { mut st => st.closes.push(handle) }
+    }
+}
+
+priv fn term_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn term_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, term_draw)
+}
+
+priv fn term_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
+                host: std.sync.Mutex<ScriptedTermState>,
+                clip: std.sync.Channel<str>, paste_text: str,
+                prefs_ch: std.sync.Channel<GuiPrefs>) -> ui.Cmds<Msg> {
+    provide {
+        Clipboard.RcMock(paste_text, clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Capture(prefs_ch, ""),
+        std.sys.Clock.Fixed,
+        ScriptedTermHost(host),
+    } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn term_step(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input,
+                  host: std.sync.Mutex<ScriptedTermState>,
+                  clip: std.sync.Channel<str>, paste_text: str,
+                  prefs_ch: std.sync.Channel<GuiPrefs>) {
+    w.input_with(mut s, ev, term_draw) { mut st, move msg, move cmds =>
+        term_on(mut st, move msg, move cmds, host, clip, paste_text, prefs_ch)
+    }
+}
+
+priv fn term_dispatch(mut s: RoomView, move msg: Msg,
+                      host: std.sync.Mutex<ScriptedTermState>,
+                      clip: std.sync.Channel<str>, paste_text: str,
+                      prefs_ch: std.sync.Channel<GuiPrefs>) {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = term_on(mut s, move msg, move cmds, host, clip, paste_text, prefs_ch)
+}
+
+priv fn term_right_click(mut w: ui.Scene<Msg>, mut s: RoomView, x: f32, y: f32, t_ns: u64,
+                         host: std.sync.Mutex<ScriptedTermState>,
+                         clip: std.sync.Channel<str>, paste_text: str,
+                         prefs_ch: std.sync.Channel<GuiPrefs>) {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods: 1u32 << ui.engine.BUTTON_SHIFT,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns,
+    }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut s, term_draw) { mut st, move msg, move cmds =>
+        term_on(mut st, move msg, move cmds, host, clip, paste_text, prefs_ch)
+    }
+}
+
+priv fn term_find(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn term_find_exact(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn term_rect_of(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == id { return .Some(w.slab.laid.target[i]) }
+    }
+    .None
+}
+
+priv fn term_click_exact(mut w: ui.Scene<Msg>, mut s: RoomView, label_text: str,
+                         host: std.sync.Mutex<ScriptedTermState>,
+                         clip: std.sync.Channel<str>, paste_text: str,
+                         prefs_ch: std.sync.Channel<GuiPrefs>) {
+    let .Some(i) = term_find_exact(w, label_text) else { assert false; return }
+    let r = w.slab.laid.target[i]
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    term_step(mut w, mut s, .Down { x: cx, y: cy }, host, clip, paste_text, prefs_ch)
+    term_step(mut w, mut s, .Up { x: cx, y: cy }, host, clip, paste_text, prefs_ch)
+}
+
+priv fn sample_snap() -> kea_term.TermSnapshot {
+    kea_term.TermSnapshot {
+        gen: 1,
+        cols: 80,
+        rows: 10,
+        cursor_col: 6,
+        cursor_row: 0,
+        cursor_visible: true,
+        title: "demo-sh",
+        display_offset: 0,
+        history_size: 40,
+        exited: false,
+        exit_code: .None,
+        lines: [
+            kea_term.TermRow {
+                runs: [
+                    kea_term.TermRun { text: "hello ", fg: .Named(2), bg: .Default, flags: kea_term.FLAG_BOLD },
+                    kea_term.TermRun { text: "world", fg: .Indexed(208), bg: .Rgb(16, 24, 32), flags: kea_term.FLAG_INVERSE },
+                ],
+            },
+            kea_term.TermRow {
+                runs: [
+                    kea_term.TermRun { text: "second line", fg: .Named(4), bg: .Default, flags: kea_term.FLAG_DIM | kea_term.FLAG_UNDERLINE },
+                    kea_term.TermRun { text: " secret", fg: .Default, bg: .Default, flags: kea_term.FLAG_HIDDEN },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn term_room() -> RoomView {
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [
+            kea.Message { seq: 1, sender: "bee", author: "bee", ms: 1000, body: "Alpha beta gamma" },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.default_cwd = "/workspace/fallback"
+    d.home = "/home/demo"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+    ], "h")
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 800.0 }, now: 1_000_000_000 }
+    s.layout()
+    move s
+}
+
+test "term: T leader chord, Esc cancel, non-destructive layout switching (h/v/f), close (x), auto-cwd & Notes guard" {
+    let s = term_room()
+    let host = std.sync.Mutex.new(ScriptedTermState { snap: sample_snap() })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Focus { id: ui.key("kea") }, host, clip, "", prefs_ch)
+
+    // Auto-cwd resolution order: room workspace -> project_dir -> home -> "/".
+    assert s.resolve_term_cwd() == "/workspace/demo"
+    assert s.resolve_term_cwd("/workspace/custom") == "/workspace/custom"
+    let no_ws = term_room()
+    no_ws.desk.room = .None
+    assert no_ws.resolve_term_cwd() == "/workspace/fallback"
+    no_ws.desk.default_cwd = ""
+    assert no_ws.resolve_term_cwd() == "/home/demo"
+    no_ws.desk.home = ""
+    assert no_ws.resolve_term_cwd() == "/"
+
+    // T in Notes mode must NOT open terminal chord.
+    s.desk.mode = .Notes
+    term_dispatch(mut s, .Key(tui.KeyEvent { code: 'T', mods: terminal.MOD_SHIFT }), host, clip, "", prefs_ch)
+    assert !s.term.chord_open
+    s.desk.mode = .Read
+    s.layout()
+
+    // T in Read mode opens chord overlay; Esc cancels without spawning PTY.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "", prefs_ch)
+    assert s.term.chord_open && !s.term.open
+    term_paint(mut w, s, mut sh)
+    assert term_find(w, "Terminal:").is_some()
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert !s.term.chord_open && !s.term.open
+    assert host.with { st => st.opens.is_empty() }
+
+    // T -> h opens Horizontal split in room's workspace cwd.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "", prefs_ch)
+    assert s.term.chord_open
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'h' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert !s.term.chord_open && s.term.open && s.term.focused
+    assert s.term.layout is .Horizontal
+    let h1 = s.term.handle
+    assert h1 == 101
+    assert host.with { st => st.opens.len() == 1 && st.opens[0].cwd == "/workspace/demo" }
+
+    // Alt+Esc unfocuses, then T -> v switches to Vertical NON-DESTRUCTIVELY (same handle + resize).
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    assert !s.term.focused
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'v' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert s.term.open && s.term.focused && s.term.layout is .Vertical
+    assert s.term.handle == h1
+    assert host.with { st => st.opens.len() == 1 && !st.resizes.is_empty() && st.resizes[0].0 == h1 }
+
+    // Click 'f' pill in terminal header -> switches to Float NON-DESTRUCTIVELY (same handle + resize).
+    let resizes_before = host.with { st => st.resizes.len() }
+    term_paint(mut w, s, mut sh)
+    term_click_exact(mut w, mut s, "f", host, clip, "", prefs_ch)
+    assert s.term.open && s.term.focused && s.term.layout is .Float
+    assert s.term.handle == h1
+    assert host.with { st => st.opens.len() == 1 && st.resizes.len() > resizes_before }
+
+    // Alt+Esc unfocuses, then T -> x closes the live handle cleanly.
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'x' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert !s.term.open && !s.term.focused && s.term.handle == 0
+    assert host.with { st => st.closes == [h1] }
+}
+
+test "term: focused keyboard routing (Esc, Ctrl+C, Ctrl+V, arrows, F1, UTF-8), Alt+Esc & chat click unfocus" {
+    let s = term_room()
+    let snap = sample_snap()
+    snap.display_offset = 5
+    let host = std.sync.Mutex.new(ScriptedTermState { snap })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Focus { id: ui.key("kea") }, host, clip, "pasted", prefs_ch)
+
+    // Open horizontal terminal (focused).
+    term_dispatch(mut s, .TermSetLayout(.Horizontal), host, clip, "pasted", prefs_ch)
+    assert s.term.open && s.term.focused
+    term_paint(mut w, s, mut sh)
+
+    // Typing room shortcuts q, i, a, T goes straight to PTY, never triggers quit/write/context/chord!
+    // Also auto-snaps scroll_bottom because display_offset was 5.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'q' }, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'a' }, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "pasted", prefs_ch)
+    assert !s.quit && s.desk.mode is .Read && !s.term.chord_open && s.term.focused
+    assert host.with { st => st.scroll_bottoms == [101] }
+
+    // Bare Esc, Ctrl+C, Ctrl+V (without Shift), Up arrow, F1, UTF-8 text -> all encoded to PTY!
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'v' }, mods: ui.Mods { ctrl: true } }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Up, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .F { n: 1 }, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 0x00E9 }, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    assert s.term.focused && !s.quit
+    let written = host.with { st =>
+        let out = ""
+        for p in st.writes { out.push(p.1) }
+        move out
+    }
+    assert written == "qiaT\x1b\x03\x16\x1b[A\x1bOPé"
+
+    // Alt+Esc immediately unfocuses back to Kea room Read mode without writing to PTY.
+    let n_before = host.with { st => st.writes.len() }
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "pasted", prefs_ch)
+    assert !s.term.focused
+    assert host.with { st => st.writes.len() == n_before }
+
+    // Room shortcut 'i' now enters Write mode!
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    assert s.desk.mode is .Write
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, host, clip, "pasted", prefs_ch)
+    assert s.desk.mode is .Read
+
+    // Clicking inside terminal body refocuses it; clicking chat stream unfocuses it!
+    term_paint(mut w, s, mut sh)
+    let body_id = ui.key("kea").child("workspace").child("center").child("term-pane").child("term-body")
+    let .Some(br) = term_rect_of(w, body_id) else { assert false; return }
+    term_step(mut w, mut s, .Down { x: br.x + 20.0, y: br.y + 12.0 }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Up { x: br.x + 20.0, y: br.y + 12.0 }, host, clip, "pasted", prefs_ch)
+    assert s.term.focused
+
+    term_paint(mut w, s, mut sh)
+    let .Some(msg_i) = term_find(w, "Alpha beta gamma") else { assert false; return }
+    let mr = w.slab.laid.target[msg_i]
+    term_step(mut w, mut s, .Down { x: mr.x + 12.0, y: mr.y + 6.0 }, host, clip, "pasted", prefs_ch)
+    term_step(mut w, mut s, .Up { x: mr.x + 12.0, y: mr.y + 6.0 }, host, clip, "pasted", prefs_ch)
+    assert !s.term.focused
+}
+
+test "term: floating drag & resize clamping, H/V splitters, and GuiPrefs term_h/term_w persistence" {
+    // Legacy prefs JSON without term_h/term_w decodes cleanly with defaults.
+    let legacy = "{\"font_size\":14.0,\"density\":\"Comfortable\",\"motion\":\"Full\",\"left_width\":244.0,\"right_width\":278.0,\"peek_ratio\":0.45,\"inline_images\":true,\"smooth_scroll\":true}"
+    let parsed = GuiPrefs.from_json(legacy)
+    assert parsed is .Ok(p) && p.term_h == TERM_H_DEFAULT && p.term_w == TERM_W_DEFAULT
+
+    let s = term_room()
+    let host = std.sync.Mutex.new(ScriptedTermState { snap: sample_snap() })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    // Horizontal splitter drag resizes term_h, persists prefs, and resizes PTY.
+    term_dispatch(mut s, .TermSetLayout(.Horizontal), host, clip, "", prefs_ch)
+    let h0 = s.prefs.term_h
+    term_dispatch(mut s, .PaneDrag(.TermH, .Start, 0.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .PaneDrag(.TermH, .Move, -100.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .PaneDrag(.TermH, .End, -100.0), host, clip, "", prefs_ch)
+    assert s.prefs.term_h > h0
+    let saved_h = prefs_ch.try_recv()
+    assert saved_h is .Ok(p) && p.term_h == s.prefs.term_h
+    assert host.with { st => !st.resizes.is_empty() }
+
+    // Vertical splitter drag resizes term_w, persists prefs, and resizes PTY.
+    term_dispatch(mut s, .TermSetLayout(.Vertical), host, clip, "", prefs_ch)
+    let w0 = s.prefs.term_w
+    let r_before = host.with { st => st.resizes.len() }
+    term_dispatch(mut s, .PaneDrag(.TermV, .Start, 0.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .PaneDrag(.TermV, .Move, -120.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .PaneDrag(.TermV, .End, -120.0), host, clip, "", prefs_ch)
+    assert s.prefs.term_w > w0
+    let saved_w = prefs_ch.try_recv()
+    assert saved_w is .Ok(p) && p.term_w == s.prefs.term_w
+    assert host.with { st => st.resizes.len() > r_before }
+
+    // Floating move & resize clamp cleanly inside window bounds.
+    term_dispatch(mut s, .TermSetLayout(.Float), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(false, .Start, 0.0, 0.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(false, .Move, 5000.0, 5000.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(false, .End, 5000.0, 5000.0), host, clip, "", prefs_ch)
+    assert s.term.float_x + s.term.float_w <= s.size.w - TERM_FLOAT_MARGIN + 0.1
+    assert s.term.float_y + s.term.float_h <= s.size.h - TERM_FLOAT_MARGIN + 0.1
+
+    term_dispatch(mut s, .TermFloatDrag(false, .Start, 0.0, 0.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(false, .Move, -5000.0, -5000.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(false, .End, -5000.0, -5000.0), host, clip, "", prefs_ch)
+    assert s.term.float_x >= TERM_FLOAT_MARGIN - 0.1 && s.term.float_y >= TERM_FLOAT_MARGIN - 0.1
+
+    // Resize grip shrinks down to min size and clamps max inside window.
+    let r_float_before = host.with { st => st.resizes.len() }
+    term_dispatch(mut s, .TermFloatDrag(true, .Start, 0.0, 0.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(true, .Move, -2000.0, -2000.0), host, clip, "", prefs_ch)
+    term_dispatch(mut s, .TermFloatDrag(true, .End, -2000.0, -2000.0), host, clip, "", prefs_ch)
+    assert s.term.float_w == TERM_FLOAT_MIN_W && s.term.float_h == TERM_FLOAT_MIN_H
+    assert host.with { st => st.resizes.len() > r_float_before }
+}
+
+test "term: ANSI colors & cursor rendering, wheel scrollback, drag selection + Ctrl+Shift+C/V, Restart, and right-click actions" {
+    let s = term_room()
+    let host = std.sync.Mutex.new(ScriptedTermState { snap: sample_snap() })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    // Color mapping checks (dark & light themes, Named, Indexed cube + grayscale, RGB).
+    let dark = s.desk.cfg.active_theme_colors()
+    assert term_color(.Default, true, dark) == dark.ink
+    assert term_color(.Default, false, dark) == dark.base
+    assert term_color(.Named(2), true, dark) == dark.mint
+    assert term_color(.Indexed(196), true, dark) == ui.tokens.PackedColor.hex(0xFF0000)
+    assert term_color(.Indexed(232), true, dark) == ui.tokens.PackedColor.hex(0x080808)
+    assert term_color(.Rgb(10, 20, 30), true, dark) == ui.tokens.PackedColor.hex(0x0A141E)
+    // Light theme harmonizes Named(0) -> ink and Named(15) -> base.
+    let light = kea.ThemeColors { light: true, ..dark }
+    assert term_color(.Named(0), true, light) == light.ink
+    assert term_color(.Named(15), true, light) == light.base
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Focus { id: ui.key("kea") }, host, clip, "echo hi\n", prefs_ch)
+
+    // Open terminal -> renders title, ANSI runs, and cursor rect.
+    term_dispatch(mut s, .TermSetLayout(.Horizontal), host, clip, "echo hi\n", prefs_ch)
+    term_paint(mut w, s, mut sh)
+    assert term_find(w, "demo-sh").is_some()
+    assert term_find(w, "hello ").is_some()
+    assert term_find(w, "world").is_some()
+    assert term_find(w, "Alt+Esc unfocus").is_some()
+    let cursor_id = ui.key("kea").child("workspace").child("center").child("term-pane").child("term-body").child("term-cursor-layer").child("term-cursor")
+    assert term_rect_of(w, cursor_id).is_some()
+
+    // Wheel up over terminal body -> calls TerminalHost.scroll(+delta), displays ↑N badge; clicking ↑N calls scroll_bottom.
+    let body_id = ui.key("kea").child("workspace").child("center").child("term-pane").child("term-body")
+    let .Some(br) = term_rect_of(w, body_id) else { assert false; return }
+    term_step(mut w, mut s, .Wheel { x: br.x + 20.0, y: br.y + 16.0, dy: -60.0 }, host, clip, "echo hi\n", prefs_ch)
+    assert s.term.snap.display_offset > 0
+    assert host.with { st => !st.scrolls.is_empty() && st.scrolls[0].1 > 0 }
+    term_paint(mut w, s, mut sh)
+    let badge_lbl = "↑${s.term.snap.display_offset}"
+    assert term_find_exact(w, badge_lbl).is_some()
+    term_click_exact(mut w, mut s, badge_lbl, host, clip, "echo hi\n", prefs_ch)
+    assert s.term.snap.display_offset == 0
+    assert host.with { st => !st.scroll_bottoms.is_empty() }
+
+    // Drag-selection across "world" (columns 6..11 on row 0) -> Ctrl+Shift+C copies "world"; Ctrl+Shift+V pastes clipboard.
+    term_paint(mut w, s, mut sh)
+    let .Some(br2) = term_rect_of(w, body_id) else { assert false; return }
+    let sx0 = br2.x + TERM_BODY_PAD_X + 6.0 * s.cell + 1.0
+    let sx1 = br2.x + TERM_BODY_PAD_X + 11.0 * s.cell + 1.0
+    let sy = br2.y + TERM_BODY_PAD_Y + 4.0
+    term_step(mut w, mut s, .Down { x: sx0, y: sy }, host, clip, "echo hi\n", prefs_ch)
+    term_step(mut w, mut s, .Move { x: sx1, y: sy }, host, clip, "echo hi\n", prefs_ch)
+    term_step(mut w, mut s, .Up { x: sx1, y: sy }, host, clip, "echo hi\n", prefs_ch)
+    assert s.term_selected_text() == "world"
+
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'C' }, mods: ui.Mods { ctrl: true, shift: true } }, host, clip, "echo hi\n", prefs_ch)
+    assert clip.try_recv() == .Ok("world")
+
+    // Right-click terminal body -> Quote selection to room!
+    term_paint(mut w, s, mut sh)
+    term_right_click(mut w, mut s, sx0 + 4.0, sy, 10u64, host, clip, "echo hi\n", prefs_ch)
+    assert s.context_menu is .Some(ContextMenuState { target: .Terminal { .. }, .. })
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "Copy selection").is_some()
+    assert term_find_exact(w, "Quote selection to room").is_some()
+    assert term_find_exact(w, "Quick Ask about selection").is_some()
+    term_click_exact(mut w, mut s, "Quote selection to room", host, clip, "echo hi\n", prefs_ch)
+    assert !s.term.focused && s.desk.mode is .Write
+    assert s.desk.draft.text().contains("> world")
+
+    // Return to Read, re-select "hello", right-click -> Quick Ask about selection!
+    s.desk.draft.clear()
+    s.desk.mode = .Read
+    s.layout()
+    term_paint(mut w, s, mut sh)
+    let hx0 = br2.x + TERM_BODY_PAD_X + 1.0
+    let hx1 = br2.x + TERM_BODY_PAD_X + 5.0 * s.cell + 1.0
+    term_step(mut w, mut s, .Down { x: hx0, y: sy }, host, clip, "echo hi\n", prefs_ch)
+    term_step(mut w, mut s, .Move { x: hx1, y: sy }, host, clip, "echo hi\n", prefs_ch)
+    term_step(mut w, mut s, .Up { x: hx1, y: sy }, host, clip, "echo hi\n", prefs_ch)
+    assert s.term_selected_text() == "hello"
+    term_paint(mut w, s, mut sh)
+    term_right_click(mut w, mut s, hx0 + 4.0, sy, 20u64, host, clip, "echo hi\n", prefs_ch)
+    term_paint(mut w, s, mut sh)
+    term_click_exact(mut w, mut s, "Quick Ask about selection", host, clip, "echo hi\n", prefs_ch)
+    assert !s.term.focused && s.desk.mode is .Ask && s.desk.ask.editor.text() == "hello"
+
+    // Close Quick Ask via Esc, return to Read, focus terminal, Ctrl+Shift+V pastes clipboard to PTY; Ctrl+Shift+C with no selection copies visible text!
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, host, clip, "echo hi\n", prefs_ch)
+    assert s.desk.mode is .Read
+    s.term.focused = true
+    s.term.sel = .None
+    s.layout()
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'V' }, mods: ui.Mods { ctrl: true, shift: true } }, host, clip, "echo hi\n", prefs_ch)
+    assert host.with { st => !st.writes.is_empty() && st.writes[st.writes.len() - 1].1 == "echo hi\n" }
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'C' }, mods: ui.Mods { ctrl: true, shift: true } }, host, clip, "echo hi\n", prefs_ch)
+    let copied_vis = clip.try_recv()
+    assert copied_vis is .Ok(v) && v.contains("hello world")
+
+    // Exited badge + Restart button closes old handle and spawns a fresh handle.
+    host.with { mut st =>
+        st.snap.exited = true
+        st.snap.exit_code = .Some(1)
+        st.snap.gen += 1
+    }
+    term_dispatch(mut s, .TermPoll, host, clip, "echo hi\n", prefs_ch)
+    assert s.term.snap.exited
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "exited 1").is_some()
+    assert term_find_exact(w, "Restart").is_some()
+    host.with { mut st =>
+        st.snap.exited = false
+        st.snap.exit_code = .None
+    }
+    term_click_exact(mut w, mut s, "Restart", host, clip, "echo hi\n", prefs_ch)
+    assert s.term.handle == 102 && !s.term.snap.exited
+    assert host.with { st => st.closes == [101] && st.opens.len() == 2 }
+
+    // Open Terminal here from RoomHeader, WorkspacePill, Slot, and Repo context menus!
+    term_dispatch(mut s, .TermClose, host, clip, "", prefs_ch)
+    term_paint(mut w, s, mut sh)
+    let ws_id = ui.key("kea").child("workspace").child("center").child("header").child("ws-pill")
+    let .Some(wsr) = term_rect_of(w, ws_id) else { assert false; return }
+    term_right_click(mut w, mut s, wsr.x + 12.0, wsr.y + 6.0, 30u64, host, clip, "", prefs_ch)
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "Open Terminal here").is_some()
+    term_click_exact(mut w, mut s, "Open Terminal here", host, clip, "", prefs_ch)
+    assert s.term.open && s.term.cwd == "/workspace/demo"
+
+    // Slot & Repo "Open Terminal here" opens in the slot's / repo's exact path!
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    s.desk.mode = .Slots
+    s.desk.pool.panel = .List
+    s.layout()
+    term_paint(mut w, s, mut sh)
+    let .Some(sl_i) = term_find(w, "slot-2") else { assert false; return }
+    let slr = w.slab.laid.target[sl_i]
+    term_right_click(mut w, mut s, slr.x + 16.0, slr.y + 6.0, 40u64, host, clip, "", prefs_ch)
+    assert s.context_menu is .Some(ContextMenuState { target: .Slot { .. }, .. })
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "Open Terminal here").is_some()
+    let expected_slot_path = s.desk.pool.snapshot.repos[0].slots[1].path.clone()
+    term_click_exact(mut w, mut s, "Open Terminal here", host, clip, "", prefs_ch)
+    assert s.term.open && s.term.cwd == expected_slot_path && s.desk.mode is .Read
+
+    // RoomHeader "Open Terminal here" opens in room's workspace path!
+    term_dispatch(mut s, .TermClose, host, clip, "", prefs_ch)
+    term_paint(mut w, s, mut sh)
+    let hdr_id = ui.key("kea").child("workspace").child("center").child("header")
+    let .Some(hr) = term_rect_of(w, hdr_id) else { assert false; return }
+    term_right_click(mut w, mut s, hr.x + 20.0, hr.y + 12.0, 45u64, host, clip, "", prefs_ch)
+    assert s.context_menu is .Some(ContextMenuState { target: .RoomHeader { .. }, .. })
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "Open Terminal here").is_some()
+    term_click_exact(mut w, mut s, "Open Terminal here", host, clip, "", prefs_ch)
+    assert s.term.open && s.term.cwd == "/workspace/demo"
+
+    // Repo "Open Terminal here" opens in the repo's exact path!
+    s.desk.mode = .Slots
+    s.desk.pool.panel = .List
+    s.layout()
+    term_paint(mut w, s, mut sh)
+    let .Some(rp_i) = term_find(w, "demo") else { assert false; return }
+    let rpr = w.slab.laid.target[rp_i]
+    term_right_click(mut w, mut s, rpr.x + 16.0, rpr.y + 6.0, 50u64, host, clip, "", prefs_ch)
+    assert s.context_menu is .Some(ContextMenuState { target: .Repo { .. }, .. })
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "Open Terminal here").is_some()
+    term_click_exact(mut w, mut s, "Open Terminal here", host, clip, "", prefs_ch)
+    assert s.term.open && s.term.cwd == "/workspace/demo" && s.desk.mode is .Read
+}

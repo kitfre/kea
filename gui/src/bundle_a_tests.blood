@@ -69,6 +69,7 @@ priv fn ba_on_with(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
         ThemePersist.Noop,
         GuiPrefsStore.Capture(saved, ""),
         std.sys.Clock.Fixed,
+        TermHostNoop,
     } {
         on(mut state, move msg, mut cmds)
     }
@@ -445,6 +446,7 @@ test "bundle_a: right-click context menus open on Channel, Agent, Chat, Slot/Rep
         assert s.context_menu.is_none()
         assert s.desk.mode is .Context
         assert s.desk.ctx.in_history
+        ba_paint(mut w, s, mut sh)
 
         // Return to Read mode & right-click Chat message -> Quote in Composer
         ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
@@ -535,7 +537,7 @@ priv fn ba_paint_cursor_test(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.F
     // Hub subchannel container registers spring_size when Full motion
     assert !decl_dark.sprung.is_empty()
     // Context menu card uses Squircle + dark shadow (0.24) + fade_enter
-    let menu_card_id = ui.key("kea").child("ctx-menu-scrim").child("ctx-menu-card-0")
+    let menu_card_id = ui.key("kea").child("ctx-menu-scrim").child("ctx-menu-pos").child("ctx-menu-card-0")
     let found_dark_card = false
     for i in 0..decl_dark.id.len() {
         if decl_dark.id[i] == menu_card_id {

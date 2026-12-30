@@ -7,7 +7,7 @@ const HEADER: f32 = 54.0
 const DOUBLE_CLICK_NS: u64 = 400_000_000
 
 @derive(Copy, Eq)
-enum PaneSplitter { Left, Right, Peek }
+enum PaneSplitter { Left, Right, Peek, TermH, TermV }
 
 service ThemePersist default ThemePersist.Noop {
     fn save(id: str) -> Result<(), str>
@@ -78,6 +78,7 @@ struct RoomView {
     usage_hover_sig: u64 = 0
     media: MediaCache = MediaCache {}
     voice_levels: Vec<f32> = []
+    term: TermState = TermState {}
     resume_feed: bool = false
     replies_ready: bool = false
     quit: bool = false
@@ -116,6 +117,9 @@ enum Msg {
     UsageHoverSeries(Option<u64>),
     UsageLeaveSeries(u64),
     UsageTogglePinSeries(u64),
+    TermPoll, TermFocus, TermSetLayout(TermLayout), TermClose, TermRestart, TermChordCancel,
+    TermScrollBottom, TermWheel(f32), TermMouse(u8, f32, f32, u32), TermCancelPick,
+    TermRightClick(f32, f32), TermFloatDrag(bool, ui.DragKind, f32, f32),
     ResumeFeed, Replies,
 }
 
@@ -246,10 +250,12 @@ priv fn RoomView.open_channel_by_id(mut s: RoomView, id: str) -> bool {
     false
 }
 
-priv fn RoomView.focus_composer_and_insert(mut s: RoomView, text: str) needs { Clipboard } {
+priv fn RoomView.focus_composer_and_insert(mut s: RoomView, text: str) needs { Clipboard, kea_term.TerminalHost } {
     if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.approval.is_some() || s.desk.voice.recording() {
         return
     }
+    s.term.focused = false
+    s.term.chord_open = false
     if s.desk.peek_visible() {
         if !s.desk.peek_split(s.desk.cols) { s.desk.peek.close() }
         else { s.desk.peek.focused = false }
@@ -266,6 +272,8 @@ priv fn RoomView.open_quick_ask_prefilled(mut s: RoomView, move text: str) {
         || s.desk.approval.is_some() || s.desk.voice.recording() {
         return
     }
+    s.term.focused = false
+    s.term.chord_open = false
     if s.desk.peek.open { s.desk.peek.close() }
     let intent = s.desk.open_ask()
     s.desk.ask.editor.set_text(move text)
@@ -317,6 +325,7 @@ fn RoomView.layout(mut s: RoomView) {
             s.clear_hover()
         }
         s.sync_hover_state()
+        s.layout_term()
         match stage {
             .BookPage => { book_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
             .ConfigPage => { config_full_layout(mut s); s.agents.clear(); s.layout_popouts(); return }
@@ -349,14 +358,16 @@ fn RoomView.layout(mut s: RoomView) {
             }
         }
         let (left_w, right_w, _) = s.pane_widths()
-        let width = s.size.w - (if s.left { left_w + SPLITTER_W } else { 0.0 }) - (if s.context { right_w + SPLITTER_W } else { 0.0 })
+        let term_v_w = if s.term.open && s.term.layout is .Vertical { term_split_w(s) + SPLITTER_W } else { 0.0 }
+        let term_h_h = if s.term.open && s.term.layout is .Horizontal { term_split_h(s) + SPLITTER_W } else { 0.0 }
+        let width = std.num.max(160.0f32, s.size.w - (if s.left { left_w + SPLITTER_W } else { 0.0 }) - (if s.context { right_w + SPLITTER_W } else { 0.0 }) - term_v_w)
         let cells = std.num.max(8.0f32, (width - 32.0) / s.cell).to_u64()
         let editor = cells.saturating_sub(3)
         let draft = kea.wrapped_line_count(s.desk.draft.text(), editor)
         s.input_rows = std.num.min(draft, std.num.clamp(s.desk.rows.to_u64() / 4, 1u64, 6u64))
         let search = kea.search_panel_height(s.desk)
         let queued = s.desk.live.has_queued(s.desk.id())
-        let fixed = std.num.max(HEADER, lh + 24.0) + 20.0 + 56.0 + (if queued { lh } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+        let fixed = std.num.max(HEADER, lh + 24.0) + 20.0 + 56.0 + (if queued { lh } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 }) + term_h_h
         let rows = std.num.max(1.0f32, (s.size.h - fixed) / lh).to_u64().saturating_sub(search + s.input_rows)
         s.agents = s.desk.chat_agents(s.desk.id(), s.now)
         s.activity = s.desk.activity_height(rows, cells, s.agents.len())
@@ -454,7 +465,7 @@ fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
 }
 
-fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { GuiScale, Clipboard } {
+fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { GuiScale, Clipboard, kea_term.TerminalHost } {
     if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.voice.recording() || s.desk.mode is .SpawnAgent {
         return
     }
@@ -677,7 +688,7 @@ priv fn stream_message_at(s: RoomView, row: u64) -> Option<(str, str)> {
     .None
 }
 
-fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, std.sys.Clock } {
+fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, std.sys.Clock, kea_term.TerminalHost } {
     let scale = s.font_size
     let density = s.prefs.density
     let mot = s.prefs.motion
@@ -727,11 +738,13 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 }
             }
             .Open(id) => {
+                s.term.focused = false
+                s.term.chord_open = false
                 for i in 0..s.desk.nav.channels.len() {
                     if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
                 }
             }
-            .Quick => { let intent = s.desk.open_quick_channel(); s.plan(intent) }
+            .Quick => { s.term.focused = false; s.term.chord_open = false; let intent = s.desk.open_quick_channel(); s.plan(intent) }
             .NewField(i) => { s.desk.folders.dismiss(); s.desk.nav.new_field = i }
             .Folder(i) => {
                 if i < s.desk.folders.paths.len() {
@@ -749,14 +762,18 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 }
             }
             .Compose => {
+                s.term.focused = false
+                s.term.chord_open = false
                 if !s.is_covered() && s.desk.mode is .Read | .Context | .Channels | .Search {
                     s.desk.mode = .Read
                     s.key(tui.KeyEvent { code: 'i' })
                 }
             }
             .Mention(i) => { s.mention = i; let _ = s.complete_mention(tui.KeyEvent { code: terminal.KEY_TAB }) }
-            .Hit(i) => { s.reset_main_scroll(); s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+            .Hit(i) => { s.term.focused = false; s.reset_main_scroll(); s.desk.search.cursor = i; s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
             .Tail => {
+                s.term.focused = false
+                s.term.chord_open = false
                 s.reset_main_scroll()
                 s.desk.stream.seek(s.desk.stream.bottom())
                 s.desk.stream.arrivals.pending.clear()
@@ -766,6 +783,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .WheelAt(dy, at_x) => { s.clear_hover(); s.wheel_scroll(dy, at_x) }
             .FocusPane(pane) => {
                 s.context_menu = .None
+                s.term.focused = false
+                s.term.chord_open = false
                 if s.is_covered() { return }
                 match pane {
                     .Channels => {
@@ -899,6 +918,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .Pick(kind, x, y, ui_clicks) => {
                 if s.context_menu.is_some() || s.is_covered() { return }
                 if kind == terminal.MOUSE_PRESS {
+                    s.term.focused = false
+                    s.term.chord_open = false
                     let stage = s.desk.stage(s.desk.cols)
                     if s.desk.mode is .Context | .Channels
                         && stage is .ThreeCol | .SplitLeft | .SplitRight | .Conversation {
@@ -933,6 +954,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .Peer(id) => {
                 s.context_menu = .None
+                s.term.focused = false
+                s.term.chord_open = false
                 let clicks = s.record_click("peer:$id")
                 if s.select_agent(id) && clicks >= 2u8 {
                     s.key(tui.KeyEvent { code: terminal.KEY_ENTER })
@@ -1179,6 +1202,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                             .Left => s.prefs.left_width,
                             .Right => s.prefs.right_width,
                             .Peek => s.prefs.peek_ratio,
+                            .TermH => s.prefs.term_h,
+                            .TermV => s.prefs.term_w,
                         }
                         s.pane_drag = .Some((which, base))
                     }
@@ -1189,6 +1214,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                                 .Left => s.prefs.left_width,
                                 .Right => s.prefs.right_width,
                                 .Peek => s.prefs.peek_ratio,
+                                .TermH => s.prefs.term_h,
+                                .TermV => s.prefs.term_w,
                             },
                         }
                         match which {
@@ -1214,6 +1241,19 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                                 )
                                 s.prefs.peek_ratio = std.num.clamp(base - (dx / total), PEEK_RATIO_MIN, PEEK_RATIO_MAX)
                             }
+                            .TermH => {
+                                let min_above = std.num.max(160.0f32, s.size.h * 0.25)
+                                let max_h = std.num.min(TERM_H_MAX, std.num.max(TERM_H_MIN, s.size.h - min_above - SPLITTER_W))
+                                s.prefs.term_h = std.num.clamp(base - dx, TERM_H_MIN, max_h)
+                            }
+                            .TermV => {
+                                let (lw, rw, _) = s.pane_widths()
+                                let min_c = std.num.min(CENTER_MIN_W, s.size.w * 0.35)
+                                let used = (if s.left { lw + SPLITTER_W } else { 0.0 })
+                                    + (if s.context { rw + SPLITTER_W } else { 0.0 })
+                                let max_w = std.num.min(TERM_W_MAX, std.num.max(TERM_W_MIN, s.size.w - used - min_c - SPLITTER_W))
+                                s.prefs.term_w = std.num.clamp(base - dx, TERM_W_MIN, max_w)
+                            }
                         }
                         s.desk.invalidate_review()
                     }
@@ -1227,6 +1267,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                                 .Left => { s.prefs.left_width = base }
                                 .Right => { s.prefs.right_width = base }
                                 .Peek => { s.prefs.peek_ratio = base }
+                                .TermH => { s.prefs.term_h = base }
+                                .TermV => { s.prefs.term_w = base }
                             }
                         }
                         s.pane_drag = .None
@@ -1641,11 +1683,113 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                             }
                         }
                     }
+                    .OpenTerminalHere(path) => {
+                        let target_layout = if s.term.open {
+                            s.term.layout
+                        } else if s.desk.room.is_none() {
+                            TermLayout.Float
+                        } else {
+                            TermLayout.Horizontal
+                        }
+                        if s.desk.mode is .Slots && s.desk.room.is_some() && !(target_layout is .Float) {
+                            s.desk.mode = .Read
+                        }
+                        s.open_or_switch_term(target_layout, path)
+                    }
+                    .TermPaste => {
+                        if s.term.open {
+                            s.term.focused = true
+                            s.term_paste_clipboard()
+                        }
+                    }
+                    .TermLayout(layout) => s.open_or_switch_term(layout)
+                    .TermClose => s.close_terminal()
+                }
+            }
+            .TermPoll => { let _ = s.poll_terminal() }
+            .TermFocus => {
+                if s.term.open && !s.is_covered() {
+                    s.context_menu = .None
+                    s.term.chord_open = false
+                    s.term.focused = true
+                }
+            }
+            .TermSetLayout(layout) => s.open_or_switch_term(layout)
+            .TermClose => s.close_terminal()
+            .TermRestart => s.restart_terminal()
+            .TermChordCancel => { s.term.chord_open = false }
+            .TermScrollBottom => s.term_scroll_bottom()
+            .TermWheel(dy) => s.term_wheel(dy)
+            .TermMouse(kind, x, y, clicks) => s.term_mouse(kind, x, y, clicks)
+            .TermCancelPick => { s.term.sel = .None }
+            .TermRightClick(wx, wy) => {
+                if !s.term.open || s.is_covered() { return }
+                s.clear_hover()
+                s.term.focused = true
+                s.term.chord_open = false
+                let selected = s.term_selected_text()
+                s.context_menu_gen += 1
+                s.context_menu = .Some(ContextMenuState {
+                    target: .Terminal { selected: move selected },
+                    x: wx,
+                    y: wy,
+                    gen: s.context_menu_gen,
+                })
+            }
+            .TermFloatDrag(is_resize, kind, dx, dy) => {
+                if !s.term.open || !(s.term.layout is .Float) {
+                    s.term.float_drag = .None
+                    return
+                }
+                s.context_menu = .None
+                s.term.focused = true
+                match kind {
+                    .Start => {
+                        clamp_term_float(mut s.term, s.size)
+                        s.term.float_drag = .Some(if is_resize {
+                            TermFloatDrag.Resize { orig_w: s.term.float_w, orig_h: s.term.float_h }
+                        } else {
+                            TermFloatDrag.Move { orig_x: s.term.float_x, orig_y: s.term.float_y }
+                        })
+                    }
+                    .Move => {
+                        match s.term.float_drag {
+                            .Some(.Move { orig_x, orig_y }) => {
+                                s.term.float_x = orig_x + dx
+                                s.term.float_y = orig_y + dy
+                                clamp_term_float(mut s.term, s.size)
+                            }
+                            .Some(.Resize { orig_w, orig_h }) => {
+                                s.term.float_w = orig_w + dx
+                                s.term.float_h = orig_h + dy
+                                clamp_term_float(mut s.term, s.size)
+                            }
+                            .None => {}
+                        }
+                    }
+                    .End => { s.term.float_drag = .None }
+                    .Cancel => {
+                        match s.term.float_drag {
+                            .Some(.Move { orig_x, orig_y }) => {
+                                s.term.float_x = orig_x
+                                s.term.float_y = orig_y
+                                clamp_term_float(mut s.term, s.size)
+                            }
+                            .Some(.Resize { orig_w, orig_h }) => {
+                                s.term.float_w = orig_w
+                                s.term.float_h = orig_h
+                                clamp_term_float(mut s.term, s.size)
+                            }
+                            .None => {}
+                        }
+                        s.term.float_drag = .None
+                    }
                 }
             }
         }
     }
     if s.quit { cmds.quit(); return }
     s.layout()
+    s.sync_term_size()
     cmds.focus(ui.key("kea"))
 }

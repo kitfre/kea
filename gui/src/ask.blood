@@ -170,8 +170,8 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
                     .Down { button: .Left, clicks } => .Send(.Pick(terminal.MOUSE_PRESS, x, y, clicks)),
                     .Down { button: .Right, .. } => .Send(.StreamRightClick(event.rect.x + x, event.rect.y + y, y)),
                     .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y, 0)) } else { .Pass },
-                    .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y, 0)),
-                    .Cancel => .Send(.CancelPick),
+                    .Up { .. } => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_RELEASE, x, y, 0)) } else { .Pass },
+                    .Cancel => if d.stream.pick.dragging { .Send(.CancelPick) } else { .Pass },
                     _ => .Pass,
                 }
             }

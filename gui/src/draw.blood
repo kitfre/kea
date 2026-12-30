@@ -13,7 +13,9 @@ priv fn draw_with_cursor(win_id: WinId, s: RoomView, mut v: ui.View<Msg>, cursor
         }
     }
     if !v.is_probe {
-        let raw = if win_id is .Main && s.pane_drag.is_some() { ui.PointerCursor.ResizeEW.raw() } else { cursor_slot.load(.Relaxed) }
+        let raw = if win_id is .Main && s.pane_drag is .Some((which, _)) {
+            if which is .TermH { ui.PointerCursor.ResizeNS.raw() } else { ui.PointerCursor.ResizeEW.raw() }
+        } else { cursor_slot.load(.Relaxed) }
         let resolved = ui.PointerCursor.from_raw(raw) ?? .Default
         PointerCursorHost.set(s.host_for_window(win_id), resolved)
     }
@@ -62,6 +64,8 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                                 let drag_left = s.pane_drag is .Some((.Left, _))
                                 let drag_peek = s.pane_drag is .Some((.Peek, _))
                                 let drag_right = s.pane_drag is .Some((.Right, _))
+                                let drag_term_h = s.pane_drag is .Some((.TermH, _))
+                                let drag_term_v = s.pane_drag is .Some((.TermV, _))
                                 v.row("workspace", ui.Box.fill()) { mut v =>
                                     if s.left {
                                         channels(mut v, s, false, c)
@@ -69,10 +73,18 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                                     }
                                     v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
                                         if d.room is .Some(room) { conversation(mut v, s, room, c) }
+                                        if s.term.open && s.term.layout is .Horizontal {
+                                            term_h_splitter(mut v, drag_term_h, c)
+                                            draw_term_pane(mut v, s, false, c)
+                                        }
                                     }
                                     if s.peek_inline_active() && d.peek_split(d.cols) {
                                         pane_splitter(mut v, "split-peek", .Peek, drag_peek, c)
                                         draw_peek_split(mut v, s, c)
+                                    }
+                                    if s.term.open && s.term.layout is .Vertical {
+                                        pane_splitter(mut v, "split-term-v", .TermV, drag_term_v, c)
+                                        draw_term_pane(mut v, s, false, c)
                                     }
                                     if s.context {
                                         pane_splitter(mut v, "split-right", .Right, drag_right, c)
@@ -88,7 +100,13 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                     }
                     if d.mode is .PickModel { model_picker(mut v, s, c) }
                     if d.mode is .SpawnAgent { spawn_form(mut v, s, c) }
+                    if s.term.open && s.term.layout is .Float {
+                        draw_term_float(mut v, s, c)
+                    }
                 }
+            }
+            if s.term.chord_open {
+                draw_term_chord_bar(mut v, s, c)
             }
             if d.confirm_quit {
                 modal_frame(mut v, "quit", "Discard drafts and quit?", 390.0, 115.0, c) { mut v =>
@@ -108,5 +126,5 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                 draw_context_menu(mut v, s, menu, c)
             }
         }
-    bind_keyboard(mut v, s.desk)
+    bind_keyboard(mut v, s)
 }

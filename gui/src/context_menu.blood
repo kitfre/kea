@@ -21,8 +21,9 @@ enum ContextTarget {
     ReplEntry { code: str, output: str, is_scratch: bool }
     RoomHeader { id: str, name: str, ephemeral: bool, workspace_path: str }
     WorkspacePill { room_id: str, room_name: str, ephemeral: bool, path: str, project_name: str }
-    Slot { row_idx: u64, slot_id: str }
+    Slot { row_idx: u64, slot_id: str, path: str }
     Repo { row_idx: u64, path: str }
+    Terminal { selected: str }
 }
 
 enum ContextAction {
@@ -58,6 +59,10 @@ enum ContextAction {
     RoomOpenNotes
     JumpBottom
     SlotKey { row_idx: u64, code: u32 }
+    OpenTerminalHere(str)
+    TermPaste
+    TermLayout(TermLayout)
+    TermClose
 }
 
 struct ContextItem {
@@ -405,6 +410,11 @@ fn context_menu_items(s: RoomView, target: ContextTarget) -> Vec<ContextItem> {
         }
         .RoomHeader { id, name, ephemeral, workspace_path } => {
             push_room_shortcuts(mut items, id, name, ephemeral)
+            items.push(ContextItem {
+                label: "Open Terminal here",
+                shortcut: "T",
+                action: .OpenTerminalHere(workspace_path.clone()),
+            })
             if !workspace_path.is_empty() {
                 items.push(ContextItem {
                     label: "Copy workspace path",
@@ -414,12 +424,20 @@ fn context_menu_items(s: RoomView, target: ContextTarget) -> Vec<ContextItem> {
         }
         .WorkspacePill { room_id, room_name, ephemeral, path, .. } => {
             items.push(ContextItem {
+                label: "Open Terminal here",
+                shortcut: "T",
+                action: .OpenTerminalHere(path.clone()),
+            })
+            items.push(ContextItem {
                 label: "Copy workspace path",
                 action: .CopyText { text: path.clone(), notice: "Copied workspace path" },
             })
             push_room_shortcuts(mut items, room_id, room_name, ephemeral)
         }
-        .Slot { row_idx, .. } => {
+        .Slot { row_idx, path, .. } => {
+            if !path.is_empty() {
+                items.push(ContextItem { label: "Open Terminal here", shortcut: "T", action: .OpenTerminalHere(path.clone()) })
+            }
             items.push(ContextItem { label: "Diff", shortcut: "d", action: .SlotKey { row_idx, code: 'd' } })
             items.push(ContextItem { label: "Refresh", shortcut: "r", action: .SlotKey { row_idx, code: 'r' } })
             items.push(ContextItem { label: "Edit", shortcut: "E", action: .SlotKey { row_idx, code: 'E' } })
@@ -427,11 +445,43 @@ fn context_menu_items(s: RoomView, target: ContextTarget) -> Vec<ContextItem> {
             items.push(ContextItem { label: "Discard", shortcut: "x", danger: true, action: .SlotKey { row_idx, code: 'x' } })
             items.push(ContextItem { label: "Reset", shortcut: "R", danger: true, action: .SlotKey { row_idx, code: 'R' } })
         }
-        .Repo { row_idx, .. } => {
+        .Repo { row_idx, path } => {
+            if !path.is_empty() {
+                items.push(ContextItem { label: "Open Terminal here", shortcut: "T", action: .OpenTerminalHere(path.clone()) })
+            }
             items.push(ContextItem { label: "Overlays", shortcut: "o", action: .SlotKey { row_idx, code: 'o' } })
             items.push(ContextItem { label: "Edit Repo", shortcut: "e", action: .SlotKey { row_idx, code: 'e' } })
             items.push(ContextItem { label: "Standalone Slot", shortcut: "n", action: .SlotKey { row_idx, code: 'n' } })
             items.push(ContextItem { label: "Remove Repo", shortcut: "X", danger: true, action: .SlotKey { row_idx, code: 'X' } })
+        }
+        .Terminal { selected } => {
+            if !selected.is_empty() {
+                items.push(ContextItem {
+                    label: "Copy selection",
+                    shortcut: "Ctrl+Shift+C",
+                    action: .CopyText { text: selected.clone(), notice: "Copied terminal selection" },
+                })
+            }
+            items.push(ContextItem {
+                label: "Paste",
+                shortcut: "Ctrl+Shift+V",
+                action: .TermPaste,
+            })
+            if !selected.is_empty() {
+                items.push(ContextItem {
+                    label: "Quote selection to room",
+                    action: .QuoteLines(selected.clone()),
+                })
+                items.push(ContextItem {
+                    label: "Quick Ask about selection",
+                    shortcut: "?",
+                    action: .QuickAskPrefill(selected.clone()),
+                })
+            }
+            items.push(ContextItem { label: "Horizontal split (h)", shortcut: "h", action: .TermLayout(.Horizontal) })
+            items.push(ContextItem { label: "Vertical split (v)", shortcut: "v", action: .TermLayout(.Vertical) })
+            items.push(ContextItem { label: "Float (f)", shortcut: "f", action: .TermLayout(.Float) })
+            items.push(ContextItem { label: "Close terminal (x)", shortcut: "x", danger: true, action: .TermClose })
         }
     }
     move items
@@ -450,19 +500,23 @@ fn draw_context_menu(mut v: ui.View<Msg>, s: RoomView, menu: ContextMenuState, c
     let menu_w = std.num.min(CONTEXT_MENU_W, std.num.max(140.0f32, s.size.w - 16.0))
     let menu_h = items.len().to_f32() * (row_h + 2.0) + 12.0
     let (px, py) = clamp_context_menu_pos(menu.x, menu.y, menu_w, menu_h, s.size)
-    let backdrop = v.style(ui.Style { overlay: true, blocks_input: false })
+    let scrim_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
     let card = overlay_card_style(mut v, c.panel, c.highlight, 1.0, 10.0, c)
-    v.col("ctx-menu-scrim", ui.Box {
-        h: .Fill,
-        align: .Start,
-        justify: .Start,
-        pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 },
-        style: backdrop,
-    }) { mut v =>
+    v.stack("ctx-menu-scrim", ui.Box { h: .Fill, style: scrim_st }) { mut v =>
+        v.key(.Escape, ui.Mods {}, stroke(terminal.KEY_ESCAPE))
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
         v.on_click(.CloseContextMenu)
         v.on_right_click(.CloseContextMenu)
-        v.col("ctx-menu-card-${menu.gen}", ui.Box { w: .Fixed { pt: menu_w }, pad: ui.Insets.all(6.0), gap: 2.0, style: card }) { mut v =>
-            v.on_click(.Ignore)
+        v.col("ctx-menu-pos", ui.Box {
+            h: .Fill,
+            align: .Start,
+            justify: .Start,
+            pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 },
+        }) { mut v =>
+            v.col("ctx-menu-card-${menu.gen}", ui.Box { w: .Fixed { pt: menu_w }, pad: ui.Insets.all(6.0), gap: 2.0, style: card }) { mut v =>
+                v.on_click(.Ignore)
+                v.on_right_click(.Ignore)
             for i in 0..items.len() {
                 let item = items[i]
                 let row_st = v.style(ui.Style {
@@ -482,6 +536,9 @@ fn draw_context_menu(mut v: ui.View<Msg>, s: RoomView, menu: ContextMenuState, c
                 v.on_click(.ContextMenuPick(item.action.clone()))
                 cursor_hint_key(mut v, "ctx-item-$i", .Pointer)
             }
+            }
         }
     }
+    v.on_click(.CloseContextMenu)
+    v.on_right_click(.CloseContextMenu)
 }
