@@ -1,0 +1,717 @@
+namespace kea_gui
+
+layer Clipboard.RcMock(read_text: str, copied: std.sync.Channel<str>): Clipboard {
+    fn read(_host: u64) -> Option<str> {
+        if read_text.is_empty() { .None } else { .Some(read_text.clone()) }
+    }
+    fn write(_host: u64, text: str) -> bool {
+        let _ = copied.try_send(text.clone())
+        true
+    }
+}
+
+priv fn rc_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn rc_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, rc_draw)
+}
+
+priv fn rc_on_with(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
+                   clip: std.sync.Channel<str>, paste_text: str) -> ui.Cmds<Msg> {
+    provide {
+        Clipboard.RcMock(paste_text, clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Noop,
+        std.sys.Clock.Fixed,
+    } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn rc_step(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input,
+                clip: std.sync.Channel<str>, paste_text: str = "") {
+    w.input_with(mut s, ev, rc_draw) { mut st, move msg, move cmds =>
+        rc_on_with(mut st, move msg, move cmds, clip, paste_text)
+    }
+}
+
+priv fn rc_right_click(mut w: ui.Scene<Msg>, mut s: RoomView, x: f32, y: f32, t_ns: u64,
+                       clip: std.sync.Channel<str>, paste_text: str = "") {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods: 1u32 << ui.engine.BUTTON_SHIFT,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns,
+    }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut s, rc_draw) { mut st, move msg, move cmds =>
+        rc_on_with(mut st, move msg, move cmds, clip, paste_text)
+    }
+}
+
+priv fn rc_find(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rc_find_exact(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rc_rect_of_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == id { return .Some(w.slab.laid.target[i]) }
+    }
+    .None
+}
+
+priv fn rc_click_rect(mut w: ui.Scene<Msg>, mut s: RoomView, r: ui.Rect,
+                      clip: std.sync.Channel<str>, paste_text: str = "") {
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    rc_step(mut w, mut s, .Down { x: cx, y: cy }, clip, paste_text)
+    rc_step(mut w, mut s, .Up { x: cx, y: cy }, clip, paste_text)
+}
+
+priv fn rc_click_exact(mut w: ui.Scene<Msg>, mut s: RoomView, label_text: str,
+                       clip: std.sync.Channel<str>, paste_text: str = "") {
+    let .Some(i) = rc_find_exact(w, label_text) else {
+        assert false
+        return
+    }
+    rc_click_rect(mut w, mut s, w.slab.laid.target[i], clip, paste_text)
+}
+
+priv fn rc_room() -> RoomView {
+    let code_msg = "Here is a snippet:\n```blood\nfn greet() -> i32 { 42 }\n```\nDone."
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [
+            kea.Message { seq: 1, sender: "bee", author: "bee", ms: 1000, body: "Alpha beta gamma" },
+            kea.Message { seq: 2, sender: "bee", author: "bee", ms: 2000, body: move code_msg },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.extensions.compaction = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "m", name: .Some("meadow"), visibility: "public" },
+    ], "h")
+    d.live.seed([
+        kea.Session {
+            id: "bee", handle: .Some("bee"), driver: "pi", model: .Some("model-alpha"),
+            role: "peer", status: "running", channel: .Some("h"),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 120_000, context_window: 200_000, source: "exact" }),
+            active_checkpoint_id: .Some("cp-1"),
+        },
+        kea.Session {
+            id: "owl", handle: .Some("owl"), driver: "codex", model: .Some("model-beta"),
+            role: "peer", status: "idle", channel: .Some("h"),
+            context_usage: .Some(kea.ContextUsage { used_tokens: 25_000, context_window: 100_000, source: "estimated" }),
+        },
+        kea.Session {
+            id: "sage", handle: .Some("sage"), driver: "pi", model: .Some("model-alpha"),
+            role: "steward", status: "idle", channel: .Some("h"),
+        },
+        kea.Session {
+            id: "wren", handle: .Some("wren"), driver: "codex", model: .Some("model-beta"),
+            role: "peer", status: "idle", channel: .Some("m"),
+        },
+    ], 1)
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 760.0 }, now: 1_000_000_000 }
+    s.layout()
+    move s
+}
+
+test "right_click: Bucket 1 — code block, text selection, Peek, and composer menus" {
+    let s = rc_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    rc_paint(mut w, s, mut sh)
+    rc_step(mut w, mut s, .Focus { id: ui.key("kea") }, clip)
+
+    // 1. Code block right-click: Copy code (raw without fences), Quote code, Quick Ask about code
+    let .Some(cb_i) = rc_find(w, "greet") else { assert false; return }
+    let cbr = w.slab.laid.target[cb_i]
+    rc_right_click(mut w, mut s, cbr.x + 12.0, cbr.y + 6.0, 1u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .CodeBlock { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Copy code").is_some()
+    assert rc_find_exact(w, "Quote code").is_some()
+    assert rc_find_exact(w, "Quick Ask about code").is_some()
+
+    // Copy code -> raw code without markdown fences
+    rc_click_exact(mut w, mut s, "Copy code", clip)
+    assert s.context_menu.is_none()
+    let copied_code = clip.try_recv()
+    assert copied_code is .Ok(code_s) && code_s == "fn greet() -> i32 { 42 }" && !code_s.contains("```")
+
+    // Quote code -> inserts fenced snippet into composer and focuses it
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, cbr.x + 12.0, cbr.y + 6.0, 2u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .CodeBlock { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Quote code").is_some()
+    rc_click_exact(mut w, mut s, "Quote code", clip)
+    assert s.desk.mode is .Write
+    assert s.desk.draft.text().contains("```blood\nfn greet() -> i32 { 42 }\n```")
+
+    // Quick Ask about code -> opens Quick Ask prefilled with fenced snippet
+    s.desk.draft.clear()
+    s.desk.mode = .Read
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, cbr.x + 12.0, cbr.y + 6.0, 3u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Quick Ask about code", clip)
+    assert s.desk.mode is .Ask
+    assert s.desk.ask.editor.text().contains("fn greet() -> i32 { 42 }")
+
+    // Esc back to Read
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+    assert s.desk.mode is .Read
+
+    // 2. Selection right-click: double-click word "beta" -> Copy selection, Quote selection, Quick Ask
+    rc_paint(mut w, s, mut sh)
+    let .Some(msg_i) = rc_find(w, "Alpha beta gamma") else { assert false; return }
+    let msgr = w.slab.laid.target[msg_i]
+    let wx = msgr.x + s.cell * 8.0
+    let wy = msgr.y + msgr.h * 0.5
+    s.now += 500_000_000
+    rc_step(mut w, mut s, .Down { x: wx, y: wy }, clip)
+    rc_step(mut w, mut s, .Up { x: wx, y: wy }, clip)
+    s.now += 100_000_000
+    rc_step(mut w, mut s, .Down { x: wx, y: wy }, clip)
+    rc_step(mut w, mut s, .Up { x: wx, y: wy }, clip)
+    assert s.has_selection() && s.selected_text() == "beta"
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, wx, wy, 4u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .Selection { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Copy selection").is_some()
+    assert rc_find_exact(w, "Quote selection").is_some()
+    assert rc_find_exact(w, "Quick Ask about selection").is_some()
+
+    rc_click_exact(mut w, mut s, "Copy selection", clip)
+    assert clip.try_recv() == .Ok("beta")
+
+    // Quote selection -> inserts "> beta\n" into composer and focuses it
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, wx, wy, 5u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .Selection { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Quote selection").is_some()
+    rc_click_exact(mut w, mut s, "Quote selection", clip)
+    assert s.desk.mode is .Write
+    assert s.desk.draft.text() == "> beta\n"
+
+    // Re-select "beta" and test Quick Ask about selection -> opens Quick Ask prefilled with "beta"
+    s.desk.draft.clear()
+    s.desk.mode = .Read
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    s.now += 500_000_000
+    rc_step(mut w, mut s, .Down { x: wx, y: wy }, clip)
+    rc_step(mut w, mut s, .Up { x: wx, y: wy }, clip)
+    s.now += 100_000_000
+    rc_step(mut w, mut s, .Down { x: wx, y: wy }, clip)
+    rc_step(mut w, mut s, .Up { x: wx, y: wy }, clip)
+    assert s.has_selection() && s.selected_text() == "beta"
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, wx, wy, 6u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .Selection { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Quick Ask about selection").is_some()
+    rc_click_exact(mut w, mut s, "Quick Ask about selection", clip)
+    assert s.desk.mode is .Ask && s.desk.ask.editor.text() == "beta"
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+    s.desk.stream.deselect()
+
+    // 3. Peek right-click: Copy path (no selection)
+    let target = kea.FileTarget { label: "hello.blood", path: "/workspace/demo/hello.blood" }
+    let ticket = s.desk.peek.open_target(target)
+    s.desk.peek.apply_loaded(ticket, kea.FilePeekData {
+        source: "fn main() {}",
+        lines: ["fn main() {}"],
+    })
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let .Some(peek_i) = rc_find(w, "main") else { assert false; return }
+    let pr = w.slab.laid.target[peek_i]
+    rc_right_click(mut w, mut s, pr.x + 10.0, pr.y + 4.0, 7u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .Peek { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Copy path", clip)
+    assert clip.try_recv() == .Ok("/workspace/demo/hello.blood")
+    s.desk.peek.close()
+    s.layout()
+
+    // 4. Composer right-click: Paste (when empty), Copy draft & Clear draft (when non-empty)
+    rc_paint(mut w, s, mut sh)
+    let draft_id = ui.key("kea").child("workspace").child("center").child("compose").child("draft")
+    let .Some(dr) = rc_rect_of_id(w, draft_id) else { assert false; return }
+    rc_right_click(mut w, mut s, dr.x + 16.0, dr.y + 10.0, 8u64, clip, "hello from clip")
+    assert s.context_menu is .Some(ContextMenuState { target: .Composer, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Paste").is_some()
+    assert rc_find_exact(w, "Clear draft").is_none()
+
+    rc_click_exact(mut w, mut s, "Paste", clip, "hello from clip")
+    assert s.desk.mode is .Write
+    assert s.desk.draft.text() == "hello from clip"
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, dr.x + 16.0, dr.y + 10.0, 9u64, clip)
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Copy draft").is_some()
+    assert rc_find_exact(w, "Clear draft").is_some()
+    rc_click_exact(mut w, mut s, "Copy draft", clip)
+    assert clip.try_recv() == .Ok("hello from clip")
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, dr.x + 16.0, dr.y + 10.0, 10u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Clear draft", clip)
+    assert s.desk.draft.text().is_empty()
+}
+
+test "right_click: Bucket 2 — Usage bar, legend chip, ranking row, and session row menus" {
+    let s = rc_room()
+    let now = 86_400u64
+    s.desk.usage.now = now
+    s.desk.usage.history = kea.UsageHistory {
+        now,
+        events: [
+            kea.UsageSample {
+                at: now - 7_200, model: "model-alpha", harness: "Pi",
+                tokens: 50_000, turns: 4, cost_micros: .Some(440_000), cache_read: 36_000,
+            },
+            kea.UsageSample {
+                at: now - 7_200, model: "model-beta", harness: "Codex",
+                tokens: 92_000, turns: 3, cost_micros: .Some(800_000), cache_read: 60_000,
+            },
+            kea.UsageSample {
+                at: now - 3_600, model: "model-alpha", harness: "Pi",
+                tokens: 80_000, turns: 4, cost_micros: .Some(600_000), cache_read: 40_000,
+            },
+        ],
+    }
+    s.desk.usage.dashboard.page = .Overview
+    s.desk.usage.dashboard.window = .Day
+    s.desk.usage.dashboard.metric = .Tokens
+    s.desk.usage.dashboard.grouping = .Model
+    s.desk.usage.dashboard.panels = [.Quotas, .Activity, .Rankings, .Context, .Summary]
+    s.desk.usage.dashboard.split = true
+    s.desk.usage.project()
+    s.desk.mode = .Usage
+    s.layout()
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    rc_paint(mut w, s, mut sh)
+    rc_step(mut w, mut s, .Focus { id: ui.key("kea") }, clip)
+
+    // 1. Activity bar right-click clears hover tooltip, copies bucket snapshot, and toggles Solo
+    let body = ui.key("kea").child("usage").child("body")
+    let act = body.child("split4").child("left").child("activity")
+    let bar_id = act.child("plot-wrap").child("bars").index(21)
+    let .Some(br) = rc_rect_of_id(w, bar_id) else { assert false; return }
+    rc_step(mut w, mut s, .Move { x: br.x + br.w * 0.5, y: br.y + br.h * 0.5 }, clip)
+    assert s.hover_tip.is_some()
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, br.x + br.w * 0.5, br.y + br.h * 0.5, 2u64, clip)
+    assert s.hover_tip.is_none()
+    assert s.context_menu is .Some(ContextMenuState { target: .UsageBar { bar_idx: 21 }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Solo model-beta").is_some()
+    assert rc_find_exact(w, "Cycle metric").is_some()
+    assert rc_find_exact(w, "Cycle grouping").is_some()
+    assert rc_find_exact(w, "Cycle window").is_some()
+    assert rc_find_exact(w, "Copy bucket snapshot").is_some()
+
+    rc_click_exact(mut w, mut s, "Copy bucket snapshot", clip)
+    let snap = clip.try_recv()
+    assert snap is .Ok(md) && md.contains("model-beta") && md.contains("model-alpha") && md.contains("turns")
+
+    // Solo top series via bar menu
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, br.x + br.w * 0.5, br.y + br.h * 0.5, 3u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Solo model-beta", clip)
+    assert s.usage_pinned_series.is_some()
+
+    // Clear solo via bar menu
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, br.x + br.w * 0.5, br.y + br.h * 0.5, 4u64, clip)
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Clear solo").is_some()
+    rc_click_exact(mut w, mut s, "Clear solo", clip)
+    assert s.usage_pinned_series.is_none()
+
+    // Cycle metric queues UsageEvent(.CycleMetric)
+    s.intents.clear()
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, br.x + br.w * 0.5, br.y + br.h * 0.5, 5u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Cycle metric", clip)
+    assert s.intents.len() == 1 && s.intents[0] is .UsageEvent(.CycleMetric)
+
+    // 2. Legend chip right-click -> Solo & Copy stats
+    let leg0_id = act.child("legend").child("leg0")
+    let .Some(lr) = rc_rect_of_id(w, leg0_id) else { assert false; return }
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, lr.x + 10.0, lr.y + 6.0, 6u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .UsageSeries { series_idx: 0 }, .. })
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Solo model-alpha", clip)
+    assert s.usage_pinned_series == .Some(0)
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, lr.x + 10.0, lr.y + 6.0, 7u64, clip)
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Clear model-alpha").is_some()
+    rc_click_exact(mut w, mut s, "Copy model-alpha stats", clip)
+    let st = clip.try_recv()
+    assert st is .Ok(stats_s) && stats_s.contains("model-alpha") && stats_s.contains("24h")
+
+    // 3. Ranking row right-click -> Solo/Clear & Copy stats
+    let rank0_id = body.child("split4").child("right").child("rankings").index(0)
+    let .Some(rr) = rc_rect_of_id(w, rank0_id) else { assert false; return }
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, rr.x + 12.0, rr.y + 6.0, 8u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .UsageRank { rank_idx: 0 }, .. })
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+    assert s.context_menu.is_none()
+
+    // 4. Usage session row right-click -> Inspect agent & Jump to room
+    s.desk.usage.dashboard.page = .Sessions
+    s.desk.usage.dashboard.panels = [.Context]
+    s.desk.usage.project()
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let .Some(bee_i) = rc_find(w, "@bee") else { assert false; return }
+    let beer = w.slab.laid.target[bee_i]
+    rc_right_click(mut w, mut s, beer.x + 10.0, beer.y + 6.0, 9u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .UsageSession { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Inspect agent").is_some()
+    assert rc_find_exact(w, "Jump to room").is_some()
+    assert rc_find_exact(w, "Switch model").is_some()
+    assert rc_find_exact(w, "Copy @bee").is_some()
+
+    rc_click_exact(mut w, mut s, "Inspect agent", clip)
+    assert s.desk.mode is .Context && s.desk.ctx.in_history && s.desk.ctx.agent_id == "bee"
+
+    // Return to Usage Sessions and Jump to room for @wren (#meadow)
+    s.desk.mode = .Usage
+    s.desk.usage.dashboard.page = .Sessions
+    s.commands.clear()
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let .Some(wren_i) = rc_find(w, "@wren") else { assert false; return }
+    let wrenr = w.slab.laid.target[wren_i]
+    rc_right_click(mut w, mut s, wrenr.x + 10.0, wrenr.y + 6.0, 10u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Jump to room", clip)
+    assert s.desk.mode is .Read
+    assert !s.commands.is_empty()
+}
+
+test "right_click: Bucket 3 — Board bindings, Frictions, Notes, and REPL menus" {
+    let s = rc_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    // Seed BoardBook with digest goal, peer binding, friction, and receipt
+    s.desk.mode = .Board
+    s.desk.board.loaded = true
+    s.desk.board.tab = .Overview
+    s.desk.board.book = kea.BoardBook {
+        rev: 12,
+        goal: "Ship context menus",
+        verify: "blood test",
+        peers: [kea.BoardPeer { handle: "wren", status: "active", progress: "Building tests" }],
+        frictions: [kea.BoardFriction {
+            id: "F-01", summary: "Slow rebuilds on demo", urgency: .Medium, hits: 2,
+            area: "build", goal: "fast tests", impact: "minutes lost", by: "wren",
+        }],
+        source: kea.FrictionSource {
+            rev: 12,
+            rows: std.json.decode(r#"[{"id":"F-01","summary":"Slow rebuilds on demo","urgency":"medium","hits":2,"area":"build","goal":"fast tests","impact":"minutes lost","by":"wren","seen_by":["wren"],"fixed":false}]"#) ?? .Null,
+        },
+        receipts: [kea.BoardReceipt {
+            id: "R-01", summary: "Initial pass verified", by: "wren", verdict: "pass", commit: "abc123",
+        }],
+    }
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    rc_step(mut w, mut s, .Focus { id: ui.key("kea") }, clip)
+
+    // 1. Board binding row (Overview Direction): Copy key & Copy value
+    let .Some(goal_i) = rc_find(w, "Ship context menus") else { assert false; return }
+    let gr = w.slab.laid.target[goal_i]
+    rc_right_click(mut w, mut s, gr.x + 10.0, gr.y + 4.0, 1u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .BoardBinding { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Inspect").is_some()
+    assert rc_find_exact(w, "Copy key").is_some()
+    assert rc_find_exact(w, "Copy value").is_some()
+    rc_click_exact(mut w, mut s, "Copy key", clip)
+    assert clip.try_recv() == .Ok("room/digest.goal")
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, gr.x + 10.0, gr.y + 4.0, 2u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Copy value", clip)
+    assert clip.try_recv() == .Ok("Ship context menus")
+
+    // Ledger row Inspect opens detail
+    s.desk.board.tab = .Ledger
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let .Some(rcpt_i) = rc_find(w, "R-01") else { assert false; return }
+    let rcptr = w.slab.laid.target[rcpt_i]
+    rc_right_click(mut w, mut s, rcptr.x + 10.0, rcptr.y + 4.0, 3u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Inspect", clip)
+    assert s.desk.board.detail
+
+    // 2. Friction card: Copy summary, Inspect
+    s.desk.board.detail = false
+    s.desk.board.tab = .Frictions
+    s.desk.board.friction.stale = false
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let .Some(fr_i) = rc_find(w, "Slow rebuilds on demo") else { assert false; return }
+    let frr = w.slab.laid.target[fr_i]
+    rc_right_click(mut w, mut s, frr.x + 10.0, frr.y + 4.0, 4u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .BoardFriction { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Inspect").is_some()
+    assert rc_find_exact(w, "Bump hit").is_some()
+    assert rc_find_exact(w, "Mark fixed").is_some()
+    assert rc_find_exact(w, "Copy summary").is_some()
+    rc_click_exact(mut w, mut s, "Copy summary", clip)
+    assert clip.try_recv() == .Ok("Slow rebuilds on demo")
+
+    // Bump hit routes through existing friction + action cleanly
+    s.commands.clear()
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, frr.x + 10.0, frr.y + 4.0, 5u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Bump hit", clip)
+    assert s.commands.len() == 1
+
+    // Mark fixed routes through existing friction x action cleanly
+    s.desk.board.friction.busy = false
+    s.commands.clear()
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, frr.x + 10.0, frr.y + 4.0, 11u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Mark fixed", clip)
+    assert s.commands.len() == 1
+
+    // Inspect opens friction detail
+    s.desk.board.friction.busy = false
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, frr.x + 10.0, frr.y + 4.0, 12u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Inspect", clip)
+    assert s.desk.board.detail
+
+    // 3. Notes card: Copy note & Open / Inspect (Edit)
+    s.desk.mode = .Notes
+    s.desk.notes.loaded = true
+    s.desk.notes.stale = false
+    s.desk.notes.mode = .Cards
+    s.desk.notes.book = kea.NoteBook {
+        rev: 3,
+        raw: r#"[{"id":"N-01","text":"Remember to verify demo","tone":"mint","status":"queued"}]"#,
+        items: [kea.NoteCard { id: "N-01", text: "Remember to verify demo", tone: .Mint, status: .Queued }],
+    }
+    s.desk.notes.cursor = 0
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let .Some(nt_i) = rc_find(w, "Remember to verify demo") else { assert false; return }
+    let ntr = w.slab.laid.target[nt_i]
+    rc_right_click(mut w, mut s, ntr.x + 10.0, ntr.y + 4.0, 6u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .NoteCard { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Open / Inspect").is_some()
+    assert rc_find_exact(w, "Copy note").is_some()
+    assert rc_find_exact(w, "Delete / Done").is_some()
+    rc_click_exact(mut w, mut s, "Copy note", clip)
+    assert clip.try_recv() == .Ok("Remember to verify demo")
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, ntr.x + 10.0, ntr.y + 4.0, 7u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Open / Inspect", clip)
+    assert s.desk.notes.mode is .Edit
+
+    // Esc back to Cards and test Delete / Done routes through existing d keybind
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+    assert s.desk.notes.mode is .Cards
+    s.commands.clear()
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, ntr.x + 10.0, ntr.y + 4.0, 13u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Delete / Done", clip)
+    assert s.desk.notes.work is .Saving && s.commands.len() == 1
+
+    // 4. REPL history/result card: Copy expression, Copy result, Load into editor
+    s.desk.mode = .Repl
+    s.desk.repl.target = .Some(kea.ReplTarget { room: "h", epoch: "e1", cwd: "/workspace/demo", guest: .Monty })
+    s.desk.repl.history = [kea.ReplEntry {
+        code: "1 + 2",
+        reply: .Some(kea.ReplReply { text: "3", is_error: false }),
+    }]
+    s.desk.repl.cursor = .Some(0)
+    s.desk.repl.editor.clear()
+    s.layout()
+    rc_paint(mut w, s, mut sh)
+    let hist_id = ui.key("kea").child("repl").child("history")
+    let .Some(hr) = rc_rect_of_id(w, hist_id) else { assert false; return }
+    rc_right_click(mut w, mut s, hr.x + 20.0, hr.y + 12.0, 8u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .ReplEntry { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Copy expression").is_some()
+    assert rc_find_exact(w, "Copy result").is_some()
+    assert rc_find_exact(w, "Load into editor").is_some()
+
+    rc_click_exact(mut w, mut s, "Copy expression", clip)
+    assert clip.try_recv() == .Ok("1 + 2")
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, hr.x + 20.0, hr.y + 12.0, 9u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Copy result", clip)
+    assert clip.try_recv() == .Ok("3")
+
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, hr.x + 20.0, hr.y + 12.0, 10u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Load into editor", clip)
+    assert s.desk.repl.editor.text() == "1 + 2"
+}
+
+test "right_click: Bucket 4 — Agent card (Checkpoint, inactive-only Remove peer) & Room header / workspace pill" {
+    let s = rc_room()
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    rc_paint(mut w, s, mut sh)
+    rc_step(mut w, mut s, .Focus { id: ui.key("kea") }, clip)
+
+    // 1. Busy peer (@bee): shows Checkpoint / Compact, does NOT show Remove peer
+    let bee_id = ui.key("kea").child("workspace").child("context").child("bee")
+    let .Some(br) = rc_rect_of_id(w, bee_id) else { assert false; return }
+    rc_right_click(mut w, mut s, br.x + 12.0, br.y + 10.0, 1u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .Agent { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Checkpoint / Compact").is_some()
+    assert rc_find_exact(w, "Remove peer").is_none()
+
+    rc_click_exact(mut w, mut s, "Checkpoint / Compact", clip)
+    assert s.desk.compaction.inspector.is_some()
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+    assert s.desk.compaction.inspector.is_none()
+
+    // 2. Steward (@sage, idle): does NOT show Remove peer
+    rc_paint(mut w, s, mut sh)
+    let sage_id = ui.key("kea").child("workspace").child("context").child("sage")
+    let .Some(sr) = rc_rect_of_id(w, sage_id) else { assert false; return }
+    rc_right_click(mut w, mut s, sr.x + 12.0, sr.y + 10.0, 2u64, clip)
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Remove peer").is_none()
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+
+    // 3. Inactive peer (@owl, idle): shows Remove peer -> routes through D confirmation prompt!
+    s.commands.clear()
+    rc_paint(mut w, s, mut sh)
+    let owl_id = ui.key("kea").child("workspace").child("context").child("owl")
+    let .Some(or) = rc_rect_of_id(w, owl_id) else { assert false; return }
+    rc_right_click(mut w, mut s, or.x + 12.0, or.y + 10.0, 3u64, clip)
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Remove peer").is_some()
+    rc_click_exact(mut w, mut s, "Remove peer", clip)
+    assert s.desk.reset is .Some(p) && p.request.target is .Remove { session: "owl", .. }
+    assert s.commands.is_empty()
+    rc_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, clip)
+    assert s.desk.reset.is_none()
+    s.desk.mode = .Read
+    s.layout()
+
+    // 4. Room header right-click -> Room REPL, Room Settings, Board, Notes, Pop out, Copy #orchard, Copy path
+    rc_paint(mut w, s, mut sh)
+    let hdr_id = ui.key("kea").child("workspace").child("center").child("header")
+    let .Some(hdr_r) = rc_rect_of_id(w, hdr_id) else { assert false; return }
+    rc_right_click(mut w, mut s, hdr_r.x + 20.0, hdr_r.y + 12.0, 4u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .RoomHeader { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    assert rc_find_exact(w, "Room REPL").is_some()
+    assert rc_find_exact(w, "Room Settings").is_some()
+    assert rc_find_exact(w, "Board").is_some()
+    assert rc_find_exact(w, "Notes").is_some()
+    assert rc_find_exact(w, "↗ Pop out room").is_some()
+    assert rc_find_exact(w, "Copy #orchard").is_some()
+    assert rc_find_exact(w, "Copy workspace path").is_some()
+
+    rc_click_exact(mut w, mut s, "Room REPL", clip)
+    assert s.desk.mode is .Repl
+    s.desk.mode = .Read
+    s.layout()
+
+    // 5. Workspace pill right-click -> Copy workspace path
+    rc_paint(mut w, s, mut sh)
+    let ws_id = ui.key("kea").child("workspace").child("center").child("header").child("ws-pill")
+    let .Some(wsr) = rc_rect_of_id(w, ws_id) else { assert false; return }
+    rc_right_click(mut w, mut s, wsr.x + 12.0, wsr.y + 6.0, 5u64, clip)
+    assert s.context_menu is .Some(ContextMenuState { target: .WorkspacePill { .. }, .. })
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "Copy workspace path", clip)
+    assert clip.try_recv() == .Ok("/workspace/demo")
+
+    // Pop out room from header menu
+    rc_paint(mut w, s, mut sh)
+    rc_right_click(mut w, mut s, hdr_r.x + 20.0, hdr_r.y + 12.0, 6u64, clip)
+    rc_paint(mut w, s, mut sh)
+    rc_click_exact(mut w, mut s, "↗ Pop out room", clip)
+    assert s.pinned_rooms.len() == 1
+}

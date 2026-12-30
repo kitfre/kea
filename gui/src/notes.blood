@@ -143,6 +143,15 @@ priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea
                         label(mut v, "text", kea.make_preview(text, list_cols.saturating_sub(14)), c.ink, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR }, .Fill)
                     }
                     v.on_click(.NoteSelect(idx))
+                    let note_text = if card.text.is_empty() { card.title.clone() } else { card.text.clone() }
+                    bind_context_menu(mut v, .NoteCard {
+                        idx,
+                        id: card.id.clone(),
+                        text: move note_text,
+                        done: card.status is .Done,
+                        stale: n.stale,
+                        in_queue: true,
+                    })
                 }
             } else {
                 let cols = kea.note_columns(s.desk.cols)
@@ -157,8 +166,18 @@ priv fn draw_notes_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<u64>, c: kea
                     v.row("nrow$row", ui.Box { gap: 10.0 }) { mut v =>
                         for pos in row * cols..std.num.min(rows.len(), (row + 1) * cols) {
                             let idx = rows[pos]
-                            draw_note_card(mut v, "card$idx", n.book.items[idx], n.cursor == idx, card_w, card_cols, c)
+                            let card = n.book.items[idx]
+                            draw_note_card(mut v, "card$idx", card, n.cursor == idx, card_w, card_cols, c)
                             v.on_click(.NoteSelect(idx))
+                            let note_text = if card.text.is_empty() { card.title.clone() } else { card.text.clone() }
+                            bind_context_menu(mut v, .NoteCard {
+                                idx,
+                                id: card.id.clone(),
+                                text: move note_text,
+                                done: card.status is .Done,
+                                stale: n.stale,
+                                in_queue: false,
+                            })
                         }
                     }
                 }

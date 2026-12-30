@@ -226,8 +226,14 @@ priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) need
                 if line_pos + sec_lines > skip {
                     let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 8.0, clip_children: true })
                     v.col("summary", ui.Box { pad: ui.Insets.all(10.0), gap: 4.0, style: card }) { mut v =>
-                        if !book.goal.is_empty() { overview_field(mut v, "goal", "Direction", book.goal, c.mint, width, intro, c) }
-                        if !book.verify.is_empty() { overview_field(mut v, "verify", "Verify", book.verify, c.lavender, width, intro, c) }
+                        if !book.goal.is_empty() {
+                            overview_field(mut v, "goal", "Direction", book.goal, c.mint, width, intro, c)
+                            bind_context_menu(mut v, .BoardBinding { key: "room/digest.goal", value: book.goal.clone(), ledger_idx: .None, open_tab: .None })
+                        }
+                        if !book.verify.is_empty() {
+                            overview_field(mut v, "verify", "Verify", book.verify, c.lavender, width, intro, c)
+                            bind_context_menu(mut v, .BoardBinding { key: "room/digest.verify", value: book.verify.clone(), ledger_idx: .None, open_tab: .None })
+                        }
                         if !slots.is_empty() {
                             overview_field(mut v, "slots", "Slots", slots, c.sky, width, 2, c)
                             v.on_click(stroke('w'))
@@ -248,6 +254,12 @@ priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) need
                         }
                         for i in 0..limit {
                             overview_field(mut v, "w$i", work[i].who, work[i].detail, work[i].tone, width, if expanded { BRIEF_DEPTH } else { 1u64 }, c)
+                            bind_context_menu(mut v, .BoardBinding {
+                                key: work[i].who.clone(),
+                                value: work[i].detail.clone(),
+                                ledger_idx: .None,
+                                open_tab: .None,
+                            })
                         }
                     }
                 }
@@ -292,6 +304,12 @@ priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) need
                             let tag = "${f.id} ${f.urgency.label()} ×${f.hits}"
                             overview_field(mut v, "f$i", tag, f.summary, tone, width, if expanded { BRIEF_DEPTH } else { 1u64 }, c)
                             v.on_click(stroke('3'))
+                            bind_context_menu(mut v, .BoardFriction {
+                                idx: i,
+                                summary: f.summary.clone(),
+                                fixed: f.fixed,
+                                stale: d.board.friction.stale,
+                            })
                             if expanded && !f.area.is_empty() { overview_field(mut v, "fa$i", "Area", f.area, c.soft, width, BRIEF_DEPTH, c) }
                             if expanded && !f.impact.is_empty() { overview_field(mut v, "fi$i", "Impact", f.impact, c.amber, width, BRIEF_DEPTH, c) }
                         }
@@ -312,6 +330,12 @@ priv fn draw_overview(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) need
                         let r = book.receipts[i]
                         overview_field(mut v, "r$i", r.id, r.summary, c.sky, width, 1, c)
                         v.on_click(stroke('4'))
+                        bind_context_menu(mut v, .BoardBinding {
+                            key: r.id.clone(),
+                            value: receipt_detail_text(r),
+                            ledger_idx: .Some(i),
+                            open_tab: .Some(.Ledger),
+                        })
                     }
                 }
             }
@@ -412,8 +436,15 @@ priv fn draw_frictions_body(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors
         for row in top..std.num.min(total, top + count) {
             v.row("frow$row", ui.Box { gap: 10.0 }) { mut v =>
                 for i in row * cols..std.num.min(n, (row + 1) * cols) {
-                    draw_friction_card(mut v, "fcard$i", b.book.frictions[i], b.friction.cursor == i, card_w, text_cols, c)
+                    let f = b.book.frictions[i]
+                    draw_friction_card(mut v, "fcard$i", f, b.friction.cursor == i, card_w, text_cols, c)
                     v.on_click(.FrictionSelect(i))
+                    bind_context_menu(mut v, .BoardFriction {
+                        idx: i,
+                        summary: f.summary.clone(),
+                        fixed: f.fixed,
+                        stale: b.friction.stale,
+                    })
                 }
             }
         }
@@ -533,6 +564,12 @@ priv fn draw_ledger(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                     }
                 }
                 v.on_click(.LedgerSelect(i))
+                bind_context_menu(mut v, .BoardBinding {
+                    key: item.id.clone(),
+                    value: receipt_detail_text(item),
+                    ledger_idx: .Some(i),
+                    open_tab: .Some(.Ledger),
+                })
             }
         }
         if split {

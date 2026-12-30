@@ -133,6 +133,15 @@ fn draw_repl_pane_gui(mut v: ui.View<Msg>, key: str, r: kea.RoomRepl, width_px: 
                 }
             }
         }
+        if !r.history.is_empty() {
+            let entry = r.history[index]
+            let out_text = if entry.reply is .Some(reply) { reply.text.clone() } else { "" }
+            bind_context_menu(mut v, .ReplEntry {
+                code: entry.code.clone(),
+                output: move out_text,
+                is_scratch: scratch.is_some(),
+            })
+        }
         if enabled && !r.notice.is_empty() {
             v.row("notice", ui.Box { h: .Fixed { pt: line_h() }, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.base) }) { mut v =>
                 label(mut v, "text", kea.make_preview(r.notice, cols.saturating_sub(2)), c.amber, 13.0, FONT_REGULAR, .Fill)

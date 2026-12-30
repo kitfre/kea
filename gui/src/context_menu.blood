@@ -1,12 +1,26 @@
 namespace kea_gui
 
-const CONTEXT_MENU_W: f32 = 228.0
+const CONTEXT_MENU_W: f32 = 256.0
 const CONTEXT_MENU_MARGIN: f32 = 8.0
 
 enum ContextTarget {
     Channel { id: str, name: str, is_hub: bool, folded: bool }
     Agent { session_id: str, handle: str }
     Message { author: str, body: str }
+    Selection { text: str }
+    CodeBlock { lang: str, code: str }
+    Composer
+    Peek { path: str }
+    UsageBar { bar_idx: u64 }
+    UsageSeries { series_idx: u64 }
+    UsageRank { rank_idx: u64 }
+    UsageSession { row_idx: u64, session_id: str, handle: str, channel: Option<str> }
+    BoardBinding { key: str, value: str, ledger_idx: Option<u64>, open_tab: Option<kea.BoardTab> }
+    BoardFriction { idx: u64, summary: str, fixed: bool, stale: bool }
+    NoteCard { idx: u64, id: str, text: str, done: bool, stale: bool, in_queue: bool }
+    ReplEntry { code: str, output: str, is_scratch: bool }
+    RoomHeader { id: str, name: str, ephemeral: bool, workspace_path: str }
+    WorkspacePill { room_id: str, room_name: str, ephemeral: bool, path: str, project_name: str }
     Slot { row_idx: u64, slot_id: str }
     Repo { row_idx: u64, path: str }
 }
@@ -19,8 +33,29 @@ enum ContextAction {
     CopyText { text: str, notice: str }
     AgentInspect(str)
     AgentModel(str)
+    AgentCheckpoint(str)
     AgentInterrupt(str)
+    AgentRemove(str)
     MessageQuote(str)
+    QuoteLines(str)
+    QuoteCode { lang: str, code: str }
+    QuickAskPrefill(str)
+    ComposerPaste
+    ComposerClear
+    PeekCopyFile
+    PeekQuickAsk(str)
+    UsageTogglePin(u64)
+    UsageAct(kea.UsageAction)
+    UsageSessionInspect { session_id: str, channel: Option<str> }
+    UsageSessionJump { channel: str }
+    UsageSessionModel { session_id: str, channel: Option<str> }
+    BoardBindingInspect { ledger_idx: Option<u64>, open_tab: Option<kea.BoardTab> }
+    FrictionAction { idx: u64, code: u32 }
+    NoteAction { idx: u64, code: u32 }
+    ReplLoadEditor { code: str, is_scratch: bool }
+    RoomOpenRepl
+    RoomOpenBoard
+    RoomOpenNotes
     JumpBottom
     SlotKey { row_idx: u64, code: u32 }
 }
@@ -39,6 +74,23 @@ struct ContextMenuState {
     gen: u64 = 0
 }
 
+fn format_quote_lines(text: str) -> str {
+    let trimmed = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let out = ""
+    for line in trimmed.split("\n") {
+        out.push("> ")
+        out.push(line)
+        out.push("\n")
+    }
+    move out
+}
+
+fn format_fenced_code(lang: str, code: str) -> str {
+    let tag = if lang == "code" { "" } else { lang }
+    let body = if code.ends_with("\n") { code } else { "$code\n" }
+    "```$tag\n$body```\n"
+}
+
 fn bind_context_menu(mut v: ui.View<Msg>, target: ContextTarget) {
     let fallback = target.clone()
     v.on_right_click(.OpenContextMenu { target: move fallback, pos: .None })
@@ -51,7 +103,39 @@ fn bind_context_menu(mut v: ui.View<Msg>, target: ContextTarget) {
     }
 }
 
-fn context_menu_items(target: ContextTarget) -> Vec<ContextItem> {
+priv fn agent_checkpoint_eligible(s: RoomView, session_id: str) -> bool {
+    let .Some(idx) = s.desk.live.find_agent(session_id) else { return false }
+    let a = s.desk.live.agents[idx]
+    let peer = a.session
+    if peer.status == "stopped" { return false }
+    s.desk.compaction_ready()
+        || peer.active_checkpoint_id.is_some()
+        || a.compaction.is_some()
+        || (peer.context_usage.is_some() && peer.effective_window() > 0)
+}
+
+priv fn agent_remove_eligible(s: RoomView, session_id: str) -> bool {
+    let .Some(idx) = s.desk.live.find_agent(session_id) else { return false }
+    let peer = s.desk.live.agents[idx].session
+    if peer.role != "peer" || kea.busy_status(peer.status) { return false }
+    peer.status == "idle" || peer.status == "stopped" || kea.resumable_status(peer.status)
+}
+
+priv fn push_room_shortcuts(mut items: Vec<ContextItem>, id: str, name: str, ephemeral: bool) {
+    items.push(ContextItem { label: "Room REPL", shortcut: ";", action: .RoomOpenRepl })
+    items.push(ContextItem { label: "Room Settings", shortcut: ",", action: .ChannelSettings(id.clone()) })
+    if !ephemeral {
+        items.push(ContextItem { label: "Board", shortcut: "b", action: .RoomOpenBoard })
+    }
+    items.push(ContextItem { label: "Notes", shortcut: "n", action: .RoomOpenNotes })
+    items.push(ContextItem { label: "↗ Pop out room", action: .ChannelPopOut { id: id.clone(), name: name.clone() } })
+    items.push(ContextItem {
+        label: "Copy #$name",
+        action: .CopyText { text: "#$name", notice: "Copied #$name" },
+    })
+}
+
+fn context_menu_items(s: RoomView, target: ContextTarget) -> Vec<ContextItem> {
     let items = Vec.new<ContextItem>()
     match target {
         .Channel { id, name, is_hub, folded } => {
@@ -73,7 +157,22 @@ fn context_menu_items(target: ContextTarget) -> Vec<ContextItem> {
         .Agent { session_id, handle } => {
             items.push(ContextItem { label: "Inspect Activity", shortcut: "Enter", action: .AgentInspect(session_id.clone()) })
             items.push(ContextItem { label: "Switch Model", shortcut: "m", action: .AgentModel(session_id.clone()) })
+            if agent_checkpoint_eligible(s, session_id) {
+                items.push(ContextItem {
+                    label: "Checkpoint / Compact",
+                    shortcut: ":ckpt",
+                    action: .AgentCheckpoint(session_id.clone()),
+                })
+            }
             items.push(ContextItem { label: "Interrupt", shortcut: "Ctrl+X", danger: true, action: .AgentInterrupt(session_id.clone()) })
+            if agent_remove_eligible(s, session_id) {
+                items.push(ContextItem {
+                    label: "Remove peer",
+                    shortcut: "D",
+                    danger: true,
+                    action: .AgentRemove(session_id.clone()),
+                })
+            }
             items.push(ContextItem {
                 label: "Copy @$handle",
                 action: .CopyText { text: "@$handle", notice: "Copied @$handle" },
@@ -92,6 +191,233 @@ fn context_menu_items(target: ContextTarget) -> Vec<ContextItem> {
                 })
             }
             items.push(ContextItem { label: "Jump to Bottom", shortcut: "t", action: .JumpBottom })
+        }
+        .Selection { text } => {
+            items.push(ContextItem {
+                label: "Copy selection",
+                shortcut: "Ctrl+C",
+                action: .CopyText { text: text.clone(), notice: "Copied selection" },
+            })
+            items.push(ContextItem {
+                label: "Quote selection",
+                action: .QuoteLines(text.clone()),
+            })
+            items.push(ContextItem {
+                label: "Quick Ask about selection",
+                shortcut: "?",
+                action: .QuickAskPrefill(text.clone()),
+            })
+        }
+        .CodeBlock { lang, code } => {
+            items.push(ContextItem {
+                label: "Copy code",
+                action: .CopyText { text: code.clone(), notice: "Copied code block" },
+            })
+            items.push(ContextItem {
+                label: "Quote code",
+                action: .QuoteCode { lang: lang.clone(), code: code.clone() },
+            })
+            items.push(ContextItem {
+                label: "Quick Ask about code",
+                shortcut: "?",
+                action: .QuickAskPrefill(format_fenced_code(lang, code)),
+            })
+        }
+        .Composer => {
+            let draft = s.desk.draft.text()
+            items.push(ContextItem { label: "Paste", shortcut: "Ctrl+V", action: .ComposerPaste })
+            if !draft.is_empty() {
+                items.push(ContextItem {
+                    label: "Copy draft",
+                    action: .CopyText { text: draft, notice: "Copied draft" },
+                })
+                items.push(ContextItem { label: "Clear draft", danger: true, action: .ComposerClear })
+            }
+        }
+        .Peek { path } => {
+            items.push(ContextItem { label: "Copy file", shortcut: "Ctrl+C", action: .PeekCopyFile })
+            if !path.is_empty() {
+                items.push(ContextItem {
+                    label: "Copy path",
+                    action: .CopyText { text: path.clone(), notice: "Copied file path" },
+                })
+                items.push(ContextItem {
+                    label: "Quick Ask about file",
+                    shortcut: "?",
+                    action: .PeekQuickAsk(path.clone()),
+                })
+            }
+        }
+        .UsageBar { bar_idx } => {
+            if usage_bucket_menu_info(s, bar_idx) is .Some(info) {
+                if info.top_series is .Some((si, sname)) {
+                    let short = kea.make_preview(sname, 18)
+                    let lbl = if s.usage_pinned_series == .Some(si) { "Clear solo" } else { "Solo $short" }
+                    items.push(ContextItem { label: lbl, action: .UsageTogglePin(si) })
+                } else if s.usage_pinned_series is .Some(pi) {
+                    items.push(ContextItem { label: "Clear solo", action: .UsageTogglePin(pi) })
+                }
+                items.push(ContextItem { label: "Cycle metric", shortcut: "m", action: .UsageAct(.CycleMetric) })
+                if s.desk.usage.dashboard.page is .Overview {
+                    items.push(ContextItem { label: "Cycle grouping", shortcut: "g", action: .UsageAct(.CycleGrouping) })
+                }
+                items.push(ContextItem { label: "Cycle window", shortcut: "t", action: .UsageAct(.CycleWindow) })
+                items.push(ContextItem {
+                    label: "Copy bucket snapshot",
+                    action: .CopyText { text: info.snapshot, notice: "Copied bucket snapshot" },
+                })
+            }
+        }
+        .UsageSeries { series_idx } => {
+            if usage_series_stats_text(s, series_idx) is .Some((sname, stats)) {
+                let short = kea.make_preview(sname, 18)
+                let pinned = s.usage_pinned_series == .Some(series_idx)
+                items.push(ContextItem {
+                    label: if pinned { "Clear $short" } else { "Solo $short" },
+                    action: .UsageTogglePin(series_idx),
+                })
+                items.push(ContextItem {
+                    label: "Copy $short stats",
+                    action: .CopyText { text: stats, notice: "Copied $short stats" },
+                })
+            }
+        }
+        .UsageRank { rank_idx } => {
+            if usage_rank_menu_info(s, rank_idx) is .Some((sname, ser_opt, stats)) {
+                let short = kea.make_preview(sname, 18)
+                if ser_opt is .Some(si) {
+                    let pinned = s.usage_pinned_series == .Some(si)
+                    items.push(ContextItem {
+                        label: if pinned { "Clear $short" } else { "Solo $short" },
+                        action: .UsageTogglePin(si),
+                    })
+                }
+                items.push(ContextItem {
+                    label: "Copy $short stats",
+                    action: .CopyText { text: stats, notice: "Copied $short stats" },
+                })
+            }
+        }
+        .UsageSession { session_id, handle, channel, .. } => {
+            items.push(ContextItem {
+                label: "Inspect agent",
+                shortcut: "Enter",
+                action: .UsageSessionInspect { session_id: session_id.clone(), channel: channel.clone() },
+            })
+            if channel is .Some(cid) {
+                items.push(ContextItem {
+                    label: "Jump to room",
+                    action: .UsageSessionJump { channel: cid.clone() },
+                })
+            }
+            items.push(ContextItem {
+                label: "Switch model",
+                shortcut: "m",
+                action: .UsageSessionModel { session_id: session_id.clone(), channel: channel.clone() },
+            })
+            items.push(ContextItem {
+                label: "Copy @$handle",
+                action: .CopyText { text: "@$handle", notice: "Copied @$handle" },
+            })
+        }
+        .BoardBinding { key, value, ledger_idx, open_tab } => {
+            items.push(ContextItem {
+                label: "Inspect",
+                shortcut: "Enter",
+                action: .BoardBindingInspect { ledger_idx, open_tab },
+            })
+            items.push(ContextItem {
+                label: "Copy key",
+                action: .CopyText { text: key.clone(), notice: "Copied $key" },
+            })
+            if !value.is_empty() {
+                items.push(ContextItem {
+                    label: "Copy value",
+                    action: .CopyText { text: value.clone(), notice: "Copied value" },
+                })
+            }
+        }
+        .BoardFriction { idx, summary, fixed, stale } => {
+            items.push(ContextItem {
+                label: "Inspect",
+                shortcut: "Enter",
+                action: .FrictionAction { idx, code: terminal.KEY_ENTER },
+            })
+            if !stale {
+                items.push(ContextItem {
+                    label: "Bump hit",
+                    shortcut: "+",
+                    action: .FrictionAction { idx, code: '+' },
+                })
+                items.push(ContextItem {
+                    label: if fixed { "Reopen" } else { "Mark fixed" },
+                    shortcut: "x",
+                    action: .FrictionAction { idx, code: 'x' },
+                })
+            }
+            items.push(ContextItem {
+                label: "Copy summary",
+                action: .CopyText { text: summary.clone(), notice: "Copied friction summary" },
+            })
+        }
+        .NoteCard { idx, id, text, done, stale, in_queue } => {
+            if in_queue {
+                items.push(ContextItem {
+                    label: "Open / Inspect",
+                    shortcut: "Enter",
+                    action: .NoteAction { idx, code: terminal.KEY_ENTER },
+                })
+            } else {
+                items.push(ContextItem {
+                    label: "Open / Inspect",
+                    shortcut: "e",
+                    action: .NoteAction { idx, code: 'e' },
+                })
+            }
+            items.push(ContextItem {
+                label: "Copy note",
+                action: .CopyText { text: text.clone(), notice: "Copied note $id" },
+            })
+            if !in_queue && !stale {
+                items.push(ContextItem {
+                    label: if done { "Reopen" } else { "Delete / Done" },
+                    shortcut: "d",
+                    danger: !done,
+                    action: .NoteAction { idx, code: 'd' },
+                })
+            }
+        }
+        .ReplEntry { code, output, is_scratch } => {
+            items.push(ContextItem {
+                label: "Copy expression",
+                action: .CopyText { text: code.clone(), notice: "Copied expression" },
+            })
+            if !output.is_empty() {
+                items.push(ContextItem {
+                    label: "Copy result",
+                    action: .CopyText { text: output.clone(), notice: "Copied result" },
+                })
+            }
+            items.push(ContextItem {
+                label: "Load into editor",
+                action: .ReplLoadEditor { code: code.clone(), is_scratch },
+            })
+        }
+        .RoomHeader { id, name, ephemeral, workspace_path } => {
+            push_room_shortcuts(mut items, id, name, ephemeral)
+            if !workspace_path.is_empty() {
+                items.push(ContextItem {
+                    label: "Copy workspace path",
+                    action: .CopyText { text: workspace_path.clone(), notice: "Copied workspace path" },
+                })
+            }
+        }
+        .WorkspacePill { room_id, room_name, ephemeral, path, .. } => {
+            items.push(ContextItem {
+                label: "Copy workspace path",
+                action: .CopyText { text: path.clone(), notice: "Copied workspace path" },
+            })
+            push_room_shortcuts(mut items, room_id, room_name, ephemeral)
         }
         .Slot { row_idx, .. } => {
             items.push(ContextItem { label: "Diff", shortcut: "d", action: .SlotKey { row_idx, code: 'd' } })
@@ -118,7 +444,7 @@ fn clamp_context_menu_pos(x: f32, y: f32, menu_w: f32, menu_h: f32, win: ui.Size
 }
 
 fn draw_context_menu(mut v: ui.View<Msg>, s: RoomView, menu: ContextMenuState, c: kea.ThemeColors) needs { GuiScale } {
-    let items = context_menu_items(menu.target)
+    let items = context_menu_items(s, menu.target)
     if items.is_empty() { return }
     let row_h = std.num.max(28.0f32, line_h() + 6.0)
     let menu_w = std.num.min(CONTEXT_MENU_W, std.num.max(140.0f32, s.size.w - 16.0))

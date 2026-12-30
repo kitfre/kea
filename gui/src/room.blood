@@ -216,6 +216,63 @@ fn RoomView.record_click(mut s: RoomView, id: str) -> u8 needs { std.sys.Clock }
     count
 }
 
+fn RoomView.has_selection(s: RoomView) -> bool {
+    s.desk.stream.pick.selected() && !s.desk.stream.pick.text().is_empty()
+}
+
+fn RoomView.selected_text(s: RoomView) -> str {
+    if s.desk.stream.pick.selected() { s.desk.stream.pick.text() } else { "" }
+}
+
+priv fn RoomView.set_copy_notice(mut s: RoomView, notice: str) {
+    s.desk.status = notice.clone()
+    if s.desk.peek_visible() { s.desk.peek_notice = notice.clone() }
+    match s.desk.mode {
+        .Board => { s.desk.board.notice = notice.clone() }
+        .Notes => { s.desk.notes.notice = notice.clone() }
+        .Repl => { s.desk.repl.notice = notice.clone() }
+        .Usage => { s.desk.usage.notice = notice.clone() }
+        _ => {}
+    }
+}
+
+priv fn RoomView.open_channel_by_id(mut s: RoomView, id: str) -> bool {
+    for i in 0..s.desk.nav.channels.len() {
+        if s.desk.nav.channels[i].id == id {
+            s.plan(.Open(i))
+            return true
+        }
+    }
+    false
+}
+
+priv fn RoomView.focus_composer_and_insert(mut s: RoomView, text: str) needs { Clipboard } {
+    if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.approval.is_some() || s.desk.voice.recording() {
+        return
+    }
+    if s.desk.peek_visible() {
+        if !s.desk.peek_split(s.desk.cols) { s.desk.peek.close() }
+        else { s.desk.peek.focused = false }
+    }
+    if !(s.desk.mode is .Write) {
+        s.desk.mode = .Read
+        s.key(tui.KeyEvent { code: 'i' })
+    }
+    s.paste(text)
+}
+
+priv fn RoomView.open_quick_ask_prefilled(mut s: RoomView, move text: str) {
+    if text.is_empty() || s.desk.confirm_quit || s.desk.reset.is_some()
+        || s.desk.approval.is_some() || s.desk.voice.recording() {
+        return
+    }
+    if s.desk.peek.open { s.desk.peek.close() }
+    let intent = s.desk.open_ask()
+    s.desk.ask.editor.set_text(move text)
+    s.desk.ask.notice = ""
+    s.plan(intent)
+}
+
 fn RoomView.select_agent(mut s: RoomView, id: str) -> bool {
     for i in s.desk.ctx.visible_agents(s.desk.live, s.desk.id()) {
         if s.desk.live.agents[i].session.id != id { continue }
@@ -840,8 +897,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .PinnedRoomKey(slot, ev) => s.key_pinned_room(slot, ev)
             .CancelPick => s.desk.stream.deselect()
             .Pick(kind, x, y, ui_clicks) => {
-                s.context_menu = .None
-                if s.is_covered() { return }
+                if s.context_menu.is_some() || s.is_covered() { return }
                 if kind == terminal.MOUSE_PRESS {
                     let stage = s.desk.stage(s.desk.cols)
                     if s.desk.mode is .Context | .Channels
@@ -1250,9 +1306,14 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .OpenContextMenu { target, pos } => {
                 s.clear_hover()
+                let final_target = if s.has_selection() && target is .Message { .. } | .CodeBlock { .. } | .Peek { .. } {
+                    ContextTarget.Selection { text: s.selected_text() }
+                } else {
+                    move target
+                }
                 let (x, y) = pos ?? (s.size.w * 0.5, s.size.h * 0.4)
                 s.context_menu_gen += 1
-                s.context_menu = .Some(ContextMenuState { target: move target, x, y, gen: s.context_menu_gen })
+                s.context_menu = .Some(ContextMenuState { target: move final_target, x, y, gen: s.context_menu_gen })
             }
             .CopyBlock(text) => {
                 s.context_menu = .None
@@ -1300,7 +1361,29 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .StreamRightClick(wx, wy, local_y) => {
                 if !(s.desk.mode is .Read | .Write) || s.is_covered() { return }
+                s.clear_hover()
+                if s.has_selection() {
+                    s.context_menu_gen += 1
+                    s.context_menu = .Some(ContextMenuState {
+                        target: .Selection { text: s.selected_text() },
+                        x: wx,
+                        y: wy,
+                        gen: s.context_menu_gen,
+                    })
+                    return
+                }
                 let row = stream_y_to_row(s, local_y) ?? return
+                let c = s.desk.cfg.active_theme_colors()
+                if find_code_block(s.desk.stream, row, s.desk.stream.len(), c) is .Some(cb) {
+                    s.context_menu_gen += 1
+                    s.context_menu = .Some(ContextMenuState {
+                        target: .CodeBlock { lang: cb.lang, code: cb.raw_code },
+                        x: wx,
+                        y: wy,
+                        gen: s.context_menu_gen,
+                    })
+                    return
+                }
                 if stream_message_at(s, row) is .Some((author, body)) {
                     s.context_menu_gen += 1
                     s.context_menu = .Some(ContextMenuState {
@@ -1375,8 +1458,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         s.desk.cfg.edit = .None
                     }
                     .CopyText { text, notice } => {
-                        if !text.is_empty() && Clipboard.write(s.host, text) { s.desk.status = notice }
-                        else { s.desk.status = "Clipboard unavailable" }
+                        if !text.is_empty() && Clipboard.write(s.host, text) { s.set_copy_notice(notice) }
+                        else { s.set_copy_notice("Clipboard unavailable") }
                     }
                     .AgentInspect(id) => {
                         if s.select_agent(id) { s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
@@ -1384,16 +1467,160 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                     .AgentModel(id) => {
                         if s.select_agent(id) { s.key(tui.KeyEvent { code: 'm' }) }
                     }
+                    .AgentCheckpoint(id) => {
+                        s.desk.ctx.agent_id = id
+                        let intent = s.desk.open_checkpoint()
+                        s.plan(intent)
+                    }
                     .AgentInterrupt(id) => {
                         if s.select_agent(id) { s.key(tui.KeyEvent { code: 'x', mods: terminal.MOD_CTRL }) }
                     }
+                    .AgentRemove(id) => {
+                        if s.select_agent(id) { s.key(tui.KeyEvent { code: 'D', kind: terminal.KEY_PRESS }) }
+                    }
                     .MessageQuote(author) => {
+                        s.focus_composer_and_insert("@$author ")
+                    }
+                    .QuoteLines(text) => {
+                        if !text.is_empty() { s.focus_composer_and_insert(format_quote_lines(text)) }
+                    }
+                    .QuoteCode { lang, code } => {
+                        if !code.is_empty() { s.focus_composer_and_insert(format_fenced_code(lang, code)) }
+                    }
+                    .QuickAskPrefill(text) => {
+                        s.open_quick_ask_prefilled(move text)
+                    }
+                    .ComposerPaste => {
                         if !s.is_covered() {
                             if !(s.desk.mode is .Write) {
                                 s.desk.mode = .Read
                                 s.key(tui.KeyEvent { code: 'i' })
                             }
-                            s.paste("@$author ")
+                            if Clipboard.read(s.host) is .Some(text) {
+                                if !text.is_empty() { s.paste(text) }
+                            } else {
+                                s.desk.status = "Clipboard unavailable"
+                            }
+                        }
+                    }
+                    .ComposerClear => {
+                        s.desk.draft.clear()
+                        s.desk.status = "Cleared draft"
+                    }
+                    .PeekCopyFile => {
+                        s.copy_surface(.Peek)
+                    }
+                    .PeekQuickAsk(path) => {
+                        let snippet = join_lines(s.desk.peek.visible_lines())
+                        let prompt = if snippet.is_empty() { path } else { "About `$path`:\n```\n$snippet\n```\n" }
+                        s.open_quick_ask_prefilled(move prompt)
+                    }
+                    .UsageTogglePin(i) => {
+                        if s.desk.mode is .Usage && i < s.desk.usage.chart.series.len() {
+                            s.usage_pinned_series = if s.usage_pinned_series == .Some(i) { .None } else { .Some(i) }
+                        }
+                    }
+                    .UsageAct(act) => {
+                        if s.desk.mode is .Usage { s.plan(.UsageEvent(act)) }
+                    }
+                    .UsageSessionInspect { session_id, channel } => {
+                        if channel is .Some(cid) {
+                            if s.desk.id() == cid {
+                                s.desk.mode = .Read
+                                if s.select_agent(session_id) { s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
+                            } else {
+                                let _ = s.open_channel_by_id(cid)
+                                s.desk.ctx.reset_activity()
+                                s.desk.ctx.agent_id = session_id
+                                s.desk.ctx.dock = .Open
+                                s.desk.mode = .Context
+                                s.desk.ctx.in_history = true
+                            }
+                        } else {
+                            s.desk.ctx.reset_activity()
+                            s.desk.ctx.agent_id = session_id
+                            s.desk.ctx.dock = .Open
+                            s.desk.mode = .Context
+                            s.desk.ctx.in_history = true
+                        }
+                    }
+                    .UsageSessionJump { channel } => {
+                        s.desk.mode = .Read
+                        if s.desk.id() != channel {
+                            let _ = s.open_channel_by_id(channel)
+                        }
+                    }
+                    .UsageSessionModel { session_id, channel } => {
+                        if channel is .Some(cid) && s.desk.id() != cid {
+                            let _ = s.open_channel_by_id(cid)
+                        }
+                        s.desk.mode = .Read
+                        if s.select_agent(session_id) { s.key(tui.KeyEvent { code: 'm' }) }
+                    }
+                    .BoardBindingInspect { ledger_idx, open_tab } => {
+                        if s.desk.mode is .Board && s.desk.board.loaded {
+                            if ledger_idx is .Some(i) && i < s.desk.board.book.receipts.len() {
+                                s.desk.board.tab = .Ledger
+                                s.desk.board.cursor = i
+                                s.desk.board.scroll = 0
+                                s.desk.board.detail = true
+                            } else if open_tab is .Some(tab) {
+                                s.desk.board.show(tab)
+                            } else {
+                                s.desk.board.expanded = !s.desk.board.expanded
+                            }
+                        }
+                    }
+                    .FrictionAction { idx, code } => {
+                        if s.desk.mode is .Board && s.desk.board.loaded {
+                            if !(s.desk.board.tab is .Frictions) { s.desk.board.show(.Frictions) }
+                            if !s.desk.board.detail && s.desk.board.friction.mode is .Cards && !s.desk.board.friction.busy {
+                                let count = s.desk.board.book.friction_count(s.desk.board.friction.show_fixed)
+                                if idx < count {
+                                    s.desk.board.friction.cursor = idx
+                                    s.desk.board.notice = ""
+                                    s.key(tui.KeyEvent { code, kind: terminal.KEY_PRESS })
+                                }
+                            }
+                        }
+                    }
+                    .NoteAction { idx, code } => {
+                        if s.desk.mode is .Notes && !s.desk.notes.editing() && s.desk.notes.visible().contains(idx) {
+                            s.desk.notes.cursor = idx
+                            s.desk.notes.notice = ""
+                            s.key(tui.KeyEvent { code, kind: terminal.KEY_PRESS })
+                        }
+                    }
+                    .ReplLoadEditor { code, is_scratch } => {
+                        if is_scratch {
+                            if s.desk.mode is .Book {
+                                s.desk.book.repl.editor.set_text(code)
+                                s.desk.book.repl_focus = true
+                                s.desk.book.repl.notice = ""
+                            }
+                        } else if s.desk.mode is .Repl {
+                            s.desk.repl.editor.set_text(code)
+                            s.desk.repl.notice = ""
+                        }
+                    }
+                    .RoomOpenRepl => {
+                        if !s.is_covered() {
+                            s.desk.mode = .Read
+                            s.desk.open_repl()
+                        }
+                    }
+                    .RoomOpenBoard => {
+                        if !s.is_covered() && s.desk.room is .Some(r) && !r.ephemeral {
+                            s.desk.mode = .Read
+                            let intent = s.desk.open_board(.Overview)
+                            s.plan(intent)
+                        }
+                    }
+                    .RoomOpenNotes => {
+                        if !s.is_covered() {
+                            s.desk.mode = .Read
+                            let intent = s.desk.open_notes(false)
+                            s.plan(intent)
                         }
                     }
                     .JumpBottom => {

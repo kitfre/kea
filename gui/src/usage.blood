@@ -105,6 +105,160 @@ fn bind_metric_hover(mut v: ui.View<Msg>, s: RoomView, target: HoverTarget) {
     }
 }
 
+fn bind_metric_hover_and_menu(mut v: ui.View<Msg>, s: RoomView, hover: HoverTarget, menu: ContextTarget) {
+    let same = s.hover_tip is .Some(cur) && cur.target == hover
+    let cur_x = if same { if s.hover_tip is .Some(cur) { cur.x } else { -9999.0f32 } } else { -9999.0f32 }
+    let cur_y = if same { if s.hover_tip is .Some(cur) { cur.y } else { -9999.0f32 } } else { -9999.0f32 }
+    let fallback = menu.clone()
+    v.on_right_click(.OpenContextMenu { target: move fallback, pos: .None })
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Down)) { move ev =>
+        match ev.kind {
+            .Move => {
+                let wx = quantize_hover(ev.rect.x + ev.x)
+                let wy = quantize_hover(ev.rect.y + ev.y)
+                if same && wx == cur_x && wy == cur_y { .Pass }
+                else { .Send(.HoverMetric(hover.clone(), wx, wy)) }
+            }
+            .Leave => .Send(.ClearHover(hover.clone())),
+            .Down { button: .Right, .. } => {
+                .Send(.OpenContextMenu { target: menu.clone(), pos: .Some((ev.rect.x + ev.x, ev.rect.y + ev.y)) })
+            }
+            _ => .Pass,
+        }
+    }
+}
+
+struct UsageBucketMenuInfo {
+    top_series: Option<(u64, str)> = .None
+    snapshot: str = ""
+}
+
+fn usage_bucket_menu_info(s: RoomView, bar_i: u64) -> Option<UsageBucketMenuInfo> {
+    let chart = s.desk.usage.chart
+    let d = s.desk.usage.dashboard
+    let buckets = chart.labels.len()
+    let max_bars = std.num.min(buckets, 24u64)
+    if bar_i >= max_bars || buckets == 0 { return .None }
+    let start = bar_i * buckets / max_bars
+    let end = (bar_i + 1) * buckets / max_bars
+    if start >= end { return .None }
+
+    let label_text = if start + 1 < end {
+        "${chart.labels[start]}–${chart.labels[end - 1]}"
+    } else {
+        chart.labels[start].clone()
+    }
+    let window = match d.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
+    let metric = match d.metric { .Tokens => "Tokens", .Turns => "Turns", .Cost => "Cost" }
+    let group = grouping_tag_name(d.grouping)
+
+    let btotal = 0u64
+    let items = Vec.new<(u64, u64)>()
+    for si in 0..chart.series.len() {
+        let ser = chart.series[si]
+        let v_sum = 0u64
+        for b in start..end {
+            if b < ser.values.len() { v_sum = v_sum.saturating_add(ser.values[b]) }
+        }
+        btotal = btotal.saturating_add(v_sum)
+        if v_sum > 0 { items.push((si, v_sum)) }
+    }
+    items.sort_by { a, b =>
+        if a.1 != b.1 { return if a.1 > b.1 { .Less } else { .Greater } }
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+
+    let has_buckets = chart.bucket_tokens.len() >= buckets
+        && chart.bucket_turns.len() >= buckets
+        && chart.bucket_cost.len() >= buckets
+        && chart.bucket_cache.len() >= buckets
+        && chart.bucket_priced.len() >= buckets
+    let btok = 0u64
+    let bturns = 0u64
+    let bcost = 0u64
+    let bcache = 0u64
+    let bpriced = false
+    if has_buckets {
+        for b in start..end {
+            btok = btok.saturating_add(chart.bucket_tokens[b])
+            bturns = bturns.saturating_add(chart.bucket_turns[b])
+            bcost = bcost.saturating_add(chart.bucket_cost[b])
+            bcache = bcache.saturating_add(chart.bucket_cache[b])
+            if chart.bucket_priced[b] { bpriced = true }
+        }
+    } else {
+        match d.metric {
+            .Tokens => { btok = btotal }
+            .Turns => { bturns = btotal }
+            .Cost => { bcost = btotal; bpriced = btotal > 0 }
+        }
+    }
+
+    let snap = "**$label_text ($window · $metric by $group)**\n"
+    if btotal == 0 {
+        snap.push("- No activity in this bucket")
+    } else {
+        let tok_s = "${kea.token_label(btok)} tok"
+        let turn_s = if bturns == 1 { "1 turn" } else { "$bturns turns" }
+        let share = std.num.min(bcache, btok).to_f64() / std.num.max(btok, 1u64).to_f64()
+        let cache_pct = (100.0 * share + 0.5).to_u64()
+        let metrics_s = if bpriced {
+            "$tok_s · $turn_s · ${kea.usage_value(bcost, .Cost)} · $cache_pct% cache"
+        } else {
+            "$tok_s · $turn_s · $cache_pct% cache"
+        }
+        snap.push("- Total: ${format_metric_total(btotal, d.metric)} ($metrics_s)")
+        let top_n = std.num.min(items.len(), 6u64)
+        for k in 0..top_n {
+            let si = items[k].0
+            let val = items[k].1
+            let pct = (val.to_f64() * 100.0 / btotal.to_f64() + 0.5).to_u64()
+            let sname = kea.clean_one_line(chart.series[si].name)
+            snap.push("\n- $sname: ${kea.usage_value(val, d.metric)} (${pct}%)")
+        }
+    }
+
+    let top_series: Option<(u64, str)> = if !items.is_empty() {
+        let si = items[0].0
+        .Some((si, kea.clean_one_line(chart.series[si].name)))
+    } else { .None }
+
+    .Some(UsageBucketMenuInfo { top_series, snapshot: move snap })
+}
+
+fn usage_series_stats_text(s: RoomView, series_idx: u64) -> Option<(str, str)> {
+    let chart = s.desk.usage.chart
+    let d = s.desk.usage.dashboard
+    if series_idx >= chart.series.len() { return .None }
+    let ser = chart.series[series_idx]
+    let sname = kea.clean_one_line(ser.name)
+    let sum = 0u64
+    for v in ser.values { sum = sum.saturating_add(v) }
+    let share = if chart.total > 0 { (sum.to_f64() * 100.0 / chart.total.to_f64() + 0.5).to_u64() } else { 0u64 }
+    let window = match d.window { .Day => "24h", .Fortnight => "14d", .Quarter => "12w" }
+    let stats = "$sname — ${format_metric_total(sum, d.metric)} (${share}% of $window window)"
+    .Some((move sname, move stats))
+}
+
+fn usage_rank_menu_info(s: RoomView, rank_idx: u64) -> Option<(str, Option<u64>, str)> {
+    let chart = s.desk.usage.chart
+    let d = s.desk.usage.dashboard
+    if rank_idx >= chart.ranked.len() { return .None }
+    let item = chart.ranked[rank_idx]
+    let sname = kea.clean_one_line(item.name)
+    let match_ser: Option<u64> = for si in 0..chart.series.len() {
+        if chart.series[si].name == item.name { break .Some(si) }
+    } else { .None }
+    let share = if chart.total > 0 { (item.value.to_f64() * 100.0 / chart.total.to_f64() + 0.5).to_u64() } else { 0u64 }
+    let stats = if item.turns > 0 {
+        let avg = kea.token_label(item.value / std.num.max(item.turns, 1u64))
+        "$sname — ${format_metric_total(item.value, d.metric)} (${item.turns} turns · $avg/turn · ${share}% share)"
+    } else {
+        "$sname — ${format_metric_total(item.value, d.metric)} (${share}% share)"
+    }
+    .Some((move sname, match_ser, move stats))
+}
+
 fn clamp_tooltip_pos(x: f32, y: f32, tip_w: f32, tip_h: f32, win: ui.Size) -> (f32, f32) {
     let px = x + TOOLTIP_OFFSET
     if px + tip_w + TOOLTIP_MARGIN > win.w {
@@ -692,7 +846,7 @@ priv fn draw_activity_gui(mut v: ui.View<Msg>, s: RoomView, chart: kea.UsageChar
                             }
                         }
                     }
-                    bind_metric_hover(mut v, s, .ActivityBucket(i))
+                    bind_metric_hover_and_menu(mut v, s, .ActivityBucket(i), .UsageBar { bar_idx: i })
                 }
             }
         }
@@ -759,10 +913,15 @@ priv fn draw_activity_gui(mut v: ui.View<Msg>, s: RoomView, chart: kea.UsageChar
                     }
                 }
                 v.on_click(.UsageTogglePinSeries(i))
-                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move ev =>
+                v.on_right_click(.OpenContextMenu { target: .UsageSeries { series_idx: i }, pos: .None })
+                v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Down)) { move ev =>
                     match ev.kind {
                         .Move => if hovered_chip { .Pass } else { .Send(.UsageHoverSeries(.Some(i))) },
                         .Leave => .Send(.UsageLeaveSeries(i)),
+                        .Down { button: .Right, .. } => .Send(.OpenContextMenu {
+                            target: .UsageSeries { series_idx: i },
+                            pos: .Some((ev.rect.x + ev.x, ev.rect.y + ev.y)),
+                        }),
                         _ => .Pass,
                     }
                 }
@@ -814,7 +973,7 @@ priv fn draw_rankings_gui(mut v: ui.View<Msg>, s: RoomView, chart: kea.UsageChar
                 }
                 label(mut v, "val", kea.usage_value(item.value, dash.metric), c.ink, 13.0, FONT_BOLD)
             }
-            bind_metric_hover(mut v, s, .RankRow(i))
+            bind_metric_hover_and_menu(mut v, s, .RankRow(i), .UsageRank { rank_idx: i })
         }
     }
 }
@@ -839,7 +998,12 @@ priv fn draw_top_context_gui(mut v: ui.View<Msg>, s: RoomView, live: kea.Live, c
                 label(mut v, "pct", kea.context_value(sess, false), c.ink, 13.0, FONT_BOLD)
             }
             v.on_click(stroke('3'))
-            bind_metric_hover(mut v, s, .TopContext(sess.id.clone()))
+            bind_metric_hover_and_menu(mut v, s, .TopContext(sess.id.clone()), .UsageSession {
+                row_idx: i,
+                session_id: sess.id.clone(),
+                handle: kea.agent_handle(sess),
+                channel: sess.channel.clone(),
+            })
         }
     }
 }
@@ -891,7 +1055,12 @@ priv fn draw_sessions_gui(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
                     if !metric.is_empty() { label(mut v, "metric", metric, c.soft, 11.0) }
                 }
                 v.on_click(.UsageSession(i))
-                bind_metric_hover(mut v, s, .SessionRow(sess.id.clone()))
+                bind_metric_hover_and_menu(mut v, s, .SessionRow(sess.id.clone()), .UsageSession {
+                    row_idx: i,
+                    session_id: sess.id.clone(),
+                    handle: kea.agent_handle(sess),
+                    channel: sess.channel.clone(),
+                })
             }
         }
         let rollups = kea.build_model_rollups(d.live)
