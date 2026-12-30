@@ -100,7 +100,7 @@ priv fn m3_on(mut s: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
         _ => {}
     }
     if !handled {
-        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut s, move msg, mut cmds) }
+        provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } { on(mut s, move msg, mut cmds) }
     }
     if s.quit { cmds.quit(); return move cmds }
     m3_layout(mut s)

@@ -11,14 +11,40 @@ const DEFAULT_FONT: str = "CaskaydiaCove Nerd Font Mono"
 
 service GuiScale default GuiScale.Default {
     fn size() -> f32
+    fn density() -> Density
+    fn motion() -> MotionMode
+    fn want_cursor(cursor: ui.PointerCursor)
 }
 
 layer GuiScale.Default: GuiScale {
     fn size() -> f32 { FONT_SIZE }
+    fn density() -> Density { .Comfortable }
+    fn motion() -> MotionMode { .Full }
+    fn want_cursor(_cursor: ui.PointerCursor) {}
 }
 
 layer GuiScale.With(size: f32): GuiScale {
     fn size() -> f32 { size }
+    fn density() -> Density { .Comfortable }
+    fn motion() -> MotionMode { .Full }
+    fn want_cursor(_cursor: ui.PointerCursor) {}
+}
+
+layer GuiScale.Configured(size: f32, density: Density, motion: MotionMode): GuiScale {
+    fn size() -> f32 { size }
+    fn density() -> Density { density }
+    fn motion() -> MotionMode { motion }
+    fn want_cursor(_cursor: ui.PointerCursor) {}
+}
+
+layer GuiScale.Frame(size: f32, density: Density, motion: MotionMode, cursor_slot: std.sync.Atomic<u32>): GuiScale {
+    fn size() -> f32 { size }
+    fn density() -> Density { density }
+    fn motion() -> MotionMode { motion }
+    fn want_cursor(cursor: ui.PointerCursor) {
+        let next = cursor.raw()
+        if next > cursor_slot.load(.Relaxed) { cursor_slot.store(next, .Relaxed) }
+    }
 }
 
 fn font_pt(base: f32) -> f32 needs { GuiScale } {
@@ -26,7 +52,7 @@ fn font_pt(base: f32) -> f32 needs { GuiScale } {
 }
 
 fn line_h() -> f32 needs { GuiScale } {
-    (GuiScale.size() * 1.57).round()
+    (GuiScale.size() * GuiScale.density().line_factor()).round()
 }
 
 fn headless_cell(size: f32) -> f32 { size * 0.6 }

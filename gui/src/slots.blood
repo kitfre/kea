@@ -128,6 +128,11 @@ priv fn draw_pool_row(mut v: ui.View<Msg>, idx: u64, d: kea.Desk, row: kea.PoolR
         }
     }
     v.on_click(.SlotRow(idx))
+    match row {
+        .Slot { repo, slot } => bind_context_menu(mut v, .Slot { row_idx: idx, slot_id: snap.repos[repo].slots[slot].id.clone() }),
+        .Repo(i) => bind_context_menu(mut v, .Repo { row_idx: idx, path: snap.repos[i].repo.clone() }),
+        _ => {}
+    }
 }
 
 priv fn draw_pool_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<kea.PoolRow>, cols: u64, c: kea.ThemeColors) needs { GuiScale } {

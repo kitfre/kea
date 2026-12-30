@@ -26,8 +26,9 @@ fn RoomView.peer_count(s: RoomView) -> u64 needs { GuiScale } {
 
 fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let ctx = s.desk.ctx
-    let state = if !s.desk.online { "offline" } else if ctx.reader.following { "● live" } else { "${ctx.cursor} newer" }
-    panel_header(mut v, "Activity · @${kea.agent_handle(a.session)}", "#${room.name}", state, c.mint, c)
+    let is_live = s.desk.online && ctx.reader.following
+    let state = if !s.desk.online { "offline" } else if ctx.reader.following { "live" } else { "${ctx.cursor} newer" }
+    panel_header(mut v, "Activity · @${kea.agent_handle(a.session)}", "#${room.name}", state, c.mint, c, .None, is_live)
     let session = a.session
     let model = session.model ?? "default"
     let ratio = if session.context_usage is .Some(u) { " · ${kea.token_label(u.used_tokens)}/${kea.token_label(session.effective_window())}" } else { "" }
@@ -47,14 +48,19 @@ fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, 
                     .Call(i) => {
                         let item = a.items[i]
                         let time = if item.ms > 0 && item.ms <= 9_223_372_036_854 { kea.clock_label(item.ms) } else { "" }
-                        let icon = if item.active { kea.pulse_glyph(s.now) } else if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
+                        let icon = if item.is_error { "✗" } else if item.inferred { "·" } else { "✓" }
                         let summary = if item.summary.is_empty() { item.tool_name } else { item.summary }
                         list_row(mut v, "call", i == focus, line_h(), c) { mut v =>
                             label(mut v, "time", time, c.soft, 12.0)
-                            label(mut v, "step", "$icon $summary", if item.is_error { c.rose } else { c.ink }, 14.0, FONT_REGULAR, .Fill)
+                            if item.active {
+                                gpu_spinner(mut v, "spin", 12.0, c.mint)
+                                label(mut v, "step", summary, c.ink, 14.0, FONT_REGULAR, .Fill)
+                            } else {
+                                label(mut v, "step", "$icon $summary", if item.is_error { c.rose } else { c.ink }, 14.0, FONT_REGULAR, .Fill)
+                            }
                             if i == focus { label(mut v, "open", if ctx.expanded.is_empty() { "+" } else { item.language }, c.sky) }
                         }
-                        if i == focus { v.on_click(stroke(terminal.KEY_ENTER)) }
+                        v.on_click(.HistoryCall(i))
                     }
                     .Code(line) => code_line(mut v, s.history.code, current.code, line, c),
                     .Output { line, value } => {
@@ -84,7 +90,8 @@ fn context(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) nee
     let d = s.desk
     let .Some(room) = d.room else { return }
     let agents = d.ctx.visible_agents(d.live, room.id)
-    let width = if full { s.size.w } else { RIGHT }
+    let (_, right_w, _) = s.pane_widths()
+    let width = if full { s.size.w } else { right_w }
     let focused = d.mode is .Context
     v.col("context", ui.Box { w: .Fixed { pt: width }, h: .Fill, style: fill(mut v, c.panel) }) { mut v =>
         if focused && d.ctx.in_history && d.live.find_agent(d.ctx.agent_id) is .Some(idx) {

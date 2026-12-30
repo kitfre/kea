@@ -1,0 +1,159 @@
+namespace kea_gui
+
+const CONTEXT_MENU_W: f32 = 228.0
+const CONTEXT_MENU_MARGIN: f32 = 8.0
+
+enum ContextTarget {
+    Channel { id: str, name: str, is_hub: bool, folded: bool }
+    Agent { session_id: str, handle: str }
+    Message { author: str, body: str }
+    Slot { row_idx: u64, slot_id: str }
+    Repo { row_idx: u64, path: str }
+}
+
+enum ContextAction {
+    ChannelOpen(str)
+    ChannelFold(str)
+    ChannelSettings(str)
+    CopyText { text: str, notice: str }
+    AgentInspect(str)
+    AgentModel(str)
+    AgentInterrupt(str)
+    MessageQuote(str)
+    JumpBottom
+    SlotKey { row_idx: u64, code: u32 }
+}
+
+struct ContextItem {
+    label: str
+    shortcut: str = ""
+    danger: bool = false
+    action: ContextAction
+}
+
+struct ContextMenuState {
+    target: ContextTarget
+    x: f32
+    y: f32
+    gen: u64 = 0
+}
+
+fn bind_context_menu(mut v: ui.View<Msg>, target: ContextTarget) {
+    let fallback = target.clone()
+    v.on_right_click(.OpenContextMenu { target: move fallback, pos: .None })
+    v.on_input_masked(ui.InputMask.of(.Down)) { move ev =>
+        if ev.kind is .Down { button: .Right, .. } {
+            .Send(.OpenContextMenu { target: target.clone(), pos: .Some((ev.rect.x + ev.x, ev.rect.y + ev.y)) })
+        } else {
+            .Pass
+        }
+    }
+}
+
+fn context_menu_items(target: ContextTarget) -> Vec<ContextItem> {
+    let items = Vec.new<ContextItem>()
+    match target {
+        .Channel { id, name, is_hub, folded } => {
+            items.push(ContextItem { label: "Open", shortcut: "Enter", action: .ChannelOpen(id.clone()) })
+            if is_hub {
+                items.push(ContextItem {
+                    label: if folded { "Unfold" } else { "Fold" },
+                    shortcut: "Space",
+                    action: .ChannelFold(id.clone()),
+                })
+            }
+            items.push(ContextItem { label: "Room Settings", shortcut: ",", action: .ChannelSettings(id.clone()) })
+            items.push(ContextItem {
+                label: "Copy #$name",
+                action: .CopyText { text: "#$name", notice: "Copied #$name" },
+            })
+        }
+        .Agent { session_id, handle } => {
+            items.push(ContextItem { label: "Inspect Activity", shortcut: "Enter", action: .AgentInspect(session_id.clone()) })
+            items.push(ContextItem { label: "Switch Model", shortcut: "m", action: .AgentModel(session_id.clone()) })
+            items.push(ContextItem { label: "Interrupt", shortcut: "Ctrl+X", danger: true, action: .AgentInterrupt(session_id.clone()) })
+            items.push(ContextItem {
+                label: "Copy @$handle",
+                action: .CopyText { text: "@$handle", notice: "Copied @$handle" },
+            })
+        }
+        .Message { author, body } => {
+            items.push(ContextItem {
+                label: "Copy Message",
+                action: .CopyText { text: body.clone(), notice: "Copied message" },
+            })
+            if !author.is_empty() {
+                items.push(ContextItem {
+                    label: "Quote in Composer",
+                    shortcut: "@$author",
+                    action: .MessageQuote(author.clone()),
+                })
+            }
+            items.push(ContextItem { label: "Jump to Bottom", shortcut: "t", action: .JumpBottom })
+        }
+        .Slot { row_idx, .. } => {
+            items.push(ContextItem { label: "Diff", shortcut: "d", action: .SlotKey { row_idx, code: 'd' } })
+            items.push(ContextItem { label: "Refresh", shortcut: "r", action: .SlotKey { row_idx, code: 'r' } })
+            items.push(ContextItem { label: "Edit", shortcut: "E", action: .SlotKey { row_idx, code: 'E' } })
+            items.push(ContextItem { label: "Land", shortcut: "l", action: .SlotKey { row_idx, code: 'l' } })
+            items.push(ContextItem { label: "Discard", shortcut: "x", danger: true, action: .SlotKey { row_idx, code: 'x' } })
+            items.push(ContextItem { label: "Reset", shortcut: "R", danger: true, action: .SlotKey { row_idx, code: 'R' } })
+        }
+        .Repo { row_idx, .. } => {
+            items.push(ContextItem { label: "Overlays", shortcut: "o", action: .SlotKey { row_idx, code: 'o' } })
+            items.push(ContextItem { label: "Edit Repo", shortcut: "e", action: .SlotKey { row_idx, code: 'e' } })
+            items.push(ContextItem { label: "Standalone Slot", shortcut: "n", action: .SlotKey { row_idx, code: 'n' } })
+            items.push(ContextItem { label: "Remove Repo", shortcut: "X", danger: true, action: .SlotKey { row_idx, code: 'X' } })
+        }
+    }
+    move items
+}
+
+fn clamp_context_menu_pos(x: f32, y: f32, menu_w: f32, menu_h: f32, win: ui.Size) -> (f32, f32) {
+    let max_x = std.num.max(CONTEXT_MENU_MARGIN, win.w - menu_w - CONTEXT_MENU_MARGIN)
+    let max_y = std.num.max(CONTEXT_MENU_MARGIN, win.h - menu_h - CONTEXT_MENU_MARGIN)
+    (std.num.clamp(x, CONTEXT_MENU_MARGIN, max_x), std.num.clamp(y, CONTEXT_MENU_MARGIN, max_y))
+}
+
+fn draw_context_menu(mut v: ui.View<Msg>, s: RoomView, menu: ContextMenuState, c: kea.ThemeColors) needs { GuiScale } {
+    let items = context_menu_items(menu.target)
+    if items.is_empty() { return }
+    let row_h = std.num.max(28.0f32, line_h() + 6.0)
+    let menu_w = std.num.min(CONTEXT_MENU_W, std.num.max(140.0f32, s.size.w - 16.0))
+    let menu_h = items.len().to_f32() * (row_h + 2.0) + 12.0
+    let (px, py) = clamp_context_menu_pos(menu.x, menu.y, menu_w, menu_h, s.size)
+    let backdrop = v.style(ui.Style { overlay: true, blocks_input: false })
+    let card = overlay_card_style(mut v, c.panel, c.highlight, 1.0, 10.0, c)
+    v.col("ctx-menu-scrim", ui.Box {
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets { left: px, top: py, right: 0.0, bottom: 0.0 },
+        style: backdrop,
+    }) { mut v =>
+        v.on_click(.CloseContextMenu)
+        v.on_right_click(.CloseContextMenu)
+        v.col("ctx-menu-card-${menu.gen}", ui.Box { w: .Fixed { pt: menu_w }, pad: ui.Insets.all(6.0), gap: 2.0, style: card }) { mut v =>
+            v.on_click(.Ignore)
+            for i in 0..items.len() {
+                let item = items[i]
+                let row_st = v.style(ui.Style {
+                    bg: .Some(rgb(c.panel)),
+                    hover_bg: .Some(rgb(c.highlight)),
+                    pressed_bg: .Some(rgb(c.highlight.tint(c.mint, 36))),
+                    radius: 6.0,
+                    clip_children: true,
+                })
+                let ink = if item.danger { c.rose } else { c.ink }
+                v.row("ctx-item-$i", ui.Box { h: .Fixed { pt: row_h }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: row_st }) { mut v =>
+                    label(mut v, "lbl", item.label, ink, 13.0, FONT_REGULAR, .Fill)
+                    if !item.shortcut.is_empty() {
+                        label(mut v, "hint", item.shortcut, c.soft, 11.0)
+                    }
+                }
+                v.on_click(.ContextMenuPick(item.action.clone()))
+                cursor_hint_key(mut v, "ctx-item-$i", .Pointer)
+            }
+        }
+    }
+}

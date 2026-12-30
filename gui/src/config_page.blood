@@ -764,6 +764,46 @@ priv fn theme_preview_card(mut v: ui.View<Msg>, entry: kea.ThemeEntry, is_saved:
     }
 }
 
+priv fn pref_pill(mut v: ui.View<Msg>, key: str, text: str, active: bool, c: kea.ThemeColors, move msg: Msg) needs { GuiScale } {
+    let fg = if active { c.base } else { c.ink }
+    let bg = if active { c.mint } else { c.base }
+    action_pill(mut v, key, text, fg, bg, move msg)
+}
+
+priv fn draw_gui_appearance_prefs(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
+    let pt = s.font_size.round().to_u64()
+    let row_h = std.num.max(30.0f32, line_h() + 8.0)
+    let box_st = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, corners: .Squircle })
+    v.col("gui-appearance", ui.Box { pad: ui.Insets.xy(10.0, 8.0), gap: 6.0, style: box_st }) { mut v =>
+        v.row("pref-font", ui.Box { h: .Fixed { pt: row_h }, align: .Center, gap: 6.0 }) { mut v =>
+            label(mut v, "lbl", "Font Size", c.soft, 12.0, FONT_BOLD)
+            action_pill(mut v, "font-dec", "-", c.ink, c.base, .Zoom(-1.0))
+            badge(mut v, "font-cur", "${pt}pt", c.mint, c.base)
+            action_pill(mut v, "font-inc", "+", c.ink, c.base, .Zoom(1.0))
+            action_pill(mut v, "font-rst", "Reset", c.soft, c.base, .ZoomReset)
+            label(mut v, "sp", "", c.soft, 12.0, FONT_REGULAR, .Fill)
+            label(mut v, "img-lbl", "Inline Images", c.soft, 12.0, FONT_BOLD)
+            pref_pill(mut v, "img-on", "On", s.prefs.inline_images, c, .SetInlineImages(true))
+            pref_pill(mut v, "img-off", "Off", !s.prefs.inline_images, c, .SetInlineImages(false))
+        }
+        v.row("pref-density", ui.Box { h: .Fixed { pt: row_h }, align: .Center, gap: 6.0 }) { mut v =>
+            label(mut v, "lbl", "Density", c.soft, 12.0, FONT_BOLD)
+            pref_pill(mut v, "den-compact", "Compact", s.prefs.density is .Compact, c, .SetDensity(.Compact))
+            pref_pill(mut v, "den-comf", "Comfortable", s.prefs.density is .Comfortable, c, .SetDensity(.Comfortable))
+            pref_pill(mut v, "den-airy", "Airy", s.prefs.density is .Airy, c, .SetDensity(.Airy))
+            label(mut v, "sp", "", c.soft, 12.0, FONT_REGULAR, .Fill)
+            label(mut v, "panes-lbl", "Pane Widths", c.soft, 12.0, FONT_BOLD)
+            action_pill(mut v, "panes-rst", "Reset defaults", c.sky, c.base, .ResetPaneWidths)
+        }
+        v.row("pref-motion", ui.Box { h: .Fixed { pt: row_h }, align: .Center, gap: 6.0 }) { mut v =>
+            label(mut v, "lbl", "Motion", c.soft, 12.0, FONT_BOLD)
+            pref_pill(mut v, "mot-full", "Full", s.prefs.motion is .Full, c, .SetMotion(.Full))
+            pref_pill(mut v, "mot-reduced", "Reduced", s.prefs.motion is .Reduced, c, .SetMotion(.Reduced))
+            pref_pill(mut v, "mot-instant", "Instant", s.prefs.motion is .Instant, c, .SetMotion(.Instant))
+        }
+    }
+}
+
 priv fn draw_config_theme_gui(mut v: ui.View<Msg>, s: RoomView, height: u64, wide: bool, c: kea.ThemeColors) needs { GuiScale } {
     let cfg = s.desk.cfg
     let entries = cfg.theme.entries
@@ -779,11 +819,12 @@ priv fn draw_config_theme_gui(mut v: ui.View<Msg>, s: RoomView, height: u64, wid
             label(mut v, "font-lbl", "Font: ${s.font_family} · ${pt}pt", c.ink, 13.0, FONT_BOLD)
             label(mut v, "font-hint", "(Ctrl+/- zoom, Ctrl+0 reset, KEA_GUI_FONT)", c.soft, 12.0, FONT_REGULAR, .Fill)
         }
+        draw_gui_appearance_prefs(mut v, s, c)
         if show_warn {
             let note = if warning.is_empty() { "Save replaces your inline theme" } else { warning }
             label(mut v, "warn", "! $note", c.amber, 13.0, FONT_BOLD, .Fill)
         }
-        let rows = std.num.max(4u64, height.saturating_sub(if wide { 3u64 } else { 11u64 }))
+        let rows = std.num.max(4u64, height.saturating_sub(if wide { 8u64 } else { 15u64 }))
         let first = page_start(cursor, entries.len(), rows)
         if wide {
             v.row("theme-split", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>

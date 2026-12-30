@@ -26,7 +26,10 @@ fn stream_row(mut v: ui.View<Msg>, stream: kea.Stream, room: kea.Room, i: u64, c
             }
             .LiveByline(author) => {
                 label(mut v, "author", "@$author", c.sky, 14.0, FONT_BOLD)
-                label(mut v, "live", "   ◐ replying", c.lavender, 12.0)
+                v.row("live-wrap", ui.Box { w: .Hug, align: .Center, gap: 5.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    gpu_spinner(mut v, "live-spin", 12.0, c.lavender)
+                    label(mut v, "live", "replying", c.lavender, 12.0)
+                }
             }
             .Body(line) => rich(mut v, line, c, stream.pick.span(i)),
         }
@@ -74,7 +77,24 @@ fn completions(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { Gui
     if options.is_empty() { return }
     let cursor = s.mention % options.len()
     let start = page_start(cursor, options.len(), 4)
-    let style = v.style(ui.Style { overlay: true, bg: .Some(rgb(c.panel)), radius: 8.0 })
+    let animated = !(GuiScale.motion() is .Instant)
+    let style = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        bg: .Some(rgb(c.panel)),
+        border: .Some(rgb(c.highlight)),
+        border_w: 1.0,
+        radius: 10.0,
+        corners: .Squircle,
+        clip_children: true,
+        shadow_blur: 20.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if c.light { 0.12 } else { 0.24 },
+        fade_enter: animated,
+        fade_exit: animated,
+        enter_dy: if animated { 8.0 } else { 0.0 },
+        transition: if animated { .Curve(motion.SWIFT.enter) } else { .Snap },
+    })
     v.col("mentions", ui.Box { w: .Fixed { pt: 240.0 }, pad: ui.Insets.all(6.0), style }) { mut v =>
         for i in start..std.num.min(start + 4, options.len()) {
             list_row(mut v, "mention$i", i == cursor, 26.0, c) { mut v =>
@@ -115,14 +135,16 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
     let d = s.desk
     let paused = d.stream.reading.is_some()
     let unread = d.nav.unread(room.id, room.unread)
-    let status = if !d.online { "◌ reconnecting" } else if unread > 0 { "↓ $unread new · t" } else if paused { "↓ paused · t" } else { "● live" }
+    let is_live = d.online && unread == 0 && !paused
+    let status = if !d.online { "◌ reconnecting" } else if unread > 0 { "↓ $unread new · t" } else if paused { "↓ paused · t" } else { "live" }
     let title = if room.ephemeral { "✦ ${room.name} · 24h · P keep" } else { "#${room.name} · ${room.visibility}" }
     let project = if !room.workspaces.is_empty() && d.stream.width > 55 {
         let more = if room.workspaces.len() > 1 { " +${room.workspaces.len() - 1}" } else { "" }
         "◆ ${kea.make_preview(room.workspaces[0].project_name(), 20)}$more"
     } else { "" }
-    panel_header(mut v, title, project, status, if d.online && !paused { c.mint } else { c.amber }, c)
+    panel_header(mut v, title, project, status, if d.online && !paused { c.mint } else { c.amber }, c, .None, is_live)
     v.on_click(.Tail)
+    cursor_hint_key(mut v, "header", .Pointer)
     v.stack("timeline", ui.Box { h: .Fill, align: .End, style: fill(mut v, c.base) }) { mut v =>
         v.col("stream", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 10.0) }) { mut v =>
             let first = d.stream.painted_top
@@ -134,11 +156,26 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             let x = event.x
             let y = event.y
             match event.kind {
-                .Down { button: .Left, .. } => .Send(.Pick(terminal.MOUSE_PRESS, x, y)),
-                .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y)) } else { .Pass },
-                .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y)),
+                .Down { button: .Left, clicks } => .Send(.Pick(terminal.MOUSE_PRESS, x, y, clicks)),
+                .Down { button: .Right, .. } => .Send(.StreamRightClick(event.rect.x + x, event.rect.y + y, y)),
+                .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y, 0)) } else { .Pass },
+                .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y, 0)),
                 .Cancel => .Send(.CancelPick),
                 _ => .Pass,
+            }
+        }
+        v.on_right_click(.StreamRightClick(s.size.w * 0.5, s.size.h * 0.4, 20.0))
+        cursor_hint_key(mut v, "stream", .Text)
+        if d.stream.painted_top > 0 {
+            let fade_st = v.style(ui.Style {
+                gradient: .Some(ui.Gradient {
+                    from: rgb(c.base),
+                    to: rgb(c.base).with_alpha(0.0),
+                    vertical: true,
+                }),
+            })
+            v.col("timeline-fade-wrap", ui.Box { h: .Fill }) { mut v =>
+                v.rect("timeline-top-fade", ui.Box { h: .Fixed { pt: 12.0 }, style: fade_st })
             }
         }
         completions(mut v, s, c)
@@ -147,7 +184,12 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
     activity(mut v, s, c)
     v.col("compose", ui.Box { pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
         if d.mode is .Promote { text_box_view(mut v, "promote", d.ask.name, "Private room name", TextBoxOpts { active: true, cols: d.stream.width }, c) }
-        else if d.voice.recording() { label(mut v, "voice", "● Voice · ${d.voice.preview}", c.rose) }
+        else if d.voice.recording() {
+            v.row("voice-wrap", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                gpu_dot(mut v, "voice-dot", 12.0, c.rose, true)
+                label(mut v, "voice", "Voice · ${d.voice.preview}", c.rose)
+            }
+        }
         else {
             text_box_view(mut v, "draft", d.draft, "Message #${room.name}", TextBoxOpts { active: d.mode is .Write, multiline: true, cols: d.stream.width + 1, max_rows: s.input_rows }, c)
             v.on_click(.Compose)

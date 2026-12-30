@@ -50,7 +50,7 @@ priv fn m5_draw(state: RoomView, mut v: ui.View<Msg>) {
                 .Usage => draw_usage(mut v, state, c),
                 .Repl => draw_repl(mut v, state, c),
                 .Book => draw_book(mut v, state, c),
-                _ => draw(state, mut v),
+                _ => provide { PointerCursorHost.Noop } { draw(state, mut v) },
             }
         }
         bind_keyboard(mut v, state.desk)
@@ -70,7 +70,7 @@ priv fn m5_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui
             if tab is .Room { state.desk.cfg.room_cursor = i }
         }
         other => {
-            provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut state, move other, mut cmds) }
+            provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } { on(mut state, move other, mut cmds) }
         }
     }
     m5_layout(mut state)

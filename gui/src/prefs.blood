@@ -1,0 +1,186 @@
+namespace kea_gui
+
+const LEFT_MIN: f32 = 180.0
+const LEFT_MAX: f32 = 420.0
+const LEFT_DEFAULT: f32 = 244.0
+const RIGHT_MIN: f32 = 200.0
+const RIGHT_MAX: f32 = 460.0
+const RIGHT_DEFAULT: f32 = 278.0
+const PEEK_RATIO_MIN: f32 = 0.25
+const PEEK_RATIO_MAX: f32 = 0.70
+const PEEK_RATIO_DEFAULT: f32 = 0.45
+const CENTER_MIN_W: f32 = 280.0
+const SPLITTER_W: f32 = 4.0
+const MAX_GUI_PREFS_BYTES: u64 = 16_384
+
+@derive(std.Json, Copy, Eq)
+enum Density {
+    Compact
+    Comfortable
+    Airy
+}
+
+fn Density.line_factor(d: Density) -> f32 {
+    match d {
+        .Compact => 1.38
+        .Comfortable => 1.57
+        .Airy => 1.75
+    }
+}
+
+fn Density.label(d: Density) -> str {
+    match d {
+        .Compact => "Compact"
+        .Comfortable => "Comfortable"
+        .Airy => "Airy"
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+enum MotionMode {
+    Full
+    Reduced
+    Instant
+}
+
+fn MotionMode.label(m: MotionMode) -> str {
+    match m {
+        .Full => "Full"
+        .Reduced => "Reduced"
+        .Instant => "Instant"
+    }
+}
+
+fn MotionMode.ui_pref(m: MotionMode) -> ui.MotionPref {
+    match m {
+        .Full => .Full
+        .Reduced => .Reduced
+        .Instant => .Instant
+    }
+}
+
+@derive(std.Json, Copy, Eq)
+struct GuiPrefs {
+    font_size: f32 = FONT_SIZE
+    density: Density = .Comfortable
+    motion: MotionMode = .Full
+    left_width: f32 = LEFT_DEFAULT
+    right_width: f32 = RIGHT_DEFAULT
+    peek_ratio: f32 = PEEK_RATIO_DEFAULT
+    inline_images: bool = true
+}
+
+priv fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) { fallback } else { std.num.clamp(v, lo, hi) }
+}
+
+fn GuiPrefs.clamped(p: GuiPrefs) -> GuiPrefs {
+    GuiPrefs {
+        font_size: finite_clamp(p.font_size, FONT_MIN, FONT_MAX, FONT_SIZE),
+        density: p.density,
+        motion: p.motion,
+        left_width: finite_clamp(p.left_width, LEFT_MIN, LEFT_MAX, LEFT_DEFAULT),
+        right_width: finite_clamp(p.right_width, RIGHT_MIN, RIGHT_MAX, RIGHT_DEFAULT),
+        peek_ratio: finite_clamp(p.peek_ratio, PEEK_RATIO_MIN, PEEK_RATIO_MAX, PEEK_RATIO_DEFAULT),
+        inline_images: p.inline_images,
+    }
+}
+
+fn GuiPrefs.reset_pane_widths(p: GuiPrefs) -> GuiPrefs {
+    GuiPrefs {
+        left_width: LEFT_DEFAULT,
+        right_width: RIGHT_DEFAULT,
+        peek_ratio: PEEK_RATIO_DEFAULT,
+        ..p
+    }
+}
+
+fn GuiPrefs.to_json(p: GuiPrefs) -> str {
+    std.json.encode(p.clamped())
+}
+
+fn GuiPrefs.from_json(raw: str) -> Result<GuiPrefs, str> {
+    try {
+        let parsed = std.json.decode<GuiPrefs>(raw)?
+        .Ok(parsed.clamped())
+    } catch {
+        std.json.Bad { .. } => .Err("invalid gui prefs JSON")
+    }
+}
+
+priv fn gui_prefs_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && xdg.starts_with("/") {
+        return .Some("$xdg/kea")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return .Some("$home/.config/kea")
+    }
+    .None
+}
+
+service GuiPrefsStore default GuiPrefsStore.Noop {
+    fn load() -> GuiPrefs
+    fn save(prefs: GuiPrefs) -> Result<(), str>
+}
+
+layer GuiPrefsStore.Noop: GuiPrefsStore {
+    fn load() -> GuiPrefs { GuiPrefs {} }
+    fn save(_prefs: GuiPrefs) -> Result<(), str> { .Ok(()) }
+}
+
+layer GuiPrefsStore.Live: GuiPrefsStore needs { std.sys.Env, std.sys.Fs } {
+    fn load() -> GuiPrefs {
+        let .Some(dir) = gui_prefs_dir() else { return GuiPrefs {} }
+        let path = "$dir/gui.json"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_GUI_PREFS_BYTES) ?? return GuiPrefs {}
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        match GuiPrefs.from_json(text) {
+            .Ok(prefs) => prefs,
+            .Err(_) => GuiPrefs {},
+        }
+    }
+
+    fn save(prefs: GuiPrefs) -> Result<(), str> {
+        let .Some(dir) = gui_prefs_dir() else { return .Err("HOME unset") }
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            let path = "$dir/gui.json"
+            let body = "${prefs.to_json()}\n"
+            let file = std.sys.AtomicFile.create(path, 0o600)?
+            try { file.write_all(body)? } catch {
+                e => { std.sys.AtomicFile.abort(move file); fail e },
+            }
+            std.sys.AtomicFile.commit(move file)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { .. } => .Err("failed to write gui.json")
+        }
+    }
+}
+
+service PointerCursorHost default PointerCursorHost.Noop {
+    fn set(host: u64, cursor: ui.PointerCursor)
+}
+
+layer PointerCursorHost.Noop: PointerCursorHost {
+    fn set(_host: u64, _cursor: ui.PointerCursor) {}
+}
+
+layer PointerCursorHost.Live(move last: std.sync.Atomic<u32>): PointerCursorHost needs { ui.WindowHost } {
+    fn set(host: u64, cursor: ui.PointerCursor) {
+        if host == 0 { return }
+        let raw = cursor.raw()
+        if last.load(.Relaxed) == raw { return }
+        if ui.WindowHost.set_cursor(host, raw) == 1u64 {
+            last.store(raw, .Relaxed)
+        }
+    }
+}
+
+fn cursor_hint_key(mut v: ui.View<Msg>, key: str, cursor: ui.PointerCursor) needs { GuiScale } {
+    if v.is_probe { return }
+    let id = v.scope_id().child(key)
+    if !id.is_none() && v.hover_within(id) {
+        GuiScale.want_cursor(cursor)
+    }
+}

@@ -140,9 +140,10 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
             let x = event.x
             let y = event.y
             match event.kind {
-                .Down { button: .Left, .. } => .Send(.Pick(terminal.MOUSE_PRESS, x, y)),
-                .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y)) } else { .Pass },
-                .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y)),
+                .Down { button: .Left, clicks } => .Send(.Pick(terminal.MOUSE_PRESS, x, y, clicks)),
+                .Down { button: .Right, .. } => .Send(.StreamRightClick(event.rect.x + x, event.rect.y + y, y)),
+                .Move => if d.stream.pick.dragging { .Send(.Pick(terminal.MOUSE_DRAG, x, y, 0)) } else { .Pass },
+                .Up { .. } => .Send(.Pick(terminal.MOUSE_RELEASE, x, y, 0)),
                 .Cancel => .Send(.CancelPick),
                 _ => .Pass,
             }
@@ -267,9 +268,13 @@ fn draw_ask(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sy
     let d = s.desk
     if !(d.mode is .Ask) && !d.quick_chat() { return }
     if d.mode is .Ask && d.ask.surface is .Channel { .. } && d.cols >= 100 {
-        let pane_w = std.num.max(240.0f32, s.size.w - LEFT)
+        let (left_w, _, _) = s.pane_widths()
+        let eff_left = if left_w > 0.0 { left_w } else { s.prefs.left_width }
+        let pane_w = std.num.max(240.0f32, s.size.w - eff_left - SPLITTER_W)
+        let drag_left = s.pane_drag is .Some((.Left, _))
         v.row("ask_docked", ui.Box.fill()) { mut v =>
             channels(mut v, s, false, c)
+            pane_splitter(mut v, "split-left", .Left, drag_left, c)
             v.col("ask_pane", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
                 ask_notebook(mut v, s, pane_w, s.size.h, c)
             }
@@ -283,7 +288,7 @@ fn draw_ask(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sy
     }
     let tint = provide { kea.ActiveTheme.With(c) } { d.nav.quick.color.tint() }
     let backdrop = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 0.50)) })
-    let card = v.style(ui.Style { bg: .Some(rgb(c.base)), border: .Some(rgb(tint)), border_w: 1.5, radius: 12.0, clip_children: true })
+    let card = overlay_card_style(mut v, c.base, tint, 1.5, 12.0, c)
     v.stack("ask_floating", ui.Box.fill()) { mut v =>
         ask_background(mut v, s, c)
         v.col("ask_scrim", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>

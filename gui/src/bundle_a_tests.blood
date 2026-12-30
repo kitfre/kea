@@ -1,0 +1,612 @@
+namespace kea_gui
+
+layer GuiPrefsStore.Capture(saved: std.sync.Channel<GuiPrefs>, fail_msg: str): GuiPrefsStore {
+    fn load() -> GuiPrefs { GuiPrefs {} }
+    fn save(prefs: GuiPrefs) -> Result<(), str> {
+        let _ = saved.try_send(prefs)
+        if fail_msg.is_empty() { .Ok(()) } else { .Err(fail_msg.clone()) }
+    }
+}
+
+layer PointerCursorHost.Capture(slot: std.sync.Atomic<u32>): PointerCursorHost {
+    fn set(_host: u64, cursor: ui.PointerCursor) {
+        slot.store(cursor.raw(), .Relaxed)
+    }
+}
+
+priv fn ba_room() -> RoomView {
+    let msgs = Vec.new<kea.Message>()
+    for i in 1..40u64 {
+        msgs.push(kea.Message {
+            seq: i,
+            sender: if i % 2 == 0 { "me" } else { "bee" },
+            author: if i % 2 == 0 { "local" } else { "bee" },
+            ms: i * 1000,
+            body: "Alpha beta gamma line $i for double click testing.",
+        })
+    }
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: move msgs,
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard"), unread: 2 },
+        kea.Channel { id: "m", name: .Some("meadow"), visibility: "public" },
+    ], "h")
+    d.live.seed([
+        kea.Session { id: "bee", handle: .Some("bee"), driver: "pi", status: "running", channel: .Some("h") },
+    ], 1)
+    d.live.agents[0].items.push(kea.ActivityItem {
+        row_id: 1, summary: "Read orchard plan", tool_name: "read", code: "read(\"plan.md\")", output: "ok", ms: 1000,
+    })
+    d.live.agents[0].items.push(kea.ActivityItem {
+        row_id: 2, summary: "Check build", tool_name: "check", code: "blood check", output: "0 errors", ms: 2000,
+    })
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 760.0 }, now: 1_000_000_000 }
+    s.layout()
+    move s
+}
+
+priv fn ba_draw(state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
+}
+
+priv fn ba_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, ba_draw)
+}
+
+priv fn ba_on_with(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
+                   saved: std.sync.Channel<GuiPrefs>, clip: std.sync.Channel<str>) -> ui.Cmds<Msg>  {
+    provide {
+        Clipboard.Capture(clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Capture(saved, ""),
+        std.sys.Clock.Fixed,
+    } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn ba_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input,
+                 saved: std.sync.Channel<GuiPrefs>, clip: std.sync.Channel<str>)  {
+    w.input_with(mut s, ev, ba_draw) { mut st, move msg, move cmds =>
+        ba_on_with(mut st, move msg, move cmds, saved, clip)
+    }
+}
+
+priv fn ba_right_click(mut w: ui.Scene<Msg>, mut s: RoomView, x: f32, y: f32, t_ns: u64,
+                       saved: std.sync.Channel<GuiPrefs>, clip: std.sync.Channel<str>)  {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_DOWN,
+        mods: 1u32 << ui.engine.BUTTON_SHIFT,
+        a: (x * 16.0).to_i32(),
+        b: (y * 16.0).to_i32(),
+        t_ns,
+    }
+    let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut s, ba_draw) { mut st, move msg, move cmds =>
+        ba_on_with(mut st, move msg, move cmds, saved, clip)
+    }
+}
+
+priv fn ba_find_exact(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ba_find(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        if std.text.from_utf8_lossy(decl.bytes[start..end]).contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ba_rect_of_id(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == id {
+            return .Some(w.slab.laid.target[i])
+        }
+    }
+    .None
+}
+
+priv fn ba_click_rect(mut w: ui.Scene<Msg>, mut s: RoomView, r: ui.Rect,
+                      saved: std.sync.Channel<GuiPrefs>, clip: std.sync.Channel<str>)  {
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    ba_input(mut w, mut s, .Down { x, y }, saved, clip)
+    ba_input(mut w, mut s, .Up { x, y }, saved, clip)
+}
+
+priv fn ba_click_exact(mut w: ui.Scene<Msg>, mut s: RoomView, needle: str,
+                       saved: std.sync.Channel<GuiPrefs>, clip: std.sync.Channel<str>)  {
+    let .Some(i) = ba_find_exact(w, needle) else { assert false; return }
+    let r = w.slab.laid.target[i]
+    ba_click_rect(mut w, mut s, r, saved, clip)
+}
+
+priv fn ba_click(mut w: ui.Scene<Msg>, mut s: RoomView, needle: str,
+                 saved: std.sync.Channel<GuiPrefs>, clip: std.sync.Channel<str>)  {
+    let .Some(i) = ba_find(w, needle) else { assert false; return }
+    let r = w.slab.laid.target[i]
+    ba_click_rect(mut w, mut s, r, saved, clip)
+}
+
+test "bundle_a: GuiPrefs JSON round-trip, clamping, Live MemFs persistence, and Config Appearance controls" {
+    // 1. JSON round-trip + clamping
+    let custom = GuiPrefs {
+        font_size: 18.0,
+        density: .Airy,
+        motion: .Reduced,
+        left_width: 310.0,
+        right_width: 340.0,
+        peek_ratio: 0.55,
+        inline_images: false,
+    }
+    let encoded = custom.to_json()
+    let .Ok(decoded) = GuiPrefs.from_json(encoded) else { assert false; return }
+    assert decoded == custom
+
+    let extreme = GuiPrefs {
+        font_size: 99.0,
+        density: .Compact,
+        motion: .Instant,
+        left_width: 50.0,
+        right_width: 900.0,
+        peek_ratio: 0.99,
+        inline_images: true,
+    }.clamped()
+    assert extreme.font_size == FONT_MAX
+    assert extreme.left_width == LEFT_MIN
+    assert extreme.right_width == RIGHT_MAX
+    assert extreme.peek_ratio == PEEK_RATIO_MAX
+    assert GuiPrefs.from_json("not json") is .Err(_)
+
+    // 2. Live persistence via MemFs + Env.Test (never touches real disk)
+    provide { std.sys.Env.Test, std.sys.MemFs, GuiPrefsStore.Live } {
+        std.sys.Env.Test.set("HOME", "/workspace/demo-home")
+        assert GuiPrefsStore.load() == GuiPrefs {}
+        assert GuiPrefsStore.save(custom) is .Ok(_)
+        assert GuiPrefsStore.load() == custom
+    }
+
+    // 3. Config -> Theme -> GUI Appearance interactive pills + Zoom persistence
+    {
+        let s = ba_room()
+        let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+        let sh = ui.FakeShell {}
+        let saved = std.sync.Channel.unbounded<GuiPrefs>()
+        defer std.sync.Channel.release(move saved)
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+
+        ba_paint(mut w, s, mut sh)
+        ba_input(mut w, mut s, .Focus { id: ui.key("kea") }, saved, clip)
+
+        // Ctrl+ zoom persists
+        ba_input(mut w, mut s, .Key { key: .Char { ch: '+' }, mods: ui.Mods { ctrl: true } }, saved, clip)
+        assert s.font_size == 15.0 && s.prefs.font_size == 15.0
+        assert saved.try_recv() == .Ok(s.prefs)
+
+        // Open Config -> Theme tab
+        s.desk.mode = .Config
+        s.desk.cfg.tab = .Theme
+        s.layout()
+        ba_paint(mut w, s, mut sh)
+        assert ba_find(w, "Density").is_some()
+        assert ba_find(w, "Motion").is_some()
+        assert ba_find(w, "Inline Images").is_some()
+
+        // Click Compact -> Airy density and verify line_h() scales
+        let h_comf = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+        ba_click_exact(mut w, mut s, "Compact", saved, clip)
+        assert s.prefs.density is .Compact
+        assert saved.try_recv() == .Ok(s.prefs)
+        let h_compact = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+        assert h_compact < h_comf
+
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Airy", saved, clip)
+        assert s.prefs.density is .Airy
+        assert saved.try_recv() == .Ok(s.prefs)
+        let h_airy = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+        assert h_airy > h_comf
+
+        // Click Motion -> Instant
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Instant", saved, clip)
+        assert s.prefs.motion is .Instant
+        assert s.prefs.motion.ui_pref() is .Instant
+        assert saved.try_recv() == .Ok(s.prefs)
+
+        // Click Inline Images -> Off
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Off", saved, clip)
+        assert !s.prefs.inline_images
+        assert saved.try_recv() == .Ok(s.prefs)
+
+        // Click Pane Widths -> Reset defaults
+        s.prefs.left_width = 330.0
+        s.prefs.right_width = 360.0
+        s.prefs.peek_ratio = 0.60
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Reset defaults", saved, clip)
+        assert s.prefs.left_width == LEFT_DEFAULT
+        assert s.prefs.right_width == RIGHT_DEFAULT
+        assert s.prefs.peek_ratio == PEEK_RATIO_DEFAULT
+        assert saved.try_recv() == .Ok(s.prefs)
+    }
+}
+
+test "bundle_a: universal double-click on Agent, History call, Slot, Repo, and Chat stream word/line" {
+    {
+        let s = ba_room()
+        let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+        let sh = ui.FakeShell {}
+        let saved = std.sync.Channel.unbounded<GuiPrefs>()
+        defer std.sync.Channel.release(move saved)
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+
+        ba_paint(mut w, s, mut sh)
+        ba_input(mut w, mut s, .Focus { id: ui.key("kea") }, saved, clip)
+
+        // 1. Slow clicks (> 400ms) on Agent card only select; rapid double-click enters history
+        let agent_card_id = ui.key("kea").child("workspace").child("context").child("bee")
+        let .Some(ar0) = ba_rect_of_id(w, agent_card_id) else { assert false; return }
+        ba_click_rect(mut w, mut s, ar0, saved, clip)
+        assert s.desk.mode is .Context && !s.desk.ctx.in_history
+        s.now += 500_000_000
+        ba_paint(mut w, s, mut sh)
+        let .Some(ar1) = ba_rect_of_id(w, agent_card_id) else { assert false; return }
+        ba_click_rect(mut w, mut s, ar1, saved, clip)
+        assert !s.desk.ctx.in_history
+        s.now += 150_000_000
+        ba_paint(mut w, s, mut sh)
+        let .Some(ar2) = ba_rect_of_id(w, agent_card_id) else { assert false; return }
+        ba_click_rect(mut w, mut s, ar2, saved, clip)
+        assert s.desk.ctx.in_history
+
+        // 2. Double-click history tool call folds/unfolds it
+        ba_paint(mut w, s, mut sh)
+        assert !s.desk.ctx.expanded.is_empty()
+        s.now += 500_000_000
+        ba_click(mut w, mut s, "Check build", saved, clip)
+        s.now += 120_000_000
+        ba_paint(mut w, s, mut sh)
+        ba_click(mut w, mut s, "Check build", saved, clip)
+        assert s.desk.ctx.expanded.is_empty()
+
+        // Exit history back to Read mode
+        ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
+        ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
+        assert s.desk.mode is .Read
+
+        // 3. Double/triple-click in chat stream selects word / whole line
+        ba_paint(mut w, s, mut sh)
+        let .Some(body_i) = ba_find(w, "Alpha beta gamma") else { assert false; return }
+        let br = w.slab.laid.target[body_i]
+        let word_x = br.x + s.cell * 8.0
+        let word_y = br.y + br.h * 0.5
+        s.now += 500_000_000
+        ba_input(mut w, mut s, .Down { x: word_x, y: word_y }, saved, clip)
+        ba_input(mut w, mut s, .Up { x: word_x, y: word_y }, saved, clip)
+        s.now += 100_000_000
+        ba_input(mut w, mut s, .Down { x: word_x, y: word_y }, saved, clip)
+        ba_input(mut w, mut s, .Up { x: word_x, y: word_y }, saved, clip)
+        assert s.desk.stream.pick.selected()
+        let word_sel = s.desk.stream.pick.text()
+        assert word_sel == "beta"
+
+        s.now += 100_000_000
+        ba_input(mut w, mut s, .Down { x: word_x, y: word_y }, saved, clip)
+        ba_input(mut w, mut s, .Up { x: word_x, y: word_y }, saved, clip)
+        assert s.desk.stream.pick.selected()
+        let line_sel = s.desk.stream.pick.text()
+        assert line_sel.contains("Alpha beta gamma") && line_sel.len() > word_sel.len()
+
+        // 4. Slots: double-click Slot -> Diff ('d'), double-click Repo -> Overlays ('o')
+        s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+        s.desk.mode = .Slots
+        s.desk.pool.panel = .List
+        s.desk.pool.cursor = 0
+        s.layout()
+        ba_paint(mut w, s, mut sh)
+
+        // Double-click Repo row -> Overlays
+        s.now += 500_000_000
+        ba_click(mut w, mut s, "demo", saved, clip)
+        s.now += 120_000_000
+        ba_paint(mut w, s, mut sh)
+        ba_click(mut w, mut s, "demo", saved, clip)
+        assert s.desk.pool.panel is .Overlays(_)
+
+        // Esc back to Slots list, double-click Slot row -> Diff command queued
+        ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
+        assert s.desk.pool.panel is .List
+        s.commands.clear()
+        ba_paint(mut w, s, mut sh)
+        s.now += 500_000_000
+        ba_click(mut w, mut s, "slot-1", saved, clip)
+        s.now += 120_000_000
+        ba_paint(mut w, s, mut sh)
+        ba_click(mut w, mut s, "slot-1", saved, clip)
+        assert s.commands.len() == 1
+    }
+}
+
+test "bundle_a: draggable pane splitters clamp cleanly and persist on drag end" {
+    {
+        let s = ba_room()
+        let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+        let sh = ui.FakeShell {}
+        let saved = std.sync.Channel.unbounded<GuiPrefs>()
+        defer std.sync.Channel.release(move saved)
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+
+        ba_paint(mut w, s, mut sh)
+        let split_left_id = ui.key("kea").child("workspace").child("split-left")
+        let .Some(sl) = ba_rect_of_id(w, split_left_id) else { assert false; return }
+        let x0 = sl.x + sl.w * 0.5
+        let y0 = sl.y + sl.h * 0.5
+
+        // Drag left splitter +60pt right -> widens left_width
+        ba_input(mut w, mut s, .Down { x: x0, y: y0 }, saved, clip)
+        ba_input(mut w, mut s, .Move { x: x0 + 60.0, y: y0 }, saved, clip)
+        assert s.prefs.left_width == LEFT_DEFAULT + 60.0
+        // Drag past LEFT_MAX -> clamps at LEFT_MAX
+        ba_input(mut w, mut s, .Move { x: x0 + 400.0, y: y0 }, saved, clip)
+        assert s.prefs.left_width == LEFT_MAX
+        ba_input(mut w, mut s, .Up { x: x0 + 400.0, y: y0 }, saved, clip)
+        assert s.pane_drag.is_none()
+        assert saved.try_recv() == .Ok(s.prefs)
+
+        // Drag right splitter left (-50pt) -> widens right_width
+        ba_paint(mut w, s, mut sh)
+        let split_right_id = ui.key("kea").child("workspace").child("split-right")
+        let .Some(sr) = ba_rect_of_id(w, split_right_id) else { assert false; return }
+        let rx0 = sr.x + sr.w * 0.5
+        let ry0 = sr.y + sr.h * 0.5
+        ba_input(mut w, mut s, .Down { x: rx0, y: ry0 }, saved, clip)
+        ba_input(mut w, mut s, .Move { x: rx0 - 50.0, y: ry0 }, saved, clip)
+        assert s.prefs.right_width == RIGHT_DEFAULT + 50.0
+        ba_input(mut w, mut s, .Up { x: rx0 - 50.0, y: ry0 }, saved, clip)
+        assert saved.try_recv() == .Ok(s.prefs)
+
+        // Narrow window clamps pane_widths() so center keeps safe minimum width
+        s.size = ui.Size { w: 720.0, h: 600.0 }
+        let (lw, rw, _) = s.pane_widths()
+        assert s.size.w - lw - rw - 2.0 * SPLITTER_W >= std.num.min(CENTER_MIN_W, s.size.w * 0.35) - 1.0
+    }
+}
+
+test "bundle_a: right-click context menus open on Channel, Agent, Chat, Slot/Repo, dispatch actions, and dismiss cleanly" {
+    {
+        let s = ba_room()
+        let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+        let sh = ui.FakeShell {}
+        let saved = std.sync.Channel.unbounded<GuiPrefs>()
+        defer std.sync.Channel.release(move saved)
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+
+        ba_paint(mut w, s, mut sh)
+        ba_input(mut w, mut s, .Focus { id: ui.key("kea") }, saved, clip)
+
+        // 1. Right-click Channel hub -> opens menu with Fold + Copy #orchard; Esc dismisses without breaking keyboard
+        let .Some(ch_i) = ba_find_exact(w, "orchard") else { assert false; return }
+        let chr = w.slab.laid.target[ch_i]
+        ba_right_click(mut w, mut s, chr.x + 12.0, chr.y + 10.0, 1u64, saved, clip)
+        assert s.context_menu is .Some(ContextMenuState { target: .Channel { is_hub: true, .. }, .. })
+        ba_paint(mut w, s, mut sh)
+        assert ba_find_exact(w, "Fold").is_some()
+        assert ba_find_exact(w, "Copy #orchard").is_some()
+
+        // Esc dismisses menu while keeping room mode & keyboard routing intact
+        ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
+        assert s.context_menu.is_none()
+        assert s.desk.mode is .Read
+
+        // Right-click again and pick Copy #orchard
+        ba_paint(mut w, s, mut sh)
+        ba_right_click(mut w, mut s, chr.x + 12.0, chr.y + 10.0, 2u64, saved, clip)
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Copy #orchard", saved, clip)
+        assert s.context_menu.is_none()
+        assert clip.try_recv() == .Ok("#orchard")
+
+        // 2. Right-click Agent card -> Inspect Activity opens history
+        ba_paint(mut w, s, mut sh)
+        let agent_card_id = ui.key("kea").child("workspace").child("context").child("bee")
+        let .Some(agr) = ba_rect_of_id(w, agent_card_id) else { assert false; return }
+        ba_right_click(mut w, mut s, agr.x + 12.0, agr.y + 10.0, 3u64, saved, clip)
+        assert s.context_menu is .Some(ContextMenuState { target: .Agent { .. }, .. })
+        ba_paint(mut w, s, mut sh)
+        let .Some(ins_i) = ba_find_exact(w, "Inspect Activity") else { assert false; return }
+        let ins_r = w.slab.laid.target[ins_i]
+        ba_click_rect(mut w, mut s, ins_r, saved, clip)
+        assert s.context_menu.is_none()
+        assert s.desk.mode is .Context
+        assert s.desk.ctx.in_history
+
+        // Return to Read mode & right-click Chat message -> Quote in Composer
+        ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
+        ba_input(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, saved, clip)
+        ba_paint(mut w, s, mut sh)
+        let .Some(msg_i) = ba_find(w, "Alpha beta gamma") else { assert false; return }
+        let msgr = w.slab.laid.target[msg_i]
+        ba_right_click(mut w, mut s, msgr.x + 16.0, msgr.y + 6.0, 4u64, saved, clip)
+        assert s.context_menu is .Some(ContextMenuState { target: .Message { .. }, .. })
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Quote in Composer", saved, clip)
+        assert s.desk.mode is .Write
+        assert s.desk.draft.text().starts_with("@")
+
+        // 3. Right-click Slot row (ready_to_land slot-2) -> Discard goes through Kea's Confirm dialog (never bypasses!)
+        s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+        s.desk.mode = .Slots
+        s.desk.pool.panel = .List
+        s.layout()
+        ba_paint(mut w, s, mut sh)
+        let .Some(sl_i) = ba_find(w, "slot-2") else { assert false; return }
+        let slr = w.slab.laid.target[sl_i]
+        ba_right_click(mut w, mut s, slr.x + 10.0, slr.y + 10.0, 5u64, saved, clip)
+        assert s.context_menu is .Some(ContextMenuState { target: .Slot { .. }, .. })
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Discard", saved, clip)
+        assert s.desk.pool.panel is .Confirm { .. }
+
+        // Backdrop click dismisses Repo context menu cleanly, then Overlays action works
+        s.desk.pool.panel = .List
+        s.layout()
+        ba_paint(mut w, s, mut sh)
+        let .Some(rp_i) = ba_find(w, "demo") else { assert false; return }
+        let rpr = w.slab.laid.target[rp_i]
+        ba_right_click(mut w, mut s, rpr.x + 10.0, rpr.y + 10.0, 6u64, saved, clip)
+        assert s.context_menu is .Some(ContextMenuState { target: .Repo { .. }, .. })
+        ba_paint(mut w, s, mut sh)
+        ba_click_rect(mut w, mut s, ui.Rect.new(1200.0, 700.0, 10.0, 10.0), saved, clip)
+        assert s.context_menu.is_none()
+
+        ba_paint(mut w, s, mut sh)
+        ba_right_click(mut w, mut s, rpr.x + 10.0, rpr.y + 10.0, 7u64, saved, clip)
+        ba_paint(mut w, s, mut sh)
+        ba_click_exact(mut w, mut s, "Overlays", saved, clip)
+        assert s.desk.pool.panel is .Overlays(_)
+
+        // 4. Clamping near bottom-right corner keeps menu inside window bounds
+        let (cx, cy) = clamp_context_menu_pos(1275.0, 755.0, 228.0, 180.0, s.size)
+        assert cx + 228.0 <= s.size.w && cy + 180.0 <= s.size.h
+    }
+}
+
+test "bundle_a: native pointer cursors, GPU spinners, squircle shadows, gradient fade, and spring motion across dark and light themes" {
+    let s = ba_room()
+    s.desk.nav.working.push("h")
+    s.desk.live.replies.push(kea.LiveReply {
+        session: "bee", channel: "h", author: "bee", text: "Thinking…",
+    })
+    s.desk.voice.stage = .Listening
+    s.desk.voice.preview = "hello"
+    s.layout()
+    // Scroll slightly off top so painted_top > 0 triggers top-edge gradient fade
+    if s.desk.stream.len() > s.desk.stream.height {
+        s.desk.stream.seek(1)
+    }
+    s.context_menu = .Some(ContextMenuState {
+        target: .Channel { id: "h", name: "orchard", is_hub: true, folded: false },
+        x: 120.0,
+        y: 120.0,
+    })
+
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    let cursor_slot = std.sync.Atomic.new<u32>(0u32)
+    ba_paint_cursor_test(mut w, mut s, mut sh, cursor_slot)
+}
+
+priv fn ba_paint_cursor_step(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell, cursor_slot: std.sync.Atomic<u32>) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}) { state, mut v =>
+        provide { std.sys.Clock.Fixed, PointerCursorHost.Capture(cursor_slot) } { draw(state, mut v) }
+    }
+}
+
+priv fn ba_paint_cursor_test(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell, cursor_slot: std.sync.Atomic<u32>) {
+    ba_paint_cursor_step(mut w, s, mut sh, cursor_slot)
+    let decl_dark = w.slab.v.decl
+    // Hub subchannel container registers spring_size when Full motion
+    assert !decl_dark.sprung.is_empty()
+    // Context menu card uses Squircle + dark shadow (0.24) + fade_enter
+    let menu_card_id = ui.key("kea").child("ctx-menu-scrim").child("ctx-menu-card-0")
+    let found_dark_card = false
+    for i in 0..decl_dark.id.len() {
+        if decl_dark.id[i] == menu_card_id {
+            let st = decl_dark.styles[decl_dark.style[i].to_u64()]
+            assert st.corners is .Squircle
+            assert st.shadow_alpha == 0.24
+            assert st.fade_enter && st.fade_exit && st.enter_dy == 8.0
+            found_dark_card = true
+        }
+    }
+    assert found_dark_card
+    // Top-edge timeline gradient fade rendered
+    let fade_id = ui.key("kea").child("workspace").child("center").child("timeline").child("timeline-fade-wrap").child("timeline-top-fade")
+    let found_fade = false
+    for i in 0..decl_dark.id.len() {
+        if decl_dark.id[i] == fade_id {
+            let st = decl_dark.styles[decl_dark.style[i].to_u64()]
+            assert st.gradient.is_some()
+            found_fade = true
+        }
+    }
+    assert found_fade
+
+    // Switch to a Light theme + Instant motion -> light shadow (0.12), fade disabled, no sprung hubs
+    for i in 0..s.desk.cfg.theme.entries.len() {
+        if s.desk.cfg.theme.entries[i].colors.light {
+            s.desk.cfg.theme_cursor = i
+            break
+        }
+    }
+    s.prefs.motion = .Instant
+    ba_paint_cursor_step(mut w, s, mut sh, cursor_slot)
+    let decl_light = w.slab.v.decl
+    assert decl_light.sprung.is_empty()
+    let found_light_card = false
+    for i in 0..decl_light.id.len() {
+        if decl_light.id[i] == menu_card_id {
+            let st = decl_light.styles[decl_light.style[i].to_u64()]
+            assert st.corners is .Squircle
+            assert st.shadow_alpha == 0.12
+            assert !st.fade_enter && !st.fade_exit && st.transition is .Snap
+            found_light_card = true
+        }
+    }
+    assert found_light_card
+
+    // Pointer cursor shapes: clear context menu and hover splitter -> ResizeEW, hover channel -> Pointer
+    {
+        s.context_menu = .None
+        s.desk.voice.stage = .Idle
+        ba_paint_cursor_step(mut w, s, mut sh, cursor_slot)
+        let split_id = ui.key("kea").child("workspace").child("split-left")
+        let .Some(sl) = ba_rect_of_id(w, split_id) else { assert false; return }
+        let saved = std.sync.Channel.unbounded<GuiPrefs>()
+        defer std.sync.Channel.release(move saved)
+        let clip = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move clip)
+        ba_input(mut w, mut s, .Move { x: sl.x + 2.0, y: sl.y + 40.0 }, saved, clip)
+        ba_paint_cursor_step(mut w, s, mut sh, cursor_slot)
+        assert cursor_slot.load(.Relaxed) == ui.PointerCursor.ResizeEW.raw()
+
+        let .Some(ch_i) = ba_find_exact(w, "orchard") else { assert false; return }
+        let chr = w.slab.laid.target[ch_i]
+        ba_input(mut w, mut s, .Move { x: chr.x + 12.0, y: chr.y + 10.0 }, saved, clip)
+        ba_paint_cursor_step(mut w, s, mut sh, cursor_slot)
+        assert cursor_slot.load(.Relaxed) == ui.PointerCursor.Pointer.raw()
+
+        let stream_id = ui.key("kea").child("workspace").child("center").child("timeline").child("stream")
+        let .Some(str_r) = ba_rect_of_id(w, stream_id) else { assert false; return }
+        ba_input(mut w, mut s, .Move { x: str_r.x + 40.0, y: str_r.y + 40.0 }, saved, clip)
+        ba_paint_cursor_step(mut w, s, mut sh, cursor_slot)
+        assert cursor_slot.load(.Relaxed) == ui.PointerCursor.Text.raw()
+    }
+}

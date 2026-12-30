@@ -1,8 +1,20 @@
 namespace kea_gui
 
-fn draw(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+priv fn draw_with_cursor(s: RoomView, mut v: ui.View<Msg>, cursor_slot: std.sync.Atomic<u32>) needs { std.sys.Clock, PointerCursorHost } {
     let scale = s.font_size
-    provide { GuiScale.With(scale) } { draw_scaled(s, mut v) }
+    let density = s.prefs.density
+    let mot = s.prefs.motion
+    provide { GuiScale.Frame(scale, density, mot, cursor_slot) } { draw_scaled(s, mut v) }
+    if !v.is_probe {
+        let raw = if s.pane_drag.is_some() { ui.PointerCursor.ResizeEW.raw() } else { cursor_slot.load(.Relaxed) }
+        let resolved = ui.PointerCursor.from_raw(raw) ?? .Default
+        PointerCursorHost.set(s.host, resolved)
+    }
+}
+
+fn draw(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, PointerCursorHost } {
+    let cursor_slot = std.sync.Atomic.new<u32>(0u32)
+    draw_with_cursor(s, mut v, cursor_slot)
 }
 
 priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, GuiScale } {
@@ -31,13 +43,25 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                             if d.quick_chat() {
                                 draw_ask(mut v, s, c)
                             } else {
+                                let drag_left = s.pane_drag is .Some((.Left, _))
+                                let drag_peek = s.pane_drag is .Some((.Peek, _))
+                                let drag_right = s.pane_drag is .Some((.Right, _))
                                 v.row("workspace", ui.Box.fill()) { mut v =>
-                                    if s.left { channels(mut v, s, false, c) }
+                                    if s.left {
+                                        channels(mut v, s, false, c)
+                                        pane_splitter(mut v, "split-left", .Left, drag_left, c)
+                                    }
                                     v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
                                         if d.room is .Some(room) { conversation(mut v, s, room, c) }
                                     }
-                                    if d.peek_split(d.cols) { draw_peek_split(mut v, s, c) }
-                                    if s.context { context(mut v, s, false, c) }
+                                    if d.peek_split(d.cols) {
+                                        pane_splitter(mut v, "split-peek", .Peek, drag_peek, c)
+                                        draw_peek_split(mut v, s, c)
+                                    }
+                                    if s.context {
+                                        pane_splitter(mut v, "split-right", .Right, drag_right, c)
+                                        context(mut v, s, false, c)
+                                    }
                                 }
                             }
                         }
@@ -60,6 +84,9 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                 draw_ext_runner(mut v, s, c)
             } else if d.line.is_some() {
                 draw_command_line(mut v, s, c)
+            }
+            if s.context_menu is .Some(menu) {
+                draw_context_menu(mut v, s, menu, c)
             }
         }
     bind_keyboard(mut v, s.desk)

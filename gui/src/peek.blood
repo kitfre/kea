@@ -1,11 +1,16 @@
 namespace kea_gui
 
 priv fn peek_split_widths(s: RoomView) -> (f32, f32, u64) {
-    let left_cols = kea.peek_left(s.desk.cols)
-    let right_cols = s.desk.cols.to_u64().saturating_sub(left_cols.to_u64() + 1)
-    let left_px = std.num.max(240.0f32, left_cols.to_f32() * s.cell)
-    let right_px = std.num.max(220.0f32, s.size.w - left_px - 1.0)
-    (left_px, right_px, std.num.max(1u64, right_cols.saturating_sub(2)))
+    let (left_w, right_w, peek_w) = s.pane_widths()
+    let total = std.num.max(
+        240.0f32,
+        s.size.w - (if s.left { left_w + SPLITTER_W } else { 0.0 })
+            - (if s.context { right_w + SPLITTER_W } else { 0.0 }) - SPLITTER_W
+    )
+    let right_px = std.num.max(220.0f32, peek_w)
+    let left_px = std.num.max(240.0f32, total - right_px)
+    let right_cols = std.num.max(1u64, ((right_px - 24.0) / s.cell).to_u64())
+    (left_px, right_px, right_cols)
 }
 
 priv fn peek_overlay_dims(s: RoomView) -> (f32, f32, u64, u64) needs { GuiScale } {
@@ -223,7 +228,6 @@ fn draw_peek_split(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs {
     let .Some(target) = d.peek.target else { return }
     let (_, right_px, cols) = peek_split_widths(s)
     let title = peek_header_text(d.peek, target, cols)
-    v.rect("peek_divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, c.highlight) })
     v.col("peek_split", ui.Box { w: .Fixed { pt: right_px }, h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         v.row("peek_header", ui.Box { h: .Fixed { pt: HEADER }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
             label(mut v, "title", title, if d.peek.focused { c.mint } else { c.soft }, 14.0, FONT_BOLD, .Fill)

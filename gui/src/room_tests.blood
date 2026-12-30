@@ -27,7 +27,7 @@ priv fn demo() -> RoomView {
 }
 
 priv fn test_draw(state: RoomView, mut v: ui.View<Msg>) {
-    provide { std.sys.Clock.Fixed } { draw(state, mut v) }
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw(state, mut v) }
 }
 
 priv fn paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
@@ -44,7 +44,7 @@ layer Clipboard.Demo: Clipboard {
 }
 
 priv fn test_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop } { on(mut state, move msg, mut cmds) }
+    provide { Clipboard.Demo, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, std.sys.Clock.Fixed } { on(mut state, move msg, mut cmds) }
     move cmds
 }
 
@@ -195,7 +195,7 @@ test "native font slots, advance and one delivery per printable key or text comm
     assert w.slab.v.decl.styles[w.slab.v.decl.style[wordmark].to_u64()].font.face == FONT_BOLD
     let .Some(placeholder) = find(w, "Message #orchard") else { assert false; return }
     assert w.slab.v.decl.styles[w.slab.v.decl.style[placeholder].to_u64()].font.face == FONT_REGULAR
-    assert s.desk.stream.width == ((s.size.w - LEFT - RIGHT - 32.0) / s.cell).to_u64() - 4
+    assert s.desk.stream.width == ((s.size.w - LEFT - RIGHT - 2.0 * SPLITTER_W - 32.0) / s.cell).to_u64() - 4
     key(mut w, mut s, .Char { ch: ':' }, ui.Mods { shift: true })
     assert s.desk.line.is_some()
     key(mut w, mut s, .Escape)

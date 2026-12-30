@@ -161,6 +161,10 @@ priv fn ctrl_c_copy_target(d: kea.Desk) -> Option<CopyTarget> {
 }
 
 fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard } {
+    if s.context_menu.is_some() && key.code == terminal.KEY_ESCAPE && key.kind == terminal.KEY_PRESS {
+        s.context_menu = .None
+        return
+    }
     let copy = s.desk.stream.pick.selected()
     let chat = s.desk.mode is .Read | .Write
     let ext_close = !(s.desk.runner.phase is .Closed) && !s.desk.confirm_quit

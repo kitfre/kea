@@ -44,29 +44,137 @@ fn rich(mut v: ui.View<Msg>, line: kea.RichLine, c: kea.ThemeColors, selection: 
     }
 }
 
+fn label_cap(mut v: ui.View<Msg>, key: str, text: str, ink: ui.tokens.PackedColor,
+             size: f32 = FONT_SIZE, face: u8 = FONT_REGULAR, w: ui.Sizing = .Hug) needs { GuiScale } {
+    let style = v.style(ui.Style {
+        color: .Some(rgb(ink)),
+        font: ui.Font.sized(font_pt(size), face),
+        text_trim: .Cap,
+    })
+    v.text_box(key, text, w, .Hug, style)
+}
+
+fn overlay_card_style(mut v: ui.View<Msg>, bg: ui.tokens.PackedColor, border: ui.tokens.PackedColor,
+                      border_w: f32, radius: f32, c: kea.ThemeColors) -> ui.StyleId needs { GuiScale } {
+    let animated = !(GuiScale.motion() is .Instant)
+    v.style(ui.Style {
+        bg: .Some(rgb(bg)),
+        border: .Some(rgb(border)),
+        border_w,
+        radius,
+        corners: .Squircle,
+        clip_children: true,
+        shadow_blur: 20.0,
+        shadow_dy: 8.0,
+        shadow_alpha: if c.light { 0.12 } else { 0.24 },
+        fade_enter: animated,
+        fade_exit: animated,
+        enter_dy: if animated { 8.0 } else { 0.0 },
+        transition: if animated { .Curve(motion.SWIFT.enter) } else { .Snap },
+    })
+}
+
+fn gpu_spinner(mut v: ui.View<Msg>, key: str, size: f32, color: ui.tokens.PackedColor) needs { GuiScale } {
+    let drift: ui.canvas.Drift = match GuiScale.motion() {
+        .Full => .Spin { rad_per_s: 5.2 }
+        .Reduced => .Spin { rad_per_s: 2.6 }
+        .Instant => .Still
+    }
+    let ink = rgb(color)
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut ctx =>
+        let side = std.num.min<f32>(ctx.bounds.w, ctx.bounds.h)
+        let stroke_w = std.num.max<f32>(1.5, side * 0.16)
+        let radius = std.num.max<f32>(0.5, (side - stroke_w) * 0.5)
+        let center = ui.canvas.Pt.new(ctx.bounds.w * 0.5, ctx.bounds.h * 0.5)
+        let st = ui.canvas.StrokeStyle {
+            width: stroke_w,
+            ink,
+            caps: ui.CAP_ROUND,
+            drift,
+        }
+        ctx.arc(center, radius, 0.0, motion.TAU * 0.72, st)
+    }
+    v.decorative()
+}
+
+fn gpu_dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.tokens.PackedColor, breathe: bool = true) needs { GuiScale } {
+    let drift: ui.canvas.Drift = if breathe && !(GuiScale.motion() is .Instant) {
+        .Breathe { period_ns: 2_000_000_000u64, low: 0.35 }
+    } else {
+        .Still
+    }
+    let ink = rgb(color)
+    v.canvas_static(key, ui.Size { w: size, h: size }) { mut ctx =>
+        let side = std.num.min<f32>(ctx.bounds.w, ctx.bounds.h)
+        let stroke_w = std.num.max<f32>(2.0, side * 0.42)
+        let radius = std.num.max<f32>(0.5, side * 0.18)
+        let center = ui.canvas.Pt.new(ctx.bounds.w * 0.5, ctx.bounds.h * 0.5)
+        let st = ui.canvas.StrokeStyle {
+            width: stroke_w,
+            ink,
+            caps: ui.CAP_ROUND,
+            drift,
+        }
+        ctx.arc(center, radius, 0.0, motion.TAU, st)
+    }
+    v.decorative()
+}
+
+fn pane_splitter(mut v: ui.View<Msg>, key: str, which: PaneSplitter, dragging: bool, c: kea.ThemeColors) needs { GuiScale } {
+    let zone = v.style(ui.Style {
+        bg: .Some(rgb(c.base)),
+        hover_bg: .Some(rgb(c.highlight).with_alpha(0.35)),
+        pressed_bg: .Some(rgb(c.highlight).with_alpha(0.55)),
+    })
+    let line_ink = if dragging { rgb(c.mint).with_alpha(0.85) } else { rgb(c.highlight).with_alpha(0.55) }
+    let line_st = v.style(ui.Style { bg: .Some(line_ink) })
+    v.row(key, ui.Box { w: .Fixed { pt: SPLITTER_W }, h: .Fill, justify: .Center, style: zone }) { mut v =>
+        v.rect("hairline", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+    }
+    v.on_drag { ev => .Some(.PaneDrag(which, ev.kind, ev.dx)) }
+    cursor_hint_key(mut v, key, .ResizeEW)
+}
+
 fn badge(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor) needs { GuiScale } {
-    let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 10.0 })
-    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(7.0, 2.0), style }) { mut v =>
-        label(mut v, "badge", text, fg, 12.0, FONT_BOLD)
+    let style = v.style(ui.Style { bg: .Some(rgb(bg)), radius: 10.0, corners: .Capsule })
+    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 3.0), style }) { mut v =>
+        label_cap(mut v, "badge", text, fg, 12.0, FONT_BOLD)
     }
 }
 
 fn action_pill(mut v: ui.View<Msg>, key: str, text: str, fg: ui.tokens.PackedColor, bg: ui.tokens.PackedColor, move msg: Msg) needs { GuiScale } {
-    let style = v.style(ui.Style { bg: .Some(rgb(bg)), hover_bg: .Some(rgb(bg.tint(fg, 44))), radius: 8.0 })
-    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 3.0), style }) { mut v =>
-        label(mut v, "lbl", text, fg, 12.0, FONT_BOLD)
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(bg)),
+        hover_bg: .Some(rgb(bg.tint(fg, 44))),
+        pressed_bg: .Some(rgb(bg.tint(fg, 80))),
+        radius: 8.0,
+        corners: .Squircle,
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(8.0, 4.0), style }) { mut v =>
+        label_cap(mut v, "lbl", text, fg, 12.0, FONT_BOLD)
     }
     v.on_click(move msg)
+    cursor_hint_key(mut v, key, .Pointer)
 }
 
 fn panel_header(mut v: ui.View<Msg>, title: str, subtitle: str, status: str, status_tone: ui.tokens.PackedColor, c: kea.ThemeColors,
-                copy: Option<CopyTarget> = .None) needs { GuiScale } {
+                copy: Option<CopyTarget> = .None, live_dot: bool = false) needs { GuiScale } {
     let h = std.num.max(HEADER, line_h() + 24.0)
     v.row("header", ui.Box { h: .Fixed { pt: h }, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
         label(mut v, "title", title, c.ink, 16.0, FONT_BOLD, .Fill)
         if !subtitle.is_empty() { label(mut v, "subtitle", subtitle, c.sky, 13.0) }
         if copy is .Some(target) { action_pill(mut v, "copy-btn", "Copy", c.mint, c.base, .Copy(target)) }
-        if !status.is_empty() { badge(mut v, "status", status, status_tone, c.base) }
+        if !status.is_empty() {
+            if live_dot {
+                let st = v.style(ui.Style { bg: .Some(rgb(c.base)), radius: 10.0, corners: .Capsule })
+                v.row("status", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 3.0), style: st }) { mut v =>
+                    gpu_dot(mut v, "live-dot", 12.0, status_tone, true)
+                    label_cap(mut v, "badge", status, status_tone, 12.0, FONT_BOLD)
+                }
+            } else {
+                badge(mut v, "status", status, status_tone, c.base)
+            }
+        }
     }
 }
 
@@ -82,7 +190,7 @@ fn modal_frame(mut v: ui.View<Msg>, key: str, title: str, width: f32, height: f3
     // The scrim owns pointer clicks; a toolkit modal barrier would also
     // remove the enclosing keyboard bridge from the displayed input routes.
     let backdrop = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.from_rgb(0, 0.58)) })
-    let card = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 12.0, clip_children: true })
+    let card = overlay_card_style(mut v, c.panel, c.highlight, 1.0, 12.0, c)
     let w = std.num.min(width, v.width() - 24.0)
     let h = std.num.min(height, v.height() - 24.0)
     v.col(key, ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
@@ -133,15 +241,22 @@ fn text_box_view(mut v: ui.View<Msg>, key: str, input: tui.TextInputState, place
             }
         }
     }
+    cursor_hint_key(mut v, key, .Text)
 }
 
 @inline
 fn list_row(mut v: ui.View<Msg>, key: str, active: bool, height: f32, c: kea.ThemeColors, body: |mut ui.View<Msg>| -> ()) needs { GuiScale } {
     let h = std.num.max(height, line_h())
-    let style = v.style(ui.Style { bg: .Some(rgb(if active { c.highlight } else { c.panel })),
-        hover_bg: .Some(rgb(c.highlight)), radius: 6.0, clip_children: true })
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if active { c.highlight } else { c.panel })),
+        hover_bg: .Some(rgb(c.highlight)),
+        pressed_bg: .Some(rgb(c.highlight.tint(c.mint, 32))),
+        radius: 6.0,
+        clip_children: true,
+    })
     v.row(key, ui.Box { h: .Fixed { pt: h }, pad: ui.Insets.xy(5.0, 0.0), gap: 6.0, align: .Center, style }) { mut v =>
         v.rect("cursor", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: std.num.max(6.0f32, h - 8.0) }, style: if active { fill(mut v, c.mint) } else { ui.StyleId.none() } })
         body(mut v)
     }
+    cursor_hint_key(mut v, key, .Pointer)
 }

@@ -6,10 +6,13 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
     let height = if compact { line_h() } else { 4.0 * line_h() }
     let now_ms = std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
     let face = provide { kea.ActiveTheme.With(c) } { kea.activity_face(a, s.now, now_ms) }
+    let busy = kea.busy_status(peer.status)
     list_row(mut v, peer.id, selected, height, c) { mut v =>
         v.col("agent", ui.Box { gap: 3.0 }) { mut v =>
             v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                label(mut v, "icon", face.icon, face.color)
+                if busy { gpu_spinner(mut v, "icon", 13.0, face.color) }
+                else if peer.status == "idle" { gpu_dot(mut v, "icon", 12.0, face.color, false) }
+                else { label(mut v, "icon", face.icon, face.color) }
                 label(mut v, "handle", "@$handle", c.ink, 14.0, FONT_BOLD)
                 label(mut v, "state", if compact { face.label } else { peer.status }, face.color, 12.0, FONT_REGULAR, .Fill)
                 label(mut v, "time", "${face.elapsed}${face.age}", c.soft, 12.0)
@@ -23,7 +26,7 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
                 let mark = if a.rotated_live { " ↻ rotated" } else if peer.active_checkpoint_id.is_some() { " ↻" } else { "" }
                 let color = if a.compaction is .Some(r) && r.alert { c.amber } else { c.soft }
                 label(mut v, "meta", "${peer.role} $model$ctx$pressure$mark $slot", color, 12.0, FONT_REGULAR, .Fill)
-                let busy = kea.busy_status(peer.status)
+                let _ = busy
                 let latest = kea.prior_action(a, a.items.len())
                 let previous = if busy { a.last_step() } else { kea.prior_action(a, latest ?? 0) }
                 if previous is .Some(i) {
@@ -43,6 +46,7 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
         }
     }
     v.on_click(.Peer(peer.id.clone()))
+    bind_context_menu(mut v, .Agent { session_id: peer.id.clone(), handle: move handle })
 }
 
 fn RoomView.pulsing(s: RoomView) -> bool {

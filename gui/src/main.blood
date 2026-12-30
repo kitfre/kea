@@ -1,8 +1,10 @@
 namespace kea_gui
 
 pub fn main() -> u8 {
+    let last_cursor = std.sync.Atomic.new<u32>(0u32)
     provide {
-        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live, FontMetrics.Live, ThemePersist.Live,
+        std.sys.Host, std.os.Libc, std.tasks.PoolTasks, ui.WindowHost, Clipboard.Live, FontMetrics.Live,
+        ThemePersist.Live, GuiPrefsStore.Live, PointerCursorHost.Live(move last_cursor),
         kea.Cant.Live, kea.LocalRpc.Live, kea.ProjectRunner.Live, kea.HookRunner.Live, kea.PeekVcs.Live,
         kea_host.Wasm, kea.VoiceIO, kea.Voice.Live,
     } {
@@ -52,7 +54,7 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     needs { kea.Cant, kea.LocalRpc, kea.UsageSources, kea.ProjectRunner, kea.HookRunner, kea.PeekVcs,
             kea_host.Wasm, kea.Voice,
             std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist } fails { std.os.Errno, kea.Problem } {
+            std.tasks.Tasks, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost } fails { std.os.Errno, kea.Problem } {
     let (rx, tx) = std.os.unix_pair_nonblocking()?
     defer std.os.close_quiet(move rx)
     defer std.os.close_quiet(move tx)
@@ -67,7 +69,14 @@ fn run(client: kea.Client, move desk: kea.Desk) -> u8
     let runner = ui.app.Runner.open<ui.app.Main, Msg>()
     defer runner.close()
     register_fonts(mut runner)
-    let state = RoomView { desk: move desk, font_family: active_font_family() }
+    let saved_prefs = GuiPrefsStore.load().clamped()
+    let state = RoomView {
+        desk: move desk,
+        prefs: saved_prefs,
+        font_size: saved_prefs.font_size,
+        font_family: active_font_family(),
+        cell: headless_cell(saved_prefs.font_size),
+    }
     scope {
         let t1 = fork { worker(client, commands, replies, tx) }
         let t2 = fork { worker(client, commands, replies, tx) }
@@ -94,7 +103,7 @@ fn listen(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, client: 
           commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
           answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd)
     needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost } {
     let runtime = kea.ExtensionRuntime.new()
     defer kea.ExtensionRuntime.close(move runtime)
     defer kea.Voice.shutdown()
@@ -190,7 +199,7 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
         commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
         answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader, rx: std.os.Fd, until: kea.Until) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc,
-            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist } {
+            kea_host.Wasm, kea.Voice, ui.WindowHost, Clipboard, FontMetrics, ThemePersist, GuiPrefsStore, PointerCursorHost } {
     let dirty = true
     let wake = rx.borrow().raw_fd()
     loop {
@@ -257,6 +266,7 @@ fn pump(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut s: RoomView, mut runtim
         if !runner.next(mut s, |state, mut sh| {
             sh.window_with(ui.app.MAIN, window_title(state.desk), ui.app.WindowSpec {
                 theme: if state.desk.cfg.active_theme_colors().light { .Light } else { .Dark },
+                motion: state.prefs.motion.ui_pref(),
                 kind: .Standard { initial_size: state.size, min: .Some(ui.Size { w: 660.0, h: 380.0 }) },
             })
             sh.on_change { info => .Size(ui.Size { w: info.w, h: info.h }) }

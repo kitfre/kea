@@ -21,11 +21,16 @@ fn channel(mut v: ui.View<Msg>, d: kea.Desk, ch: kea.Channel, branch: kea.Branch
         if ch.ephemeral { label(mut v, "ephemeral", "24h", c.amber, 11.0) }
         if ch.visibility == "private" { label(mut v, "private", "◆", c.lavender, 10.0) }
         if badges.draft { label(mut v, "draft", "✎", c.amber) }
-        if badges.working { label(mut v, "busy", "●", c.mint, 11.0) }
+        if badges.working { gpu_spinner(mut v, "busy", 12.0, c.mint) }
         if badges.running { label(mut v, "running", "Running", c.sky, 11.0) }
         if badges.unread > 0 { badge(mut v, "unread", "${badges.unread}", c.panel, c.mint) }
     }
-    if !(d.mode is .NewRoom) { v.on_click(.Open(ch.id.clone())) }
+    if !(d.mode is .NewRoom) {
+        v.on_click(.Open(ch.id.clone()))
+        let is_hub = branch is .Hub { .. }
+        let folded = if branch is .Hub { folded, .. } { folded } else { false }
+        bind_context_menu(mut v, .Channel { id: ch.id.clone(), name: ch.label().to_owned(), is_hub, folded })
+    }
 }
 
 fn folders(mut v: ui.View<Msg>, f: kea.FolderInput, c: kea.ThemeColors) needs { GuiScale } {
@@ -42,7 +47,8 @@ fn folders(mut v: ui.View<Msg>, f: kea.FolderInput, c: kea.ThemeColors) needs { 
 fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) needs { GuiScale } {
     let d = s.desk
     let nav = d.nav
-    let width = if full { s.size.w } else { LEFT }
+    let (left_w, _, _) = s.pane_widths()
+    let width = if full { s.size.w } else { left_w }
     let cols = ((width - 46.0) / s.cell).to_u64()
     v.col("channels", ui.Box { w: .Fixed { pt: width }, h: .Fill, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0, style: fill(mut v, c.panel) }) { mut v =>
         v.row("brand", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
@@ -68,7 +74,7 @@ fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) ne
             list_row(mut v, "quick", d.browsing() && nav.on_quick(), 34.0, c) { mut v =>
                 let tone = provide { kea.ActiveTheme.With(c) } { nav.quick.color.tint() }
                 label(mut v, "name", "✦ ${nav.quick.name}", tone, 14.0, FONT_BOLD, .Fill)
-                if d.quick_busy() { label(mut v, "busy", "●", c.mint) }
+                if d.quick_busy() { gpu_spinner(mut v, "busy", 12.0, c.mint) }
                 if !d.ask.failed_questions.is_empty() { label(mut v, "draft", "✎", c.amber) }
                 if !d.ask.recent.is_empty() { badge(mut v, "recent", "${d.ask.recent.len()}", c.ink, c.highlight) }
             }
@@ -80,9 +86,30 @@ fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) ne
                 let count = std.num.max(1.0f32, (s.size.h - 236.0) / 36.0).to_u64()
                 let start = if d.browsing() { nav.window_start(count) } else { 0u64 }
                 let end = if d.browsing() { std.num.min(start + count, nav.visible.len()) } else { nav.visible.len() }
-                for i in start..end {
-                    if nav.visible[i] is .Room(index, branch) {
-                        channel(mut v, d, nav.channels[index], branch, d.browsing() && nav.cursor == i, c)
+                let row_h = std.num.max(34.0f32, line_h())
+                let sub_clip = v.style(ui.Style { clip_children: true })
+                let idx = start
+                while idx < end {
+                    if nav.visible[idx] is .Room(index, branch) {
+                        let ch = nav.channels[index]
+                        channel(mut v, d, ch, branch, d.browsing() && nav.cursor == idx, c)
+                        idx += 1
+                        if branch is .Hub { .. } {
+                            let sub_start = idx
+                            while idx < end && nav.visible[idx] is .Room(_, .Child { .. }) { idx += 1 }
+                            let sub_n = idx - sub_start
+                            let sub_h = if sub_n == 0 { 0.0f32 } else { sub_n.to_f32() * row_h + (sub_n - 1).to_f32() * 2.0 }
+                            v.col("sub-${ch.id}", ui.Box { h: .Fixed { pt: sub_h }, gap: 2.0, style: sub_clip }) { mut v =>
+                                for j in sub_start..idx {
+                                    if nav.visible[j] is .Room(cidx, cbranch) {
+                                        channel(mut v, d, nav.channels[cidx], cbranch, d.browsing() && nav.cursor == j, c)
+                                    }
+                                }
+                            }
+                            if !(GuiScale.motion() is .Instant) { v.spring_size() }
+                        }
+                    } else {
+                        idx += 1
                     }
                 }
             }
@@ -93,5 +120,6 @@ fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) ne
             label(mut v, "palette", "◐  ${theme.name}", c.lavender, 13.0, FONT_BOLD, .Fill)
         }
         v.on_click(.Theme)
+        cursor_hint_key(mut v, "theme", .Pointer)
     }
 }
