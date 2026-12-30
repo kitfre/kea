@@ -1,3 +1,5 @@
+<img src="assets/kea.svg" alt="Kea" width="84" />
+
 # Kea
 
 Kea is a terminal workbench for working alongside coding agents in shared rooms,

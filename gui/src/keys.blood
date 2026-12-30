@@ -22,7 +22,7 @@ fn keyboard(move event: ui.InputEvent, term_focused: bool = false) -> ui.Reply<M
             if text.is_empty() { return .Take }
             let ch = std.text.decode_char(text, 0)
             if ch.len != text.len() { return .Send(.Paste(move text)) }
-            if m.shift && (m.cmd || m.ctrl) { mods |= terminal.MOD_SHIFT }
+            if m.shift && (m.cmd || m.ctrl || m.opt) { mods |= terminal.MOD_SHIFT }
             if !term_focused && (m.cmd || m.ctrl) && !m.opt {
                 if ch.c == '+' || ch.c == '=' { return .Send(.Zoom(1.0)) }
                 if ch.c == '-' || ch.c == '_' { return .Send(.Zoom(-1.0)) }
@@ -31,7 +31,7 @@ fn keyboard(move event: ui.InputEvent, term_focused: bool = false) -> ui.Reply<M
             .Send(.Key(tui.KeyEvent { code: ch.c, mods }))
         }
         .Key { key, repeat } => {
-            if m.shift && (!(key is .Char { .. }) || m.cmd || m.ctrl) { mods |= terminal.MOD_SHIFT }
+            if m.shift && (!(key is .Char { .. }) || m.cmd || m.ctrl || m.opt) { mods |= terminal.MOD_SHIFT }
             let code = match key {
                 .Char { ch } => ch,
                 .Space => 32u32, .Enter => terminal.KEY_ENTER, .Tab => terminal.KEY_TAB,
@@ -63,7 +63,7 @@ fn stroke(code: u32) -> Msg { .Key(tui.KeyEvent { code }) }
 
 fn RoomView.paste(mut s: RoomView, text: str) needs { kea_term.TerminalHost } {
     if text.is_empty() { return }
-    if s.term.open && s.term.focused && !s.is_covered() && s.context_menu.is_none() {
+    if s.term.visible() && s.term.focused && !s.is_covered() && s.context_menu.is_none() {
         s.term_paste_text(text)
         return
     }
@@ -167,19 +167,36 @@ priv fn ctrl_c_copy_target(d: kea.Desk) -> Option<CopyTarget> {
     }
 }
 
-fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_term.TerminalHost } {
+fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, GuiPrefsStore, kea_term.TerminalHost } {
     if s.context_menu.is_some() && key.code == terminal.KEY_ESCAPE && key.kind == terminal.KEY_PRESS {
         s.context_menu = .None
         return
     }
+    let ctrl = (key.mods & terminal.MOD_CTRL) != 0
+    let alt = (key.mods & terminal.MOD_ALT) != 0
+    let shift = (key.mods & terminal.MOD_SHIFT) != 0
     if s.term.chord_open {
+        if key.kind == terminal.KEY_RELEASE { return }
+        let no_ca = !ctrl && !alt
+        if no_ca && (key.code == '+' || key.code == '=') {
+            s.term_resize_step(true)
+            return
+        }
+        if no_ca && (key.code == '-' || key.code == '_') {
+            s.term_resize_step(false)
+            return
+        }
         if key.kind != terminal.KEY_PRESS { return }
-        let no_ca = (key.mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
-        if key.code == terminal.KEY_ESCAPE {
+        if key.code == terminal.KEY_ESCAPE || key.code == terminal.KEY_ENTER
+            || (alt && !ctrl && (key.code == 't' || key.code == 'T')) {
             s.term.chord_open = false
             return
         }
         if no_ca {
+            if key.code == 't' || key.code == 'T' || key.code == ' ' {
+                s.term_chord_toggle()
+                return
+            }
             if key.code == 'h' || key.code == 'H' {
                 s.open_or_switch_term(.Horizontal)
                 return
@@ -192,6 +209,18 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_term.
                 s.open_or_switch_term(.Float)
                 return
             }
+            if key.code == 'e' || key.code == 'E' {
+                s.term_toggle_embed()
+                return
+            }
+            if key.code == 'z' || key.code == 'Z' {
+                s.term_toggle_zoom()
+                return
+            }
+            if key.code == 'r' || key.code == 'R' {
+                s.restart_terminal()
+                return
+            }
             if key.code == 'x' || key.code == 'X' {
                 s.close_terminal()
                 return
@@ -199,7 +228,31 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_term.
         }
         return
     }
-    if s.term.open && s.term.focused && !s.is_covered() && s.context_menu.is_none() {
+    if !s.is_covered() && s.context_menu.is_none() {
+        if ctrl && !alt && (key.code == '`' || key.code == '~') {
+            if key.kind == terminal.KEY_PRESS { s.term_quick_toggle() }
+            return
+        }
+        if alt && !ctrl && key.code == terminal.KEY_ESCAPE && s.term.visible() {
+            if key.kind == terminal.KEY_PRESS { s.term.focused = !s.term.focused }
+            return
+        }
+        if alt && !ctrl && ((shift && (key.code == 'f' || key.code == 'F')) || key.code == 'F') {
+            if key.kind == terminal.KEY_PRESS { s.term_toggle_floating() }
+            return
+        }
+        if alt && shift && !ctrl && (key.code == '+' || key.code == '=' || key.code == '-' || key.code == '_') && s.term.visible() {
+            if key.kind != terminal.KEY_RELEASE && !s.term.zoomed {
+                s.term_resize_step(key.code == '+' || key.code == '=')
+            }
+            return
+        }
+        if alt && !ctrl && (key.code == 't' || key.code == 'T') {
+            if key.kind == terminal.KEY_PRESS { s.term.chord_open = true }
+            return
+        }
+    }
+    if s.term.visible() && s.term.focused && !s.is_covered() && s.context_menu.is_none() {
         s.term_key(key)
         return
     }
@@ -263,7 +316,7 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_term.
 
 fn bind_keyboard(mut v: ui.View<Msg>, s: RoomView) {
     let d = s.desk
-    let term_focused = s.term.open && s.term.focused && !s.is_covered() && s.context_menu.is_none()
+    let term_focused = s.term.visible() && s.term.focused && !s.is_covered() && s.context_menu.is_none()
     // on_click makes the root an admitted focus target even before the
     // first pointer event. Restore it after clicking any child control.
     v.on_click(.Ignore)

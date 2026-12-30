@@ -613,3 +613,314 @@ test "term: ANSI colors & cursor rendering, wheel scrollback, drag selection + C
     term_click_exact(mut w, mut s, "Open Terminal here", host, clip, "", prefs_ch)
     assert s.term.open && s.term.cwd == "/workspace/demo" && s.desk.mode is .Read
 }
+
+priv fn term_text_ev(mut s: RoomView, text: str, mods: ui.Mods,
+                     host: std.sync.Mutex<ScriptedTermState>,
+                     clip: std.sync.Channel<str>, paste_text: str,
+                     prefs_ch: std.sync.Channel<GuiPrefs>) {
+    let tf = s.term.visible() && s.term.focused && !s.is_covered() && s.context_menu.is_none()
+    let ev = ui.InputEvent {
+        kind: .Text { text: text.clone() },
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, mods, time_ns: 0u64,
+    }
+    if keyboard(move ev, tf) is .Send(msg) {
+        term_dispatch(mut s, move msg, host, clip, paste_text, prefs_ch)
+    }
+}
+
+test "term: Ctrl+` 4-state cycle, non-destructive hide/show, >_ term pill & dirty dot, and Alt+Esc symmetry" {
+    let s = term_room()
+    let host = std.sync.Mutex.new(ScriptedTermState { snap: sample_snap() })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Focus { id: ui.key("kea") }, host, clip, "", prefs_ch)
+
+    // 1) Closed -> Ctrl+` (.Text path) opens in default Horizontal layout and focuses.
+    assert !s.term.open && !s.term.hidden
+    term_text_ev(mut s, "`", ui.Mods { ctrl: true }, host, clip, "", prefs_ch)
+    assert s.term.open && !s.term.hidden && s.term.focused && s.term.layout is .Horizontal
+    let h1 = s.term.handle
+    assert h1 == 101
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, ">_ term").is_none()
+
+    // 2) Visible+focused -> Ctrl+` (.Key path) hides non-destructively (PTY handle stays alive!).
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && s.term.hidden && !s.term.focused && s.term.handle == h1
+    assert host.with { st => st.closes.is_empty() && st.opens.len() == 1 }
+    term_paint(mut w, s, mut sh)
+    assert term_rect_of(w, ui.key("kea").child("workspace").child("center").child("term-pane")).is_none()
+    assert term_find_exact(w, ">_ term").is_some()
+
+    // Background output while hidden -> >_ term ● indicator pill appears; clicking it restores & focuses without restarting PTY!
+    host.with { mut st => st.snap.gen += 1 }
+    term_dispatch(mut s, .TermPoll, host, clip, "", prefs_ch)
+    assert s.term.hidden_dirty()
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, ">_ term ●").is_some()
+    term_click_exact(mut w, mut s, ">_ term ●", host, clip, "", prefs_ch)
+    assert s.term.open && !s.term.hidden && s.term.focused && s.term.handle == h1
+    assert host.with { st => st.opens.len() == 1 && st.closes.is_empty() }
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, ">_ term").is_none()
+    assert term_find_exact(w, ">_ term ●").is_none()
+
+    // 3) Alt+Esc symmetrical focus toggle: focused -> unfocused -> focused.
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && !s.term.hidden && !s.term.focused
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && !s.term.hidden && s.term.focused
+
+    // 4) Visible+unfocused -> Ctrl+` focuses it; Ctrl+` again hides it; Ctrl+` again unhides+focuses it!
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    assert !s.term.focused
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && !s.term.hidden && s.term.focused && s.term.handle == h1
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && s.term.hidden && !s.term.focused && s.term.handle == h1
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && !s.term.hidden && s.term.focused && s.term.handle == h1
+    assert host.with { st => st.opens.len() == 1 && st.closes.is_empty() }
+
+    // 5) Works from Write mode too: hide returns focus to Write mode, Ctrl+` brings terminal back.
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.hidden && !s.term.focused
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'i' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert s.desk.mode is .Write
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.visible() && s.term.focused && s.desk.mode is .Write
+    term_step(mut w, mut s, .Key { key: .Char { ch: '`' }, mods: ui.Mods { ctrl: true } }, host, clip, "", prefs_ch)
+    assert s.term.hidden && !s.term.focused && s.desk.mode is .Write
+}
+
+test "term: Alt+Shift+F float/hide toggle, Alt+Shift++/- keyboard resize (H/V/Float), and Wayland MOD_SHIFT decoding" {
+    // Verify keyboard() preserves MOD_SHIFT with Alt (opt) in both .Text and .Key arms.
+    let ev_text = ui.InputEvent {
+        kind: .Text { text: "F" },
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        mods: ui.Mods { opt: true, shift: true },
+        time_ns: 0u64,
+    }
+    assert keyboard(move ev_text, true) is .Send(.Key(tui.KeyEvent { code: 'F', mods: 3u8, .. }))
+    let ev_key = ui.InputEvent {
+        kind: .Key { key: .Char { ch: '+' }, repeat: false },
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        mods: ui.Mods { opt: true, shift: true },
+        time_ns: 0u64,
+    }
+    assert keyboard(move ev_key, true) is .Send(.Key(tui.KeyEvent { code: '+', mods: 3u8, .. }))
+    let ev_alt_f = ui.InputEvent {
+        kind: .Text { text: "f" },
+        x: 0.0, y: 0.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        mods: ui.Mods { opt: true },
+        time_ns: 0u64,
+    }
+    assert keyboard(move ev_alt_f, true) is .Send(.Key(tui.KeyEvent { code: 'f', mods: 2u8, .. }))
+
+    let s = term_room()
+    let host = std.sync.Mutex.new(ScriptedTermState { snap: sample_snap() })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Focus { id: ui.key("kea") }, host, clip, "", prefs_ch)
+
+    // Alt+Shift+F (.Text path) from closed -> opens in .Float and focuses.
+    term_text_ev(mut s, "F", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.term.visible() && s.term.focused && s.term.layout is .Float && !s.term.zoomed
+    let h1 = s.term.handle
+
+    // Alt+Shift+F (.Key path) while floating -> hides non-destructively!
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'F' }, mods: ui.Mods { opt: true, shift: true } }, host, clip, "", prefs_ch)
+    assert s.term.open && s.term.hidden && !s.term.focused && s.term.handle == h1
+
+    // Alt+Shift+F while hidden -> unhides in .Float and focuses!
+    term_text_ev(mut s, "F", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.term.visible() && s.term.focused && s.term.layout is .Float && s.term.handle == h1
+
+    // Float keyboard resize: Alt+Shift++ grows (+48x32), Alt+Shift+_ shrinks (-48x32).
+    let fw0 = s.term.float_w
+    let fh0 = s.term.float_h
+    let r0 = host.with { st => st.resizes.len() }
+    term_text_ev(mut s, "+", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.term.float_w > fw0 && s.term.float_h > fh0
+    assert host.with { st => st.resizes.len() > r0 }
+    let fw1 = s.term.float_w
+    let fh1 = s.term.float_h
+    term_text_ev(mut s, "_", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.term.float_w < fw1 && s.term.float_h < fh1
+
+    // Switch to Horizontal -> Alt+Shift+= / Alt+Shift+- adjusts term_h by +-40 and persists GuiPrefs.
+    term_dispatch(mut s, .TermSetLayout(.Horizontal), host, clip, "", prefs_ch)
+    let th0 = s.prefs.term_h
+    term_step(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ui.Mods { opt: true, shift: true } }, host, clip, "", prefs_ch)
+    assert s.prefs.term_h == th0 + 40.0
+    assert prefs_ch.try_recv() is .Ok(p) && p.term_h == th0 + 40.0
+    term_step(mut w, mut s, .Key { key: .Char { ch: '-' }, mods: ui.Mods { opt: true, shift: true } }, host, clip, "", prefs_ch)
+    assert s.prefs.term_h == th0
+    assert prefs_ch.try_recv() is .Ok(p) && p.term_h == th0
+
+    // Switch to Vertical -> Alt+Shift+- / Alt+Shift++ adjusts term_w by +-48 (clamped to viewport) and persists GuiPrefs.
+    term_dispatch(mut s, .TermSetLayout(.Vertical), host, clip, "", prefs_ch)
+    assert s.term.last_docked is .Vertical
+    let tw0 = s.prefs.term_w
+    term_text_ev(mut s, "-", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.prefs.term_w == tw0 - 48.0
+    assert prefs_ch.try_recv() is .Ok(p) && p.term_w == tw0 - 48.0
+    term_text_ev(mut s, "+", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.prefs.term_w == tw0
+    assert prefs_ch.try_recv() is .Ok(p) && p.term_w == tw0
+
+    // Alt+Shift+F while docked Vertical -> switches non-destructively to .Float preserving last_docked == .Vertical!
+    term_text_ev(mut s, "F", ui.Mods { opt: true, shift: true }, host, clip, "", prefs_ch)
+    assert s.term.visible() && s.term.layout is .Float && s.term.last_docked is .Vertical && s.term.handle == h1
+    assert host.with { st => st.opens.len() == 1 && st.closes.is_empty() }
+}
+
+test "term: Alt+T global leader, full chord actions (t/Space/h/v/f/e/z/+/-/r/x/Esc/Enter), header pills, right-click & PTY passthrough" {
+    let s = term_room()
+    let host = std.sync.Mutex.new(ScriptedTermState { snap: sample_snap() })
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let prefs_ch = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move prefs_ch)
+
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    term_paint(mut w, s, mut sh)
+    term_step(mut w, mut s, .Focus { id: ui.key("kea") }, host, clip, "paste-ok", prefs_ch)
+
+    // T in Read mode opens chord; t opens terminal; Alt+T opens chord EVEN WHILE FOCUSED!
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert !s.term.chord_open && s.term.visible() && s.term.focused
+    let h1 = s.term.handle
+
+    // Inside focused terminal: lowercase Alt+f, Alt+b, bare Esc, Ctrl+C, Ctrl+D, Ctrl+Space pass untouched to PTY!
+    let w_before = host.with { st => st.writes.len() }
+    term_text_ev(mut s, "f", ui.Mods { opt: true }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'b' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { ctrl: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'd' }, mods: ui.Mods { ctrl: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Space, mods: ui.Mods { ctrl: true } }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.visible() && s.term.focused && !s.term.chord_open && !s.term.hidden
+    assert host.with { st =>
+        st.writes.len() == w_before + 6
+            && st.writes[w_before].1 == "\x1bf"
+            && st.writes[w_before + 1].1 == "\x1bb"
+            && st.writes[w_before + 2].1 == "\x1b"
+            && st.writes[w_before + 3].1 == "\x03"
+            && st.writes[w_before + 4].1 == "\x04"
+            && st.writes[w_before + 5].1 == "\x00"
+    }
+
+    // Alt+T works while terminal is focused! Space toggles hide, Alt+T -> Space unhides+focuses!
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open
+    term_step(mut w, mut s, .Key { key: .Space, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert !s.term.chord_open && s.term.open && s.term.hidden && !s.term.focused && s.term.handle == h1
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open
+    term_step(mut w, mut s, .Key { key: .Space, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert !s.term.chord_open && s.term.visible() && s.term.focused && s.term.handle == h1
+
+    // Chord v -> Vertical (updates last_docked), then e -> Float, then e -> Vertical!
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'v' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.layout is .Vertical && s.term.last_docked is .Vertical && s.term.handle == h1
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'e' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.layout is .Float && s.term.last_docked is .Vertical && s.term.handle == h1
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'e' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.layout is .Vertical && s.term.handle == h1
+
+    // Chord + / - stays open for repeated taps until Enter closes chord bar!
+    let tw0 = s.prefs.term_w
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open
+    term_step(mut w, mut s, .Key { key: .Char { ch: '-' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open && s.prefs.term_w == tw0 - 48.0
+    term_step(mut w, mut s, .Key { key: .Char { ch: '-' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open && s.prefs.term_w == tw0 - 96.0
+    term_step(mut w, mut s, .Key { key: .Char { ch: '+' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.chord_open && s.prefs.term_w == tw0 - 48.0
+    term_step(mut w, mut s, .Key { key: .Enter, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert !s.term.chord_open
+
+    // Chord z zooms terminal fullscreen over workspace, and header z pill unzooms cleanly back to Vertical!
+    let cols_before_zoom = s.term.cols
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'z' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert !s.term.chord_open && s.term.visible() && s.term.zoomed && s.term.layout is .Vertical
+    assert s.term.cols > cols_before_zoom
+    term_paint(mut w, s, mut sh)
+    assert term_rect_of(w, ui.key("kea").child("term-zoom-layer")).is_some()
+    // Header 'z' pill unzooms back to Vertical.
+    term_click_exact(mut w, mut s, "z", host, clip, "paste-ok", prefs_ch)
+    assert !s.term.zoomed && s.term.layout is .Vertical && s.term.visible()
+    // Header '—' pill hides terminal cleanly.
+    term_paint(mut w, s, mut sh)
+    term_click_exact(mut w, mut s, "—", host, clip, "paste-ok", prefs_ch)
+    assert s.term.open && s.term.hidden && !s.term.focused && s.term.handle == h1
+
+    // Chord h unhides & switches to Horizontal, chord f switches to Float.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'h' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.visible() && s.term.layout is .Horizontal && s.term.last_docked is .Horizontal
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.visible() && s.term.layout is .Float
+
+    // Right-click menu exposes Hide terminal (Ctrl+`), Zoom (z), Embed (e), Restart shell (r).
+    term_paint(mut w, s, mut sh)
+    let float_body = ui.key("kea").child("term-float-layer").child("term-pane").child("term-body")
+    let .Some(fbr) = term_rect_of(w, float_body) else { assert false; return }
+    term_right_click(mut w, mut s, fbr.x + 20.0, fbr.y + 20.0, 60u64, host, clip, "paste-ok", prefs_ch)
+    term_paint(mut w, s, mut sh)
+    assert term_find_exact(w, "Hide terminal (Ctrl+`)").is_some()
+    assert term_find_exact(w, "Zoom (z)").is_some()
+    assert term_find_exact(w, "Embed (e)").is_some()
+    assert term_find_exact(w, "Restart shell (r)").is_some()
+    term_click_exact(mut w, mut s, "Embed (e)", host, clip, "paste-ok", prefs_ch)
+    assert s.term.visible() && s.term.layout is .Horizontal
+    term_paint(mut w, s, mut sh)
+
+    // Chord r restarts shell in current room's workspace cwd (closing old handle & opening fresh handle).
+    s.desk.room = .Some(kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/next-room" }],
+        messages: [
+            kea.Message { seq: 1, sender: "bee", author: "bee", ms: 1000, body: "Alpha beta gamma" },
+        ],
+    })
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'r' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert s.term.open && s.term.visible() && s.term.handle == h1 + 1 && s.term.cwd == "/workspace/next-room"
+    assert host.with { st => st.closes == [h1] && st.opens.len() == 2 && st.opens[1].cwd == "/workspace/next-room" }
+
+    // Chord x closes terminal cleanly.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "paste-ok", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'x' }, mods: ui.Mods {} }, host, clip, "paste-ok", prefs_ch)
+    assert !s.term.open && !s.term.hidden && !s.term.zoomed && !s.term.focused && s.term.handle == 0
+    assert host.with { st => st.closes.len() == 2 }
+}
+

@@ -356,7 +356,7 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
             if state.pulsing() {
                 sh.every("pulse", std.time.Duration { ns: kea.PULSE_NS.to_i64() }, .Pulse)
             }
-            if state.term.open {
+            if state.term.visible() {
                 sh.every("term", std.time.Duration { ns: 33_000_000 }, .TermPoll)
             }
             sh.fd(wake, .Replies)

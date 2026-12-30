@@ -73,7 +73,7 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                                     }
                                     v.col("center", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
                                         if d.room is .Some(room) { conversation(mut v, s, room, c) }
-                                        if s.term.open && s.term.layout is .Horizontal {
+                                        if s.term.visible() && !s.term.zoomed && s.term.layout is .Horizontal {
                                             term_h_splitter(mut v, drag_term_h, c)
                                             draw_term_pane(mut v, s, false, c)
                                         }
@@ -82,7 +82,7 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                                         pane_splitter(mut v, "split-peek", .Peek, drag_peek, c)
                                         draw_peek_split(mut v, s, c)
                                     }
-                                    if s.term.open && s.term.layout is .Vertical {
+                                    if s.term.visible() && !s.term.zoomed && s.term.layout is .Vertical {
                                         pane_splitter(mut v, "split-term-v", .TermV, drag_term_v, c)
                                         draw_term_pane(mut v, s, false, c)
                                     }
@@ -100,7 +100,9 @@ priv fn draw_scaled(s: RoomView, mut v: ui.View<Msg>) needs { std.sys.Clock, Gui
                     }
                     if d.mode is .PickModel { model_picker(mut v, s, c) }
                     if d.mode is .SpawnAgent { spawn_form(mut v, s, c) }
-                    if s.term.open && s.term.layout is .Float {
+                    if s.term.visible() && s.term.zoomed {
+                        draw_term_zoomed(mut v, s, c)
+                    } else if s.term.visible() && s.term.layout is .Float {
                         draw_term_float(mut v, s, c)
                     }
                 }

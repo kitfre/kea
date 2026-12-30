@@ -49,9 +49,13 @@ enum TermFloatDrag {
 
 struct TermState {
     open: bool = false,
+    hidden: bool = false,
+    zoomed: bool = false,
     chord_open: bool = false,
     focused: bool = false,
     layout: TermLayout = .Horizontal,
+    last_docked: TermLayout = .Horizontal,
+    hidden_gen: u64 = 0,
     handle: i64 = 0,
     cwd: str = "",
     error: str = "",
@@ -68,6 +72,14 @@ struct TermState {
     float_drag: Option<TermFloatDrag> = .None,
     wheel: f32 = 0.0,
     sel: Option<TermSelection> = .None,
+}
+
+fn TermState.visible(t: TermState) -> bool {
+    t.open && !t.hidden
+}
+
+fn TermState.hidden_dirty(t: TermState) -> bool {
+    t.open && t.hidden && t.snap.gen != t.hidden_gen
 }
 
 fn TermState.is_dragging(t: TermState) -> bool {
@@ -141,19 +153,23 @@ fn term_grid_for_box(box_w: f32, box_h: f32, cell: f32) -> (u16, u16) needs { Gu
 }
 
 fn RoomView.layout_term(mut s: RoomView) needs { GuiScale } {
-    if !s.term.open { return }
+    if !s.term.visible() { return }
     clamp_term_float(mut s.term, s.size)
-    let (box_w, box_h) = match s.term.layout {
-        .Horizontal => {
-            let (left_w, right_w, peek_w) = s.pane_widths()
-            let used = (if s.left { left_w + SPLITTER_W } else { 0.0 })
-                + (if s.context { right_w + SPLITTER_W } else { 0.0 })
-                + (if peek_w > 0.0 { peek_w + SPLITTER_W } else { 0.0 })
-            let w = std.num.max(240.0f32, s.size.w - used)
-            (w, term_split_h(s))
+    let (box_w, box_h) = if s.term.zoomed {
+        (s.size.w, s.size.h)
+    } else {
+        match s.term.layout {
+            .Horizontal => {
+                let (left_w, right_w, peek_w) = s.pane_widths()
+                let used = (if s.left { left_w + SPLITTER_W } else { 0.0 })
+                    + (if s.context { right_w + SPLITTER_W } else { 0.0 })
+                    + (if peek_w > 0.0 { peek_w + SPLITTER_W } else { 0.0 })
+                let w = std.num.max(240.0f32, s.size.w - used)
+                (w, term_split_h(s))
+            }
+            .Vertical => (term_split_w(s), s.size.h),
+            .Float => (s.term.float_w, s.term.float_h),
         }
-        .Vertical => (term_split_w(s), s.size.h),
-        .Float => (s.term.float_w, s.term.float_h),
     }
     let (cols, rows) = term_grid_for_box(box_w, box_h, s.cell)
     s.term.cols = cols
@@ -190,7 +206,7 @@ fn RoomView.poll_terminal(mut s: RoomView) -> bool needs { kea_term.TerminalHost
 }
 
 fn RoomView.sync_term_size(mut s: RoomView) needs { kea_term.TerminalHost } {
-    if !s.term.open || s.term.handle <= 0 || s.term.snap.exited { return }
+    if !s.term.visible() || s.term.handle <= 0 || s.term.snap.exited { return }
     let cols = std.num.clamp(s.term.cols, TERM_COLS_MIN, TERM_COLS_MAX)
     let rows = std.num.clamp(s.term.rows, TERM_ROWS_MIN, TERM_ROWS_MAX)
     if cols == s.term.pty_cols && rows == s.term.pty_rows { return }
@@ -216,8 +232,11 @@ fn RoomView.close_terminal(mut s: RoomView) needs { kea_term.TerminalHost } {
     }
     s.term.handle = 0
     s.term.open = false
+    s.term.hidden = false
+    s.term.zoomed = false
     s.term.focused = false
     s.term.chord_open = false
+    s.term.hidden_gen = 0
     s.term.error = ""
     s.term.snap = kea_term.TermSnapshot {}
     s.term.pty_cols = 0
@@ -227,16 +246,50 @@ fn RoomView.close_terminal(mut s: RoomView) needs { kea_term.TerminalHost } {
     s.term.sel = .None
 }
 
+fn RoomView.hide_terminal(mut s: RoomView) {
+    if !s.term.open { return }
+    s.term.hidden = true
+    s.term.focused = false
+    s.term.chord_open = false
+    s.term.float_drag = .None
+    s.term.sel = .None
+    s.term.hidden_gen = s.term.snap.gen
+    s.context_menu = .None
+    s.layout()
+}
+
+fn RoomView.show_terminal(mut s: RoomView) needs { kea_term.TerminalHost } {
+    s.term.chord_open = false
+    s.context_menu = .None
+    if !s.term.open {
+        let layout = s.term.layout
+        s.open_or_switch_term(layout)
+        return
+    }
+    s.term.hidden = false
+    s.term.focused = true
+    s.term.sel = .None
+    s.layout()
+    s.sync_term_size()
+    let _ = s.poll_terminal()
+}
+
 fn RoomView.open_or_switch_term(mut s: RoomView, layout: TermLayout, override_cwd: str = "") needs { kea_term.TerminalHost } {
     s.term.chord_open = false
     s.context_menu = .None
+    if layout is .Horizontal | .Vertical {
+        s.term.last_docked = layout
+    }
     let same_cwd = override_cwd.is_empty() || override_cwd == s.term.cwd
     if s.term.open && s.term.handle > 0 && same_cwd {
         s.term.layout = layout
+        s.term.hidden = false
+        s.term.zoomed = false
         s.term.focused = true
         s.term.sel = .None
         s.layout()
         s.sync_term_size()
+        let _ = s.poll_terminal()
         return
     }
     if s.term.handle > 0 {
@@ -245,8 +298,11 @@ fn RoomView.open_or_switch_term(mut s: RoomView, layout: TermLayout, override_cw
     }
     let cwd = s.resolve_term_cwd(override_cwd)
     s.term.open = true
+    s.term.hidden = false
+    s.term.zoomed = false
     s.term.layout = layout
     s.term.focused = true
+    s.term.hidden_gen = 0
     s.term.cwd = cwd.clone()
     s.term.error = ""
     s.term.snap = kea_term.TermSnapshot {}
@@ -274,14 +330,149 @@ fn RoomView.open_or_switch_term(mut s: RoomView, layout: TermLayout, override_cw
     }
 }
 
+fn RoomView.term_quick_toggle(mut s: RoomView) needs { kea_term.TerminalHost } {
+    s.term.chord_open = false
+    s.context_menu = .None
+    if !s.term.open {
+        let layout = s.term.layout
+        s.open_or_switch_term(layout)
+    } else if s.term.hidden {
+        s.show_terminal()
+    } else if !s.term.focused {
+        s.term.focused = true
+    } else {
+        s.hide_terminal()
+    }
+}
+
+fn RoomView.term_chord_toggle(mut s: RoomView) needs { kea_term.TerminalHost } {
+    s.term.chord_open = false
+    s.context_menu = .None
+    if !s.term.open {
+        let layout = s.term.layout
+        s.open_or_switch_term(layout)
+    } else if s.term.hidden {
+        s.show_terminal()
+    } else {
+        s.hide_terminal()
+    }
+}
+
+fn RoomView.term_toggle_floating(mut s: RoomView) needs { kea_term.TerminalHost } {
+    s.term.chord_open = false
+    s.context_menu = .None
+    if !s.term.open || s.term.hidden {
+        s.open_or_switch_term(.Float)
+    } else if s.term.layout is .Float && !s.term.zoomed {
+        s.hide_terminal()
+    } else {
+        if s.term.layout is .Horizontal | .Vertical {
+            s.term.last_docked = s.term.layout
+        }
+        s.open_or_switch_term(.Float)
+    }
+}
+
+fn RoomView.term_toggle_embed(mut s: RoomView) needs { kea_term.TerminalHost } {
+    s.term.chord_open = false
+    s.context_menu = .None
+    if !s.term.open || s.term.hidden {
+        s.open_or_switch_term(.Float)
+    } else if s.term.layout is .Float {
+        let target = if s.term.last_docked is .Vertical { TermLayout.Vertical } else { TermLayout.Horizontal }
+        s.open_or_switch_term(target)
+    } else {
+        s.term.last_docked = s.term.layout
+        s.open_or_switch_term(.Float)
+    }
+}
+
+fn RoomView.term_toggle_zoom(mut s: RoomView) needs { kea_term.TerminalHost } {
+    s.term.chord_open = false
+    s.context_menu = .None
+    if !s.term.open {
+        let layout = s.term.layout
+        s.open_or_switch_term(layout)
+        s.term.zoomed = true
+        s.layout()
+        s.sync_term_size()
+    } else if s.term.hidden {
+        s.term.hidden = false
+        s.term.zoomed = true
+        s.term.focused = true
+        s.term.sel = .None
+        s.layout()
+        s.sync_term_size()
+        let _ = s.poll_terminal()
+    } else {
+        s.term.zoomed = !s.term.zoomed
+        s.term.focused = true
+        s.term.sel = .None
+        s.layout()
+        s.sync_term_size()
+    }
+}
+
+fn RoomView.term_resize_step(mut s: RoomView, grow: bool) needs { GuiPrefsStore, kea_term.TerminalHost } {
+    if !s.term.visible() || s.term.zoomed { return }
+    match s.term.layout {
+        .Horizontal => {
+            let min_above = std.num.max(160.0f32, s.size.h * 0.25)
+            let max_h = std.num.min(TERM_H_MAX, std.num.max(TERM_H_MIN, s.size.h - min_above - SPLITTER_W))
+            let delta = if grow { 40.0f32 } else { -40.0f32 }
+            let next_h = std.num.clamp(term_split_h(s) + delta, TERM_H_MIN, max_h)
+            if next_h != s.prefs.term_h {
+                s.prefs.term_h = next_h
+                s.desk.invalidate_review()
+                s.save_prefs()
+            }
+        }
+        .Vertical => {
+            let (lw, rw, _) = s.pane_widths()
+            let min_c = std.num.min(CENTER_MIN_W, s.size.w * 0.35)
+            let used = (if s.left { lw + SPLITTER_W } else { 0.0 })
+                + (if s.context { rw + SPLITTER_W } else { 0.0 })
+            let max_w = std.num.min(TERM_W_MAX, std.num.max(TERM_W_MIN, s.size.w - used - min_c - SPLITTER_W))
+            let delta = if grow { 48.0f32 } else { -48.0f32 }
+            let next_w = std.num.clamp(term_split_w(s) + delta, TERM_W_MIN, max_w)
+            if next_w != s.prefs.term_w {
+                s.prefs.term_w = next_w
+                s.desk.invalidate_review()
+                s.save_prefs()
+            }
+        }
+        .Float => {
+            clamp_term_float(mut s.term, s.size)
+            let old_w = s.term.float_w
+            let old_h = s.term.float_h
+            s.term.float_w = old_w + (if grow { 48.0f32 } else { -48.0f32 })
+            s.term.float_h = old_h + (if grow { 32.0f32 } else { -32.0f32 })
+            clamp_term_float(mut s.term, s.size)
+            let actual_dw = s.term.float_w - old_w
+            let actual_dh = s.term.float_h - old_h
+            s.term.float_x -= actual_dw * 0.5
+            s.term.float_y -= actual_dh * 0.5
+            clamp_term_float(mut s.term, s.size)
+        }
+    }
+    s.layout()
+    s.sync_term_size()
+}
+
 fn RoomView.restart_terminal(mut s: RoomView) needs { kea_term.TerminalHost } {
-    let cwd = s.term.cwd.clone()
+    let cwd = s.resolve_term_cwd()
     let layout = s.term.layout
+    let was_zoomed = s.term.visible() && s.term.zoomed
     if s.term.handle > 0 {
         kea_term.TerminalHost.close(s.term.handle)
         s.term.handle = 0
     }
     s.open_or_switch_term(layout, cwd)
+    if was_zoomed {
+        s.term.zoomed = true
+        s.layout()
+        s.sync_term_size()
+    }
 }
 
 fn RoomView.term_write_bytes(mut s: RoomView, bytes: [u8]) needs { kea_term.TerminalHost } {
@@ -424,7 +615,7 @@ fn RoomView.term_key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_
 }
 
 fn RoomView.term_wheel(mut s: RoomView, dy: f32) needs { kea_term.TerminalHost } {
-    if !s.term.open || s.term.handle <= 0 { return }
+    if !s.term.visible() || s.term.handle <= 0 { return }
     let step_px = std.num.max(12.0f32, s.font_size * 1.1)
     if (s.term.wheel > 0.0 && dy < 0.0) || (s.term.wheel < 0.0 && dy > 0.0) {
         s.term.wheel = 0.0
@@ -446,7 +637,7 @@ fn RoomView.term_wheel(mut s: RoomView, dy: f32) needs { kea_term.TerminalHost }
 }
 
 fn RoomView.term_scroll_bottom(mut s: RoomView) needs { kea_term.TerminalHost } {
-    if !s.term.open || s.term.handle <= 0 { return }
+    if !s.term.visible() || s.term.handle <= 0 { return }
     let _ = try { kea_term.TerminalHost.scroll_bottom(s.term.handle)?; true } catch {
         kea_term.TermFault.Closed => { s.term.snap.exited = true; false }
         kea_term.TermFault.InvalidRequest | kea_term.TermFault.InvalidHandle
@@ -457,7 +648,7 @@ fn RoomView.term_scroll_bottom(mut s: RoomView) needs { kea_term.TerminalHost } 
 }
 
 fn RoomView.term_mouse(mut s: RoomView, kind: u8, x: f32, y: f32, clicks: u32) {
-    if !s.term.open || s.context_menu.is_some() || s.is_covered() { return }
+    if !s.term.visible() || s.context_menu.is_some() || s.is_covered() { return }
     let scale = s.font_size
     let density = s.prefs.density
     let mot = s.prefs.motion
@@ -679,10 +870,14 @@ fn draw_term_pane(mut v: ui.View<Msg>, s: RoomView, floating: bool, c: kea.Theme
             clip_children: true,
         })
     }
-    let pane_box = match t.layout {
-        .Horizontal => ui.Box { h: .Fixed { pt: term_split_h(s) }, style: card_st },
-        .Vertical => ui.Box { w: .Fixed { pt: term_split_w(s) }, h: .Fill, style: card_st },
-        .Float => ui.Box { w: .Fixed { pt: t.float_w }, h: .Fixed { pt: t.float_h }, style: card_st },
+    let pane_box = if t.zoomed {
+        ui.Box { h: .Fill, style: card_st }
+    } else {
+        match t.layout {
+            .Horizontal => ui.Box { h: .Fixed { pt: term_split_h(s) }, style: card_st },
+            .Vertical => ui.Box { w: .Fixed { pt: term_split_w(s) }, h: .Fill, style: card_st },
+            .Float => ui.Box { w: .Fixed { pt: t.float_w }, h: .Fixed { pt: t.float_h }, style: card_st },
+        }
     }
     let title = if !snap.title.is_empty() { snap.title } else { cwd_basename(t.cwd) }
     v.col("term-pane", pane_box) { mut v =>
@@ -704,9 +899,13 @@ fn draw_term_pane(mut v: ui.View<Msg>, s: RoomView, floating: bool, c: kea.Theme
                 badge(mut v, "exited-badge", exit_lbl, c.rose, c.base)
                 compact_pill(mut v, "restart-btn", "Restart", c.mint, c.base, .TermRestart)
             }
-            term_layout_pill(mut v, "pill-h", "h", t.layout is .Horizontal, .Horizontal, c)
-            term_layout_pill(mut v, "pill-v", "v", t.layout is .Vertical, .Vertical, c)
-            term_layout_pill(mut v, "pill-f", "f", t.layout is .Float, .Float, c)
+            term_layout_pill(mut v, "pill-h", "h", !t.zoomed && t.layout is .Horizontal, .Horizontal, c)
+            term_layout_pill(mut v, "pill-v", "v", !t.zoomed && t.layout is .Vertical, .Vertical, c)
+            term_layout_pill(mut v, "pill-f", "f", !t.zoomed && t.layout is .Float, .Float, c)
+            let z_fg = if t.zoomed { c.mint } else { c.soft }
+            let z_bg = if t.zoomed { c.highlight } else { c.base }
+            compact_pill(mut v, "pill-z", "z", z_fg, z_bg, .TermToggleZoom)
+            compact_pill(mut v, "hide-btn", "—", c.soft, c.base, .TermHide)
             compact_pill(mut v, "close-btn", "×", c.rose, c.base, .TermClose)
         }
         v.on_click(.TermFocus)
@@ -796,9 +995,19 @@ fn draw_term_float(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs {
     }
 }
 
+fn draw_term_zoomed(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(c.base)) })
+    v.col("term-zoom-layer", ui.Box { h: .Fill, style: layer_st }) { mut v =>
+        draw_term_pane(mut v, s, false, c)
+    }
+}
+
 fn draw_term_chord_bar(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let scrim_st = v.style(ui.Style { overlay: true, blocks_input: false })
     let card_st = overlay_card_style(mut v, c.panel, c.mint, 1.0, 10.0, c)
+    let toggle_lbl = if s.term.visible() { "t/Space hide" } else if s.term.open { "t/Space show" } else { "t/Space open" }
+    let embed_lbl = if s.term.visible() && s.term.layout is .Float { "e embed" } else { "e float" }
+    let zoom_lbl = if s.term.visible() && s.term.zoomed { "z unzoom" } else { "z zoom" }
     v.col("term-chord-overlay", ui.Box {
         h: .Fill,
         align: .Center,
@@ -807,18 +1016,33 @@ fn draw_term_chord_bar(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) nee
         style: scrim_st,
     }) { mut v =>
         v.on_click(.TermChordCancel)
-        v.row("term-chord-card", ui.Box { w: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 8.0), style: card_st }) { mut v =>
+        v.col("term-chord-card", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 8.0), style: card_st }) { mut v =>
             v.on_click(.Ignore)
-            label(mut v, "title", "Terminal:", c.mint, 13.0, FONT_BOLD)
-            compact_pill(mut v, "chord-h", "h horizontal split", c.ink, c.base, .TermSetLayout(.Horizontal))
-            compact_pill(mut v, "chord-v", "v vertical split", c.ink, c.base, .TermSetLayout(.Vertical))
-            compact_pill(mut v, "chord-f", "f float", c.ink, c.base, .TermSetLayout(.Float))
-            if s.term.open {
-                compact_pill(mut v, "chord-x", "x close", c.rose, c.base, .TermClose)
-            } else {
-                label(mut v, "chord-x-dim", "x close", c.soft, 11.0)
+            v.row("chord-row-1", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "title", "Terminal:", c.mint, 13.0, FONT_BOLD)
+                compact_pill(mut v, "chord-t", toggle_lbl, c.ink, c.base, .TermChordToggle)
+                compact_pill(mut v, "chord-h", "h horizontal", c.ink, c.base, .TermSetLayout(.Horizontal))
+                compact_pill(mut v, "chord-v", "v vertical", c.ink, c.base, .TermSetLayout(.Vertical))
+                compact_pill(mut v, "chord-f", "f float", c.ink, c.base, .TermSetLayout(.Float))
+                compact_pill(mut v, "chord-e", embed_lbl, c.ink, c.base, .TermToggleEmbed)
+                compact_pill(mut v, "chord-z", zoom_lbl, c.ink, c.base, .TermToggleZoom)
             }
-            compact_pill(mut v, "chord-esc", "Esc cancel", c.soft, c.base, .TermChordCancel)
+            v.row("chord-row-2", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                if s.term.visible() && !s.term.zoomed {
+                    compact_pill(mut v, "chord-grow", "+ grow", c.sky, c.base, .TermResize(true))
+                    compact_pill(mut v, "chord-shrink", "- shrink", c.sky, c.base, .TermResize(false))
+                    label(mut v, "chord-resize-hint", "(stays open)", c.soft, 11.0)
+                } else {
+                    label(mut v, "chord-resize-dim", "+/- resize", c.soft, 11.0)
+                }
+                compact_pill(mut v, "chord-r", "r restart", c.ink, c.base, .TermRestart)
+                if s.term.open {
+                    compact_pill(mut v, "chord-x", "x close", c.rose, c.base, .TermClose)
+                } else {
+                    label(mut v, "chord-x-dim", "x close", c.soft, 11.0)
+                }
+                compact_pill(mut v, "chord-esc", "Esc/Enter done", c.soft, c.base, .TermChordCancel)
+            }
         }
     }
 }

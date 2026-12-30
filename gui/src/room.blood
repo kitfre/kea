@@ -118,6 +118,7 @@ enum Msg {
     UsageLeaveSeries(u64),
     UsageTogglePinSeries(u64),
     TermPoll, TermFocus, TermSetLayout(TermLayout), TermClose, TermRestart, TermChordCancel,
+    TermHide, TermShow, TermChordToggle, TermToggleZoom, TermToggleEmbed, TermResize(bool),
     TermScrollBottom, TermWheel(f32), TermMouse(u8, f32, f32, u32), TermCancelPick,
     TermRightClick(f32, f32), TermFloatDrag(bool, ui.DragKind, f32, f32),
     ResumeFeed, Replies,
@@ -250,11 +251,12 @@ priv fn RoomView.open_channel_by_id(mut s: RoomView, id: str) -> bool {
     false
 }
 
-priv fn RoomView.focus_composer_and_insert(mut s: RoomView, text: str) needs { Clipboard, kea_term.TerminalHost } {
+priv fn RoomView.focus_composer_and_insert(mut s: RoomView, text: str) needs { Clipboard, GuiPrefsStore, kea_term.TerminalHost } {
     if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.approval.is_some() || s.desk.voice.recording() {
         return
     }
     s.term.focused = false
+    s.term.zoomed = false
     s.term.chord_open = false
     if s.desk.peek_visible() {
         if !s.desk.peek_split(s.desk.cols) { s.desk.peek.close() }
@@ -273,6 +275,7 @@ priv fn RoomView.open_quick_ask_prefilled(mut s: RoomView, move text: str) {
         return
     }
     s.term.focused = false
+    s.term.zoomed = false
     s.term.chord_open = false
     if s.desk.peek.open { s.desk.peek.close() }
     let intent = s.desk.open_ask()
@@ -358,8 +361,8 @@ fn RoomView.layout(mut s: RoomView) {
             }
         }
         let (left_w, right_w, _) = s.pane_widths()
-        let term_v_w = if s.term.open && s.term.layout is .Vertical { term_split_w(s) + SPLITTER_W } else { 0.0 }
-        let term_h_h = if s.term.open && s.term.layout is .Horizontal { term_split_h(s) + SPLITTER_W } else { 0.0 }
+        let term_v_w = if s.term.visible() && !s.term.zoomed && s.term.layout is .Vertical { term_split_w(s) + SPLITTER_W } else { 0.0 }
+        let term_h_h = if s.term.visible() && !s.term.zoomed && s.term.layout is .Horizontal { term_split_h(s) + SPLITTER_W } else { 0.0 }
         let width = std.num.max(160.0f32, s.size.w - (if s.left { left_w + SPLITTER_W } else { 0.0 }) - (if s.context { right_w + SPLITTER_W } else { 0.0 }) - term_v_w)
         let cells = std.num.max(8.0f32, (width - 32.0) / s.cell).to_u64()
         let editor = cells.saturating_sub(3)
@@ -465,7 +468,7 @@ fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
 }
 
-fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { GuiScale, Clipboard, kea_term.TerminalHost } {
+fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { GuiScale, Clipboard, GuiPrefsStore, kea_term.TerminalHost } {
     if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.voice.recording() || s.desk.mode is .SpawnAgent {
         return
     }
@@ -1697,18 +1700,22 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         s.open_or_switch_term(target_layout, path)
                     }
                     .TermPaste => {
-                        if s.term.open {
+                        if s.term.visible() {
                             s.term.focused = true
                             s.term_paste_clipboard()
                         }
                     }
+                    .TermHide => s.hide_terminal()
+                    .TermToggleZoom => s.term_toggle_zoom()
+                    .TermToggleEmbed => s.term_toggle_embed()
+                    .TermRestart => s.restart_terminal()
                     .TermLayout(layout) => s.open_or_switch_term(layout)
                     .TermClose => s.close_terminal()
                 }
             }
             .TermPoll => { let _ = s.poll_terminal() }
             .TermFocus => {
-                if s.term.open && !s.is_covered() {
+                if s.term.visible() && !s.is_covered() {
                     s.context_menu = .None
                     s.term.chord_open = false
                     s.term.focused = true
@@ -1718,12 +1725,18 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .TermClose => s.close_terminal()
             .TermRestart => s.restart_terminal()
             .TermChordCancel => { s.term.chord_open = false }
+            .TermHide => s.hide_terminal()
+            .TermShow => s.show_terminal()
+            .TermChordToggle => s.term_chord_toggle()
+            .TermToggleZoom => s.term_toggle_zoom()
+            .TermToggleEmbed => s.term_toggle_embed()
+            .TermResize(grow) => s.term_resize_step(grow)
             .TermScrollBottom => s.term_scroll_bottom()
             .TermWheel(dy) => s.term_wheel(dy)
             .TermMouse(kind, x, y, clicks) => s.term_mouse(kind, x, y, clicks)
             .TermCancelPick => { s.term.sel = .None }
             .TermRightClick(wx, wy) => {
-                if !s.term.open || s.is_covered() { return }
+                if !s.term.visible() || s.is_covered() { return }
                 s.clear_hover()
                 s.term.focused = true
                 s.term.chord_open = false
@@ -1737,7 +1750,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 })
             }
             .TermFloatDrag(is_resize, kind, dx, dy) => {
-                if !s.term.open || !(s.term.layout is .Float) {
+                if !s.term.visible() || s.term.zoomed || !(s.term.layout is .Float) {
                     s.term.float_drag = .None
                     return
                 }

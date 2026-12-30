@@ -573,6 +573,11 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             .Some(pill) => action_pill(mut v, "slot-pill", pill.text, pill.tone, c.base, move pill.msg),
             .None => {},
         }
+        if s.term.open && s.term.hidden {
+            let lbl = if s.term.hidden_dirty() { ">_ term ●" } else { ">_ term" }
+            let fg = if s.term.hidden_dirty() { c.mint } else { c.sky }
+            compact_pill(mut v, "term-hidden-pill", lbl, fg, c.base, .TermShow)
+        }
         compact_pill(mut v, "popout-room", "↗", c.soft, c.base, .PopOutRoom(room.id.clone()))
         if !status.is_empty() {
             if is_live {

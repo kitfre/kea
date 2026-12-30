@@ -61,6 +61,10 @@ enum ContextAction {
     SlotKey { row_idx: u64, code: u32 }
     OpenTerminalHere(str)
     TermPaste
+    TermHide
+    TermToggleZoom
+    TermToggleEmbed
+    TermRestart
     TermLayout(TermLayout)
     TermClose
 }
@@ -478,9 +482,15 @@ fn context_menu_items(s: RoomView, target: ContextTarget) -> Vec<ContextItem> {
                     action: .QuickAskPrefill(selected.clone()),
                 })
             }
+            items.push(ContextItem { label: "Hide terminal (Ctrl+`)", shortcut: "Ctrl+`", action: .TermHide })
+            let zoom_lbl = if s.term.zoomed { "Unzoom (z)" } else { "Zoom (z)" }
+            items.push(ContextItem { label: zoom_lbl, shortcut: "z", action: .TermToggleZoom })
+            let embed_lbl = if s.term.layout is .Float { "Embed (e)" } else { "Float (e)" }
+            items.push(ContextItem { label: embed_lbl, shortcut: "e", action: .TermToggleEmbed })
             items.push(ContextItem { label: "Horizontal split (h)", shortcut: "h", action: .TermLayout(.Horizontal) })
             items.push(ContextItem { label: "Vertical split (v)", shortcut: "v", action: .TermLayout(.Vertical) })
             items.push(ContextItem { label: "Float (f)", shortcut: "f", action: .TermLayout(.Float) })
+            items.push(ContextItem { label: "Restart shell (r)", shortcut: "r", action: .TermRestart })
             items.push(ContextItem { label: "Close terminal (x)", shortcut: "x", danger: true, action: .TermClose })
         }
     }
