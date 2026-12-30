@@ -168,8 +168,12 @@ fn Navigator.filter(mut n: Navigator, prefer: str) {
         let ch = n.channels[i]
         if !ch.hub { n.visible.push(.Room(i, .Plain)); continue }
         let children = groups.remove(ch.group_key()) ?? []
-        if children.is_empty() && !ch.matches(needle) { continue }
-        let folded = needle.is_empty() && !children.is_empty() && n.folded.contains(ch.id)
+        if children.is_empty() {
+            if !ch.matches(needle) { continue }
+            n.visible.push(.Room(i, .Plain))
+            continue
+        }
+        let folded = needle.is_empty() && n.folded.contains(ch.id)
         let count = children.len()
         n.visible.push(.Room(i, .Hub { children: children.clone(), folded }))
         if !folded {
@@ -232,6 +236,17 @@ fn Navigator.update(mut n: Navigator, move channels: Vec<Channel>, active: str) 
     }
     n.channels = move channels
     n.filter(if selected.is_empty() { active } else { selected })
+    if quick && n.pinned() { n.cursor = 0 }
+}
+
+fn Navigator.refresh(mut n: Navigator) {
+    let quick = n.on_quick() && !n.channels.is_empty()
+    let selected = n.selected()
+    n.channels.sort_by { a, b =>
+        let order = std.text.cmp(std.text.lower(a.label()), std.text.lower(b.label()))
+        if order is .Equal { std.text.cmp(a.id, b.id) } else { order }
+    }
+    n.filter(selected)
     if quick && n.pinned() { n.cursor = 0 }
 }
 

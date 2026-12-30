@@ -1,0 +1,151 @@
+namespace kea
+
+priv fn sidebar_fixture(id: str, name: str) -> Room {
+    Room { id: id.clone(), name: name.clone(), visibility: "public", messages: [] }
+}
+
+test "channel_updated immediately removes closed, archived, and ephemeral rooms without crashing active room" {
+    let d = Desk.new(.Some(sidebar_fixture("ch-10", "meadow")))
+    d.online = true
+    d.nav.update([
+        Channel { id: "ch-10", name: .Some("meadow"), visibility: "public" },
+        Channel { id: "ch-11", name: .Some("harbor"), visibility: "public" },
+        Channel { id: "ch-12", name: .Some("glade"), visibility: "public" },
+        Channel { id: "ch-13", name: .Some("cove"), visibility: "public" },
+    ], "ch-10")
+
+    // Closed channel is removed from sidebar.
+    let c1 = Changes {}
+    c1.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-11","closed":true}}}"#, mut d, "kea-you", 1)?
+    assert c1.rail && !c1.history
+    assert d.nav.channels.len() == 3
+    for ch in d.nav.channels { assert ch.id != "ch-11" }
+
+    // Archived channel (non-null archivedAt) is removed from sidebar.
+    let c2 = Changes {}
+    c2.frame(r#"{"kind":"event","seq":2,"event":{"event":"channel_updated","channel":{"id":"ch-12","archivedAt":1700000000}}}"#, mut d, "kea-you", 2)?
+    assert c2.rail && !c2.history
+    assert d.nav.channels.len() == 2
+    for ch in d.nav.channels { assert ch.id != "ch-12" }
+
+    // Ephemeral channel is removed from sidebar if present.
+    let c3 = Changes {}
+    c3.frame(r#"{"kind":"event","seq":3,"event":{"event":"channel_updated","channel":{"id":"ch-13","ephemeral":true}}}"#, mut d, "kea-you", 3)?
+    assert c3.rail && !c3.history
+    assert d.nav.channels.len() == 1 && d.nav.channels[0].id == "ch-10"
+
+    // Duplicate retired event for an already-removed room does not mark rail dirty.
+    let c4 = Changes {}
+    c4.frame(r#"{"kind":"event","seq":4,"event":{"event":"channel_updated","channel":{"id":"ch-11","closed":true}}}"#, mut d, "kea-you", 4)?
+    assert !c4.rail
+
+    // Unlisted ephemeral Quick Ask room with last_message does not dirty rail.
+    let c5 = Changes {}
+    c5.frame(r#"{"kind":"event","seq":5,"event":{"event":"channel_updated","channel":{"id":"ch-99","ephemeral":true},"last_message":{"seq":1,"from":"peer-1","fromHandle":"wren","body":"hi","timestampMs":10}}}"#, mut d, "kea-you", 5)?
+    assert !c5.rail && d.nav.channels.len() == 1
+
+    // Closing the active room removes it from sidebar safely and still flags history reload.
+    let c6 = Changes {}
+    c6.frame(r#"{"kind":"event","seq":6,"event":{"event":"channel_updated","channel":{"id":"ch-10","closed":true}}}"#, mut d, "kea-you", 6)?
+    assert c6.rail && c6.history && d.nav.channels.is_empty()
+    assert d.room is .Some(room) && room.id == "ch-10"
+}
+
+test "channel_updated syncs name, hub, group (set/null/full summary), and visibility while preserving selection" {
+    let d = Desk.new(.Some(sidebar_fixture("ch-10", "alpha")))
+    d.online = true
+    d.nav.update([
+        Channel { id: "ch-10", name: .Some("alpha"), visibility: "public" },
+        Channel { id: "ch-11", name: .Some("beta"), visibility: "public", group: .Some("orchard") },
+        Channel { id: "ch-12", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+    ], "ch-10")
+    // Park cursor on Quick and confirm rename/visibility preserves Quick selection.
+    d.nav.cursor = 0
+    assert d.nav.on_quick()
+    let c1 = Changes {}
+    c1.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-10","name":"zeta","visibility":"private"}}}"#, mut d, "kea-you", 1)?
+    assert c1.rail && d.nav.on_quick()
+    // Alphabetical order updated: beta, orchard, zeta.
+    assert d.nav.channels[2].id == "ch-10" && d.nav.channels[2].name == .Some("zeta") && d.nav.channels[2].visibility == "private"
+
+    // Select ch-10 ("zeta"); repeating identical fields does not dirty rail.
+    d.nav.filter("ch-10")
+    assert d.nav.selected() == "ch-10"
+    let c2 = Changes {}
+    c2.frame(r#"{"kind":"event","seq":2,"event":{"event":"channel_updated","channel":{"id":"ch-10","name":"zeta","visibility":"private"}}}"#, mut d, "kea-you", 2)?
+    assert !c2.rail && d.nav.selected() == "ch-10"
+
+    // Explicit group: null clears ch-11's group and collapses orchard hub to Plain while keeping ch-10 selected.
+    let c3 = Changes {}
+    c3.frame(r#"{"kind":"event","seq":3,"event":{"event":"channel_updated","channel":{"id":"ch-11","group":null}}}"#, mut d, "kea-you", 3)?
+    assert c3.rail && d.nav.selected() == "ch-10"
+    assert d.nav.channels[0].id == "ch-11" && d.nav.channels[0].group is .None
+    assert d.nav.visible[2] is .Room(1, .Plain)
+
+    // Setting group back to "orchard" restores Hub + Child tree.
+    let c4 = Changes {}
+    c4.frame(r#"{"kind":"event","seq":4,"event":{"event":"channel_updated","channel":{"id":"ch-11","group":"orchard"}}}"#, mut d, "kea-you", 4)?
+    assert c4.rail && d.nav.selected() == "ch-10"
+    assert d.nav.visible[1] is .Room(1, .Hub { folded: false, .. })
+    assert d.nav.visible[2] is .Room(0, .Child { parent: 1, last: true })
+
+    // Full Cant ChannelSummary omits group via skip_serializing_if when cleared.
+    let c5 = Changes {}
+    c5.frame(r#"{"kind":"event","seq":5,"event":{"event":"channel_updated","channel":{"id":"ch-11","kind":"room","visibility":"public","closed":false,"hub":false,"ephemeral":false,"members":[],"memberIds":[],"messageCount":0,"unread":0}}}"#, mut d, "kea-you", 5)?
+    assert c5.rail && d.nav.channels[0].group is .None
+    assert d.nav.visible[2] is .Room(1, .Plain)
+
+    // Sparse update without kind/closed does not wipe existing group on ch-12.
+    let c6 = Changes {}
+    c6.frame(r#"{"kind":"event","seq":6,"event":{"event":"channel_updated","channel":{"id":"ch-12","visibility":"private"}}}"#, mut d, "kea-you", 6)?
+    assert c6.rail && d.nav.channels[1].visibility == "private" && d.nav.channels[1].group == .Some("orchard")
+
+    // Toggling hub flag on ch-12 updates live.
+    let c7 = Changes {}
+    c7.frame(r#"{"kind":"event","seq":7,"event":{"event":"channel_updated","channel":{"id":"ch-12","hub":false}}}"#, mut d, "kea-you", 7)?
+    assert c7.rail && !d.nav.channels[1].hub
+}
+
+test "Empty hub collapses to Plain when last child closes, preserves s subchannel parent, and restores on reopen" {
+    let d = Desk.new(.Some(sidebar_fixture("ch-10", "loom")))
+    d.online = true
+    d.nav.update([
+        Channel { id: "ch-10", name: .Some("loom"), visibility: "public", group: .Some("loom"), hub: true },
+        Channel { id: "ch-11", name: .Some("loom/weave"), visibility: "public", group: .Some("loom") },
+    ], "ch-10")
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    assert d.nav.visible[1] is .Room(0, .Hub { folded: false, .. })
+    assert d.nav.visible[2] is .Room(1, .Child { parent: 0, last: true })
+
+    // Wide TUI frame shows hub glyph and "hub " tag while child is active.
+    let app = tui.TestApp.new<Intent>(60, 14)
+    d.test_frame(mut app)
+    assert app.row(4).contains("◈ loom") && app.row(4).contains("hub ")
+    assert app.row(5).contains("└ # weave")
+
+    // Archive the only child -> child disappears and hub collapses to Plain.
+    let ev = Changes {}
+    ev.frame(r#"{"kind":"event","seq":1,"event":{"event":"channel_updated","channel":{"id":"ch-11","archivedAt":1700000500}}}"#, mut d, "kea-you", 1)?
+    assert ev.rail
+    assert d.nav.channels.len() == 1 && d.nav.channels[0].hub && d.nav.channels[0].group == .Some("loom")
+    assert d.nav.visible.len() == 2 && d.nav.visible[1] is .Room(0, .Plain)
+
+    d.test_frame(mut app)
+    assert app.row(4).contains("● loom") && !app.row(4).contains("◈") && !app.row(4).contains("hub ")
+
+    // Pressing 's' on the collapsed hub still anchors to #loom and its existing group.
+    let _ = d.key(tui.KeyEvent { code: 's' })
+    assert d.mode is .NewRoom && d.nav.new_parent is .Some(parent) && parent.id == "ch-10" && parent.group == .Some("loom")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+
+    // Reopening a child into the group restores Hub chrome automatically.
+    d.nav.update([
+        Channel { id: "ch-10", name: .Some("loom"), visibility: "public", group: .Some("loom"), hub: true },
+        Channel { id: "ch-12", name: .Some("loom/dye"), visibility: "public", group: .Some("loom") },
+    ], "ch-10")
+    assert d.nav.visible[1] is .Room(0, .Hub { folded: false, .. })
+    assert d.nav.visible[2] is .Room(1, .Child { parent: 0, last: true })
+    d.test_frame(mut app)
+    assert app.row(4).contains("◈ loom") && app.row(4).contains("hub ")
+    assert app.row(5).contains("└ # dye")
+}
