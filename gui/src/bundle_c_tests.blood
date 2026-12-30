@@ -373,3 +373,35 @@ test "bundle_c: multi-window pop-outs for File Peek, Slot Diff, and Pinned Room 
     bc_dispatch(mut s, .CloseWindow(.Main), clip)
     assert s.quit
 }
+
+test "GUI: sidebar agent cards render tinted boxes and cleanly fit long summaries" {
+    provide { std.sys.Clock.Fixed, FontMetrics.Headless, ThemePersist.Noop, GuiPrefsStore.Noop, ImageHost.Noop } {
+        let s = bc_long_room(4)
+        s.desk.live.agents = [
+            kea.AgentState {
+                session: kea.Session {
+                    id: "sess-sage",
+                    handle: .Some("sage"),
+                    channel: .Some("h"),
+                    role: "peer",
+                    driver: "pi",
+                    model: .Some("openai-codex/extremely-long-model-identifier-for-narrow-sidebar"),
+                    status: "idle",
+                },
+                items: [
+                    kea.ActivityItem {
+                        row_id: 1, summary: "Running a very long diagnostic command across multiple packages in workspace",
+                        tool_name: "run", code: "", output: "", ms: 1000,
+                    },
+                ],
+            },
+        ]
+        s.layout()
+        let w = ui.Scene.open<Msg>(512, 1280.0, 820.0)
+        let sh = ui.FakeShell {}
+        bc_paint_win(mut w, .Main, s, mut sh)
+        assert bc_find(w, "@sage").is_some()
+        assert bc_find(w, "…").is_some()
+        assert bc_find(w, "extremely-long-model-identifier-for-narrow-sidebar").is_none()
+    }
+}

@@ -195,58 +195,103 @@ fn context_meter(mut v: ui.View<Msg>, key: str, s: RoomView, a: kea.AgentState, 
     }
 }
 
-priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected: bool, compact: bool, more: u64, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
+priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected: bool, compact: bool, more: u64, card_w: f32, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let peer = a.session
     let handle = kea.agent_handle(peer)
-    let height = if compact { line_h() } else { 4.0 * line_h() }
+    let height = if compact { line_h() + 10.0 } else { 4.0 * line_h() + 12.0 }
     let now_ms = std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
     let face = provide { kea.ActiveTheme.With(c) } { kea.activity_face(a, s.now, now_ms) }
+    let tint = provide { kea.ActiveTheme.With(c) } { kea.agent_tint(a) }
     let busy = kea.busy_status(peer.status)
-    list_row(mut v, peer.id, selected, height, c) { mut v =>
-        v.col("agent", ui.Box { gap: 3.0 }) { mut v =>
-            v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                if busy { gpu_spinner(mut v, "icon", 13.0, face.color) }
-                else if peer.status == "idle" { gpu_dot(mut v, "icon", 12.0, face.color, false) }
-                else { label(mut v, "icon", face.icon, face.color) }
-                label(mut v, "handle", "@$handle", c.ink, 14.0, FONT_BOLD)
-                label(mut v, "state", if compact { face.label } else { peer.status }, face.color, 12.0, FONT_REGULAR, .Fill)
-                label(mut v, "time", "${face.elapsed}${face.age}", c.soft, 12.0)
-                if more > 0 { badge(mut v, "more", "+$more", c.sky, c.base) }
+    let inner_cols = std.num.max(12u64, ((card_w - 24.0) / std.num.max(1.0f32, s.cell)).to_u64())
+    let bg = c.panel.tint(tint, if selected { 48u8 } else { 20u8 })
+    let hover = c.panel.tint(tint, if selected { 58u8 } else { 32u8 })
+    let pressed = c.panel.tint(tint, 64u8)
+    let edge = if selected { tint } else { tint.tint(c.base, 115u8) }
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(bg)),
+        hover_bg: .Some(rgb(hover)),
+        pressed_bg: .Some(rgb(pressed)),
+        border: .Some(rgb(edge)),
+        border_w: if selected { 1.5 } else { 1.0 },
+        corners: .Squircle,
+        radius: 8.0,
+        clip_children: true,
+    })
+    let card_id = v.scope_id().child(peer.id)
+    if v.hover_within(card_id) { GuiScale.want_cursor(.Pointer) }
+    v.row(peer.id, ui.Box { h: .Fixed { pt: height + 6.0 }, pad: ui.Insets.xy(10.0, 3.0) }) { mut v =>
+        v.col("box", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 5.0), gap: 2.0, style }) { mut v =>
+        let time_text = "${face.elapsed}${face.age}"
+        let more_w = if more > 0 { 5u64 } else { 0u64 }
+        let head_budget = inner_cols.saturating_sub(time_text.str_width() + more_w + 4)
+        let handle_max = std.num.max(6u64, head_budget * 2 / 3)
+        let handle_fit = kea.make_preview("@$handle", handle_max)
+        let state_raw = if compact { face.label.clone() } else { peer.status.clone() }
+        let state_budget = head_budget.saturating_sub(handle_fit.str_width() + 1)
+        let state_fit = if state_budget >= 3 { kea.make_preview(state_raw, state_budget) } else { "" }
+        v.row("heading", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            if busy { gpu_spinner(mut v, "icon", 13.0, face.color) }
+            else if peer.status == "idle" { gpu_dot(mut v, "icon", 12.0, face.color, false) }
+            else { label(mut v, "icon", face.icon, face.color) }
+            label(mut v, "handle", handle_fit, tint, 13.5, FONT_BOLD)
+            if !state_fit.is_empty() {
+                label(mut v, "state", state_fit, if busy { c.soft } else { face.color }, 12.0, FONT_REGULAR, .Fill)
+            } else { v.spacer("fill", .Fill, .Fixed { pt: 1.0 }) }
+            if !time_text.is_empty() { label(mut v, "time", time_text, c.soft, 11.5) }
+            if more > 0 { badge(mut v, "more", "+$more", c.sky, c.base) }
+        }
+        if !compact {
+            let model = peer.model ?? peer.driver
+            let pressure = if a.compaction is .Some(r) { " ${kea.pressure_label(r)}" } else { "" }
+            let color = if a.compaction is .Some(r) && r.alert { c.amber } else { c.soft }
+            let has_meter = peer.context_usage.is_some() && peer.effective_window() > 0
+            let has_chk = peer.active_checkpoint_id.is_some() || a.compaction.is_some()
+            let has_slot = session_slot_id(s.desk.pool, peer.id).is_some()
+            let right_reserve = (if has_meter { 10u64 } else { 0u64 })
+                + (if has_chk { 4u64 } else { 0u64 })
+                + (if has_slot { 8u64 } else { 0u64 })
+            let meta_cols = std.num.max(8u64, inner_cols.saturating_sub(right_reserve))
+            let meta_raw = if model.is_empty() { "${peer.role}$pressure" } else { "${peer.role} · $model$pressure" }
+            let meta_fit = kea.make_preview(meta_raw, meta_cols)
+            v.row("meta-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                label(mut v, "meta", meta_fit, color, 12.0, FONT_REGULAR, .Fill)
+                context_meter(mut v, "meter", s, a, c)
             }
-            if !compact {
-                let model = peer.model ?? peer.driver
-                let pressure = if a.compaction is .Some(r) { " ${kea.pressure_label(r)}" } else { "" }
-                let color = if a.compaction is .Some(r) && r.alert { c.amber } else { c.soft }
-                v.row("meta-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    label(mut v, "meta", "${peer.role} $model$pressure", color, 12.0, FONT_REGULAR, .Fill)
-                    context_meter(mut v, "meter", s, a, c)
-                }
-                let latest = kea.prior_action(a, a.items.len())
-                let previous = if busy { a.last_step() } else { kea.prior_action(a, latest ?? 0) }
-                if previous is .Some(i) {
-                    let step = a.items[i]
-                    let mark = if step.is_error { "✗" } else if busy && !step.inferred { "✓" } else { "·" }
-                    v.row("prev-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                        label(mut v, "previous", "$mark ${step.summary}", if step.is_error { c.rose } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
-                        if extract_tool_file_path(step, s.desk) is .Some((file_lbl, target)) {
-                            compact_pill(mut v, "prev-file", file_lbl, c.sky, c.base, .OpenFilePeek(move target))
-                        }
+            let latest = kea.prior_action(a, a.items.len())
+            let previous = if busy { a.last_step() } else { kea.prior_action(a, latest ?? 0) }
+            if previous is .Some(i) {
+                let step = a.items[i]
+                let mark = if step.is_error { "✗" } else if busy && !step.inferred { "✓" } else { "·" }
+                let tool_file = extract_tool_file_path(step, s.desk)
+                let pill_reserve = if tool_file is .Some((fl, _)) { std.num.min(16u64, fl.str_width() + 3) } else { 0u64 }
+                let prev_fit = kea.make_preview("$mark ${step.summary}", std.num.max(8u64, inner_cols.saturating_sub(pill_reserve)))
+                v.row("prev-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    label(mut v, "previous", prev_fit, if step.is_error { c.rose } else { c.soft }, 12.0, FONT_REGULAR, .Fill)
+                    if tool_file is .Some((file_lbl, target)) {
+                        compact_pill(mut v, "prev-file", kea.make_preview(file_lbl, 14), c.sky, c.base, .OpenFilePeek(move target))
                     }
                 }
-                if busy { label(mut v, "activity", face.label, face.color, 13.0, FONT_REGULAR, .Fill) }
-                else if latest is .Some(i) {
-                    let step = a.items[i]
-                    v.row("latest-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                        label(mut v, "latest", step.summary, if step.is_error { c.rose } else { c.soft }, 13.0, FONT_REGULAR, .Fill)
-                        if extract_tool_file_path(step, s.desk) is .Some((file_lbl, target)) {
-                            compact_pill(mut v, "latest-file", file_lbl, c.sky, c.base, .OpenFilePeek(move target))
-                        }
-                    }
-                } else {
-                    let empty = match a.history { .Loading(_) => "Loading activity…", .Failed => "Activity unavailable", _ => "No recent activity" }
-                    label(mut v, "empty", empty, c.soft, 12.0)
-                }
             }
+            if busy {
+                let act_fit = kea.make_preview(face.label, inner_cols)
+                label(mut v, "activity", act_fit, face.color, 12.5, FONT_REGULAR, .Fill)
+            } else if latest is .Some(i) {
+                let step = a.items[i]
+                let tool_file = extract_tool_file_path(step, s.desk)
+                let pill_reserve = if tool_file is .Some((fl, _)) { std.num.min(16u64, fl.str_width() + 3) } else { 0u64 }
+                let latest_fit = kea.make_preview(step.summary, std.num.max(8u64, inner_cols.saturating_sub(pill_reserve)))
+                v.row("latest-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    label(mut v, "latest", latest_fit, if step.is_error { c.rose } else { c.soft }, 12.5, FONT_REGULAR, .Fill)
+                    if tool_file is .Some((file_lbl, target)) {
+                        compact_pill(mut v, "latest-file", kea.make_preview(file_lbl, 14), c.sky, c.base, .OpenFilePeek(move target))
+                    }
+                }
+            } else {
+                let empty = match a.history { .Loading(_) => "Loading activity…", .Failed => "Activity unavailable", _ => "No recent activity" }
+                label(mut v, "empty", kea.make_preview(empty, inner_cols), c.soft, 12.0)
+            }
+        }
         }
     }
     v.on_click(.Peer(peer.id.clone()))
@@ -285,8 +330,10 @@ fn activity(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sy
         }
     }
     let panes = if s.activity == 1 { 1u64 } else { s.activity / kea.PANE_ROWS }
+    let (left_w, right_w, _) = s.pane_widths()
+    let center_w = std.num.max(200.0f32, s.size.w - (if s.left { left_w } else { 0.0 }) - (if s.context { right_w } else { 0.0 }) - 28.0)
     for i in 0..panes {
         let more = if i + 1 == panes { s.agents.len() - panes } else { 0u64 }
-        agent_card(mut v, s, d.live.agents[s.agents[i]], false, s.activity == 1, more, c)
+        agent_card(mut v, s, d.live.agents[s.agents[i]], false, s.activity == 1, more, center_w, c)
     }
 }

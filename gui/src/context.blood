@@ -21,7 +21,7 @@ fn RoomView.context_layout(mut s: RoomView) needs { GuiScale } {
 }
 
 fn RoomView.peer_count(s: RoomView) -> u64 needs { GuiScale } {
-    std.num.max(1.0f32, (s.size.h - 285.0) / (line_h() * 4.0)).to_u64()
+    std.num.max(1.0f32, (s.size.h - 285.0) / (line_h() * 4.0 + 18.0)).to_u64()
 }
 
 fn history(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, a: kea.AgentState, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
@@ -107,15 +107,21 @@ fn context(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) nee
                 label(mut v, "title", "PEERS · ${agents.len()}", if focused { c.mint } else { c.soft }, 12.0, FONT_BOLD, .Fill)
                 if focused { badge(mut v, "new", "n  Add agent", c.mint, c.base); v.on_click(stroke('n')) }
             }
-            if agents.is_empty() { label(mut v, "empty", " No agents yet", c.soft) }
+            if agents.is_empty() {
+                v.row("empty-wrap", ui.Box { pad: ui.Insets.xy(14.0, 2.0) }) { mut v =>
+                    label(mut v, "empty", "No agents yet", c.soft)
+                }
+            }
             let count = s.peer_count()
             let top = page_start(d.ctx.cursor, agents.len(), count)
             for i in top..std.num.min(top + count, agents.len()) {
-                agent_card(mut v, s, d.live.agents[agents[i]], focused && d.ctx.cursor == i, false, 0, c)
+                agent_card(mut v, s, d.live.agents[agents[i]], focused && d.ctx.cursor == i, false, 0, width - 20.0, c)
             }
             if !d.live.stopped_peer_ids(room.id).is_empty() {
-                label(mut v, "stopped", if d.ctx.show_stopped { "▾ stopped · s hide" } else { "▸ stopped · s show" }, c.soft, 12.0)
-                if focused { v.on_click(stroke('s')) }
+                v.row("stopped-wrap", ui.Box { pad: ui.Insets.xy(14.0, 4.0) }) { mut v =>
+                    label(mut v, "stopped", if d.ctx.show_stopped { "▾ stopped · s hide" } else { "▸ stopped · s show" }, c.soft, 12.0)
+                    if focused { v.on_click(stroke('s')) }
+                }
             }
             v.scroll("details", ui.Box { h: .Fill, pad: ui.Insets.all(14.0) }) { mut v =>
                 v.col("rail", ui.Box { gap: 10.0 }) { mut v =>

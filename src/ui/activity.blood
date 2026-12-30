@@ -1,6 +1,6 @@
 namespace kea
 
-priv fn agent_tint(a: AgentState) -> ui.tokens.PackedColor needs { ActiveTheme } {
+fn agent_tint(a: AgentState) -> ui.tokens.PackedColor needs { ActiveTheme } {
     match a.session.id.hash() % 5 { 0 => lavender(), 1 => sky(), 2 => mint(), 3 => amber(), _ => rose() }
 }
 
