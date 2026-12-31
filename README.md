@@ -2,33 +2,26 @@
 
 # Kea
 
-Kea is a terminal workbench for working alongside coding agents in shared rooms,
-with an optional GPU-accelerated native GUI (`kea gui`) sharing the same core,
-layout, shortcuts, and themes. It's written in
-[Blood](https://github.com/anomalyco/blood) and built on
-**[Cant](https://github.com/kitfre/cant)**.
+A terminal and native GPU workbench for collaborating with coding agents in shared rooms.
+
+Built in [Blood](https://github.com/anomalyco/blood) on top of [Cant](https://github.com/kitfre/cant), Kea gives you one fast interface to talk with coding agents, inspect live tool calls and files, run project builds, manage isolated Git or `jj` worktrees, and extend your workspace with Wasm plugins. Run it headless over SSH as a zero-GPU terminal binary (`kea`), or launch the companion GPU-accelerated native GUI (`kea gui`) with the exact same core, layout, shortcuts, and themes.
 
 <p align="center">
-  <img src="assets/kea.png" alt="Kea terminal workbench showing channels with nested subchannels, shared room chat with syntax-highlighted code blocks, and live agent cards" width="880">
+  <img src="assets/kea.png" alt="Kea terminal workbench showing channels with nested subchannels, shared room chat with syntax-highlighted code blocks, and live agent cards" width="880" />
 </p>
 
 ```text
-                          Cant
-                    +--------------+
-  Your terminal     | Room: garden |    Agent sessions
-  +-----------+     |              |    +-------------+
-  |    Kea    |<--->| Chat, board  |<-->| Steward     |
-  +-----------+     | and notes    |    | Peers       |
-        |           +--------------+    +-------------+
-        |                                      |
-        +----------- Project folders ----------+
+Your terminal / GUI            Cant daemon                Agent sessions
+┌───────────────────┐     ┌────────────────────┐     ┌─────────────────────┐
+│  Kea (TUI or GPU) │<───>│  Rooms & subrooms  │<───>│  Stewards & Peers   │
+│  File Peek, Slots │     │  Board, Notes, Env │     │  Pi, Codex, Agy     │
+│  Projects, Wasm   │     │  Persistent REPLs  │     │  Git / jj slots     │
+└───────────────────┘     └────────────────────┘     └─────────────────────┘
 ```
 
-## Quick start
+## Install
 
-On Linux you'll need Blood 0.0.28 and a current stable Rust toolchain
-with Cargo and rustup. Start a Cant v2 daemon, then run these commands from
-the repository root:
+On Linux, you need Blood 0.0.28, Rust (Cargo + `rustup`), and a running [Cant](https://github.com/kitfre/cant) v2 daemon:
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -38,180 +31,70 @@ blood build --release -o kea
 ./kea
 ```
 
-Home lists your channels. Press `n` to create a public room, or select a
-room with `j` and `k` and press `Enter`. To open an existing room directly:
+Home lists your channels. Press `n` to create a room, `j`/`k` and `Enter` to open one, or attach directly:
 
 ```sh
 ./kea attach garden
 ```
 
-Type `:book` and press `Enter` for the built-in guide. Its examples run in
-a scratch REPL. You can also read the [chapters](book/src/) on disk.
+Type `:book` inside Kea for the built-in interactive guide (its examples run in a scratch REPL).
 
-### Native GPU GUI (`kea gui`)
+## Features
 
-An optional GPU-accelerated native [GUI](gui/) shares the full workbench state,
-Cant connection, Wasm extension runtime, Projects/Hooks adapter, Voice capture,
-markdown/syntax renderer, keyboard shortcuts, and themes with the terminal
-workbench — while keeping the `kea` terminal binary completely free of GPU or
-windowing dependencies for headless and SSH machines.
+- **Shared rooms and live agents:** Organize work across channels and nested subchannels (`c`), keep per-room drafts (`i`) and scroll state, spawn stewards and peers (`a` -> `n`), watch live tool calls, approve permissions (`p`), and inspect context checkpoints (`:checkpoint`).
+- **Board, Notes, and Ledger:** Track current direction, decisions, and open questions on the Board (`b`), keep shared room Notes (`2`), and review verification receipts in the Ledger (`3`).
+- **File Peek and workspace slots:** Open cited files inline or side-by-side (`o`, `|`) with search and syntax highlighting, and manage parallel Git or `jj` workspace pool slots, overlays, diffs, and lands (`w`).
+- **Embedded REPLs, Projects, and Hooks:** Run persistent Cant REPL code directly inside a room (`;`), trigger project Check/Test/Build/Format actions for Blood, Cargo, JS/TS, Bazel, and Just (`f`), and run file-watch hooks via `~/.config/kea/hooks.janet`.
+- **Wasm extensions, Usage, and Voice:** Extend Kea with Wasmtime components implementing [`extensions/wit/kea.wit`](extensions/wit/kea.wit) (drop `.wasm` files in `~/.config/kea/extensions/` and press `r` to hot-reload), track local token/cost usage and quotas (`u`), and enable optional local voice dictation (`v`).
+- **Terminal first, native GPU optional:** Keep the `kea` TUI binary free of GPU or windowing dependencies for headless and SSH use, or install the companion `kea-gui` binary for pixel-smooth scrolling, draggable splits, image preview, and multi-window pop-outs.
 
-**Linux build prerequisites:** Clang 19+, a Vulkan driver, development packages
-for Wayland, XCB, xkbcommon, FreeType, HarfBuzz, and Fontconfig, plus
-[wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) installed in
-`/usr/local/include/webgpu` and `/usr/local/lib` **at build time** (see the
-[Blood `pkg/ui` README](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/ui/README.md)).
-Headless tests and the terminal binary do not require a GPU or `wgpu-native`.
+## Native GPU GUI (`kea gui`)
 
-Build and install both binaries side by side so `kea gui` finds `kea-gui` automatically:
+The optional native GUI ([`gui/`](gui/)) shares the entire workbench core, Cant connection, Wasm runtime, Projects/Hooks adapter, shortcuts, and themes with `kea`. Install both binaries side by side so `kea gui` launches `kea-gui` automatically:
 
 ```sh
-# Install the terminal binary (zero GPU deps)
+# Terminal binary (zero GPU dependencies)
 blood build --release -o kea
 install -m 0755 ./kea ~/.local/bin/kea
 
-# Build and install the companion GPU GUI binary
+# Companion GPU GUI binary (requires Linux graphics libs + wgpu-native v29)
 ./gui/term/build.sh
 (cd gui && blood build --release -o kea-gui)
 install -m 0755 ./gui/kea-gui ~/.local/bin/kea-gui
 
-# Launch the native GUI
+# Launch
 kea gui
 kea gui attach garden
 ```
 
-All terminal workbench views and shortcuts work natively — Channels, Rooms,
-Agent activity/history, Model picker, Spawn agent, Quick Ask (`?`, with corner
-drag-resize), File Peek (`o` / split & overlay), Slots & Overlays (`w`), Board &
-Frictions (`b` / `F`), Notes (`n`), Config / Projects / Hooks / Extensions /
-Theme (`,` / `f`), Usage (`u`), REPL (`;`), Book (`:book`), Command palette
-(`:`), Checkpoints (`:checkpoint`), Approvals, Resets, and Wasm extension panels
-— alongside pixel-smooth scrolling with a floating Jump-to-Live pill, universal
-double-click and right-click context menus, draggable pane splitters, code-block
-copy cards, visual PNG/SVG File Peek, multi-window pop-outs (`↗` for File Peek,
-Slot Diffs, and pinned rooms), persisted GUI appearance settings under `,`
-Config → Theme, `Ctrl+`/`-`/`0` font zoom, and `Ctrl+C` copy. By default it
-loads `CaskaydiaCove Nerd Font Mono` (falling back to `monospace`; override with
-`KEA_GUI_FONT`).
+See [`gui/README.md`](gui/README.md) for Linux `wgpu-native` build prerequisites, font configuration (`KEA_GUI_FONT`), multi-window pop-outs, and GUI-specific controls.
 
 ## Connecting to Cant
 
-Kea uses a Unix domain socket by default. It checks `--socket PATH`,
-`CANT_SOCKET`, then `$XDG_RUNTIME_DIR/cant.sock`. Without a runtime directory
-it looks for `cant-<uid>.sock` in `$TMPDIR` or `/tmp`.
+Kea connects over Cant's Unix domain socket by default (`--socket PATH`, `CANT_SOCKET`, `$XDG_RUNTIME_DIR/cant.sock`, or `$TMPDIR/cant-<uid>.sock`).
 
-For HTTP and WebSocket over TCP, use a trusted loopback listener or SSH tunnel:
+To connect over HTTP/1.1 and WebSocket on a trusted loopback listener or SSH tunnel:
 
 ```sh
 ./kea --url http://127.0.0.1:7420 attach garden
 ```
 
-You can set `CANT_URL` to the same URL. Use `http://` with an IP address or
-`localhost`. Command-line flags take priority, then `CANT_URL`, then
-`CANT_SOCKET`. Only Unix connections register the local Projects and Board
-adapter and the rotation policy with Cant.
+`CANT_URL` sets the same address (`http://` with an IP or `localhost`). Priority order is CLI flags, `CANT_URL`, then `CANT_SOCKET`. Only Unix socket connections register the local Projects/Board adapter and rotation policy with Cant.
 
-## Inside the workbench
+## Documentation
 
-### Rooms and drafts
-
-Press `i` to write. `Enter` posts to everyone in the room. `Esc` keeps the
-draft while you read. Switch rooms with `c` and come back with `Tab`.
-Each room keeps its draft and reading position until you quit. Scroll up to
-pause automatic scrolling and press `t` to follow the conversation again.
-
-### Live agents
-
-Press `a` to focus the agent cards. Use `n` to add an agent, `Enter` to
-inspect its tool calls or `p` to review a permission request. A `↻` beside
-the context gauge means the session has an active checkpoint. When Kea sees
-a rotation, the card adds `rotated` if there's space. Run
-`:checkpoint` to see the context reading and checkpoint details.
-
-### Board and Notes
-
-Press `b` to see current work, decisions and open questions. Switch to Notes
-with `2` and press `a` to add a shared card. The Ledger (`3`) lists receipts
-from completed work. Open a receipt to see which checks ran before you mark
-a note done.
-
-### File Peek
-
-Click a file link or its footnote in chat to open File Peek. From the
-keyboard, press `o` to choose a link in view. Search with `/`, switch between
-Markdown and source with `r`, or press `e` to open your editor. At 120 columns
-or wider, `|` puts the file beside the conversation.
-
-### Interactive REPLs
-
-Press `;` in a room to run code in Cant. Definitions survive between calls.
-Press `Tab` to complete a name. In the book, `;` opens a separate scratch
-REPL. Try `:book repl`, then `1` and `Enter` to run the first example.
-
-### Projects and Hooks
-
-Press `f` to see attached folders or `+` in that list to attach one. `Enter`
-shows actions for Blood, Cargo, JS/TS, Bazel and Just. Use `↑`/`↓` or `←`/`→`
-to choose Check, Test, Build or Format. Review the command and
-press `Enter` or `r` to run it. Managed agents can start these actions without a prompt.
-Use trusted checkouts: actions run as you and Format rewrites files.
-
-Press `h` on a folder and `Space` to watch for changes. The default rules
-check saved sources. Press `f` before or during a watch to opt into Format on save
-when available. Kea reads `~/.config/kea/hooks.janet` when you start
-watching. Press `r` to reload it. See [Projects and hooks](PROJECTS.md) for
-the event types, commands and agent tools.
-
-### Usage and extensions
-
-Kea runs Wasm components in Wasmtime. Each implements the same
-[WIT reducer](extensions/wit/kea.wit). Press `,` then `5` for Extensions.
-Use `Space` to toggle a built-in across rooms. Kea saves these settings
-in `~/.config/kea/extensions.json`.
-
-To try your own component, copy it to `~/.config/kea/extensions/` and
-press `r` in Extensions to reload. Open `counter.wasm` with `:ext counter`.
-Disk components can show interactive panels and receive room context.
-Only an explicit `local_sockets` grant lets a component request HTTP calls
-to a local Unix socket. See the [extension guide](extensions/README.md)
-for configuration and Rust and Python examples.
-
-Usage and Compaction start enabled. Compaction can suggest an earlier
-checkpoint when you set a room cap. Press `u` to view local usage history
-and remaining quota. Opening Usage or refreshing it can contact providers
-through the Codex and Antigravity CLIs. For Claude Code, `kea claude-statusline`
-can cache quota readings in `~/.cache/kea/claude-quota.json`.
-
-### Voice
-
-Voice is optional. Press `,` then `5` and `v` to check the local recognizer
-and `pw-record`. Press `i` to review setup or `Space` to enable dictation.
-Back in a room, `v` starts recording. `Tab` stops for review and `Esc` cancels.
-Press `n` to save a room note without changing your draft.
-**With an empty draft, `Space` or `Enter` stops and sends the transcript.**
-
-## Key reference
-
-These keys apply while reading a room. See [all shortcuts](book/src/shortcuts.md)
-for the keys in each panel.
-
-| Key | Action |
-| --- | --- |
-| `c` / `Tab` | Browse channels / return to the previous room |
-| `i` / `?` | Write a draft / open Quick Ask |
-| `j` / `k` / `t` | Next message / previous message / follow latest |
-| `/` / `o` | Search messages / open File Peek |
-| `a` / `A` | Focus agents / toggle activity display |
-| `b` / `n` / `N` | Board / Notes / handoff queue |
-| `;` / `:` | Room REPL / commands |
-| `f` / `,` | Projects / settings |
-| `u` / `v` | Usage / Voice when enabled |
-| `q` | Quit, with confirmation for unsent chat drafts |
+- Built-in guide (`:book` or [`book/src/`](book/src/)):
+  - [Welcome](book/src/welcome.md) and [All shortcuts](book/src/shortcuts.md)
+  - [Rooms](book/src/rooms.md), [Agents](book/src/agents.md), [Steward workflow](book/src/steward.md), and [Quick Ask](book/src/ask.md)
+  - [Board, Notes, and Ledger](book/src/board.md) and [Room REPLs](book/src/repl.md)
+  - [Projects](book/src/projects.md) and [Extensions](book/src/extensions.md)
+- [Native GPU GUI (`gui/README.md`)](gui/README.md): prerequisites, font zoom, pop-outs, and GUI appearance settings
+- [Projects and hooks (`PROJECTS.md`)](PROJECTS.md): event types, commands, `hooks.janet`, and agent tools
+- [Wasm extension guide (`extensions/README.md`)](extensions/README.md): WIT reducer contract, `local_sockets` grants, and Rust/Python examples
 
 ## Development
 
-Run `./extensions/build.sh` after changing the WIT contract, bundled guests
-or Rust runtime. Rebuild Kea to link the updated library and bundled guests.
+Run `./extensions/build.sh` after changing the WIT contract, bundled guests, or Rust runtime, then rebuild Kea:
 
 ```sh
 blood check
@@ -219,15 +102,14 @@ blood test
 (cd extensions/runtime && cargo test --locked --all-features)
 ```
 
-Edit the guide in [book/src/](book/src/). Use Python 3.9+ to regenerate
-`src/book/pages.blood` and check that it matches the chapters:
+After editing chapters in [`book/src/`](book/src/), regenerate and verify `src/book/pages.blood` (Python 3.9+):
 
 ```sh
 python3 scripts/gen-book.py
 python3 scripts/gen-book.py --check
 ```
 
-For an optional HTML copy, run `mdbook build book` with [mdBook](https://rust-lang.github.io/mdBook/).
+For an HTML copy of the book, run `mdbook build book` with [mdBook](https://rust-lang.github.io/mdBook/).
 
 ## License
 
