@@ -38,6 +38,15 @@ const calls = ["Test search: failed at 32",
                "Test search: passed at 32"];
 calls[calls.length - 1]
 ```
+
+```lua
+calls = {
+  "Test search: failed at 32",
+  "Edit search message",
+  "Test search: passed at 32",
+}
+return calls[#calls]
+```
 <!-- /book-snippet -->
 
 The last entry tells you the test passed at 32 columns. Type `calls`
@@ -49,8 +58,9 @@ explains why the agent went back to the message text.
 - Press `Ctrl+P` twice to recall the example. Remove the final test
   entry and its preceding comma if present. Run it again. Now the
   most recent action is an edit. We need another run to tell if it worked.
-- Ask for the first call with `(first calls)` in Janet or `calls[0]`
-  in Python or JavaScript. Compare the width there with the width
+- Ask for the first call with `(first calls)` in Janet, `calls[0]`
+  in Python or JavaScript, or `calls[1]` in Lua. Compare the width
+  there with the width
   you asked the agent to try.
 
 ## Read a result in Kea

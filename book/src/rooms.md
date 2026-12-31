@@ -39,6 +39,19 @@ const rooms = [
 ];
 rooms.filter(r => r.unread > 0)
 ```
+
+```lua
+rooms = {
+  {name = "garden", unread = 2},
+  {name = "builds", unread = 0},
+  {name = "docs", unread = 5},
+}
+local unread = {}
+for _, r in ipairs(rooms) do
+  if r.unread > 0 then unread[#unread + 1] = r end
+end
+return unread
+```
 <!-- /book-snippet -->
 
 For each record, the filter compares its unread count with zero.

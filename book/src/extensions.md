@@ -114,6 +114,25 @@ events.map(event => {
   return pair;
 })
 ```
+
+```lua
+function step(n, event)
+  if event == "Next" then return {n + 1, false} end
+  if event == "Reset" then
+    return {0, {"Notice", "Counter reset"}}
+  end
+  return {n, false}
+end
+events = {"Opened", "Next", "Next", "Reset"}
+n = 0
+local steps = {}
+for _, event in ipairs(events) do
+  local pair = step(n, event)
+  n = pair[1]
+  steps[#steps + 1] = pair
+end
+return steps
+```
 <!-- /book-snippet -->
 
 Read the first number in each pair. You should see `0`, `1`, `2`
@@ -166,6 +185,15 @@ function view(n, columns) {
 }
 const columns = 20;
 view(2, columns)
+```
+
+```lua
+function view(n, columns)
+  if columns < 12 then return tostring(n) end
+  return "Count: " .. n
+end
+columns = 20
+return view(2, columns)
 ```
 <!-- /book-snippet -->
 

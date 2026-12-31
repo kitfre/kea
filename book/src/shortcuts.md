@@ -251,7 +251,7 @@ Esc          Focus page, keep split visible
 
 - On this page press `/`, type `permission` and press `Enter` to
   search the book. Use `n` to visit the next match.
-- Press `;` on a book page and type `1 + 2` in Python or JavaScript,
+- Press `;` on a book page and type `1 + 2` in Python, JavaScript or Lua,
   or `(+ 1 2)` in Janet. Press `Enter` to see `3`. Press `Esc` to
   focus the page and `q` to close the book.
 

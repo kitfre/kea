@@ -36,6 +36,11 @@ room = {"name": "garden", "unread": 2}; room
 const room = {name: "garden", unread: 2};
 room
 ```
+
+```lua
+garden = {name = "garden", unread = 2}
+return garden
+```
 <!-- /book-snippet -->
 
 The first part gives the name `room` to a record. The last word
@@ -46,13 +51,14 @@ workspace after the editor cleared.
 ## Give it a try
 
 - Read one field. Type `(room :unread)` in Janet, `room["unread"]`
-  in Python or `room.unread` in JavaScript. Press `Enter` to see `2`.
+  in Python, `room.unread` in JavaScript or `garden.unread` in Lua
+  (where `room` is reserved for the Room Env). Press `Enter` to see `2`.
 - Press `Esc` to return to the page. Press `1` again, change `2` to
   `5` and run it. Read the field again to see the new count.
 - Type `rooom` and press `Enter`. After the error, run `room` again.
   The name you defined earlier still works.
 
-The web edition shows all three languages. Kea shows Cant's primary
+The web edition shows all four languages. Kea shows Cant's primary
 language first. Press `Esc` in the editor and `l` on the page to
 preview the other versions. Switch back to the primary language to run
 code. On the page, `]` opens the next chapter, Channels & Rooms.

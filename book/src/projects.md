@@ -41,6 +41,12 @@ const event = {event: "check/finished", status: "failed"};
 event.event === "check/finished" &&
   event.status === "failed"
 ```
+
+```lua
+event = {event = "check/finished", status = "failed"}
+return event.event == "check/finished" and
+  event.status == "failed"
+```
 <!-- /book-snippet -->
 
 The result is true. The first comparison identifies the job. The

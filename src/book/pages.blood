@@ -25,11 +25,11 @@ The first part gives the name `room` to a record. The last word asks Cant for it
 
 ## Give it a try
 
-- Read one field. Type `(room :unread)` in Janet, `room["unread"]` in Python or `room.unread` in JavaScript. Press `Enter` to see `2`.
+- Read one field. Type `(room :unread)` in Janet, `room["unread"]` in Python, `room.unread` in JavaScript or `garden.unread` in Lua (where `room` is reserved for the Room Env). Press `Enter` to see `2`.
 - Press `Esc` to return to the page. Press `1` again, change `2` to `5` and run it. Read the field again to see the new count.
 - Type `rooom` and press `Enter`. After the error, run `room` again. The name you defined earlier still works.
 
-The web edition shows all three languages. Kea shows Cant's primary language first. Press `Esc` in the editor and `l` on the page to preview the other versions. Switch back to the primary language to run code. On the page, `]` opens the next chapter, Channels & Rooms.
+The web edition shows all four languages. Kea shows Cant's primary language first. Press `Esc` in the editor and `l` on the page to preview the other versions. Switch back to the primary language to run code. On the page, `]` opens the next chapter, Channels & Rooms.
 
 ## Leave a draft in a room
 
@@ -51,6 +51,8 @@ room"#,
                 monty: r#"room = {"name": "garden", "unread": 2}; room"#,
                 js: r#"const room = {name: "garden", unread: 2};
 room"#,
+                lua: r#"garden = {name = "garden", unread = 2}
+return garden"#,
             },
         ],
     })
@@ -108,6 +110,16 @@ Try the same search in both scopes. When a search turns up empty, what would hel
   {name: "docs", unread: 5}
 ];
 rooms.filter(r => r.unread > 0)"#,
+                lua: r#"rooms = {
+  {name = "garden", unread = 2},
+  {name = "builds", unread = 0},
+  {name = "docs", unread = 5},
+}
+local unread = {}
+for _, r in ipairs(rooms) do
+  if r.unread > 0 then unread[#unread + 1] = r end
+end
+return unread"#,
             },
         ],
     })
@@ -173,7 +185,7 @@ The last entry tells you the test passed at 32 columns. Type `calls` and press `
 ## Give it a try
 
 - Press `Ctrl+P` twice to recall the example. Remove the final test entry and its preceding comma if present. Run it again. Now the most recent action is an edit. We need another run to tell if it worked.
-- Ask for the first call with `(first calls)` in Janet or `calls[0]` in Python or JavaScript. Compare the width there with the width you asked the agent to try.
+- Ask for the first call with `(first calls)` in Janet, `calls[0]` in Python or JavaScript, or `calls[1]` in Lua. Compare the width there with the width you asked the agent to try.
 
 ## Read a result in Kea
 
@@ -212,6 +224,12 @@ calls[-1]"#,
                "Edit search message",
                "Test search: passed at 32"];
 calls[calls.length - 1]"#,
+                lua: r#"calls = {
+  "Test search: failed at 32",
+  "Edit search message",
+  "Test search: passed at 32",
+}
+return calls[#calls]"#,
             },
         ],
     })
@@ -275,6 +293,15 @@ Press `b` in chat to see the room's work and open questions. Once you've decided
                  "question", "active", "done"];
 updates.filter(s => s === "proposal" ||
                     s === "question")"#,
+                lua: r#"updates = {"active", "proposal", "active",
+           "question", "active", "done"}
+local requests = {}
+for _, s in ipairs(updates) do
+  if s == "proposal" or s == "question" then
+    requests[#requests + 1] = s
+  end
+end
+return requests"#,
             },
         ],
     })
@@ -352,6 +379,16 @@ If the receipt also gives a time for each check, you can use the room REPL to ad
                 "80: room passed",
                 "80: all rooms passed"];
 checks.filter(c => c.startsWith("32:"))"#,
+                lua: r#"checks = {"32: room passed",
+          "80: room passed",
+          "80: all rooms passed"}
+local narrow = {}
+for _, c in ipairs(checks) do
+  if c:find("32:", 1, true) == 1 then
+    narrow[#narrow + 1] = c
+  end
+end
+return narrow"#,
             },
         ],
     })
@@ -381,7 +418,7 @@ Let's flag a check if it takes more than five seconds. Press `Esc` to return to 
 
 {{snippet:1}}
 
-`slow` is a function. Each time you call it, you supply a list and it returns the times above the limit. In the trial pair, only `7` qualifies. Now call it with `(slow timings)` in Janet or `slow(timings)` in Python or JavaScript. You should see `11` and `8` from the receipt.
+`slow` is a function. Each time you call it, you supply a list and it returns the times above the limit. In the trial pair, only `7` qualifies. Now call it with `(slow timings)` in Janet or `slow(timings)` in Python, JavaScript or Lua. You should see `11` and `8` from the receipt.
 
 ## Give it a try
 
@@ -401,7 +438,7 @@ In a split, `Esc` returns focus to the page and keeps the REPL in view. On the p
 
 In the editor, `Tab` completes a name. `Alt+Enter` adds a line. `Ctrl+P` and `Ctrl+N` recall earlier entries, even across multiple lines. `PgUp` and `PgDn` scroll the results. Press `Ctrl+R` to review a scratch reset. `Esc` cancels it. A reset clears scratch definitions and leaves your room REPL alone.
 
-Press `l` on the page or `Ctrl+L` in the editor to compare Janet, PsychoScript (JavaScript) and Monty (Python). Switch back to Cant's primary language to run code.
+Press `l` on the page or `Ctrl+L` in the editor to compare Janet, PsychoScript (JavaScript), Monty (Python) and Lua. Switch back to Cant's primary language to run code.
 
 ## Work in the room
 
@@ -428,6 +465,10 @@ The next chapter shows how to attach that checkout to a room and run the project
 sum(timings)"#,
                 js: r#"const timings = [3, 11, 2, 8];
 timings.reduce((sum, n) => sum + n, 0)"#,
+                lua: r#"timings = {3, 11, 2, 8}
+local total = 0
+for _, n in ipairs(timings) do total = total + n end
+return total"#,
             },
             BookSnippet {
                 title: r#"Keep times over five seconds"#,
@@ -439,6 +480,14 @@ timings.reduce((sum, n) => sum + n, 0)"#,
 slow([4, 7])"#,
                 js: r#"const slow = times => times.filter(n => n > 5);
 slow([4, 7])"#,
+                lua: r#"function slow(times)
+  local out = {}
+  for _, n in ipairs(times) do
+    if n > 5 then out[#out + 1] = n end
+  end
+  return out
+end
+return slow({4, 7})"#,
             },
         ],
     })
@@ -515,6 +564,9 @@ While watching, `r` reloads your hook file. In the next chapter we'll look at th
                 js: r#"const event = {event: "check/finished", status: "failed"};
 event.event === "check/finished" &&
   event.status === "failed""#,
+                lua: r#"event = {event = "check/finished", status = "failed"}
+return event.event == "check/finished" and
+  event.status == "failed""#,
             },
         ],
     })
@@ -743,6 +795,22 @@ events.map(event => {
   n = pair[0];
   return pair;
 })"#,
+                lua: r#"function step(n, event)
+  if event == "Next" then return {n + 1, false} end
+  if event == "Reset" then
+    return {0, {"Notice", "Counter reset"}}
+  end
+  return {n, false}
+end
+events = {"Opened", "Next", "Next", "Reset"}
+n = 0
+local steps = {}
+for _, event in ipairs(events) do
+  local pair = step(n, event)
+  n = pair[1]
+  steps[#steps + 1] = pair
+end
+return steps"#,
             },
             BookSnippet {
                 title: r#"Fit the view to the width"#,
@@ -759,6 +827,12 @@ view(2, columns)"#,
 }
 const columns = 20;
 view(2, columns)"#,
+                lua: r#"function view(n, columns)
+  if columns < 12 then return tostring(n) end
+  return "Count: " .. n
+end
+columns = 20
+return view(2, columns)"#,
             },
         ],
     })
@@ -981,7 +1055,7 @@ Esc          Focus page, keep split visible
 ## Give it a try
 
 - On this page press `/`, type `permission` and press `Enter` to search the book. Use `n` to visit the next match.
-- Press `;` on a book page and type `1 + 2` in Python or JavaScript, or `(+ 1 2)` in Janet. Press `Enter` to see `3`. Press `Esc` to focus the page and `q` to close the book.
+- Press `;` on a book page and type `1 + 2` in Python, JavaScript or Lua, or `(+ 1 2)` in Janet. Press `Enter` to see `3`. Press `Esc` to focus the page and `q` to close the book.
 
 Back in a room, `;` opens the room REPL. Press `Esc` to read chat again. You can reopen a chapter directly, for example `:book repl`.
 "#,

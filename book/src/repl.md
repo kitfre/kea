@@ -33,6 +33,13 @@ sum(timings)
 const timings = [3, 11, 2, 8];
 timings.reduce((sum, n) => sum + n, 0)
 ```
+
+```lua
+timings = {3, 11, 2, 8}
+local total = 0
+for _, n in ipairs(timings) do total = total + n end
+return total
+```
 <!-- /book-snippet -->
 
 The checks took `24` seconds in total. Type `timings` and press
@@ -62,12 +69,23 @@ slow([4, 7])
 const slow = times => times.filter(n => n > 5);
 slow([4, 7])
 ```
+
+```lua
+function slow(times)
+  local out = {}
+  for _, n in ipairs(times) do
+    if n > 5 then out[#out + 1] = n end
+  end
+  return out
+end
+return slow({4, 7})
+```
 <!-- /book-snippet -->
 
 `slow` is a function. Each time you call it, you supply a list and
 it returns the times above the limit. In the trial pair, only `7`
 qualifies. Now call it with `(slow timings)` in Janet or `slow(timings)`
-in Python or JavaScript. You should see `11` and `8` from the receipt.
+in Python, JavaScript or Lua. You should see `11` and `8` from the receipt.
 
 ## Give it a try
 
@@ -102,8 +120,8 @@ a scratch reset. `Esc` cancels it. A reset clears scratch definitions
 and leaves your room REPL alone.
 
 Press `l` on the page or `Ctrl+L` in the editor to compare Janet,
-PsychoScript (JavaScript) and Monty (Python). Switch back to Cant's
-primary language to run code.
+PsychoScript (JavaScript), Monty (Python) and Lua. Switch back to
+Cant's primary language to run code.
 
 ## Work in the room
 

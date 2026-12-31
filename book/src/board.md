@@ -37,6 +37,19 @@ const checks = ["32: room passed",
                 "80: all rooms passed"];
 checks.filter(c => c.startsWith("32:"))
 ```
+
+```lua
+checks = {"32: room passed",
+          "80: room passed",
+          "80: all rooms passed"}
+local narrow = {}
+for _, c in ipairs(checks) do
+  if c:find("32:", 1, true) == 1 then
+    narrow[#narrow + 1] = c
+  end
+end
+return narrow
+```
 <!-- /book-snippet -->
 
 Only one line starts with `32:`. It covers the single-room search.

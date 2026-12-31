@@ -61,6 +61,18 @@ const updates = ["active", "proposal", "active",
 updates.filter(s => s === "proposal" ||
                     s === "question")
 ```
+
+```lua
+updates = {"active", "proposal", "active",
+           "question", "active", "done"}
+local requests = {}
+for _, s in ipairs(updates) do
+  if s == "proposal" or s == "question" then
+    requests[#requests + 1] = s
+  end
+end
+return requests
+```
 <!-- /book-snippet -->
 
 The filter keeps `proposal` and `question` in the order they arrived.

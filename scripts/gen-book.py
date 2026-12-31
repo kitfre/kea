@@ -39,7 +39,7 @@ def extract_snippets(slug: str, body: str) -> tuple[str, list[dict[str, str]]]:
                 continue
             if marker == "<!-- /book-snippet -->":
                 break
-            fence = re.fullmatch(r"```(janet|python|js)", marker)
+            fence = re.fullmatch(r"```(janet|python|js|lua)", marker)
             if not fence or fence[1] in code:
                 raise SystemExit(f"{slug}.md:{n}: unexpected snippet fence: {marker}")
             source = []
@@ -54,12 +54,12 @@ def extract_snippets(slug: str, body: str) -> tuple[str, list[dict[str, str]]]:
             code[fence[1]] = "".join(source).rstrip("\n")
         else:
             raise SystemExit(f"{where}: missing <!-- /book-snippet -->")
-        for language in ("janet", "python", "js"):
+        for language in ("janet", "python", "js", "lua"):
             if not code.get(language, "").strip():
                 raise SystemExit(f"{where}: missing or empty {language} snippet")
         page.append("{{snippet:" + str(len(snippets)) + "}}\n")
         snippets.append(dict(title=start[1].strip(), janet=code["janet"],
-                             monty=code["python"], js=code["js"]))
+                             monty=code["python"], js=code["js"], lua=code["lua"]))
     return "".join(page), snippets
 
 

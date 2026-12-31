@@ -323,3 +323,61 @@ test "Book: searching across soft line breaks finds the Welcome paragraph even i
         assert mark >= d.book.top && mark < d.book.top + d.book.page
     }
 }
+
+test "Book scratch: cycles all four languages and opens directly in Lua when Lua is primary" {
+    provide { std.sys.Clock.Fixed } {
+        let d = Desk.new()
+        d.online = true
+        d.cols = 120
+        d.rows = 34
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let esc = tui.KeyEvent { code: terminal.KEY_ESCAPE }
+        let _ = d.key(tui.KeyEvent { code: ':' })
+        d.command_paste("book repl")
+        let _ = d.key(enter)
+        assert d.book.guest is .Janet
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        assert d.book.guest is .PsychoScript
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        assert d.book.guest is .Monty
+        let _ = d.key(tui.KeyEvent { code: 'l' })
+        assert d.book.guest is .Lua
+        let has_lua = false
+        for row in d.book.rows {
+            if row.content is .Body(line) {
+                if line.text.contains("ipairs(timings)") { has_lua = true }
+                assert !line.text.contains("(def timings") && !line.text.contains("const timings") && !line.text.contains("{{snippet:")
+            }
+        }
+        assert has_lua
+        let app = tui.TestApp.new<Intent>(120, 34)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert app.contains("Lua scratch REPL")
+        let _ = d.key(tui.KeyEvent { code: '1' })
+        assert d.book.repl_focus && d.book.repl.editor.text() == d.book.chapters[d.book.chapter].snippets[0].lua
+        let _ = d.key(tui.KeyEvent { code: 'l', mods: terminal.MOD_CTRL })
+        assert d.book.guest is .Janet
+        let _ = d.key(esc)
+        let _ = d.key(esc)
+
+        let lua_desk = Desk.new()
+        lua_desk.online = true
+        lua_desk.cols = 120
+        lua_desk.rows = 34
+        let _ = lua_desk.apply(.Primary { guest: "lua", started_ns: 10 }, 1)
+        let _ = lua_desk.key(tui.KeyEvent { code: ':' })
+        lua_desk.command_paste("book repl")
+        let _ = lua_desk.key(enter)
+        assert lua_desk.primary_guest == .Some(.Lua) && lua_desk.book.guest is .Lua && lua_desk.book_preview().is_none()
+        let _ = lua_desk.key(tui.KeyEvent { code: '1' })
+        let code = lua_desk.book.chapters[lua_desk.book.chapter].snippets[0].lua.clone()
+        assert lua_desk.book.repl.editor.text() == code
+        let eval = lua_desk.key(enter)
+        assert lua_desk.plan(eval) is .Some(.BookRepl { guest: .Lua, request: .Eval { code: sent }, .. }) && sent == code
+        for ch in lua_desk.book.chapters {
+            for s in ch.snippets {
+                assert !s.lua.trim().is_empty() && s.code(.Lua) == s.lua
+            }
+        }
+    }
+}
