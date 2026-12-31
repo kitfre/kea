@@ -26,7 +26,7 @@ layout, shortcuts, and themes. It's written in
 
 ## Quick start
 
-On Linux you'll need Blood 0.0.26 and a current stable Rust toolchain
+On Linux you'll need Blood 0.0.28 and a current stable Rust toolchain
 with Cargo and rustup. Start a Cant v2 daemon, then run these commands from
 the repository root:
 
@@ -60,7 +60,7 @@ windowing dependencies for headless and SSH machines.
 for Wayland, XCB, xkbcommon, FreeType, HarfBuzz, and Fontconfig, plus
 [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) installed in
 `/usr/local/include/webgpu` and `/usr/local/lib` **at build time** (see the
-[Blood `pkg/ui` README](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/ui/README.md)).
+[Blood `pkg/ui` README](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/ui/README.md)).
 Headless tests and the terminal binary do not require a GPU or `wgpu-native`.
 
 Build and install both binaries side by side so `kea gui` finds `kea-gui` automatically:
