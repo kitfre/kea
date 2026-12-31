@@ -44,6 +44,7 @@ struct RoomView {
     wheel: f32 = 0.0
     scroll_px: f32 = 0.0
     scroll_vel: f32 = 0.0
+    scroll_ease: motion.WheelEase = motion.WheelEase.still(0.0, .Chromium)
     scroll_last_ns: u64 = 0
     last_room_id: str = ""
     popout_peek: bool = false
@@ -90,7 +91,7 @@ enum PaneFocus { Channels, Chat, Context, Peek }
 enum Msg {
     Size(ui.Size), Theme, Zoom(f32), ZoomReset, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
     Key(tui.KeyEvent), Paste(str), Clipboard, Copy(CopyTarget), Ignore, Pulse, Tail, Compose, Mention(u64),
-    Wheel(f32), WheelAt(f32, f32), FocusPane(PaneFocus), CancelPick, Pick(u8, f32, f32, u32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
+    Wheel(f32), WheelAt(f32, f32, bool), FocusPane(PaneFocus), CancelPick, Pick(u8, f32, f32, u32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
     Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64),
     SlotRow(u64), SlotFormField(u64), OverlayRow(u64, bool),
     FrictionSelect(u64), FrictionField(u64), FrictionPick(u64), LedgerSelect(u64),
@@ -102,9 +103,9 @@ enum Msg {
     SetDensity(Density), SetMotion(MotionMode), SetInlineImages(bool), SetSmoothScroll(bool), ResetPaneWidths,
     ScrollTick,
     WinSize(WinId, ui.Size), CloseWindow(WinId),
-    PopOutPeek, DockPeek, PeekWinWheel(f32), PeekWinKey(tui.KeyEvent),
-    PopOutDiff, DockDiff, DiffWinWheel(f32), DiffWinKey(tui.KeyEvent), CopyPopoutDiff,
-    PopOutRoom(str), FocusPinnedRoom(u64), PinnedRoomWheel(u64, f32), PinnedRoomTail(u64), PinnedRoomKey(u64, tui.KeyEvent),
+    PopOutPeek, DockPeek, PeekWinWheel(f32, bool), PeekWinKey(tui.KeyEvent),
+    PopOutDiff, DockDiff, DiffWinWheel(f32, bool), DiffWinKey(tui.KeyEvent), CopyPopoutDiff,
+    PopOutRoom(str), FocusPinnedRoom(u64), PinnedRoomWheel(u64, f32, bool), PinnedRoomTail(u64), PinnedRoomKey(u64, tui.KeyEvent),
     HistoryCall(u64),
     CopyBlock(str), CopyMessage(str), QuoteMessage(str),
     OpenSlot(str), OpenCheckpoint(str), OpenFilePeek(kea.FileTarget),
@@ -119,7 +120,7 @@ enum Msg {
     UsageTogglePinSeries(u64),
     TermPoll, TermFocus, TermSetLayout(TermLayout), TermClose, TermRestart, TermChordCancel,
     TermHide, TermShow, TermChordToggle, TermToggleZoom, TermToggleEmbed, TermResize(bool),
-    TermScrollBottom, TermWheel(f32), TermMouse(u8, f32, f32, u32), TermCancelPick,
+    TermScrollBottom, TermWheel(f32, bool), TermMouse(u8, f32, f32, u32), TermCancelPick,
     TermRightClick(f32, f32), TermFloatDrag(bool, ui.DragKind, f32, f32),
     ResumeFeed, Replies,
 }
@@ -349,7 +350,8 @@ fn RoomView.layout(mut s: RoomView) {
         if s.desk.peek_visible() {
             peek_layout(mut s)
             if s.peek_inline_active() && s.desk.peek_split(cols) {
-                if s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom() {
+                if s.desk.stream.bottom() == 0
+                    || (s.scroll_ease.done() && (s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom())) {
                     s.reset_main_scroll()
                 } else if s.scroll_px >= lh {
                     s.scroll_px = std.num.max(0.0f32, lh - 0.01f32)
@@ -379,7 +381,8 @@ fn RoomView.layout(mut s: RoomView) {
         // Stream subtracts the extra five cells for local messages itself.
         s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, rows.saturating_sub(s.activity)), session)
         s.desk.stream.pick_view(0, 0, cells)
-        if s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom() {
+        if s.desk.stream.bottom() == 0
+            || (s.scroll_ease.done() && (s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom())) {
             s.reset_main_scroll()
         } else if s.scroll_px >= lh {
             s.scroll_px = std.num.max(0.0f32, lh - 0.01f32)
@@ -468,7 +471,7 @@ fn RoomView.plan(mut s: RoomView, intent: kea.Intent) {
     if s.desk.plan(intent) is .Some(command) { s.commands.push(move command) }
 }
 
-fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { GuiScale, Clipboard, GuiPrefsStore, kea_term.TerminalHost } {
+fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0, precise: bool = false) needs { GuiScale, Clipboard, GuiPrefsStore, kea_term.TerminalHost } {
     if s.desk.confirm_quit || s.desk.reset.is_some() || s.desk.voice.recording() || s.desk.mode is .SpawnAgent {
         return
     }
@@ -496,13 +499,48 @@ fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { Gui
 
     // True pixel-smooth scrolling on the main conversation stream whenever hovered (or active in Read/Write).
     if !modal && !inline_peek && (over_chat || (!pointer_pane && s.desk.mode is .Read | .Write)) {
+        let behavior = scroll_behavior(s.prefs)
+        if is_discrete_notch(dy, precise) {
+            let norm_dy = normalize_content_wheel(dy, precise)
+            if !(behavior is .Snap) {
+                s.scroll_vel = 0.0
+                s.wheel = 0.0
+                let (next_px, hit_top) = start_or_retarget_stream_ease(
+                    mut s.desk.stream,
+                    s.scroll_px,
+                    mut s.scroll_ease,
+                    norm_dy,
+                    step_px,
+                )
+                s.scroll_px = next_px
+                if !s.scroll_ease.done() { s.scroll_last_ns = s.now }
+                if hit_top && s.desk.has_older() { s.plan(.LoadOlder) }
+                return
+            }
+            s.scroll_ease = motion.WheelEase.still(0.0, .Chromium)
+            let res = step_stream_wheel(
+                mut s.desk.stream,
+                s.scroll_px,
+                s.scroll_vel,
+                s.wheel,
+                norm_dy,
+                behavior,
+                step_px,
+            )
+            s.scroll_px = res.scroll_px
+            s.scroll_vel = res.scroll_vel
+            s.wheel = res.wheel
+            if res.hit_top && s.desk.has_older() { s.plan(.LoadOlder) }
+            return
+        }
+        s.scroll_ease = motion.WheelEase.still(0.0, .Chromium)
         let res = step_stream_wheel(
             mut s.desk.stream,
             s.scroll_px,
             s.scroll_vel,
             s.wheel,
             dy,
-            scroll_behavior(s.prefs),
+            behavior,
             step_px,
         )
         s.scroll_px = res.scroll_px
@@ -513,8 +551,24 @@ fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { Gui
         return
     }
 
-    if (s.wheel > 0.0 && dy < 0.0) || (s.wheel < 0.0 && dy > 0.0) { s.wheel = 0.0 }
-    s.wheel += dy
+    let is_content_pane = if modal { false }
+        else if inline_peek { s.desk.peek.picker.is_empty() }
+        else if over_channels { false }
+        else if over_context { s.desk.ctx.in_history && s.desk.ctx.reader.max_offset > 0 }
+        else {
+            match s.desk.mode {
+                .Repl => true
+                .Context => s.desk.ctx.in_history && s.desk.ctx.reader.max_offset > 0
+                _ => false
+            }
+        }
+    let scaled_dy = if is_content_pane {
+        normalize_content_wheel(dy, precise)
+    } else {
+        normalize_list_wheel(dy, precise)
+    }
+    if (s.wheel > 0.0 && scaled_dy < 0.0) || (s.wheel < 0.0 && scaled_dy > 0.0) { s.wheel = 0.0 }
+    s.wheel += scaled_dy
     let rows = (std.f32.abs(s.wheel) / step_px).to_u64()
     if rows == 0 { return }
     let down = s.wheel > 0.0
@@ -554,9 +608,14 @@ fn RoomView.wheel_scroll(mut s: RoomView, dy: f32, at_x: f32 = -1.0) needs { Gui
                 s.desk.ctx.reader.offset.saturating_sub(rows)
             }
         } else if s.desk.room is .Some(room) {
-            let max_idx = s.desk.ctx.visible_agents(s.desk.live, room.id).len().saturating_sub(1)
-            s.desk.ctx.cursor = if down { std.num.min(max_idx, s.desk.ctx.cursor + rows) }
-                else { s.desk.ctx.cursor.saturating_sub(rows) }
+            let agents = s.desk.ctx.visible_agents(s.desk.live, room.id)
+            if !agents.is_empty() {
+                let max_idx = agents.len() - 1
+                let next = if down { std.num.min(max_idx, s.desk.ctx.cursor + rows) }
+                    else { s.desk.ctx.cursor.saturating_sub(rows) }
+                s.desk.ctx.cursor = next
+                s.desk.ctx.agent_id = s.desk.live.agents[agents[next]].session.id.clone()
+            }
         }
         return
     }
@@ -785,8 +844,8 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.desk.stream.arrivals.pending.clear()
                 s.desk.mark_following_seen()
             }
-            .Wheel(dy) => { s.clear_hover(); s.wheel_scroll(dy) }
-            .WheelAt(dy, at_x) => { s.clear_hover(); s.wheel_scroll(dy, at_x) }
+            .Wheel(dy) => { s.clear_hover(); s.wheel_scroll(dy, -1.0, true) }
+            .WheelAt(dy, at_x, precise) => { s.clear_hover(); s.wheel_scroll(dy, at_x, precise) }
             .FocusPane(pane) => {
                 s.context_menu = .None
                 s.term.focused = false
@@ -861,7 +920,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.popout_peek = false
                 if s.desk.peek_visible() { s.desk.peek.focused = true }
             }
-            .PeekWinWheel(dy) => s.wheel_peek_window(dy)
+            .PeekWinWheel(dy, precise) => s.wheel_peek_window(dy, precise)
             .PeekWinKey(ev) => s.key_peek_window(ev)
             .PopOutDiff => {
                 s.context_menu = .None
@@ -887,7 +946,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 }
                 s.popout_diff = .None
             }
-            .DiffWinWheel(dy) => s.wheel_diff_window(dy)
+            .DiffWinWheel(dy, precise) => s.wheel_diff_window(dy, precise)
             .DiffWinKey(ev) => s.key_diff_window(ev)
             .CopyPopoutDiff => s.copy_popout_diff()
             .PopOutRoom(id) => {
@@ -909,12 +968,10 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                     }
                 }
             }
-            .PinnedRoomWheel(slot, dy) => s.scroll_pinned_room(slot, dy)
+            .PinnedRoomWheel(slot, dy, precise) => s.scroll_pinned_room(slot, dy, precise)
             .PinnedRoomTail(slot) => {
                 if s.find_pinned_index(slot) is .Some(idx) {
-                    s.pinned_rooms[idx].scroll_px = 0.0
-                    s.pinned_rooms[idx].scroll_vel = 0.0
-                    s.pinned_rooms[idx].wheel = 0.0
+                    s.pinned_rooms[idx].reset_scroll()
                     s.pinned_rooms[idx].stream.seek(s.pinned_rooms[idx].stream.bottom())
                     s.pinned_rooms[idx].stream.arrivals.pending.clear()
                 }
@@ -1294,8 +1351,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                     if m is .Instant {
                         s.reset_main_scroll()
                         for i in 0..s.pinned_rooms.len() {
-                            s.pinned_rooms[i].scroll_px = 0.0
-                            s.pinned_rooms[i].scroll_vel = 0.0
+                            s.pinned_rooms[i].reset_scroll()
                         }
                     } else if m is .Reduced {
                         s.scroll_vel = 0.0
@@ -1316,8 +1372,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                     if !enabled {
                         s.reset_main_scroll()
                         for i in 0..s.pinned_rooms.len() {
-                            s.pinned_rooms[i].scroll_px = 0.0
-                            s.pinned_rooms[i].scroll_vel = 0.0
+                            s.pinned_rooms[i].reset_scroll()
                         }
                     }
                     s.save_prefs()
@@ -1741,7 +1796,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .TermToggleEmbed => s.term_toggle_embed()
             .TermResize(grow) => s.term_resize_step(grow)
             .TermScrollBottom => s.term_scroll_bottom()
-            .TermWheel(dy) => s.term_wheel(dy)
+            .TermWheel(dy, precise) => s.term_wheel(dy, precise)
             .TermMouse(kind, x, y, clicks) => s.term_mouse(kind, x, y, clicks)
             .TermCancelPick => { s.term.sel = .None }
             .TermRightClick(wx, wy) => {

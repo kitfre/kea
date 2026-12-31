@@ -321,7 +321,7 @@ fn bind_keyboard(mut v: ui.View<Msg>, s: RoomView) {
     // first pointer event. Restore it after clicking any child control.
     v.on_click(.Ignore)
     v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
-        if event.kind is .Wheel { dy, .. } { return .Send(.WheelAt(dy, event.rect.x + event.x)) }
+        if event.kind is .Wheel { dy, precise, .. } { return .Send(.WheelAt(dy, event.rect.x + event.x, precise)) }
         let plain = event.mods == ui.Mods {}
         if !term_focused && d.mode is .PickModel && plain && !covered(d)
             && ((!d.ctx.models.confirm && event.kind is .Key { key: .Enter, repeat: false })

@@ -614,13 +614,14 @@ fn RoomView.term_key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, kea_
     }
 }
 
-fn RoomView.term_wheel(mut s: RoomView, dy: f32) needs { kea_term.TerminalHost } {
+fn RoomView.term_wheel(mut s: RoomView, dy: f32, precise: bool = false) needs { kea_term.TerminalHost } {
     if !s.term.visible() || s.term.handle <= 0 { return }
     let step_px = std.num.max(12.0f32, s.font_size * 1.1)
-    if (s.term.wheel > 0.0 && dy < 0.0) || (s.term.wheel < 0.0 && dy > 0.0) {
+    let scaled_dy = normalize_content_wheel(dy, precise)
+    if (s.term.wheel > 0.0 && scaled_dy < 0.0) || (s.term.wheel < 0.0 && scaled_dy > 0.0) {
         s.term.wheel = 0.0
     }
-    s.term.wheel += dy
+    s.term.wheel += scaled_dy
     let lines = (std.f32.abs(s.term.wheel) / step_px).to_i32()
     if lines == 0 { return }
     let down = s.term.wheel > 0.0
@@ -974,7 +975,7 @@ fn draw_term_pane(mut v: ui.View<Msg>, s: RoomView, floating: bool, c: kea.Theme
                 .Move => if t.is_dragging() { .Send(.TermMouse(terminal.MOUSE_DRAG, x, y, 0)) } else { .Pass },
                 .Up { .. } => if t.is_dragging() { .Send(.TermMouse(terminal.MOUSE_RELEASE, x, y, 0)) } else { .Pass },
                 .Cancel => if t.is_dragging() { .Send(.TermCancelPick) } else { .Pass },
-                .Wheel { dy, .. } => .Send(.TermWheel(dy)),
+                .Wheel { dy, precise, .. } => .Send(.TermWheel(dy, precise)),
                 _ => .Pass,
             }
         }

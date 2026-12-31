@@ -15,6 +15,26 @@ struct PopoutDiff {
     notice: str = ""
 }
 
+// Blood 0.0.28 emits 120 pt/notch for discrete Linux X11/Wayland wheels (100 pt on Windows
+// 3-line default) with `precise == false`, while precision touchpads emit fine point deltas
+// with `precise == true`. Threshold 90 pt catches real 100-120 pt discrete notches without
+// scaling down macOS 1-line (40 pt), half-notches, or synthetic 2-3 line test deltas (44-66 pt).
+const DISCRETE_NOTCH_MIN: f32 = 90.0
+const CONTENT_WHEEL_SCALE: f32 = 0.40
+const LIST_WHEEL_SCALE: f32 = 0.22
+
+fn is_discrete_notch(dy: f32, precise: bool) -> bool {
+    !precise && std.f32.abs(dy) >= DISCRETE_NOTCH_MIN
+}
+
+fn normalize_content_wheel(dy: f32, precise: bool) -> f32 {
+    if is_discrete_notch(dy, precise) { dy * CONTENT_WHEEL_SCALE } else { dy }
+}
+
+fn normalize_list_wheel(dy: f32, precise: bool) -> f32 {
+    if is_discrete_notch(dy, precise) { dy * LIST_WHEEL_SCALE } else { dy }
+}
+
 struct PinnedRoom {
     slot: u64
     channel_id: str
@@ -23,6 +43,7 @@ struct PinnedRoom {
     stream: kea.Stream = kea.Stream {}
     scroll_px: f32 = 0.0
     scroll_vel: f32 = 0.0
+    scroll_ease: motion.WheelEase = motion.WheelEase.still(0.0, .Chromium)
     wheel: f32 = 0.0
     size: ui.Size = ui.Size { w: 720.0, h: 640.0 }
     loading: bool = false
@@ -122,6 +143,98 @@ fn decay_stream_momentum(mut stream: kea.Stream, scroll_px: f32, scroll_vel: f32
     (next_px, next_vel)
 }
 
+priv fn stream_pos_f64(stream: kea.Stream, scroll_px: f32, lh: f32) -> f64 {
+    stream.top().to_f64() * lh.to_f64() + scroll_px.to_f64()
+}
+
+priv fn apply_stream_pos(mut stream: kea.Stream, pos: f64, lh: f32) -> (f32, bool) {
+    let bottom = stream.bottom()
+    if bottom == 0 {
+        if stream.top() > 0 { stream.seek(0) }
+        return (0.0f32, true)
+    }
+    let lh_f64 = lh.to_f64()
+    let max_pos = bottom.to_f64() * lh_f64
+    if pos <= 0.0 {
+        if stream.top() > 0 { stream.seek(0) }
+        return (0.0f32, true)
+    }
+    if pos >= max_pos {
+        stream.seek(bottom)
+        return (0.0f32, true)
+    }
+    let next_top = (pos / lh_f64).floor().to_u64()
+    if next_top >= bottom {
+        stream.seek(bottom)
+        return (0.0f32, true)
+    }
+    let rem = std.num.clamp((pos - next_top.to_f64() * lh_f64).to_f32(), 0.0f32, std.num.max(0.0f32, lh - 0.01f32))
+    stream.seek(next_top)
+    (rem, false)
+}
+
+fn start_or_retarget_stream_ease(
+    mut stream: kea.Stream,
+    scroll_px: f32,
+    mut ease: motion.WheelEase,
+    norm_dy: f32,
+    lh: f32,
+) -> (f32, bool) {
+    stream.deselect()
+    let bottom = stream.bottom()
+    let cur_pos = stream_pos_f64(stream, scroll_px, lh)
+    if bottom == 0 {
+        ease = motion.WheelEase.still(0.0, .Chromium)
+        return (0.0f32, norm_dy < 0.0)
+    }
+    let max_pos = bottom.to_f64() * lh.to_f64()
+    let was_done = ease.done()
+    if was_done {
+        ease = motion.WheelEase.still(cur_pos, .Chromium)
+        ease.applied(cur_pos)
+    } else {
+        ease.follow(cur_pos)
+    }
+    let base_target = if was_done { cur_pos } else { ease.target() }
+    let clamped_target = std.num.clamp(base_target + norm_dy.to_f64(), 0.0, max_pos)
+    let hit_top = norm_dy < 0.0 && cur_pos <= 0.0 && clamped_target <= 0.0
+    let moving = ease.retarget_with(clamped_target, 1.0, .Chromium)
+    if moving && ease.is_fresh() {
+        // Anchor the fresh Bezier ease and take its first 16ms step immediately so discrete
+        // notches produce immediate sub-line motion and pause live-tail on the input frame.
+        ease.advance(0.001, false)
+        let next_px = tick_stream_ease(mut stream, scroll_px, mut ease, 0.016, lh)
+        return (next_px, hit_top)
+    }
+    (scroll_px, hit_top)
+}
+
+priv fn tick_stream_ease(
+    mut stream: kea.Stream,
+    scroll_px: f32,
+    mut ease: motion.WheelEase,
+    dt_s: f64,
+    lh: f32,
+) -> f32 {
+    if ease.done() { return scroll_px }
+    let cur_pos = stream_pos_f64(stream, scroll_px, lh)
+    ease.follow(cur_pos)
+    ease.advance(dt_s, false)
+    let next_pos = ease.value()
+    let (next_px, clamped) = apply_stream_pos(mut stream, next_pos, lh)
+    let applied_pos = stream_pos_f64(stream, next_px, lh)
+    ease.applied(applied_pos)
+    if clamped {
+        let max_pos = stream.bottom().to_f64() * lh.to_f64()
+        if ease.done()
+            || (next_pos <= 0.0 && ease.target() <= 0.0)
+            || (next_pos >= max_pos && ease.target() >= max_pos) {
+            ease = motion.WheelEase.still(applied_pos, .Chromium)
+        }
+    }
+    next_px
+}
+
 fn RoomView.peek_popout_open(s: RoomView) -> bool {
     s.popout_peek && s.desk.peek.open && s.desk.peek.picker.is_empty()
 }
@@ -131,7 +244,12 @@ fn RoomView.peek_inline_active(s: RoomView) -> bool {
 }
 
 fn RoomView.scroll_animating(s: RoomView) -> bool {
-    if !s.prefs.smooth_scroll || !(s.prefs.motion is .Full) { return false }
+    if !s.prefs.smooth_scroll || s.prefs.motion is .Instant { return false }
+    if !s.scroll_ease.done() { return true }
+    for pr in s.pinned_rooms {
+        if !pr.scroll_ease.done() { return true }
+    }
+    if !(s.prefs.motion is .Full) { return false }
     if std.f32.abs(s.scroll_vel) >= 6.0f32 { return true }
     for pr in s.pinned_rooms {
         if std.f32.abs(pr.scroll_vel) >= 6.0f32 { return true }
@@ -143,6 +261,14 @@ fn RoomView.reset_main_scroll(mut s: RoomView) {
     s.wheel = 0.0
     s.scroll_px = 0.0
     s.scroll_vel = 0.0
+    s.scroll_ease = motion.WheelEase.still(0.0, .Chromium)
+}
+
+fn PinnedRoom.reset_scroll(mut pr: PinnedRoom) {
+    pr.scroll_px = 0.0
+    pr.scroll_vel = 0.0
+    pr.wheel = 0.0
+    pr.scroll_ease = motion.WheelEase.still(0.0, .Chromium)
 }
 
 fn RoomView.host_for_window(s: RoomView, win_id: WinId) -> u64 {
@@ -334,10 +460,11 @@ fn RoomView.layout_popouts(mut s: RoomView) needs { GuiScale } {
             let fixed = std.num.max(HEADER, lh + 24.0) + 20.0 + std.num.max(26.0f32, lh + 4.0)
             let rows = std.num.max(1.0f32, (sz.h - fixed) / lh).to_u64()
             s.pinned_rooms[i].stream.layout(room, width, rows, s.desk.live.replies, session, colors, known)
-            if s.pinned_rooms[i].stream.reading.is_none()
-                || s.pinned_rooms[i].stream.top() >= s.pinned_rooms[i].stream.bottom() {
-                s.pinned_rooms[i].scroll_px = 0.0
-                s.pinned_rooms[i].scroll_vel = 0.0
+            if s.pinned_rooms[i].stream.bottom() == 0
+                || (s.pinned_rooms[i].scroll_ease.done()
+                    && (s.pinned_rooms[i].stream.reading.is_none()
+                        || s.pinned_rooms[i].stream.top() >= s.pinned_rooms[i].stream.bottom())) {
+                s.pinned_rooms[i].reset_scroll()
                 s.pinned_rooms[i].stream.acknowledge()
             } else if s.pinned_rooms[i].scroll_px >= lh {
                 s.pinned_rooms[i].scroll_px = std.num.max(0.0f32, lh - 0.01f32)
@@ -347,9 +474,13 @@ fn RoomView.layout_popouts(mut s: RoomView) needs { GuiScale } {
 }
 
 fn RoomView.tick_scroll_momentum(mut s: RoomView, now_ns: u64) needs { GuiScale } {
-    if !s.prefs.smooth_scroll || !(s.prefs.motion is .Full) {
+    if !s.prefs.smooth_scroll || s.prefs.motion is .Instant {
         s.scroll_vel = 0.0
-        for i in 0..s.pinned_rooms.len() { s.pinned_rooms[i].scroll_vel = 0.0 }
+        s.scroll_ease = motion.WheelEase.still(0.0, .Chromium)
+        for i in 0..s.pinned_rooms.len() {
+            s.pinned_rooms[i].scroll_vel = 0.0
+            s.pinned_rooms[i].scroll_ease = motion.WheelEase.still(0.0, .Chromium)
+        }
         s.scroll_last_ns = now_ns
         return
     }
@@ -360,7 +491,11 @@ fn RoomView.tick_scroll_momentum(mut s: RoomView, now_ns: u64) needs { GuiScale 
     }
     s.scroll_last_ns = now_ns
     let lh = line_h()
-    if std.f32.abs(s.scroll_vel) >= 6.0f32 {
+    let allow_momentum = s.prefs.motion is .Full
+    if !s.scroll_ease.done() {
+        s.scroll_vel = 0.0
+        s.scroll_px = tick_stream_ease(mut s.desk.stream, s.scroll_px, mut s.scroll_ease, dt_s.to_f64(), lh)
+    } else if allow_momentum && std.f32.abs(s.scroll_vel) >= 6.0f32 {
         let (px, vel) = decay_stream_momentum(mut s.desk.stream, s.scroll_px, s.scroll_vel, dt_s, lh)
         s.scroll_px = px
         s.scroll_vel = vel
@@ -368,7 +503,16 @@ fn RoomView.tick_scroll_momentum(mut s: RoomView, now_ns: u64) needs { GuiScale 
         s.scroll_vel = 0.0
     }
     for i in 0..s.pinned_rooms.len() {
-        if std.f32.abs(s.pinned_rooms[i].scroll_vel) >= 6.0f32 {
+        if !s.pinned_rooms[i].scroll_ease.done() {
+            s.pinned_rooms[i].scroll_vel = 0.0
+            s.pinned_rooms[i].scroll_px = tick_stream_ease(
+                mut s.pinned_rooms[i].stream,
+                s.pinned_rooms[i].scroll_px,
+                mut s.pinned_rooms[i].scroll_ease,
+                dt_s.to_f64(),
+                lh,
+            )
+        } else if allow_momentum && std.f32.abs(s.pinned_rooms[i].scroll_vel) >= 6.0f32 {
             let (px, vel) = decay_stream_momentum(
                 mut s.pinned_rooms[i].stream,
                 s.pinned_rooms[i].scroll_px,
@@ -384,16 +528,50 @@ fn RoomView.tick_scroll_momentum(mut s: RoomView, now_ns: u64) needs { GuiScale 
     }
 }
 
-fn RoomView.scroll_pinned_room(mut s: RoomView, slot: u64, dy: f32) needs { GuiScale } {
+fn RoomView.scroll_pinned_room(mut s: RoomView, slot: u64, dy: f32, precise: bool = false) needs { GuiScale } {
     let .Some(idx) = s.find_pinned_index(slot) else { return }
+    let behavior = scroll_behavior(s.prefs)
+    let lh = line_h()
+    if is_discrete_notch(dy, precise) {
+        let norm_dy = normalize_content_wheel(dy, precise)
+        if !(behavior is .Snap) {
+            s.pinned_rooms[idx].scroll_vel = 0.0
+            s.pinned_rooms[idx].wheel = 0.0
+            let (next_px, _) = start_or_retarget_stream_ease(
+                mut s.pinned_rooms[idx].stream,
+                s.pinned_rooms[idx].scroll_px,
+                mut s.pinned_rooms[idx].scroll_ease,
+                norm_dy,
+                lh,
+            )
+            s.pinned_rooms[idx].scroll_px = next_px
+            if !s.pinned_rooms[idx].scroll_ease.done() { s.scroll_last_ns = s.now }
+            return
+        }
+        s.pinned_rooms[idx].scroll_ease = motion.WheelEase.still(0.0, .Chromium)
+        let res = step_stream_wheel(
+            mut s.pinned_rooms[idx].stream,
+            s.pinned_rooms[idx].scroll_px,
+            s.pinned_rooms[idx].scroll_vel,
+            s.pinned_rooms[idx].wheel,
+            norm_dy,
+            behavior,
+            lh,
+        )
+        s.pinned_rooms[idx].scroll_px = res.scroll_px
+        s.pinned_rooms[idx].scroll_vel = res.scroll_vel
+        s.pinned_rooms[idx].wheel = res.wheel
+        return
+    }
+    s.pinned_rooms[idx].scroll_ease = motion.WheelEase.still(0.0, .Chromium)
     let res = step_stream_wheel(
         mut s.pinned_rooms[idx].stream,
         s.pinned_rooms[idx].scroll_px,
         s.pinned_rooms[idx].scroll_vel,
         s.pinned_rooms[idx].wheel,
         dy,
-        scroll_behavior(s.prefs),
-        line_h(),
+        behavior,
+        lh,
     )
     s.pinned_rooms[idx].scroll_px = res.scroll_px
     s.pinned_rooms[idx].scroll_vel = res.scroll_vel
@@ -429,18 +607,17 @@ fn RoomView.key_pinned_room(mut s: RoomView, slot: u64, key: tui.KeyEvent) {
         moved = false
     }
     if moved {
-        s.pinned_rooms[idx].scroll_px = 0.0
-        s.pinned_rooms[idx].scroll_vel = 0.0
-        s.pinned_rooms[idx].wheel = 0.0
+        s.pinned_rooms[idx].reset_scroll()
     }
 }
 
-fn RoomView.wheel_peek_window(mut s: RoomView, dy: f32) needs { GuiScale } {
+fn RoomView.wheel_peek_window(mut s: RoomView, dy: f32, precise: bool = false) needs { GuiScale } {
     if !s.peek_popout_open() { return }
     if s.desk.peek.loading || !s.desk.peek.error.is_empty() || s.desk.peek.binary { return }
     let step_px = line_h()
-    if (s.peek_win_wheel > 0.0 && dy < 0.0) || (s.peek_win_wheel < 0.0 && dy > 0.0) { s.peek_win_wheel = 0.0 }
-    s.peek_win_wheel += dy
+    let scaled_dy = normalize_content_wheel(dy, precise)
+    if (s.peek_win_wheel > 0.0 && scaled_dy < 0.0) || (s.peek_win_wheel < 0.0 && scaled_dy > 0.0) { s.peek_win_wheel = 0.0 }
+    s.peek_win_wheel += scaled_dy
     let rows = (std.f32.abs(s.peek_win_wheel) / step_px).to_u64()
     if rows == 0 { return }
     let down = s.peek_win_wheel > 0.0
@@ -468,10 +645,11 @@ fn RoomView.key_peek_window(mut s: RoomView, key: tui.KeyEvent) needs { Clipboar
     else { s.desk.peek.focused = prev_focus }
 }
 
-fn RoomView.wheel_diff_window(mut s: RoomView, dy: f32) needs { GuiScale } {
+fn RoomView.wheel_diff_window(mut s: RoomView, dy: f32, precise: bool = false) needs { GuiScale } {
     let .Some(diff) = move std.mem.replace(mut s.popout_diff, .None) else { return }
     let step_px = line_h()
-    let w = if (diff.wheel > 0.0 && dy < 0.0) || (diff.wheel < 0.0 && dy > 0.0) { dy } else { diff.wheel + dy }
+    let scaled_dy = normalize_content_wheel(dy, precise)
+    let w = if (diff.wheel > 0.0 && scaled_dy < 0.0) || (diff.wheel < 0.0 && scaled_dy > 0.0) { scaled_dy } else { diff.wheel + scaled_dy }
     let rows = (std.f32.abs(w) / step_px).to_u64()
     if rows == 0 {
         s.popout_diff = .Some(PopoutDiff { wheel: w, ..move diff })
@@ -574,7 +752,7 @@ fn draw_peek_window(s: RoomView, mut v: ui.View<Msg>) needs { GuiScale } {
     v.col("peek-win", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         v.on_click(.Ignore)
         v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
-            if event.kind is .Wheel { dy, .. } { return .Send(.PeekWinWheel(dy)) }
+            if event.kind is .Wheel { dy, precise, .. } { return .Send(.PeekWinWheel(dy, precise)) }
             secondary_key_msg(move event) { ev => .PeekWinKey(ev) }
         }
         let .Some(target) = p.target else {
@@ -628,7 +806,7 @@ fn draw_diff_window(s: RoomView, mut v: ui.View<Msg>) needs { GuiScale } {
     v.col("diff-win", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         v.on_click(.Ignore)
         v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
-            if event.kind is .Wheel { dy, .. } { return .Send(.DiffWinWheel(dy)) }
+            if event.kind is .Wheel { dy, precise, .. } { return .Send(.DiffWinWheel(dy, precise)) }
             secondary_key_msg(move event) { ev => .DiffWinKey(ev) }
         }
         let .Some(diff) = s.popout_diff else {
@@ -671,7 +849,7 @@ fn draw_pinned_room_window(s: RoomView, slot: u64, mut v: ui.View<Msg>) needs { 
     v.col("room-win-$slot", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         v.on_click(.Ignore)
         v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move event =>
-            if event.kind is .Wheel { dy, .. } { return .Send(.PinnedRoomWheel(slot, dy)) }
+            if event.kind is .Wheel { dy, precise, .. } { return .Send(.PinnedRoomWheel(slot, dy, precise)) }
             secondary_key_msg(move event) { ev => .PinnedRoomKey(slot, ev) }
         }
         let .Some(idx) = s.find_pinned_index(slot) else {

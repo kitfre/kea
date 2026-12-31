@@ -1,0 +1,375 @@
+namespace kea_gui
+
+priv fn w28_draw_win(win_id: WinId, state: RoomView, mut v: ui.View<Msg>) {
+    provide { std.sys.Clock.Fixed, PointerCursorHost.Noop } { draw_window(win_id, state, mut v) }
+}
+
+priv fn w28_paint_win(mut w: ui.Scene<Msg>, win_id: WinId, s: RoomView, mut sh: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}) { st, mut v => w28_draw_win(win_id, st, mut v) }
+}
+
+priv fn w28_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>,
+               clip: std.sync.Channel<str>) -> ui.Cmds<Msg> {
+    provide {
+        Clipboard.Capture(clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Noop,
+        std.sys.Clock.Fixed,
+        TermHostNoop,
+    } {
+        on(mut state, move msg, mut cmds)
+    }
+    move cmds
+}
+
+priv fn w28_input_win(mut w: ui.Scene<Msg>, win_id: WinId, mut s: RoomView, ev: ui.Input, clip: std.sync.Channel<str>) {
+    w.input_with(mut s, ev, |st, mut v| { w28_draw_win(win_id, st, mut v) }) { mut st, move msg, move cmds =>
+        w28_on(mut st, move msg, move cmds, clip)
+    }
+}
+
+priv fn w28_dispatch(mut s: RoomView, move msg: Msg, clip: std.sync.Channel<str>) {
+    let cmds = ui.Cmds.new<Msg>()
+    let _ = w28_on(mut s, move msg, move cmds, clip)
+}
+
+priv fn w28_term_dispatch(mut s: RoomView, move msg: Msg,
+                          host: std.sync.Mutex<ScriptedTermState>, clip: std.sync.Channel<str>) {
+    let cmds = ui.Cmds.new<Msg>()
+    provide {
+        Clipboard.Capture(clip),
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Noop,
+        std.sys.Clock.Fixed,
+        ScriptedTermHost(host),
+    } {
+        on(mut s, move msg, mut cmds)
+    }
+}
+
+priv fn w28_room(msg_count: u64) -> RoomView {
+    let msgs = Vec.new<kea.Message>()
+    for i in 1..=msg_count {
+        msgs.push(kea.Message {
+            seq: i,
+            sender: if i % 2 == 0 { "me" } else { "finch" },
+            author: if i % 2 == 0 { "local" } else { "finch" },
+            ms: i * 1000,
+            body: "Demo message $i for Blood 0.0.28 wheel easing verification.",
+        })
+    }
+    let room = kea.Room {
+        id: "h", name: "orchard", visibility: "public", hub: true, group: .Some("orchard"),
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: move msgs,
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.nav.update([
+        kea.Channel { id: "h", name: .Some("orchard"), visibility: "public", group: .Some("orchard"), hub: true },
+        kea.Channel { id: "p", name: .Some("orchard/pears"), visibility: "public", group: .Some("orchard") },
+        kea.Channel { id: "a", name: .Some("orchard/apples"), visibility: "public", group: .Some("orchard") },
+        kea.Channel { id: "b", name: .Some("orchard/berries"), visibility: "public", group: .Some("orchard") },
+        kea.Channel { id: "c", name: .Some("orchard/cherries"), visibility: "public", group: .Some("orchard") },
+        kea.Channel { id: "d", name: .Some("orchard/figs"), visibility: "public", group: .Some("orchard") },
+        kea.Channel { id: "e", name: .Some("orchard/plums"), visibility: "public", group: .Some("orchard") },
+    ], "h")
+    d.live.seed([
+        kea.Session { id: "s1", handle: .Some("finch"), driver: "pi", status: "running", channel: .Some("h") },
+        kea.Session { id: "s2", handle: .Some("wren"), driver: "pi", status: "idle", channel: .Some("h") },
+        kea.Session { id: "s3", handle: .Some("robin"), driver: "pi", status: "idle", channel: .Some("h") },
+        kea.Session { id: "s4", handle: .Some("lark"), driver: "pi", status: "idle", channel: .Some("h") },
+        kea.Session { id: "s5", handle: .Some("thrush"), driver: "pi", status: "idle", channel: .Some("h") },
+    ], 1)
+    let s = RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 820.0 } }
+    s.layout()
+    move s
+}
+
+priv fn w28_pos(s: RoomView, lh: f32) -> f64 {
+    s.desk.stream.top().to_f64() * lh.to_f64() + s.scroll_px.to_f64()
+}
+
+priv fn w28_tick(mut s: RoomView, ticks: u64, clip: std.sync.Channel<str>) {
+    for _ in 0..ticks {
+        s.now += 16_000_000
+        w28_dispatch(mut s, .ScrollTick, clip)
+    }
+}
+
+test "wheel_028: discrete Linux 120pt notch eases smoothly via WheelEase to ~2.2 lines, retargets, and cancels cleanly" {
+    let s = w28_room(50)
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    w28_paint_win(mut w, .Main, s, mut sh)
+
+    let lh = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+    let bottom = s.desk.stream.bottom()
+    assert bottom > 15
+    let start_pos = bottom.to_f64() * lh.to_f64()
+
+    // 1. Single discrete Linux notch (dy = -120.0, precise = false) starts a Chromium WheelEase
+    // targeting -48.0 pt (~2.18 lines at 22pt line_h), NOT 120 pt (5.5+ lines).
+    s.now = 1_000_000_000
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert s.scroll_animating()
+    assert !s.scroll_ease.done()
+    let after_input = w28_pos(s, lh)
+    assert after_input < start_pos && after_input > start_pos - 10.0
+
+    // Step through 16ms frames: position advances monotonically without overshoot and lands at start_pos - 48.0
+    let prev = after_input
+    for _ in 0..20u64 {
+        s.now += 16_000_000
+        w28_dispatch(mut s, .ScrollTick, clip)
+        let cur = w28_pos(s, lh)
+        assert cur <= prev + 0.01
+        assert cur >= start_pos - 48.05
+        prev = cur
+    }
+    assert !s.scroll_animating()
+    assert s.scroll_ease.done()
+    let landed = w28_pos(s, lh)
+    assert std.f64.abs(landed - (start_pos - 48.0)) < 0.25
+    let moved_lines = (start_pos - landed) / lh.to_f64()
+    assert moved_lines > 1.8 && moved_lines < 2.6
+
+    // 2. Rapid second notch mid-flight retargets smoothly to an additional -48.0 pt (-96.0 pt total)
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    w28_tick(mut s, 3, clip)
+    assert !s.scroll_ease.done()
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert !s.scroll_ease.done()
+    w28_tick(mut s, 25, clip)
+    assert !s.scroll_animating()
+    assert std.f64.abs(w28_pos(s, lh) - (start_pos - 144.0)) < 0.25
+
+    // 3. .Tail cancels active WheelEase cleanly with no jump-back on later ticks
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert s.scroll_animating()
+    w28_dispatch(mut s, .Tail, clip)
+    assert !s.scroll_animating()
+    assert s.scroll_ease.done()
+    assert s.desk.stream.top() == s.desk.stream.bottom()
+    w28_tick(mut s, 5, clip)
+    assert s.desk.stream.top() == s.desk.stream.bottom() && s.scroll_px == 0.0
+
+    // 4. Manual key (k / PageUp) cancels active WheelEase cleanly
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert !s.scroll_ease.done()
+    w28_dispatch(mut s, .Key(tui.KeyEvent { code: 'k' }), clip)
+    assert s.scroll_ease.done() && !s.scroll_animating()
+    let top_after_k = s.desk.stream.top()
+    w28_tick(mut s, 5, clip)
+    assert s.desk.stream.top() == top_after_k && s.scroll_px == 0.0
+
+    // 5. Room switch cancels active WheelEase cleanly via layout()
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert !s.scroll_ease.done()
+    s.desk.refresh(kea.Room {
+        id: "p", name: "pears", visibility: "public",
+        messages: [kea.Message { seq: 1, sender: "me", author: "local", ms: 1, body: "Other room" }],
+    })
+    s.layout()
+    assert s.scroll_ease.done() && !s.scroll_animating()
+}
+
+test "wheel_028: Snap mode, Reduced motion, precision touchpad 1:1, and precise swipe cancelling WheelEase" {
+    let s = w28_room(50)
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    w28_paint_win(mut w, .Main, s, mut sh)
+
+    let lh = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+    let bottom = s.desk.stream.bottom()
+
+    // 1. Precision touchpad (dy = -18.0, precise = true) stays 1:1 unscaled without WheelEase
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -18.0, precise: true }, clip)
+    assert s.scroll_ease.done()
+    assert s.desk.stream.top() == bottom - 1
+    assert std.f32.abs(s.scroll_px - (lh - 18.0f32)) < 0.05f32
+
+    // 2. Precise swipe mid-WheelEase cancels the ease cleanly with no jump-back
+    w28_dispatch(mut s, .Tail, clip)
+    s.now = 2_000_000_000
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert !s.scroll_ease.done()
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -18.0, precise: true }, clip)
+    assert s.scroll_ease.done()
+
+    // 3. Reduced motion with smooth_scroll still eases discrete notches via WheelEase
+    w28_dispatch(mut s, .Tail, clip)
+    w28_dispatch(mut s, .SetMotion(.Reduced), clip)
+    let start_pos = bottom.to_f64() * lh.to_f64()
+    s.now = 3_000_000_000
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert s.scroll_animating() && !s.scroll_ease.done()
+    w28_tick(mut s, 20, clip)
+    assert !s.scroll_animating()
+    assert std.f64.abs(w28_pos(s, lh) - (start_pos - 48.0)) < 0.25
+
+    // 4. Snap mode (!smooth_scroll or motion == .Instant) jumps 2 lines immediately with zero animation
+    w28_dispatch(mut s, .Tail, clip)
+    w28_dispatch(mut s, .SetMotion(.Instant), clip)
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: -120.0, precise: false }, clip)
+    assert !s.scroll_animating() && s.scroll_ease.done()
+    assert s.desk.stream.top() == bottom - 2
+    assert s.scroll_px == 0.0
+}
+
+test "wheel_028: discrete 120pt notch advances 1 item in Channels/Context list, 2 lines in File Peek/Diff/REPL, and eases Pinned Room" {
+    let s = w28_room(45)
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    w28_paint_win(mut w, .Main, s, mut sh)
+    assert s.left && s.context
+
+    // 1. Channels sidebar (left pane, x = 80): 120pt discrete notch advances 1 item, NOT 5
+    s.desk.nav.cursor = 0
+    s.wheel = 0.0
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 80.0, y: 240.0, dy: 120.0, precise: false }, clip)
+    assert s.desk.nav.cursor == 1
+
+    // 2. Context agents list (right pane, x = 1180): 120pt discrete notch advances 1 item
+    s.desk.ctx.cursor = 0
+    s.wheel = 0.0
+    w28_dispatch(mut s, .WheelAt(120.0, 1180.0, false), clip)
+    assert s.desk.ctx.cursor == 1
+
+    // 3. Context history reader uses content scaling (0.40 -> 2 lines per 120pt notch)
+    let hist_out = ""
+    for i in 1..=80u64 { hist_out.push("history line $i
+") }
+    let .Some(sel_idx) = s.desk.live.find_agent(s.desk.ctx.agent_id) else { assert false; return }
+    s.desk.live.agents[sel_idx].items = [
+        kea.ActivityItem { call_id: "c1", tool_name: "repl", summary: "Demo eval", output: move hist_out },
+    ]
+    s.desk.ctx.in_history = true
+    s.desk.ctx.expanded = "c1"
+    s.desk.ctx.reader.following = false
+    s.layout()
+    assert s.desk.ctx.reader.max_offset > 10
+    s.desk.ctx.reader.offset = 0
+    s.wheel = 0.0
+    w28_dispatch(mut s, .WheelAt(120.0, 1180.0, false), clip)
+    assert s.desk.ctx.reader.offset == 2
+    s.desk.ctx.in_history = false
+
+    // 3b. REPL scroll uses content scaling (0.40 -> 2 lines per 120pt notch)
+    s.desk.mode = .Repl
+    s.desk.repl.target = .Some(kea.ReplTarget { room: "h", epoch: "e1", cwd: "/workspace/demo", guest: .Monty })
+    let repl_out = ""
+    for i in 1..=80u64 { repl_out.push("repl line $i
+") }
+    s.desk.repl.history = [
+        kea.ReplEntry { code: "range(80)", reply: .Some(kea.ReplReply { text: move repl_out, is_error: false }) },
+    ]
+    s.desk.repl.scroll = 0
+    s.wheel = 0.0
+    s.layout()
+    assert s.desk.repl.max_scroll > 10
+    w28_dispatch(mut s, .WheelAt(120.0, 640.0, false), clip)
+    assert s.desk.repl.scroll == 2
+    s.desk.mode = .Read
+
+    // 4. Inline File Peek (content scaling 0.40 -> 2 lines per 120pt notch, not 5+)
+    let code_lines = Vec.new<str>()
+    for i in 1..=80u64 { code_lines.push("let demo_line_$i = $i") }
+    let _ = s.desk.peek.open_target(kea.FileTarget {
+        path: "/workspace/demo/sample.blood", label: "sample.blood:L1", start_line: 1, end_line: 1,
+    })
+    s.desk.peek.loading = false
+    s.desk.peek.lines = move code_lines
+    s.desk.peek.scroll = 0
+    s.desk.peek.floating = true
+    s.desk.peek.focused = true
+    s.wheel = 0.0
+    s.layout()
+    w28_paint_win(mut w, .Main, s, mut sh)
+    w28_input_win(mut w, .Main, mut s, .Wheel { x: 640.0, y: 360.0, dy: 120.0, precise: false }, clip)
+    assert s.desk.peek.scroll == 2
+
+    // 5. Popout File Peek window (PeekWinWheel): 120pt discrete notch -> 2 lines
+    s.popout_peek = true
+    s.desk.peek.floating = false
+    s.desk.peek.scroll = 0
+    s.peek_win_wheel = 0.0
+    w28_dispatch(mut s, .PeekWinWheel(120.0, false), clip)
+    assert s.desk.peek.scroll == 2
+    s.popout_peek = false
+    s.desk.peek.close()
+
+    // 6. Popout Diff window (DiffWinWheel): 120pt discrete notch -> 2 lines
+    let diff_lines = Vec.new<str>()
+    for i in 1..=60u64 { diff_lines.push("+ demo diff line $i") }
+    s.popout_diff = .Some(PopoutDiff { title: "demo.diff", lines: move diff_lines, scroll: 0, page: 20 })
+    w28_dispatch(mut s, .DiffWinWheel(120.0, false), clip)
+    let .Some(diff_after) = s.popout_diff else { assert false; return }
+    assert diff_after.scroll == 2
+    s.popout_diff = .None
+
+    // 7. Pinned room popout (PinnedRoomWheel): eases smoothly via WheelEase to ~2.2 lines, Tail cancels
+    let pr_msgs = Vec.new<kea.Message>()
+    for i in 1..=45u64 {
+        pr_msgs.push(kea.Message { seq: i, sender: "me", author: "local", ms: i * 1000, body: "Pinned line $i" })
+    }
+    s.pinned_rooms.push(PinnedRoom {
+        slot: 1,
+        channel_id: "p",
+        title_fallback: "pears",
+        room: .Some(kea.Room { id: "p", name: "pears", visibility: "public", messages: move pr_msgs }),
+    })
+    s.layout()
+    let lh = provide { GuiScale.Configured(s.font_size, s.prefs.density, s.prefs.motion) } { line_h() }
+    let pr_bottom = s.pinned_rooms[0].stream.bottom()
+    assert pr_bottom > 10
+    let pr_start = pr_bottom.to_f64() * lh.to_f64()
+    s.now = 4_000_000_000
+    w28_dispatch(mut s, .PinnedRoomWheel(1, -120.0, false), clip)
+    assert s.scroll_animating() && !s.pinned_rooms[0].scroll_ease.done()
+    w28_tick(mut s, 20, clip)
+    assert !s.scroll_animating() && s.pinned_rooms[0].scroll_ease.done()
+    let pr_landed = s.pinned_rooms[0].stream.top().to_f64() * lh.to_f64() + s.pinned_rooms[0].scroll_px.to_f64()
+    assert std.f64.abs(pr_landed - (pr_start - 48.0)) < 0.25
+
+    w28_dispatch(mut s, .PinnedRoomWheel(1, -120.0, false), clip)
+    assert !s.pinned_rooms[0].scroll_ease.done()
+    w28_dispatch(mut s, .PinnedRoomTail(1), clip)
+    assert s.pinned_rooms[0].scroll_ease.done() && s.pinned_rooms[0].stream.top() == pr_bottom
+}
+
+test "wheel_028: embedded terminal discrete 120pt notch scrolls 3 lines (not 8-10) and precise stays 1:1; MAX_CACHED_IMAGES == 192" {
+    assert MAX_CACHED_IMAGES == 192
+
+    let st = ScriptedTermState {}
+    let host = std.sync.Mutex.new(move st)
+    defer { let _ = std.sync.Mutex.into_inner(move host) }
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    let s = w28_room(10)
+    s.term.open = true
+    s.term.hidden = false
+    s.term.handle = 101
+    s.term.layout = .Horizontal
+
+    w28_term_dispatch(mut s, .TermWheel(-120.0, false), host, clip)
+    assert s.term.snap.display_offset == 3
+    assert host.with { st => st.scrolls.len() == 1 && st.scrolls[0].1 == 3 }
+
+    // Precision touchpad (-18.0 pt, precise = true): 1:1 unscaled -> 18.0 / 15.4 = 1 line
+    s.term.wheel = 0.0
+    w28_term_dispatch(mut s, .TermWheel(-18.0, true), host, clip)
+    assert s.term.snap.display_offset == 4
+    assert host.with { st => st.scrolls.len() == 2 && st.scrolls[1].1 == 1 }
+}
