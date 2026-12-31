@@ -207,14 +207,15 @@ priv fn draw_config_skills(mut v: tui.View<Intent>, d: Desk, width: u64, mut foc
         let bg = if sel { highlight() } else { base() }
         let check = if entry.conflict { "⚠" } else if entry.effective_enabled { "✓" } else { "·" }
         let check_col = if entry.conflict { amber() } else if entry.effective_enabled { mint() } else { soft() }
-        let orig = skill_origin_label(entry.origin)
+        let orig = skill_badge_label(entry)
+        let orig_col = if entry.conflict { amber() } else if skill_is_mirrored(entry) { sky() } else { soft() }
         let desc = entry.description ?? ""
         let budget = width.saturating_sub(entry.name.str_width() + orig.str_width() + 18)
         let desc_bit = if budget >= 10 && !desc.is_empty() { " — ${make_preview(desc, budget)}" } else { "" }
         v.row(tui.Box { width: .Fill, height: .Fixed(1), background: bg }) { mut v =>
             v.text("$lead[$check] ", tui.TextOptions { foreground: check_col, bold: sel })
             v.text_untrusted("${entry.name}$desc_bit", tui.TextOptions { width: .Fill, foreground: if sel { ink() } else if entry.effective_enabled { ink() } else { soft() }, bold: sel })
-            v.text_untrusted(" $orig  ", tui.TextOptions { foreground: soft() })
+            v.text_untrusted(" $orig  ", tui.TextOptions { foreground: orig_col })
         }
         if sel { focus = v.last_node_index() }
     }

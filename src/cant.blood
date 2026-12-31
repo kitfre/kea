@@ -41,8 +41,33 @@ struct SkillEntry {
     description: Option<str> = .None,
     digest: str = "",
     origin: cant_client.SkillOrigin,
+    all_origins: Vec<cant_client.SkillOrigin> = [],
+    sources: Vec<str> = [],
     conflict: bool = false,
     effective_enabled: bool = true,
+}
+
+fn skill_is_mirrored(entry: SkillEntry) -> bool {
+    !entry.conflict && (entry.sources.len() > 1 || entry.all_origins.len() > 1)
+}
+
+fn skill_badge_label(entry: SkillEntry) -> str {
+    let orig = if entry.all_origins.len() > 1 {
+        let parts = Vec.new<str>()
+        for o in entry.all_origins {
+            let lbl = skill_origin_label(o)
+            if !parts.contains(lbl) { parts.push(move lbl) }
+        }
+        std.text.join(parts, "+")
+    } else {
+        skill_origin_label(entry.origin)
+    }
+    if entry.conflict { return "CONFLICT (withheld) · $orig" }
+    if skill_is_mirrored(entry) {
+        let n = std.num.max(entry.sources.len(), entry.all_origins.len())
+        return "$orig · mirrored ($n)"
+    }
+    move orig
 }
 
 struct SkillDoc {

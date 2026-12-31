@@ -466,13 +466,14 @@ priv fn draw_config_skills_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, hei
             let sel = pos == cur
             let check = if entry.conflict { "⚠" } else if entry.effective_enabled { "✓" } else { "·" }
             let check_col = if entry.conflict { c.amber } else if entry.effective_enabled { c.mint } else { c.soft }
-            let orig = kea.skill_origin_label(entry.origin)
+            let orig = kea.skill_badge_label(entry)
+            let orig_col = if entry.conflict { c.amber } else if kea.skill_is_mirrored(entry) { c.sky } else { c.soft }
             list_row(mut v, "skill$pos", sel, 28.0, c) { mut v =>
                 label(mut v, "chk", "[$check]", check_col, 13.0, FONT_BOLD)
                 label(mut v, "name", entry.name, if sel || entry.effective_enabled { c.ink } else { c.soft }, 13.0,
                     if sel { FONT_BOLD } else { FONT_REGULAR })
                 label(mut v, "desc", entry.description ?? "", c.soft, 12.0, FONT_REGULAR, .Fill)
-                badge(mut v, "orig", orig, c.soft, c.base)
+                badge(mut v, "orig", orig, orig_col, c.base)
             }
             v.on_click(.Skill(pos))
         }

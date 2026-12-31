@@ -288,6 +288,7 @@ test "Kea registers Project and Board tools under their exact guest paths" {
     let attach = envelope.field("request")?
     assert attach.field("type")?.as_str()? == "attach_adapter" && attach.field("rotation_policy_v1")?.as_bool()?
     assert attach.field("guest_policy_v1")?.as_bool()? && attach.field("private_room_aware")?.as_bool()?
+    assert attach.field("workbench_skills")?.decode<Vec<str>>()? == workbench_skills()
     let capabilities = attach.field("capabilities")?.decode<Vec<std.json.Value>>()?
     let names = Vec.new<str>()
     for tool in capabilities {

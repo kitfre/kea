@@ -991,6 +991,15 @@ test "config menu manages room settings, multiline prompts, skills toggle/read, 
         assert j.field("type")?.as_str()? == "skills"
         assert j.field("request")?.field("action")?.as_str()? == "list"
         assert j.field("request")?.field("scope")?.field("room")?.as_str()? == "ch-7"
+
+        // Decode all_origins + sources and verify mirrored vs conflict badge labels.
+        let mirrored_json = r#"{"name":"kea-ui","description":"UI control","digest":"abc","origin":{"kind":"workbench"},"all_origins":[{"kind":"workbench"},{"kind":"shared_repo"}],"sources":["workbench:kea-ui","/workspace/demo/.agents/skills/kea-ui/SKILL.md"],"conflict":false,"effective_enabled":true}"#
+        let mirrored = std.json.decode<SkillEntry>(mirrored_json)?
+        assert skill_is_mirrored(mirrored) && skill_badge_label(mirrored) == "workbench+repo · mirrored (2)"
+
+        let conflict_json = r#"{"name":"kea-ui","description":"Shadowed","digest":"def","origin":{"kind":"shared_repo"},"all_origins":[{"kind":"shared_repo"}],"sources":["/workspace/demo/.agents/skills/kea-ui/SKILL.md"],"conflict":true,"effective_enabled":false}"#
+        let conflicted = std.json.decode<SkillEntry>(conflict_json)?
+        assert !skill_is_mirrored(conflicted) && skill_badge_label(conflicted) == "CONFLICT (withheld) · repo"
     }
 }
 
