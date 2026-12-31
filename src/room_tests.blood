@@ -425,6 +425,31 @@ test "unified Ctrl+X and x interrupt drafts, queued messages, and active turns w
     }
 }
 
+test "Live.record_sent ignores unmanaged queued deliveries and tracks only managed turns" {
+    let live = Live {}
+    let _ = live.upsert_session(Session { id: "s1", status: "running", channel: .Some("ch-7"), handle: .Some("steward") }, 1)
+
+    // Unmanaged peer mailbox delivery ("queued") must never stack ghost queued entries.
+    let unmanaged = Sent {
+        message: .Some(Message { seq: 11, author: "you", sender: "kea-you", body: "hello", ms: 0 }),
+        deliveries: [DeliveryReport { peer: "cli", handle: "notifier", status: "queued" }],
+    }
+    assert !live.record_sent("ch-7", "hello", unmanaged)
+    assert !live.has_queued("ch-7")
+
+    // Mixed deliveries keep only the managed pending target.
+    let mixed = Sent {
+        message: .Some(Message { seq: 12, author: "you", sender: "kea-you", body: "follow up", ms: 0 }),
+        deliveries: [
+            DeliveryReport { peer: "cli", handle: "notifier", status: "queued" },
+            DeliveryReport { peer: "s1", handle: "steward", status: "enqueued" },
+        ],
+    }
+    assert live.record_sent("ch-7", "follow up", mixed)
+    assert live.queued.len() == 1
+    assert live.queued[0].targets.len() == 1 && live.queued[0].targets[0].session == "s1" && live.queued[0].targets[0].handle == "steward"
+}
+
 test "unscoped channel_updated counts distinct foreign messages once and ignores self-posts" {
     let d = Desk.new(.Some(fixture(1)))
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")

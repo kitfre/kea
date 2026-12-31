@@ -581,7 +581,10 @@ fn Live.record_sent(mut live: Live, channel: str, body: str, sent: Sent) -> bool
         let agent_status = if live.find_agent(rep.peer) is .Some(i) {
             live.agents[i].session.status.clone()
         } else { "" }
-        let is_queued = rep.status == "enqueued" || rep.status == "queued" || rep.status == "deferred"
+        // Cant's "queued" status is strictly UnmanagedDelivery::Queued (an idle
+        // unmanaged peer's unread pull-mailbox, e.g. a one-shot CLI notifier).
+        // Only managed turn statuses represent pending agent turns.
+        let is_queued = rep.status == "enqueued" || rep.status == "deferred"
             || (rep.status == "persisted" && (busy_status(agent_status) || agent_status == "hibernated"))
         if is_queued {
             let handle = if !rep.handle.trim().is_empty() {
