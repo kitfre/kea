@@ -6,28 +6,9 @@ cron: "0 8 * * 2,4"
 timezone: America/Los_Angeles
 skip_if_unchanged: false
 post_on: findings
-preflight_cmd: |-
-  python3 -c 'import json, re, subprocess, sys, datetime
-  pin = re.search(r"toolchain:\s*\"([^\"]+)\"", open("workspace.blood").read())
-  if not pin: sys.exit(1)
-  cur = pin.group(1)
-  raw = subprocess.check_output(["gh", "release", "list", "-R", "anomalyco/blood", "--limit", "5", "--json", "tagName,publishedAt,isDraft,isPrerelease"]).decode()
-  rels = [r for r in json.loads(raw) if not r.get("isDraft") and not r.get("isPrerelease")]
-  if not rels: sys.exit(1)
-  latest = rels[0]["tagName"].lstrip("v")
-  pub = datetime.datetime.fromisoformat(rels[0]["publishedAt"].replace("Z", "+00:00"))
-  age_h = (datetime.datetime.now(datetime.timezone.utc) - pub).total_seconds() / 3600.0
-  if latest == cur:
-      print(f"up to date: Blood {cur}")
-      sys.exit(1)
-  if age_h < 12.0:
-      print(f"soaking: Blood {latest} is {age_h:.1f}h old (< 12h)")
-      sys.exit(1)
-  print(f"upgrade ready: Blood {cur} -> {latest} ({age_h:.1f}h old)")
-  sys.exit(0)'
 ---
 
-Upgrade this Blood workspace (`workspace.blood` and `extensions/workspace.blood`) to the latest stable Blood release reported by the preflight check:
+Upgrade this Blood workspace (`workspace.blood` and `extensions/workspace.blood`) to the target Blood release reported in the observed preflight `facts` (`facts.target`, falling back to the latest settled stable release from `gh release list -R anomalyco/blood --limit 5` if `facts` are absent):
 
 1. Install the target Blood toolchain with `blood toolchain install <version>` if not already present, without changing the host's `blood toolchain default`. Use `BLOOD_TOOLCHAIN=<version>` for all Blood commands in this slot.
 2. Read the release's `UPGRADE.md` (and `api-diff.txt` if present) under `~/.blood/toolchains/v<version>/share/migrations/`.
