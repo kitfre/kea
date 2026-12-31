@@ -960,6 +960,14 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
             let poll_at = std.sys.Clock.now() + 50_000_000
             if wake_at == 0 || poll_at < wake_at { wake_at = poll_at }
         }
+        if d.runner.auto_refresh_active() {
+            if d.runner.tick_refresh(mut runtime, screen.rt.cols, screen.rt.rows, std.sys.Clock.now()) {
+                d.runner.flush_rpcs(cmd_ch)
+                screen.rt.mark_dirty()
+            }
+            let ext_at = d.runner.next_refresh_at()
+            if ext_at != 0 && (wake_at == 0 || ext_at < wake_at) { wake_at = ext_at }
+        }
         if screen.rt.is_dirty() {
             if d.runner.phase is .Ready {
                 let size = d.runner.layout(screen.rt.cols, screen.rt.rows).viewport

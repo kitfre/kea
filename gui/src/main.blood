@@ -318,6 +318,14 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
                 s.desk.runner.resize(mut runtime, size)
                 dirty = true
             }
+            if s.desk.runner.auto_refresh_active() {
+                if s.desk.runner.tick_refresh(mut runtime, s.desk.cols, s.desk.rows, s.now) {
+                    s.desk.runner.flush_rpcs(commands)
+                    dirty = true
+                }
+                let ext_at = s.desk.runner.next_refresh_at()
+                if ext_at != 0 { service_at = min_deadline(service_at, ext_at) }
+            }
         }
         s.desk.observe_compaction(mut runtime)
         if s.desk.mode is .Usage {

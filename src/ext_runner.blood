@@ -6,6 +6,8 @@ enum ExternalAction { Next, Reset }
 @derive(Copy)
 enum ExtPhase { Closed, Loading, Ready, Failed }
 
+pub const EXT_REFRESH_NS: u64 = 3_000_000_000
+
 struct ExtRunner {
     phase: ExtPhase = .Closed,
     policy: bool = false,
@@ -18,6 +20,35 @@ struct ExtRunner {
     queued: Vec<kea_ext.LocalRpcCall> = [],
     pending_rpcs: u64 = 0,
     viewport: kea_ext.Viewport = kea_ext.Viewport { columns: 0, rows: 0 },
+    refresh_at: u64 = 0,
+}
+
+pub fn ExtRunner.auto_refresh_active(r: ExtRunner) -> bool {
+    r.phase is .Ready && r.panel.is_some()
+}
+
+pub fn ExtRunner.next_refresh_at(r: ExtRunner) -> u64 {
+    if r.auto_refresh_active() { r.refresh_at } else { 0u64 }
+}
+
+// Periodically dispatch event::refresh for interactive panel-view extensions
+// without piling up overlapping local RPCs.
+pub fn ExtRunner.tick_refresh(mut r: ExtRunner, mut runtime: ExtensionRuntime,
+                              cols: u16, rows: u16, now: u64) -> bool needs { kea_host.Wasm } {
+    if !r.auto_refresh_active() {
+        r.refresh_at = 0
+        return false
+    }
+    if r.refresh_at == 0 {
+        r.refresh_at = now + EXT_REFRESH_NS
+        return false
+    }
+    if now < r.refresh_at { return false }
+    r.refresh_at = now + EXT_REFRESH_NS
+    if r.pending_rpcs > 0 || !r.queued.is_empty() { return false }
+    let size = r.layout(cols, rows).viewport
+    r.dispatch(mut runtime, .Refresh, size)
+    true
 }
 
 fn ExtRunner.close(mut r: ExtRunner) {

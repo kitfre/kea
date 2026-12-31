@@ -405,3 +405,72 @@ test "local RPC grants require exact names and absolute paths and survive prefer
         assert loader.loads.try_recv() is .Ok(job) && job.local_rpc && d.runner.socket == .Some("/tmp/demo.sock")
     }
 }
+
+test "interactive panel-view extensions auto-refresh on schedule without piling up RPCs" {
+    provide { std.sys.SystemFs, kea_host.Wasm } {
+        let wasm_path = std.path.join(extension_fixture_root()?, "extensions/counter.wasm")
+        let wasm = std.sys.Fs.read_regular_bounded_nofollow(wasm_path, 4_194_304)?
+        let runtime = ExtensionRuntime { plugin: .None }
+        defer ExtensionRuntime.close(move runtime)
+        let plugin = kea_host.load(wasm.view_of(), kea_host.Grants { notices: true })?
+        runtime.set_external(.Some(move plugin))
+
+        let d = Desk.new(.Some(fixture(1)))
+        // Closed and non-panel runners never arm auto-refresh.
+        assert !d.runner.auto_refresh_active() && d.runner.next_refresh_at() == 0
+        assert !d.runner.tick_refresh(mut runtime, 100, 30, 1_000_000_000)
+
+        d.runner = ExtRunner { phase: .Ready, text: "Count: 0" }
+        assert !d.runner.auto_refresh_active() && d.runner.next_refresh_at() == 0
+        assert !d.runner.tick_refresh(mut runtime, 100, 30, 1_000_000_000)
+
+        // Interactive panel-view arms without double-firing at t0.
+        let panel = kea_ext.PanelView { title: "Live Panel", subtitle: "Overview", lines: [], footer: "", can_back: false }
+        d.runner = ExtRunner {
+            ticket: 1,
+            phase: .Ready,
+            socket: .Some("/tmp/demo.sock"),
+            panel: .Some(panel.clone()),
+        }
+        let t0 = 10_000_000_000u64
+        assert d.runner.auto_refresh_active()
+        assert !d.runner.tick_refresh(mut runtime, 100, 30, t0)
+        assert d.runner.next_refresh_at() == t0 + EXT_REFRESH_NS && d.runner.text.is_empty()
+
+        // Before deadline: no dispatch.
+        assert !d.runner.tick_refresh(mut runtime, 100, 30, t0 + EXT_REFRESH_NS - 1)
+        assert d.runner.text.is_empty()
+
+        // At deadline: dispatches .Refresh through Wasmtime and advances deadline.
+        let t1 = t0 + EXT_REFRESH_NS
+        assert d.runner.tick_refresh(mut runtime, 100, 30, t1)
+        assert d.runner.text == "Count: 0" && d.runner.viewport.columns > 0
+        assert d.runner.refresh_at == t1 + EXT_REFRESH_NS
+
+        // Re-attach panel to test RPC backpressure guards (queued and in-flight).
+        d.runner.panel = .Some(panel.clone())
+        d.runner.text = ""
+        d.runner.queued.push(kea_ext.LocalRpcCall { id: 1u64, method: .Get, path: "/health" })
+        let t2 = t1 + EXT_REFRESH_NS
+        assert !d.runner.tick_refresh(mut runtime, 100, 30, t2)
+        assert d.runner.text.is_empty() && d.runner.next_refresh_at() == t2 + EXT_REFRESH_NS
+
+        let cmds = std.sync.Channel.unbounded<Command>()
+        defer std.sync.Channel.release(move cmds)
+        d.runner.flush_rpcs(cmds)
+        assert d.runner.queued.is_empty() && d.runner.pending_rpcs == 1
+        let t3 = t2 + EXT_REFRESH_NS
+        assert !d.runner.tick_refresh(mut runtime, 100, 30, t3)
+        assert d.runner.text.is_empty() && d.runner.next_refresh_at() == t3 + EXT_REFRESH_NS
+
+        // Once RPC completes, the next due tick refreshes cleanly.
+        d.runner.pending_rpcs = 0
+        let t4 = t3 + EXT_REFRESH_NS
+        assert d.runner.tick_refresh(mut runtime, 100, 30, t4)
+        assert d.runner.text == "Count: 0"
+
+        // Closing resets refresh state cleanly.
+        d.runner.close()
+        assert !d.runner.auto_refresh_active() && d.runner.next_refresh_at() == 0
+    }
+}
