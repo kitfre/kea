@@ -317,6 +317,17 @@ fn RoomView.pulsing(s: RoomView) -> bool {
     false
 }
 
+// Exact pixel height occupied by the inline agent cards in `activity(...)`.
+// Must stay in sync with `agent_card`'s outer `height + 6.0` so the stream
+// viewport never over-allocates rows and clips the latest message underneath.
+fn activity_px(activity: u64) -> f32 needs { GuiScale } {
+    if activity == 0 { return 0.0 }
+    let lh = line_h()
+    if activity == 1 { return lh + 16.0 }
+    let panes = activity / kea.PANE_ROWS
+    panes.to_f32() * (4.0 * lh + 18.0)
+}
+
 fn activity(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let count = 0u64

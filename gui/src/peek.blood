@@ -49,12 +49,15 @@ fn peek_layout(mut s: RoomView) needs { GuiScale } {
             s.input_rows = std.num.min(draft, std.num.clamp(rows.to_u64() / 4, 1u64, 6u64))
             let search = kea.search_panel_height(s.desk)
             let queued = s.desk.live.has_queued(s.desk.id())
-            let fixed = HEADER + 20.0 + 56.0 + (if queued { line_h() } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
-            let stream_rows = std.num.max(1.0f32, (s.size.h - fixed) / line_h()).to_u64().saturating_sub(search + s.input_rows)
+            let lh = line_h()
+            let fixed = std.num.max(HEADER, lh + 24.0) + 20.0 + 32.0 + footer_bar_h() + (if queued { lh } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
+            let avail = s.size.h - fixed - (search + s.input_rows).to_f32() * lh
+            let rows_avail = std.num.max(1.0f32, avail / lh).to_u64()
             s.agents = s.desk.chat_agents(s.desk.id(), s.now)
-            s.activity = s.desk.activity_height(stream_rows, cells, s.agents.len())
+            s.activity = s.desk.activity_height(rows_avail, cells, s.agents.len())
+            let stream_rows = std.num.max(1.0f32, (avail - activity_px(s.activity)) / lh).to_u64()
             let session = s.desk.local_session.clone()
-            s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, stream_rows.saturating_sub(s.activity)), session)
+            s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), stream_rows, session)
             s.desk.stream.pick_view(0, 0, cells)
         }
     } else {

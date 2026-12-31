@@ -301,6 +301,61 @@ test "activity strip, queued target, compact fallback and search hit jump" {
     assert s.desk.mode is .Read && s.desk.status == "Jumped to #2"
 }
 
+priv fn find_id_rect(w: ui.Scene<Msg>, target: ui.Id) -> Option<ui.Rect> {
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        if decl.id[i] == target { return .Some(w.slab.shown.presented[i]) }
+    }
+    .None
+}
+
+test "slim window inline agent cards account for card chrome and never clip latest message" {
+    let s = demo()
+    // Slim window where context sidebar is hidden and inline agent cards sit above compose.
+    s.size = ui.Size { w: 620.0, h: 600.0 }
+    if s.desk.room is .Some(cur) {
+        let room = cur.clone()
+        let msgs = Vec.new<kea.Message>()
+        for i in 1u64..=30u64 {
+            msgs.push(kea.Message { seq: i, sender: "bee", author: "bee", body: "Message line $i", ms: i * 1000 })
+        }
+        room.messages = move msgs
+        s.desk.room = .Some(move room)
+    }
+    s.desk.live.replies.clear()
+    s.desk.live.agents[0].activity = "Working on task"
+    let w = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    assert !s.context && s.activity == 4
+    let .Some(latest_i) = find(w, "Message line 30") else { assert false; return }
+    let center_id = ui.key("kea").child("workspace").child("center")
+    let .Some(timeline_r) = find_id_rect(w, center_id.child("timeline")) else { assert false; return }
+    let .Some(card_r) = find_id_rect(w, center_id.child("bee")) else { assert false; return }
+    let latest_r = w.slab.shown.presented[latest_i]
+    // Latest message row must stay strictly inside the timeline box and above the agent card.
+    assert latest_r.y + latest_r.h <= timeline_r.y + timeline_r.h + 0.5
+    assert latest_r.y + latest_r.h <= card_r.y + 0.5
+
+    // Two active agents in a tall slim window (2 full cards -> 36px card chrome) also never clip latest message.
+    s.size = ui.Size { w: 620.0, h: 740.0 }
+    s.desk.live.seed([
+        kea.Session { id: "bee", handle: .Some("bee"), status: "running", channel: .Some("h") },
+        kea.Session { id: "ant", handle: .Some("ant"), status: "running", channel: .Some("h") },
+    ], 2)
+    s.desk.live.agents[0].activity = "Working on task"
+    s.desk.live.agents[1].activity = "Second agent"
+    let w2 = ui.Scene.open<Msg>(1024, s.size.w, s.size.h)
+    start(mut w2, mut s, mut sh)
+    assert !s.context && s.activity == 8
+    let .Some(latest2_i) = find(w2, "Message line 30") else { assert false; return }
+    let .Some(timeline2_r) = find_id_rect(w2, center_id.child("timeline")) else { assert false; return }
+    let .Some(card2_r) = find_id_rect(w2, center_id.child("bee")) else { assert false; return }
+    let latest2_r = w2.slab.shown.presented[latest2_i]
+    assert latest2_r.y + latest2_r.h <= timeline2_r.y + timeline2_r.h + 0.5
+    assert latest2_r.y + latest2_r.h <= card2_r.y + 0.5
+}
+
 test "agent history and spawn popup keep keyboard focus including after pointer actions" {
     let s = demo()
     s.desk.live.agents[0].items.push(kea.ActivityItem { summary: "Count pears", code: "pears()", output: "four", ms: 1 })

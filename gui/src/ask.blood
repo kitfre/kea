@@ -82,10 +82,12 @@ fn ask_layout(mut s: RoomView) needs { GuiScale } {
         let border_chrome = if floating { 4.0f32 } else { 0.0f32 }
         let fixed = header_h + 20.0 + compose_chrome + footer_h + border_chrome
             + (if queued { lh } else { 0.0 }) + (if search > 0 { 14.0 } else { 0.0 })
-        let stream_rows = std.num.max(1.0f32, (ph - fixed) / lh).to_u64().saturating_sub(search + s.input_rows)
+        let avail = ph - fixed - (search + s.input_rows).to_f32() * lh
+        let rows_avail = std.num.max(1.0f32, avail / lh).to_u64()
         s.agents = s.desk.chat_agents(s.desk.id(), s.now)
-        s.activity = s.desk.activity_height(stream_rows, cells, s.agents.len())
-        s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), std.num.max(1u64, stream_rows.saturating_sub(s.activity)), session)
+        s.activity = s.desk.activity_height(rows_avail, cells, s.agents.len())
+        let stream_rows = std.num.max(1.0f32, (avail - activity_px(s.activity)) / lh).to_u64()
+        s.desk.layout(std.num.max(1u64, cells.saturating_sub(4)), stream_rows, session)
         s.desk.stream.pick_view(0, 0, cells)
         if s.desk.stream.reading.is_none() || s.desk.stream.top() >= s.desk.stream.bottom() {
             s.reset_main_scroll()
