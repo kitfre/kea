@@ -39,6 +39,18 @@ test "Channels tree preserves exact group case, filters through folds and cycles
     assert !d.nav.folded.contains("ch-7") && d.nav.selected() == "ch-2"
     assert d.key(tui.KeyEvent { code: ']' }) == .Open(3)
     assert d.key(tui.KeyEvent { code: '[' }) == .Open(2)
+    // [/] also cycles channels directly when browsing the Channels list.
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    assert d.mode is .Channels
+    assert d.key(tui.KeyEvent { code: ']' }) == .Open(3)
+    assert d.key(tui.KeyEvent { code: '[' }) == .Open(2)
+    // On Home (no open room), [/] cycles from the highlighted channel.
+    let home = Desk.new()
+    home.nav.update(garden_tree(), "")
+    home.nav.cursor = 2
+    assert home.mode is .Channels && home.nav.selected() == "ch-7"
+    assert home.key(tui.KeyEvent { code: ']' }) == .Open(1)
+    assert home.key(tui.KeyEvent { code: '[' }) == .Open(0)
 }
 
 test "Channels rail renders hub and branches, hits child rows and rolls up live badges only when folded" {

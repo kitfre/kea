@@ -67,6 +67,7 @@ enum Intent {
 struct Place {
     draft: tui.TextInputState,
     reading: Option<Anchor> = .None,
+    reading_live: Option<LiveAnchor> = .None,
     arrivals: Arrivals = Arrivals {},
     status: str = "",
 }
@@ -197,6 +198,7 @@ fn Desk.has_seq(d: Desk, seq: u64) -> bool {
 
 fn Desk.seek_seq(mut d: Desk, seq: u64) {
     d.stream.reading = .Some(Anchor { seq, block: 0, offset: 0 })
+    d.stream.reading_live = .None
 }
 
 pub fn Desk.known_refs(d: Desk) -> KnownRefs {
@@ -240,7 +242,7 @@ fn Desk.layout(mut d: Desk, width: u64, height: u64, session: str = "") {
 fn Desk.prepend_older(mut d: Desk, move page: HistoryPage) -> u64 {
     let .Some(room) = std.mem.replace(mut d.room, .None) else { return 0 }
     if d.stream.reading.is_none() && d.stream.len() > 0 {
-        d.stream.reading = .Some(d.stream.row(d.stream.top()).at)
+        d.stream.pause_at(d.stream.top())
     }
     let first_seq = if room.messages.is_empty() { MAX_U64 } else { room.messages[0].seq }
     let merged = Vec.new<Message>()
@@ -318,13 +320,14 @@ fn Desk.switch_place(mut d: Desk, target: str) {
     let next = d.saved.remove(target) ?? Place { draft: tui.TextInputState.multiline() }
     if d.room is .Some(old) {
         let place = Place {
-            draft: move d.draft, reading: d.stream.reading, arrivals: move d.stream.arrivals, status: move d.status,
+            draft: move d.draft, reading: d.stream.reading, reading_live: move d.stream.reading_live,
+            arrivals: move d.stream.arrivals, status: move d.status,
         }
         d.saved.insert(old.id.clone(), move place)
     }
     d.draft = move next.draft
     d.status = move next.status
-    d.stream = Stream { reading: next.reading, arrivals: move next.arrivals }
+    d.stream = Stream { reading: next.reading, reading_live: move next.reading_live, arrivals: move next.arrivals }
 }
 
 fn Desk.reset_room_panels(mut d: Desk) {
@@ -393,7 +396,7 @@ fn Desk.sent(mut d: Desk) {
     d.draft.clear()
     d.completion_cursor = 0
     if d.mode is .Write { d.mode = .Read }
-    d.stream.reading = .None
+    d.stream.clear_reading()
     d.status = ""
     d.sending = false
 }

@@ -489,6 +489,10 @@ fn Desk.channel_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             if c == 'q' { return .Quit }
             if c == 'r' { return .Reload }
             if c == 'j' || c == 'k' { d.nav.step(c == 'j') }
+            if c == '[' || c == ']' {
+                let anchor = if d.room.is_some() { d.id() } else { d.nav.selected() }
+                return d.nav.adjacent(anchor, c == ']')
+            }
             if c == '/' { d.mode = .Filter }
             if c == 'h' || c == terminal.KEY_LEFT { d.nav.fold(true) }
             if c == 'l' || c == terminal.KEY_RIGHT { d.nav.fold(false) }

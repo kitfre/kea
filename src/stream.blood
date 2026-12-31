@@ -6,6 +6,7 @@ const MAX_U64: u64 = 18_446_744_073_709_551_615
 // Anchor the first visible row to a stable message, not a mutable array index.
 @derive(Copy)
 struct Anchor { seq: u64, block: u64 = 0, offset: u64 = 0, gap: bool = false }
+struct LiveAnchor { session: str, position: Option<cant_client.ReplyPosition> = .None, after_seq: u64 = 0 }
 enum Content { Byline(u64), LiveByline(str), Body(RichLine), Gap }
 struct Row { at: Anchor, content: Content }
 
@@ -65,11 +66,13 @@ struct Stream {
     history: Vec<Row> = [],
     history_blocks: Vec<Block> = [],
     live_rows: Vec<Row> = [], // Provisional replies and gaps depend on the current display order.
+    live_slots: Vec<LiveAnchor> = [], // Maps LIVE_SEQ_BASE + slot -> provisional reply identity.
     order: Vec<RowRef> = [],
     viewer: str = "",
     width: u64 = 0,
     height: u64 = 1,
     reading: Option<Anchor> = .None,
+    reading_live: Option<LiveAnchor> = .None,
     arrivals: Arrivals = Arrivals {},
     painted_top: u64 = 0,
     live_dirty: bool = true,
@@ -165,7 +168,10 @@ priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, rep
     if !stream.live_dirty { return }
     stream.live_dirty = false
     stream.live_rows.clear()
+    stream.live_slots.clear()
     stream.order.clear()
+    let latest_msg_seq = 0u64
+    for m in room.messages { if m.seq > latest_msg_seq { latest_msg_seq = m.seq } }
     let live_items = Vec.new<HistItem>()
     for idx in 0..replies.len() {
         let r = replies[idx]
@@ -181,10 +187,16 @@ priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, rep
     let live_blocks = Vec.new<Block>()
     for slot in 0..live_items.len() {
         let item = live_items[slot]
+        let r = replies[item.index]
         let start = stream.live_rows.len()
         let seq = LIVE_SEQ_BASE + slot
+        stream.live_slots.push(LiveAnchor {
+            session: r.session.clone(),
+            position: r.position,
+            after_seq: if r.position is .Some(pos) { pos.after_seq } else { latest_msg_seq },
+        })
         // Another room's reply can disappear and shift global slots without invalidating this layout.
-        stream.live_rows.push(Row { at: Anchor { seq }, content: .LiveByline(replies[item.index].author.clone()) })
+        stream.live_rows.push(Row { at: Anchor { seq }, content: .LiveByline(r.author.clone()) })
         markdown_body(mut stream.live_rows, seq, replies[item.index].text, width, false, stream.known_refs)
         // Mark the growing edge with a subtle cursor on the final body row.
         if stream.live_rows.len() > start + 1 {
@@ -220,6 +232,58 @@ priv fn Stream.wrap(mut stream: Stream, room: Room, width: u64, height: u64, rep
             li += 1
         }
     }
+    stream.reconcile_live_anchor(room)
+}
+
+priv fn Stream.reconcile_live_anchor(mut stream: Stream, room: Room) {
+    let .Some(anchor) = stream.reading else { stream.reading_live = .None; return }
+    let .Some(live_key) = stream.reading_live else { return }
+    // 1. Still streaming (possibly at a shifted slot index): keep locked to the same reply.
+    let matched_slot: Option<u64> = .None
+    for slot in 0..stream.live_slots.len() {
+        let cand = stream.live_slots[slot]
+        if cand.session != live_key.session { continue }
+        if live_key.position.is_some() && cand.position == live_key.position {
+            matched_slot = .Some(slot)
+            break
+        }
+        if matched_slot.is_none() { matched_slot = .Some(slot) }
+    }
+    if matched_slot is .Some(slot) {
+        stream.reading = .Some(Anchor { seq: LIVE_SEQ_BASE + slot, block: anchor.block, offset: anchor.offset, gap: anchor.gap })
+        return
+    }
+    // 2. Reply committed into room.messages: hand off anchor seamlessly to its real seq.
+    let committed: Option<u64> = .None
+    if live_key.position is .Some(pos) {
+        for m in room.messages {
+            if m.sender == live_key.session && m.reply_position == .Some(pos) {
+                committed = .Some(m.seq)
+                break
+            }
+        }
+    } else {
+        for m in room.messages {
+            if m.sender == live_key.session && m.seq > live_key.after_seq {
+                committed = .Some(m.seq)
+                break
+            }
+        }
+    }
+    if committed is .Some(seq) {
+        stream.reading = .Some(Anchor { seq, block: anchor.block, offset: anchor.offset, gap: anchor.gap })
+        stream.reading_live = .None
+        return
+    }
+    // 3. Provisional reply disappeared without committing (cancelled/errored): stay nearby instead of jumping to row 0.
+    let fallback: Option<u64> = .None
+    if live_key.after_seq > 0 {
+        for m in room.messages {
+            if m.seq == live_key.after_seq { fallback = .Some(m.seq); break }
+        }
+    }
+    stream.reading = if fallback is .Some(seq) { .Some(Anchor { seq }) } else { .None }
+    stream.reading_live = .None
 }
 
 fn Stream.bottom(stream: Stream) -> u64 { stream.len().saturating_sub(stream.height) }
@@ -257,9 +321,38 @@ fn Stream.acknowledge(mut stream: Stream) {
     }
 }
 
+fn Stream.capture_live(mut stream: Stream, at: Anchor) {
+    if at.seq >= LIVE_SEQ_BASE {
+        let slot = at.seq - LIVE_SEQ_BASE
+        if slot < stream.live_slots.len() {
+            stream.reading_live = .Some(stream.live_slots[slot].clone())
+            return
+        }
+    }
+    stream.reading_live = .None
+}
+
+fn Stream.pause_at(mut stream: Stream, index: u64) {
+    if index >= stream.len() { return }
+    let at = stream.row(index).at
+    stream.reading = .Some(at)
+    stream.capture_live(at)
+}
+
+fn Stream.clear_reading(mut stream: Stream) {
+    stream.reading = .None
+    stream.reading_live = .None
+}
+
 fn Stream.seek(mut stream: Stream, index: u64) {
     stream.acknowledge()
-    stream.reading = if index >= stream.bottom() { .None } else { .Some(stream.row(index).at) }
+    if index >= stream.bottom() {
+        stream.clear_reading()
+    } else {
+        let at = stream.row(index).at
+        stream.reading = .Some(at)
+        stream.capture_live(at)
+    }
 }
 
 fn Stream.jump(mut stream: Stream, forward: bool) {

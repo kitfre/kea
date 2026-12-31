@@ -450,6 +450,72 @@ test "Live.record_sent ignores unmanaged queued deliveries and tracks only manag
     assert live.queued[0].targets.len() == 1 && live.queued[0].targets[0].session == "s1" && live.queued[0].targets[0].handle == "steward"
 }
 
+test "Pause inside a provisional reply preserves exact scroll anchor on slot shift, commit, and cancel" {
+    let room = Room {
+        id: "ch-7", name: "garden", visibility: "public",
+        messages: [
+            Message { seq: 1, author: "you", sender: "kea-you", body: "opening question", ms: 10 },
+            Message { seq: 2, author: "you", sender: "kea-you", body: "second message\nline 2\nline 3\nline 4", ms: 20 },
+            Message { seq: 3, author: "you", sender: "kea-you", body: "follow up\nline b\nline c\nline d", ms: 30 },
+        ],
+    }
+    let pos_a = cant_client.ReplyPosition { after_seq: 2, ordinal: 1 }
+    let pos_b = cant_client.ReplyPosition { after_seq: 2, ordinal: 2 }
+    let long_reply = "para one\n\npara two line a\n\npara three line b\n\npara four line c\n\npara five line d"
+    let reply_a = LiveReply { session: "s-a", channel: "ch-7", author: "alpha", text: "short a", position: .Some(pos_a) }
+    let reply_b = LiveReply { session: "s-b", channel: "ch-7", author: "beta", text: long_reply.clone(), position: .Some(pos_b) }
+
+    let s = Stream {}
+    s.layout(room, 40, 4, [reply_a.clone(), reply_b.clone()], "kea-you")
+    // Pause on a body row inside beta's provisional reply (slot 1 -> LIVE_SEQ_BASE + 1).
+    let paused_row = 0u64
+    for i in 0..s.len() {
+        let r = s.row(i)
+        if r.at.seq == LIVE_SEQ_BASE + 1 && r.at.block >= 2 { paused_row = i; break }
+    }
+    assert paused_row > 0
+    s.seek(paused_row)
+    let paused_block = match s.reading { .Some(a) => a.block, .None => 0u64 }
+    let paused_offset = match s.reading { .Some(a) => a.offset, .None => 0u64 }
+    assert paused_block >= 2 && s.reading_live is .Some(l) && l.session == "s-b"
+
+    // 1. Alpha finishes without committing -> beta shifts from slot 1 to slot 0, anchor stays locked on beta!
+    s.live_dirty = true
+    s.layout(room, 40, 4, [reply_b.clone()], "kea-you")
+    assert s.reading is .Some(a1) && a1.seq == LIVE_SEQ_BASE && a1.block == paused_block && a1.offset == paused_offset
+    assert s.top() > 0 && s.row(s.top()).at.seq == LIVE_SEQ_BASE && s.row(s.top()).at.block == paused_block
+
+    // 2. Beta commits to real seq 4 -> anchor remaps cleanly to seq 4 with the exact same block & offset!
+    let committed_room = Room {
+        id: "ch-7", name: "garden", visibility: "public",
+        messages: [
+            room.messages[0].clone(),
+            room.messages[1].clone(),
+            room.messages[2].clone(),
+            Message { seq: 4, author: "beta", sender: "s-b", body: long_reply.clone(), ms: 40, reply_position: .Some(pos_b) },
+        ],
+    }
+    s.width = 0
+    s.live_dirty = true
+    s.layout(committed_room, 40, 4, [], "kea-you")
+    assert s.reading is .Some(a2) && a2.seq == 4 && a2.block == paused_block && a2.offset == paused_offset
+    assert s.reading_live.is_none()
+    assert s.top() > 0 && s.row(s.top()).at.seq == 4 && s.row(s.top()).at.block == paused_block
+
+    // 3. Cancelled provisional reply (disappears without committing) falls back to after_seq (2), not row 0!
+    let s2 = Stream {}
+    s2.layout(room, 40, 4, [reply_b.clone()], "kea-you")
+    let p2 = 0u64
+    for i in 0..s2.len() {
+        if s2.row(i).at.seq == LIVE_SEQ_BASE && s2.row(i).at.block >= 2 { p2 = i; break }
+    }
+    assert p2 > 0
+    s2.seek(p2)
+    s2.live_dirty = true
+    s2.layout(room, 40, 4, [], "kea-you")
+    assert s2.reading is .Some(a3) && a3.seq == 2 && s2.reading_live.is_none() && s2.top() > 0
+}
+
 test "unscoped channel_updated counts distinct foreign messages once and ignores self-posts" {
     let d = Desk.new(.Some(fixture(1)))
     d.nav.update([choice("ch-7", "garden"), choice("ch-8", "woods")], "ch-7")
