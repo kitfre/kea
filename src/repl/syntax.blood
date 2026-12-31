@@ -35,10 +35,28 @@ priv fn repl_literal_end(guest: ReplGuest, text: str, from: u64, end: u64) -> Op
                 if next == stop { i = stop; continue }
                 next
             },
+            .Lua => std.bytes.find_byte3(text, i, end, '"', '\'', '-'),
         }
         if i == end { break }
         let start = i
         let b = text.byte(i)
+        if b == '-' {
+            i += 1
+            if i == end { break }
+            if text.byte(i) != '-' { continue }
+            i += 1
+            if i + 1 < end && text.byte(i) == '[' && text.byte(i + 1) == '[' {
+                i += 2
+                while i < end {
+                    i = std.bytes.find_byte(text, i, end, ']')
+                    if i + 1 >= end { i = end; break }
+                    i += 1
+                    if text.byte(i) == ']' { i += 1; break }
+                }
+                return .Some(i)
+            }
+            return .Some(std.bytes.find_byte(text, i, end, '\n'))
+        }
         if b == '/' {
             i += 1
             if i == end { break }

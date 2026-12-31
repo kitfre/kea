@@ -14,7 +14,7 @@ priv fn mixed_repl_guest(epoch: str) -> Option<ReplGuest> {
     let parts = epoch.split(":")
     if parts.len() != 5 || parts[3].is_empty() || parts[4].is_empty() { return .None }
     match parts[2] {
-        "janet" => .Some(.Janet), "psychoscript" => .Some(.PsychoScript), "monty" => .Some(.Monty), _ => .None,
+        "janet" => .Some(.Janet), "psychoscript" => .Some(.PsychoScript), "monty" => .Some(.Monty), "lua" => .Some(.Lua), _ => .None,
     }
 }
 
@@ -40,7 +40,7 @@ priv fn Desk.repl_target(d: Desk) -> Option<ReplTarget> {
     } else {
         if !valid_repl_epoch(epoch) { return .None }
         match d.guest {
-            "janet" => ReplGuest.Janet, "monty" => ReplGuest.Monty, _ => return .None,
+            "janet" => ReplGuest.Janet, "monty" => ReplGuest.Monty, "lua" => ReplGuest.Lua, _ => return .None,
         }
     }
     let cwd = if room.ephemeral {

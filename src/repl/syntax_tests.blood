@@ -39,3 +39,17 @@ test "REPL syntax recovers quotes, long strings and comments across row boundari
         assert terminal.cell_style(app.rt.grid, 1, 2).fg == term_color(sky())
     }
 }
+
+test "Lua REPL syntax detects comments, strings, bindings, and completions" {
+    let line = "local x = 1 -- files.read"
+    assert !repl_in_literal(.Lua, line, 6, 7)
+    assert repl_in_literal(.Lua, line, 15, line.len())
+    let block = "--[[ comment ]] local y = \"hi\""
+    assert repl_in_literal(.Lua, block, 6, 12)
+    assert !repl_in_literal(.Lua, block, 22, 23)
+    assert repl_in_literal(.Lua, block, 27, 29)
+    assert repl_binding(.Lua, "local function helper(a) return a end") == .Some("helper")
+    assert repl_binding(.Lua, "local total = 42") == .Some("total")
+    assert repl_names(.Lua).contains("files.readMany") && repl_names(.Lua).contains("system.exec")
+    assert ReplGuest.Lua.id() == "lua" && ReplGuest.Lua.label() == "Lua"
+}

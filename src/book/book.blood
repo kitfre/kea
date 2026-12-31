@@ -4,7 +4,7 @@ struct BookSnippet { title: str, janet: str, monty: str, js: str }
 struct BookChapter { slug: str, title: str, section: str, body: str, snippets: Vec<BookSnippet> = [] }
 
 fn BookSnippet.code(s: BookSnippet, guest: ReplGuest) -> str {
-    match guest { .Janet => s.janet.clone(), .PsychoScript => s.js.clone(), .Monty => s.monty.clone() }
+    match guest { .Janet => s.janet.clone(), .PsychoScript => s.js.clone(), .Monty => s.monty.clone(), .Lua => s.janet.clone() }
 }
 
 // The page and its search index use the same text as the loader. Only the
@@ -55,7 +55,7 @@ struct Book {
 }
 
 fn Desk.open_book(mut d: Desk, chapter: u64) -> Intent {
-    let guest = d.primary_guest ?? .Janet
+    let guest = match d.primary_guest { .Some(.Lua) | .None => ReplGuest.Janet, .Some(g) => g }
     d.book = Book { colors: d.cfg.active_theme_colors(), return_mode: d.mode, chapters: book_chapters(), chapter, cursor: chapter, guest, repl_pane: d.cols >= BOOK_SPLIT }
     d.mode = .Book
     let _ = d.book.layout(d.cols, d.rows)
@@ -229,7 +229,7 @@ priv fn Book.finish(mut b: Book, move reply: ReplReply) {
 }
 
 priv fn Book.cycle_language(mut b: Book) {
-    let next = match b.guest { .Janet => ReplGuest.PsychoScript, .PsychoScript => ReplGuest.Monty, .Monty => ReplGuest.Janet }
+    let next = match b.guest { .Janet => ReplGuest.PsychoScript, .PsychoScript => ReplGuest.Monty, .Monty | .Lua => ReplGuest.Janet }
     // A dispatched command is not cancellable. Retire the pending entry before
     // parking this guest so switching back never leaves a permanent spinner.
     if b.repl.busy() {

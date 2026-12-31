@@ -130,6 +130,10 @@ priv fn repl_names(guest: ReplGuest) -> Vec<str> {
             "dict", "list", "sorted", "inputs", "results.get", "results.last", "results.list", "cant.to_wire",
             "files.read", "files.read_many", "files.list", "files.grep", "files.find",
             "room.get", "room.list", "room.set", "peers.list", "channels.read", "channels.list", "system.run"],
+        .Lua => ["local", "function", "return", "end", "if", "then", "else", "for", "in", "pairs", "ipairs",
+            "true", "false", "nil", "print", "tostring", "table.insert", "table.concat", "inputs",
+            "files.read", "files.readMany", "files.list", "files.grep", "files.find",
+            "room.get", "room.list", "room.set", "peers.list", "channels.read", "channels.list", "system.exec"],
     }
 }
 
@@ -164,6 +168,7 @@ priv fn repl_binding(guest: ReplGuest, code: str) -> Option<str> {
         .Janet => ["(def ", "(defn ", "(var "],
         .PsychoScript => ["let ", "const ", "var ", "function "],
         .Monty => ["def ", ""],
+        .Lua => ["local function ", "function ", "local ", ""],
     }
     for head in heads {
         if !code.starts_with(head) { continue }
@@ -185,7 +190,7 @@ priv fn repl_binding(guest: ReplGuest, code: str) -> Option<str> {
             if std.text.is_ascii_digit(code.byte(start)) { return .None }
             while i < code.len() && (code.byte(i) == ' ' || code.byte(i) == '\t') { i += 1 }
             if i == code.len() { return .None }
-            if head == "function " || head == "def " {
+            if head == "local function " || head == "function " || head == "def " {
                 if code.byte(i) != '(' { return .None }
             } else if code.byte(i) != '=' || i + 1 == code.len() || code.byte(i + 1) == '=' { return .None }
         }

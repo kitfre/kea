@@ -746,7 +746,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
             // which language a plain scratch request can actually run.
             d.primary_guest = match guest {
                 "janet" => .Some(.Janet), "psychoscript" => .Some(.PsychoScript),
-                "monty" => .Some(.Monty), _ => .None,
+                "monty" => .Some(.Monty), "lua" => .Some(.Lua), _ => .None,
             }
             if d.mode is .Book && d.book_preview().is_some() && d.book.repl.phase is .ConfirmReset {
                 d.book.repl.phase = .Idle
