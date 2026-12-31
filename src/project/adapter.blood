@@ -91,7 +91,7 @@ fn project_attach(id: str) -> Option<str> {
     let ui = std.json.decode<Vec<cant_client.ExternalCapabilitySpec>>(UI_CAPABILITIES) ?? return .None
     for tool in move ui { capabilities.push(move tool) }
     let request = cant_client.DaemonRequest.AttachAdapter {
-        scope: .Global, rotation_policy_v1: true, guest_policy_v1: true,
+        scope: .Global, private_room_aware: true, rotation_policy_v1: true, guest_policy_v1: true,
         adapter_id: id.clone(), session_id: id.clone(), capabilities: move capabilities,
     }
     .Some(std.json.encode(cant_client.WsClientFrame.Request { id: ATTACH_ID, request: move request }))

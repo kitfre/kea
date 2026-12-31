@@ -602,6 +602,10 @@ priv fn build_state_receipt(d: Desk, room: Room, surface: UiSurface, gui: Option
         .Some(d.runner.name.clone())
     } else { .None }
     let gui_state: Option<UiGuiState> = if surface is .Gui && gui is .Some(g) {
+        let visible_pinned = Vec.new<str>()
+        for pid in g.pinned_rooms {
+            if pid == room.id || channel_is_public(d, pid) { visible_pinned.push(pid.clone()) }
+        }
         .Some(UiGuiState {
             font_size: g.font_size,
             density: g.density.clone(),
@@ -609,7 +613,7 @@ priv fn build_state_receipt(d: Desk, room: Room, surface: UiSurface, gui: Option
             terminal_open: g.terminal_open,
             popout_peek: g.popout_peek,
             popout_diff: g.popout_diff,
-            pinned_rooms: g.pinned_rooms.clone(),
+            pinned_rooms: move visible_pinned,
         })
     } else { .None }
     UiStateReceipt {
@@ -627,20 +631,29 @@ priv fn build_state_receipt(d: Desk, room: Room, surface: UiSurface, gui: Option
     }
 }
 
-priv fn find_open_channel(d: Desk, query: str) -> Option<u64> {
+priv fn channel_is_public(d: Desk, id: str) -> bool {
+    for ch in d.nav.channels {
+        if ch.id == id { return ch.visibility == "public" }
+    }
+    false
+}
+
+priv fn find_open_channel(d: Desk, active_room_id: str, query: str) -> Option<u64> {
     let cleaned = query.trim()
     if cleaned.starts_with("#") { cleaned = cleaned[1..cleaned.len()].trim() }
     if cleaned.is_empty() { return .None }
-    // Exact id match first.
+    // Exact id match first; never disclose or navigate to another private room.
     for i in 0..d.nav.channels.len() {
         let ch = d.nav.channels[i]
         if ch.archived_at.is_some() || ch.closed { continue }
+        if ch.visibility != "public" && ch.id != active_room_id { continue }
         if ch.id == cleaned { return .Some(i) }
     }
     // Case-insensitive name/label or id match.
     for i in 0..d.nav.channels.len() {
         let ch = d.nav.channels[i]
         if ch.archived_at.is_some() || ch.closed { continue }
+        if ch.visibility != "public" && ch.id != active_room_id { continue }
         if std.text.eq_ignore_ascii_case(ch.label(), cleaned) || std.text.eq_ignore_ascii_case(ch.id, cleaned) {
             return .Some(i)
         }
@@ -891,7 +904,7 @@ priv fn Desk.handle_ui_view(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSn
     }
     let effects = Vec.new<GuiUiEffect>()
     if room is .Some(room_query) {
-        let .Some(idx) = find_open_channel(d, room_query) else {
+        let .Some(idx) = find_open_channel(d, active_room.id, room_query) else {
             return ui_err("Open room not found: $room_query")
         }
         let ch = d.nav.channels[idx]

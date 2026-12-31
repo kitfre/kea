@@ -21,6 +21,7 @@ priv fn ui_test_desk(ws_paths: Vec<str>) -> Desk {
         Channel { id: "ch-8", name: .Some("meadow"), visibility: "public" },
         Channel { id: "ch-9", name: .Some("archived-room"), visibility: "public", archived_at: .Some(100) },
         Channel { id: "ch-10", name: .Some("closed-room"), visibility: "public", closed: true },
+        Channel { id: "ch-11", name: .Some("secret-room"), visibility: "private" },
     ], "ch-7")
     move d
 }
@@ -357,6 +358,20 @@ test "ui control: ui/view switches panels, launches extension, switches rooms, a
         assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("nonexistent") }).reply is .Err(_)
         assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("archived-room") }).reply is .Err(_)
         assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("closed-room") }).reply is .Err(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("secret-room") }).reply is .Err(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("ch-11") }).reply is .Err(_)
+
+        // ui/state hides other private rooms from gui.pinned_rooms while keeping active and public rooms.
+        let snap = GuiUiSnapshot {
+            font_size: 14.0, density: "comfortable", motion: "full",
+            terminal_open: false, popout_peek: false, popout_diff: false,
+            pinned_rooms: ["ch-8", "ch-11", "ch-7"],
+        }
+        let st_priv = d.handle_ui_call(.Gui, .Some(move snap), "ch-7", "fern", .State)
+        let .Ok(st_val) = move st_priv.reply else { assert false; return }
+        let pinned = (st_val.get("gui") ?? .Null).get("pinned_rooms") ?? .Null
+        let .List { items } = move pinned else { assert false; return }
+        assert items.len() == 2 && items.get(0).as_str() == .Some("ch-8") && items.get(1).as_str() == .Some("ch-7")
 
         // Combining room and target is rejected cleanly by both parser and handler.
         let both_args = std.json.Value.parse(r#"{"room":"meadow","target":"board"}"#)?
