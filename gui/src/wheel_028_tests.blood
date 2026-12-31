@@ -373,3 +373,40 @@ test "wheel_028: embedded terminal discrete 120pt notch scrolls 3 lines (not 8-1
     assert s.term.snap.display_offset == 4
     assert host.with { st => st.scrolls.len() == 2 && st.scrolls[1].1 == 1 }
 }
+
+test "split File Peek in GUI never blocks clicking Compose, FocusPane, Pick, or typing/voice" {
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+
+    let s = w28_room(10)
+    s.size = ui.Size { w: 1440.0, h: 860.0 }
+    s.desk.cols = 150
+    s.desk.extensions.voice = true
+    s.desk.peek.open = true
+    s.desk.peek.focused = true
+    s.desk.peek.floating = false
+    s.desk.peek.target = .Some(kea.FileTarget { path: "/workspace/demo/notes.md", label: "notes.md" })
+    assert s.desk.peek_split(s.desk.cols) && s.is_covered() && !s.is_modal_covered()
+
+    // Clicking the composer unfocuses split File Peek and enters Write mode.
+    w28_dispatch(mut s, .Compose, clip)
+    assert s.desk.peek_visible() && !s.desk.peek.focused && s.desk.mode is .Write
+
+    // Re-focusing split File Peek then clicking Channels or Chat switches panes cleanly.
+    w28_dispatch(mut s, .FocusPane(.Peek), clip)
+    assert s.desk.peek.focused
+    w28_dispatch(mut s, .FocusPane(.Channels), clip)
+    assert !s.desk.peek.focused && s.desk.mode is .Channels
+    w28_dispatch(mut s, .FocusPane(.Peek), clip)
+    assert s.desk.peek.focused
+    w28_dispatch(mut s, .Pick(terminal.MOUSE_PRESS, 400.0, 200.0, 1u32), clip)
+    assert !s.desk.peek.focused && s.desk.peek_visible()
+
+    // Floating File Peek remains modal-covered and blocks Compose click.
+    s.desk.peek.focused = true
+    s.desk.peek.floating = true
+    s.desk.mode = .Read
+    assert s.is_modal_covered()
+    w28_dispatch(mut s, .Compose, clip)
+    assert s.desk.peek.focused && s.desk.mode is .Read
+}

@@ -228,9 +228,13 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, GuiPrefsS
         }
         return
     }
-    if !s.is_covered() && s.context_menu.is_none() {
+    if !s.is_modal_covered() && s.context_menu.is_none() {
         if ctrl && !alt && (key.code == '`' || key.code == '~') {
-            if key.kind == terminal.KEY_PRESS { s.term_quick_toggle() }
+            if key.kind == terminal.KEY_PRESS {
+                s.desk.peek.focused = false
+                s.desk.peek.searching = false
+                s.term_quick_toggle()
+            }
             return
         }
         if alt && !ctrl && key.code == terminal.KEY_ESCAPE && s.term.visible() {

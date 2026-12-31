@@ -148,12 +148,16 @@ fn covered(d: kea.Desk) -> bool {
     modal_covered(d) || (d.peek_visible() && d.peek.focused)
 }
 
-fn RoomView.is_covered(s: RoomView) -> bool {
+fn RoomView.is_modal_covered(s: RoomView) -> bool {
     let d = s.desk
-    let peek_blocks = s.peek_inline_active() && (!d.peek_split(d.cols) || d.peek.focused)
-    d.confirm_quit || peek_blocks
+    let peek_modal = s.peek_inline_active() && !d.peek_split(d.cols)
+    d.confirm_quit || peek_modal
         || d.line.is_some() || d.colon.is_some() || d.reset.is_some() || d.approval.is_some()
         || d.compaction.inspector.is_some() || !(d.runner.phase is .Closed) || d.voice.recording()
+}
+
+fn RoomView.is_covered(s: RoomView) -> bool {
+    s.is_modal_covered() || (s.peek_inline_active() && s.desk.peek.focused)
 }
 
 fn RoomView.apply_prefs(mut s: RoomView, prefs: GuiPrefs) needs { FontMetrics } {
@@ -826,7 +830,9 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .Compose => {
                 s.term.focused = false
                 s.term.chord_open = false
-                if !s.is_covered() && s.desk.mode is .Read | .Context | .Channels | .Search {
+                if !s.is_modal_covered() && s.desk.mode is .Read | .Context | .Channels | .Search {
+                    s.desk.peek.focused = false
+                    s.desk.peek.searching = false
                     s.desk.mode = .Read
                     s.key(tui.KeyEvent { code: 'i' })
                 }
@@ -850,7 +856,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.context_menu = .None
                 s.term.focused = false
                 s.term.chord_open = false
-                if s.is_covered() { return }
+                if s.is_modal_covered() { return }
                 match pane {
                     .Channels => {
                         if !(s.desk.mode is .NewRoom | .Filter) {
@@ -869,7 +875,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         s.desk.peek.focused = false
                     }
                     .Peek => {
-                        if s.desk.peek_visible() {
+                        if s.desk.peek.open {
                             s.desk.peek.focused = true
                             s.desk.mode = .Read
                             s.desk.ctx.in_history = false
@@ -979,7 +985,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             .PinnedRoomKey(slot, ev) => s.key_pinned_room(slot, ev)
             .CancelPick => s.desk.stream.deselect()
             .Pick(kind, x, y, ui_clicks) => {
-                if s.context_menu.is_some() || s.is_covered() { return }
+                if s.context_menu.is_some() || s.is_modal_covered() { return }
                 if kind == terminal.MOUSE_PRESS {
                     s.term.focused = false
                     s.term.chord_open = false
@@ -989,8 +995,10 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         s.desk.mode = .Read
                         s.desk.ctx.in_history = false
                         s.desk.peek.focused = false
+                        s.desk.peek.searching = false
                     } else if s.desk.peek.focused && s.desk.peek_split(s.desk.cols) {
                         s.desk.peek.focused = false
+                        s.desk.peek.searching = false
                     }
                 }
                 if !(s.desk.mode is .Read | .Write) { return }
@@ -1430,7 +1438,9 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .QuoteMessage(author) => {
                 s.context_menu = .None
-                if !s.is_covered() {
+                if !s.is_modal_covered() {
+                    s.desk.peek.focused = false
+                    s.desk.peek.searching = false
                     if !(s.desk.mode is .Write) {
                         s.desk.mode = .Read
                         s.key(tui.KeyEvent { code: 'i' })
@@ -1463,7 +1473,9 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.plan(intent)
             }
             .StreamRightClick(wx, wy, local_y) => {
-                if !(s.desk.mode is .Read | .Write) || s.is_covered() { return }
+                if !(s.desk.mode is .Read | .Write) || s.is_modal_covered() { return }
+                s.desk.peek.focused = false
+                s.desk.peek.searching = false
                 s.clear_hover()
                 if s.has_selection() {
                     s.context_menu_gen += 1
@@ -1600,7 +1612,9 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         s.open_quick_ask_prefilled(move text)
                     }
                     .ComposerPaste => {
-                        if !s.is_covered() {
+                        if !s.is_modal_covered() {
+                            s.desk.peek.focused = false
+                            s.desk.peek.searching = false
                             if !(s.desk.mode is .Write) {
                                 s.desk.mode = .Read
                                 s.key(tui.KeyEvent { code: 'i' })
@@ -1779,8 +1793,10 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .TermPoll => { let _ = s.poll_terminal() }
             .TermFocus => {
-                if s.term.visible() && !s.is_covered() {
+                if s.term.visible() && !s.is_modal_covered() {
                     s.context_menu = .None
+                    s.desk.peek.focused = false
+                    s.desk.peek.searching = false
                     s.term.chord_open = false
                     s.term.focused = true
                 }

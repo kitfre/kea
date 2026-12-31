@@ -62,6 +62,9 @@ fn Desk.peek_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if press && c == terminal.KEY_TAB && d.peek_split(d.cols) {
         d.peek.focused = !d.peek.focused
+    } else if press && key.mods == 0 && d.peek_split(d.cols) && (c == 'i' || c == 'v') {
+        d.peek.focused = false
+        return d.mode_key(key)
     } else if press && d.cols >= 120 && (c == '|' || (shift && c == '\\')) {
         d.peek.floating = !d.peek.floating
     } else if press && (c == '<' || c == '>' || (shift && (c == ',' || c == '.'))) {

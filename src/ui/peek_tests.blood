@@ -261,3 +261,38 @@ test "file peek: rapid revision steps use the pending pin and reject superseded 
         assert d.peek.visible_lines() == ["three"]
     }
 }
+
+test "split File Peek lets i (Write) and v (Voice) jump straight to chat while keeping the doc open" {
+    provide { std.sys.MemFs, PeekVcs.Scripted(.None) } {
+        let d = peek_desk("")
+        d.cols = 140
+        d.rows = 36
+        d.extensions.voice = true
+        std.sys.write_text("/doc.md", "# Notes\nHello")?
+        let _ = d.open_peek(FileTarget { path: "/doc.md" })
+        let reply = peek_reply(mut d)
+        let _ = d.apply(move reply, 0)
+        assert d.peek_visible() && d.peek_split(d.cols) && d.peek.focused
+
+        // Pressing 'i' while reading a split doc unfocuses Peek and enters Write mode.
+        assert d.key(tui.KeyEvent { code: 'i' }) == .Stay
+        assert d.peek_visible() && !d.peek.focused && d.mode is .Write
+        let _ = d.key(tui.KeyEvent { code: 'h' })
+        let _ = d.key(tui.KeyEvent { code: 'i' })
+        assert d.draft.text() == "hi" && d.peek_visible()
+
+        // Escape leaves Write back to Read; Tab focuses Peek again; 'v' starts Voice while keeping doc open.
+        assert d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE }) == .Stay
+        assert d.mode is .Read && d.peek_visible()
+        assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay && d.peek.focused
+        let voice_intent = d.key(tui.KeyEvent { code: 'v' })
+        assert d.peek_visible() && !d.peek.focused && voice_intent == .Lifecycle(.Start)
+
+        // Floating/narrow Peek does NOT leak 'i' to chat.
+        d.peek.focused = true
+        d.peek.floating = true
+        assert !d.peek_split(d.cols)
+        assert d.key(tui.KeyEvent { code: 'i' }) == .Stay
+        assert d.peek.focused && d.mode is .Read
+    }
+}
