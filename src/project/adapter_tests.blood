@@ -297,12 +297,13 @@ test "Kea registers Project and Board tools under their exact guest paths" {
         let name = row.field("toolName")?.as_str()?
         assert std.text.join(api, "/") == name
         let shape = row.field("paramsSchema")?.field("type")?.as_str()?
-        assert shape == (if api[0] == "board" { "object" } else { "string" })
+        assert shape == (if api[0] == "board" || api[0] == "ui" { "object" } else { "string" })
         names.push(move name)
     }
     names.sort()
     assert names == ["board/digest", "board/friction", "board/receipt", "project/actions", "project/build",
-        "project/check", "project/format", "project/result", "project/test"]
+        "project/check", "project/format", "project/result", "project/test",
+        "ui/configure", "ui/peek", "ui/state", "ui/view"]
 }
 
 test "Board adapter: fresh member can write without a project; no caller means no RPC" {

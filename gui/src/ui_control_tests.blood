@@ -1,0 +1,146 @@
+namespace kea_gui
+
+priv fn ui_gui_room() -> RoomView {
+    let room = kea.Room {
+        id: "ch-1",
+        name: "orchard",
+        visibility: "public",
+        workspaces: [kea.ChannelWorkspace { path: "/workspace/demo" }],
+        messages: [
+            kea.Message { seq: 1, sender: "me", author: "me", ms: 1000, body: "Hello" },
+        ],
+    }
+    let d = kea.Desk.new(.Some(move room))
+    d.local_session = "me"
+    d.online = true
+    d.cols = 140
+    d.rows = 36
+    d.nav.update([
+        kea.Channel { id: "ch-1", name: .Some("orchard"), visibility: "public" },
+        kea.Channel { id: "ch-2", name: .Some("meadow"), visibility: "public" },
+        kea.Channel { id: "ch-3", name: .Some("brook"), visibility: "public" },
+        kea.Channel { id: "ch-4", name: .Some("ridge"), visibility: "public" },
+    ], "ch-1")
+    RoomView { desk: move d, size: ui.Size { w: 1280.0, h: 820.0 } }
+}
+
+priv fn run_gui_ui_control_test(saved: std.sync.Channel<GuiPrefs>, term_state: std.sync.Mutex<ScriptedTermState>) fails { std.sys.IoError, kea.Problem, std.json.Bad, std.NotFound } {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Capture(saved, ""),
+        ScriptedTermHost(term_state),
+    } {
+        std.sys.Fs.make_dir_all("/workspace/demo")?
+        std.sys.write_text("/workspace/demo/README.md", "# Demo GUI")?
+        let s = ui_gui_room()
+
+        // 1. ui/state reports surface="gui" and GUI prefs/state.
+        let (st_reply, st_intent) = s.handle_ui_call("ch-1", "fern", .State)
+        assert st_intent == .Stay
+        let .Ok(st) = move st_reply else { assert false; return }
+        assert st.get("surface")?.as_str() == .Some("gui")
+        assert st.get("room_id")?.as_str() == .Some("ch-1")
+        let gui = st.get("gui") ?? .Null
+        assert gui.get("density")?.as_str() == .Some("comfortable")
+        assert gui.get("motion")?.as_str() == .Some("full")
+        assert gui.get("terminal_open")?.as_bool() == .Some(false)
+        assert gui.get("popout_peek")?.as_bool() == .Some(false)
+
+        // 2. ui/peek with mode="popout" opens native pop-out Peek window and dispatches LoadPeek.
+        let (pk_reply, pk_intent) = s.handle_ui_call("ch-1", "fern", .Peek {
+            path: .Some("README.md"),
+            mode: .Some(.Popout),
+        })
+        assert pk_intent == .LoadPeek
+        let .Ok(pk) = move pk_reply else { assert false; return }
+        assert pk.get("actual_mode")?.as_str() == .Some("popout")
+        assert s.popout_peek && s.peek_popout_open() && !s.desk.peek.focused
+
+        // Updating an already popped-out File Peek without mode keeps actual_mode="popout" and split=false.
+        let (upd_reply, upd_intent) = s.handle_ui_call("ch-1", "fern", .Peek { line: .Some(2), raw: .Some(true) })
+        assert upd_intent == .Stay
+        let .Ok(upd) = move upd_reply else { assert false; return }
+        assert upd.get("actual_mode")?.as_str() == .Some("popout")
+        assert upd.get("split")?.as_bool() == .Some(false)
+
+        // Closing File Peek also closes the GUI pop-out window.
+        let (cl_reply, _) = s.handle_ui_call("ch-1", "fern", .Peek { close: true })
+        assert cl_reply is .Ok(_) && !s.popout_peek && !s.desk.peek.open
+
+        // 3. ui/view terminal opens embedded PTY terminal pane.
+        let (tm_reply, _) = s.handle_ui_call("ch-1", "fern", .View { target: .Some("terminal") })
+        let .Ok(tm) = move tm_reply else { assert false; return }
+        assert tm.get("opened")?.as_bool() == .Some(true) && s.term.visible()
+
+        // 4. ui/view room with popout=true pins up to 2 pop-out rooms, rejects a 3rd, and allows refreshing an already-pinned room.
+        let (pr_reply, pr_intent) = s.handle_ui_call("ch-1", "fern", .View { room: .Some("#meadow"), popout: true })
+        assert pr_intent == .Stay
+        let .Ok(pr) = move pr_reply else { assert false; return }
+        assert pr.get("popout")?.as_bool() == .Some(true) && pr.get("room_id")?.as_str() == .Some("ch-2")
+        assert s.pinned_rooms.len() == 1 && s.pinned_rooms[0].channel_id == "ch-2"
+
+        let (pr2_reply, _) = s.handle_ui_call("ch-1", "fern", .View { room: .Some("#brook"), popout: true })
+        assert pr2_reply is .Ok(_) && s.pinned_rooms.len() == 2
+
+        let (pr3_reply, _) = s.handle_ui_call("ch-1", "fern", .View { room: .Some("#ridge"), popout: true })
+        assert pr3_reply is .Err(kea.Problem { reason }) && reason == "At most 2 popped-out rooms open"
+        assert s.pinned_rooms.len() == 2
+
+        // Re-requesting an already-pinned room succeeds cleanly.
+        let (pr_again, _) = s.handle_ui_call("ch-1", "fern", .View { room: .Some("#meadow"), popout: true })
+        assert pr_again is .Ok(_) && s.pinned_rooms.len() == 2
+
+        // 5. ui/configure updates font_size, density (spacious->airy), motion (off->instant), split_ratio, theme & persists GuiPrefsStore.
+        let cfg_action = kea.parse_ui_action("ui/configure", std.json.Value.parse(
+            r#"{"theme":"nord","split_ratio":0.6,"font_size":18,"density":"spacious","motion":"off"}"#
+        )?)?
+        let (cf_reply, _) = s.handle_ui_call("ch-1", "fern", move cfg_action)
+        let .Ok(cf) = move cf_reply else { assert false; return }
+        assert cf.get("theme")?.as_str() == .Some("nord")
+        assert cf.get("density")?.as_str() == .Some("airy")
+        assert cf.get("motion")?.as_str() == .Some("instant")
+        assert s.font_size == 18.0 && s.prefs.font_size == 18.0
+        assert s.prefs.density is .Airy && s.prefs.motion is .Instant
+        assert s.prefs.peek_ratio == 0.6 && s.desk.peek.split_ratio == 0.6
+        let .Ok(persisted) = saved.try_recv() else { assert false; return }
+        assert persisted.font_size == 18.0 && persisted.density is .Airy
+            && persisted.motion is .Instant && persisted.peek_ratio == 0.6
+
+        // 6. Follow-up ui/state reflects all GUI changes (terminal_open, pinned_rooms, prefs).
+        let (st2_reply, _) = s.handle_ui_call("ch-1", "fern", .State)
+        let .Ok(st2) = move st2_reply else { assert false; return }
+        let gui2 = st2.get("gui") ?? .Null
+        assert gui2.get("terminal_open")?.as_bool() == .Some(true)
+        assert gui2.get("density")?.as_str() == .Some("airy")
+        assert gui2.get("motion")?.as_str() == .Some("instant")
+        let pinned = gui2.get("pinned_rooms") ?? .Null
+        let .List { items } = move pinned else { assert false; return }
+        assert items.len() == 2 && items.get(0).as_str() == .Some("ch-2") && items.get(1).as_str() == .Some("ch-3")
+    }
+}
+
+test "gui ui control: terminal spawn failure returns Err instead of opened=true" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        FontMetrics.Headless,
+        ThemePersist.Noop,
+        GuiPrefsStore.Noop,
+        TermHostNoop,
+    } {
+        let s = ui_gui_room()
+        let (reply, _) = s.handle_ui_call("ch-1", "fern", .View { target: .Some("terminal") })
+        assert reply is .Err(kea.Problem { reason }) && !reason.is_empty()
+    }
+}
+
+test "gui ui control: ui/state, ui/peek popout, ui/view terminal & popout room, and ui/configure persistence" {
+    let saved = std.sync.Channel.unbounded<GuiPrefs>()
+    defer std.sync.Channel.release(move saved)
+    let term_state = std.sync.Mutex.new(ScriptedTermState {})
+    defer { let _ = std.sync.Mutex.into_inner(move term_state) }
+    run_gui_ui_control_test(saved, term_state)?
+}

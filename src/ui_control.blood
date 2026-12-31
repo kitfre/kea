@@ -1,0 +1,1183 @@
+namespace kea
+
+const UI_CAPABILITIES: str = r#"[{
+    "toolName":"ui/state", "apiPath":["ui","state"],
+    "description":"Inspect the active Kea UI state (surface, active room, mode, viewport size, theme, split ratio, File Peek, active extension, and GUI prefs). Caller must belong to the currently active room.",
+    "paramsSchema":{"type":"object","properties":{},"additionalProperties":false},
+    "resultSchema":{"type":"object","required":["surface","room_id","room_name","mode","cols","rows","theme","split_ratio"],"properties":{
+        "surface":{"type":"string","enum":["tui","gui"]},
+        "room_id":{"type":"string"},
+        "room_name":{"type":"string"},
+        "mode":{"type":"string"},
+        "cols":{"type":"integer"},
+        "rows":{"type":"integer"},
+        "theme":{"type":"string"},
+        "split_ratio":{"type":"number"},
+        "peek":{"type":"object","properties":{
+            "open":{"type":"boolean"},"split":{"type":"boolean"},"floating":{"type":"boolean"},
+            "focused":{"type":"boolean"},"path":{"type":"string"},"line":{"type":"integer"},
+            "diff_mode":{"type":"boolean"},"raw":{"type":"boolean"}}},
+        "extension":{"type":"string"},
+        "gui":{"type":"object","properties":{
+            "font_size":{"type":"number"},"density":{"type":"string"},"motion":{"type":"string"},
+            "terminal_open":{"type":"boolean"},"popout_peek":{"type":"boolean"},
+            "popout_diff":{"type":"boolean"},"pinned_rooms":{"type":"array","items":{"type":"string"}}}}}}
+}, {
+    "toolName":"ui/peek", "apiPath":["ui","peek"],
+    "description":"Open, update, or close File Peek in Kea. Defaults to mode=\"split\", focus=false so opening a doc never interrupts typing. Paths are strictly confined to the active room's attached workspaces.",
+    "paramsSchema":{"type":"object","additionalProperties":false,"properties":{
+        "path":{"type":"string"},
+        "close":{"type":"boolean"},
+        "mode":{"type":"string","enum":["split","overlay","popout"]},
+        "line":{"type":"integer","minimum":1},
+        "diff":{"type":"boolean"},
+        "raw":{"type":"boolean"},
+        "focus":{"type":"boolean"}}},
+    "resultSchema":{"type":"object","required":["open"],"properties":{
+        "open":{"type":"boolean"},
+        "path":{"type":"string"},
+        "requested_mode":{"type":"string"},
+        "actual_mode":{"type":"string"},
+        "split":{"type":"boolean"},
+        "floating":{"type":"boolean"},
+        "focused":{"type":"boolean"},
+        "line":{"type":"integer"},
+        "diff_mode":{"type":"boolean"},
+        "raw":{"type":"boolean"},
+        "note":{"type":"string"}}}
+}, {
+    "toolName":"ui/view", "apiPath":["ui","view"],
+    "description":"Navigate Kea panels, launch an external extension by name, show the GUI terminal, or switch/pop-out an existing open room. Never creates, deletes, or archives rooms.",
+    "paramsSchema":{"type":"object","additionalProperties":false,"properties":{
+        "target":{"type":"string","enum":["chat","board","notes","ledger","slots","projects","usage","repl","book","channels","agents","extensions","terminal","extension"]},
+        "name":{"type":"string"},
+        "room":{"type":"string"},
+        "popout":{"type":"boolean"}}},
+    "resultSchema":{"type":"object","properties":{
+        "target":{"type":"string"},
+        "mode":{"type":"string"},
+        "extension":{"type":"string"},
+        "room_id":{"type":"string"},
+        "room_name":{"type":"string"},
+        "switched":{"type":"boolean"},
+        "popout":{"type":"boolean"},
+        "opened":{"type":"boolean"},
+        "note":{"type":"string"}}}
+}, {
+    "toolName":"ui/configure", "apiPath":["ui","configure"],
+    "description":"Adjust Kea appearance and layout live and persist it: theme, split_ratio (0.25..=0.70), and GUI-only font_size (10..=24), density (compact|comfortable|airy|spacious), and motion (full|reduced|instant|off).",
+    "paramsSchema":{"type":"object","additionalProperties":false,"properties":{
+        "theme":{"type":"string"},
+        "split_ratio":{"type":"number"},
+        "font_size":{"type":"number"},
+        "density":{"type":"string","enum":["compact","comfortable","airy","spacious"]},
+        "motion":{"type":"string","enum":["full","reduced","instant","off"]}}},
+    "resultSchema":{"type":"object","required":["applied","skipped","theme","split_ratio"],"properties":{
+        "applied":{"type":"array","items":{"type":"string"}},
+        "skipped":{"type":"array","items":{"type":"string"}},
+        "theme":{"type":"string"},
+        "split_ratio":{"type":"number"},
+        "font_size":{"type":"number"},
+        "density":{"type":"string"},
+        "motion":{"type":"string"},
+        "note":{"type":"string"}}}
+}]"#
+
+@derive(Copy, Eq)
+pub enum UiSurface { Tui, Gui }
+
+@derive(Copy, Eq)
+pub enum UiPeekMode { Split, Overlay, Popout }
+
+@derive(Copy, Eq)
+pub enum UiDensity { Compact, Comfortable, Airy }
+
+@derive(Copy, Eq)
+pub enum UiMotion { Full, Reduced, Instant }
+
+pub enum UiAction {
+    State,
+    Peek {
+        path: Option<str> = .None,
+        close: bool = false,
+        mode: Option<UiPeekMode> = .None,
+        line: Option<u64> = .None,
+        diff: Option<bool> = .None,
+        raw: Option<bool> = .None,
+        focus: Option<bool> = .None,
+    },
+    View {
+        target: Option<str> = .None,
+        name: Option<str> = .None,
+        room: Option<str> = .None,
+        popout: bool = false,
+    },
+    Configure {
+        theme: Option<str> = .None,
+        split_ratio: Option<f32> = .None,
+        font_size: Option<f32> = .None,
+        density: Option<UiDensity> = .None,
+        motion: Option<UiMotion> = .None,
+    },
+}
+
+pub struct GuiUiSnapshot {
+    font_size: f32,
+    density: str,
+    motion: str,
+    terminal_open: bool,
+    popout_peek: bool,
+    popout_diff: bool,
+    pinned_rooms: Vec<str>,
+}
+
+pub enum GuiUiEffect {
+    ClosePopoutPeek,
+    PopOutPeek,
+    DockPeek,
+    PopOutRoom(str),
+    ShowTerminal,
+    SaveTheme(str),
+    SetSplitRatio(f32),
+    SetFontSize(f32),
+    SetDensity(UiDensity),
+    SetMotion(UiMotion),
+}
+
+pub struct UiControlOutcome {
+    reply: Result<std.json.Value, Problem>,
+    intent: Intent = .Stay,
+    effects: Vec<GuiUiEffect> = [],
+}
+
+@derive(std.Json)
+priv struct UiPeekState {
+    open: bool,
+    split: bool,
+    floating: bool,
+    focused: bool,
+    path: str,
+    line: u64,
+    diff_mode: bool,
+    raw: bool,
+}
+
+@derive(std.Json)
+priv struct UiGuiState {
+    font_size: f32,
+    density: str,
+    motion: str,
+    terminal_open: bool,
+    popout_peek: bool,
+    popout_diff: bool,
+    pinned_rooms: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct UiStateReceipt {
+    surface: str,
+    room_id: str,
+    room_name: str,
+    mode: str,
+    cols: u16,
+    rows: u16,
+    theme: str,
+    split_ratio: f32,
+    @std.Json(omit_empty) peek: Option<UiPeekState> = .None,
+    @std.Json(omit_empty) extension: Option<str> = .None,
+    @std.Json(omit_empty) gui: Option<UiGuiState> = .None,
+}
+
+@derive(std.Json)
+priv struct UiPeekReceipt {
+    open: bool,
+    @std.Json(omit_empty) path: Option<str> = .None,
+    @std.Json(omit_empty) requested_mode: Option<str> = .None,
+    @std.Json(omit_empty) actual_mode: Option<str> = .None,
+    @std.Json(omit_empty) split: Option<bool> = .None,
+    @std.Json(omit_empty) floating: Option<bool> = .None,
+    @std.Json(omit_empty) focused: Option<bool> = .None,
+    @std.Json(omit_empty) line: Option<u64> = .None,
+    @std.Json(omit_empty) diff_mode: Option<bool> = .None,
+    @std.Json(omit_empty) raw: Option<bool> = .None,
+    @std.Json(omit_empty) note: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct UiViewReceipt {
+    @std.Json(omit_empty) target: Option<str> = .None,
+    @std.Json(omit_empty) mode: Option<str> = .None,
+    @std.Json(omit_empty) extension: Option<str> = .None,
+    @std.Json(omit_empty) room_id: Option<str> = .None,
+    @std.Json(omit_empty) room_name: Option<str> = .None,
+    @std.Json(omit_empty) switched: Option<bool> = .None,
+    @std.Json(omit_empty) popout: Option<bool> = .None,
+    @std.Json(omit_empty) opened: Option<bool> = .None,
+    @std.Json(omit_empty) note: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct UiConfigureReceipt {
+    applied: Vec<str>,
+    skipped: Vec<str>,
+    theme: str,
+    split_ratio: f32,
+    @std.Json(omit_empty) font_size: Option<f32> = .None,
+    @std.Json(omit_empty) density: Option<str> = .None,
+    @std.Json(omit_empty) motion: Option<str> = .None,
+    @std.Json(omit_empty) note: Option<str> = .None,
+}
+
+priv fn to_json_value<T: std.Json>(move receipt: T) -> Result<std.json.Value, Problem> {
+    let encoded = std.json.encode(receipt)
+    match try std.json.Value.parse(encoded) {
+        .Ok(val) => .Ok(move val),
+        .Err(_) => .Err(Problem { reason: "Invalid UI control response" }),
+    }
+}
+
+priv fn ui_err(reason: str) -> UiControlOutcome {
+    UiControlOutcome { reply: .Err(Problem { reason: reason.clone() }) }
+}
+
+priv fn ui_f32(v: std.json.Value, field: str) -> f32 fails { Problem } {
+    if v is .Bool { .. } || v is .Str { .. } || v is .Null || v is .List { .. } || v is .Object { .. } {
+        fail Problem { reason: "Expected number for $field" }
+    }
+    let raw = std.json.encode(v)
+    let .Ok(parsed) = (try std.json.decode<f64>(raw)) else { fail Problem { reason: "Expected number for $field" } }
+    let f = parsed.to_f32()
+    if !std.f32.is_finite(f) { fail Problem { reason: "Expected finite number for $field" } }
+    f
+}
+
+priv fn ui_peek_mode_label(mode: UiPeekMode) -> str {
+    match mode {
+        .Split => "split",
+        .Overlay => "overlay",
+        .Popout => "popout",
+    }
+}
+
+priv fn ui_density_label(d: UiDensity) -> str {
+    match d {
+        .Compact => "compact",
+        .Comfortable => "comfortable",
+        .Airy => "airy",
+    }
+}
+
+priv fn ui_motion_label(m: UiMotion) -> str {
+    match m {
+        .Full => "full",
+        .Reduced => "reduced",
+        .Instant => "instant",
+    }
+}
+
+priv fn valid_view_target(target: str) -> bool {
+    target == "chat" || target == "board" || target == "notes" || target == "ledger"
+        || target == "slots" || target == "projects" || target == "usage" || target == "repl"
+        || target == "book" || target == "channels" || target == "agents" || target == "extensions"
+        || target == "terminal" || target == "extension"
+}
+
+pub fn parse_ui_action(tool: str, args: std.json.Value) -> UiAction fails { Problem } {
+    if tool == "ui/state" {
+        if args is .Null { return .State }
+        let .Object { keys, .. } = args else { fail Problem { reason: "Expected an empty object for ui/state" } }
+        if keys.len() > 0 { fail Problem { reason: "Unexpected parameter for ui/state: ${keys.get(0)}" } }
+        return .State
+    }
+    let .Object { keys, values } = args else { fail Problem { reason: "Expected an object for $tool" } }
+    let seen = Set.new<str>()
+    if tool == "ui/peek" {
+        let path: Option<str> = .None
+        let close = false
+        let mode: Option<UiPeekMode> = .None
+        let line: Option<u64> = .None
+        let diff: Option<bool> = .None
+        let raw: Option<bool> = .None
+        let focus: Option<bool> = .None
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let val = values.get(i)
+            if !seen.insert(key.clone()) { fail Problem { reason: "Duplicate parameter: $key" } }
+            if key == "path" {
+                let s = (val.as_str() ?? fail Problem { reason: "Expected string for path" }).trim()
+                if s.is_empty() { fail Problem { reason: "Empty path" } }
+                path = .Some(move s)
+            } else if key == "close" {
+                close = val.as_bool() ?? fail Problem { reason: "Expected boolean for close" }
+            } else if key == "mode" {
+                let s = val.as_str() ?? fail Problem { reason: "Expected string for mode" }
+                mode = match s {
+                    "split" => .Some(.Split),
+                    "overlay" => .Some(.Overlay),
+                    "popout" => .Some(.Popout),
+                    _ => fail Problem { reason: "Expected mode split, overlay, or popout" },
+                }
+            } else if key == "line" {
+                let n = val.as_u64() ?? fail Problem { reason: "Expected positive integer for line" }
+                if n == 0 { fail Problem { reason: "line must be >= 1" } }
+                line = .Some(n)
+            } else if key == "diff" {
+                diff = .Some(val.as_bool() ?? fail Problem { reason: "Expected boolean for diff" })
+            } else if key == "raw" {
+                raw = .Some(val.as_bool() ?? fail Problem { reason: "Expected boolean for raw" })
+            } else if key == "focus" {
+                focus = .Some(val.as_bool() ?? fail Problem { reason: "Expected boolean for focus" })
+            } else {
+                fail Problem { reason: "Unexpected parameter for ui/peek: $key" }
+            }
+        }
+        if close && path.is_some() { fail Problem { reason: "Cannot pass both close and path" } }
+        return .Peek { path, close, mode, line, diff, raw, focus }
+    }
+    if tool == "ui/view" {
+        let target: Option<str> = .None
+        let name: Option<str> = .None
+        let room: Option<str> = .None
+        let popout = false
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let val = values.get(i)
+            if !seen.insert(key.clone()) { fail Problem { reason: "Duplicate parameter: $key" } }
+            if key == "target" {
+                let s = val.as_str() ?? fail Problem { reason: "Expected string for target" }
+                if !valid_view_target(s) { fail Problem { reason: "Unknown ui/view target: $s" } }
+                target = .Some(s.clone())
+            } else if key == "name" {
+                let s = (val.as_str() ?? fail Problem { reason: "Expected string for name" }).trim()
+                if s.is_empty() { fail Problem { reason: "Empty extension name" } }
+                name = .Some(move s)
+            } else if key == "room" {
+                let s = (val.as_str() ?? fail Problem { reason: "Expected string for room" }).trim()
+                if s.is_empty() { fail Problem { reason: "Empty room" } }
+                room = .Some(move s)
+            } else if key == "popout" {
+                popout = val.as_bool() ?? fail Problem { reason: "Expected boolean for popout" }
+            } else {
+                fail Problem { reason: "Unexpected parameter for ui/view: $key" }
+            }
+        }
+        if target.is_none() && room.is_none() { fail Problem { reason: "Provide target or room for ui/view" } }
+        if target.is_some() && room.is_some() { fail Problem { reason: "Pass either target or room, not both" } }
+        if target is .Some(t) && t == "extension" {
+            if name.is_none() { fail Problem { reason: "Extension target requires name" } }
+        } else if name.is_some() {
+            fail Problem { reason: "name is only valid when target is \"extension\"" }
+        }
+        if popout && room.is_none() { fail Problem { reason: "popout requires room" } }
+        return .View { target, name, room, popout }
+    }
+    if tool == "ui/configure" {
+        let theme: Option<str> = .None
+        let split_ratio: Option<f32> = .None
+        let font_size: Option<f32> = .None
+        let density: Option<UiDensity> = .None
+        let motion: Option<UiMotion> = .None
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let val = values.get(i)
+            if !seen.insert(key.clone()) { fail Problem { reason: "Duplicate parameter: $key" } }
+            if key == "theme" {
+                let s = (val.as_str() ?? fail Problem { reason: "Expected string for theme" }).trim()
+                if s.is_empty() { fail Problem { reason: "Empty theme" } }
+                theme = .Some(move s)
+            } else if key == "split_ratio" {
+                split_ratio = .Some(ui_f32(val, "split_ratio")?)
+            } else if key == "font_size" {
+                font_size = .Some(ui_f32(val, "font_size")?)
+            } else if key == "density" {
+                let s = std.text.ascii_lower_str((val.as_str() ?? fail Problem { reason: "Expected string for density" }).trim())
+                density = match s {
+                    "compact" => .Some(.Compact),
+                    "comfortable" => .Some(.Comfortable),
+                    "airy" | "spacious" => .Some(.Airy),
+                    _ => fail Problem { reason: "Expected density compact, comfortable, airy, or spacious" },
+                }
+            } else if key == "motion" {
+                let s = std.text.ascii_lower_str((val.as_str() ?? fail Problem { reason: "Expected string for motion" }).trim())
+                motion = match s {
+                    "full" => .Some(.Full),
+                    "reduced" => .Some(.Reduced),
+                    "instant" | "off" => .Some(.Instant),
+                    _ => fail Problem { reason: "Expected motion full, reduced, instant, or off" },
+                }
+            } else {
+                fail Problem { reason: "Unexpected parameter for ui/configure: $key" }
+            }
+        }
+        if theme.is_none() && split_ratio.is_none() && font_size.is_none() && density.is_none() && motion.is_none() {
+            fail Problem { reason: "Provide at least one configuration field" }
+        }
+        return .Configure { theme, split_ratio, font_size, density, motion }
+    }
+    fail Problem { reason: "Unknown UI tool" }
+}
+
+priv struct CanonicalWorkspace {
+    name: str,
+    label: str,
+    root: str,
+}
+
+priv fn trim_trailing_slash(path: str) -> str {
+    let out = path.clone()
+    while out.len() > 1 && out.ends_with("/") { out = out[0..out.len() - 1].clone() }
+    move out
+}
+
+priv fn path_within_root(canonical_file: str, canonical_root: str) -> bool {
+    let root = trim_trailing_slash(canonical_root)
+    if root == "/" { return canonical_file.starts_with("/") && canonical_file.len() > 1 }
+    canonical_file.starts_with("$root/")
+}
+
+priv fn has_parent_segment(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+priv fn strip_dot_prefix(path: str) -> str {
+    let out = path.clone()
+    while out.starts_with("./") { out = out[2..out.len()].clone() }
+    move out
+}
+
+priv fn canonical_workspaces(workspaces: Vec<ChannelWorkspace>) -> Vec<CanonicalWorkspace> needs { std.sys.Fs } {
+    let out = Vec.new<CanonicalWorkspace>()
+    for ws in workspaces {
+        let .Ok(resolved) = (try std.sys.Fs.resolve(ws.path)) else { continue }
+        let root = trim_trailing_slash(resolved)
+        let .Ok(meta) = (try std.sys.Fs.stat(root)) else { continue }
+        if !(meta.kind is .Dir) { continue }
+        let label = if ws.label is .Some(lbl) { clean_one_line(lbl) } else { "" }
+        out.push(CanonicalWorkspace { name: ws.project_name(), label, root })
+    }
+    move out
+}
+
+priv fn check_confined_file(candidate: str, root: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    let .Ok(resolved) = (try std.sys.Fs.resolve(candidate)) else { return .None }
+    if !path_within_root(resolved, root) {
+        fail Problem { reason: "Path escapes attached workspace" }
+    }
+    let .Ok(meta) = (try std.sys.Fs.stat(resolved)) else { return .None }
+    if !(meta.kind is .File) {
+        fail Problem { reason: "Path is not a regular file" }
+    }
+    .Some(move resolved)
+}
+
+pub fn resolve_workspace_file(workspaces: Vec<ChannelWorkspace>, raw_path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let cleaned = raw_path.trim()
+    if cleaned.is_empty() || cleaned.contains("\0") || terminal.has_term_hazard(cleaned) {
+        fail Problem { reason: "Invalid file path" }
+    }
+    if cleaned.starts_with("~") || has_parent_segment(cleaned) {
+        fail Problem { reason: "Path must stay inside attached workspaces" }
+    }
+    if workspaces.is_empty() {
+        fail Problem { reason: "Active room has no attached workspaces" }
+    }
+    let roots = canonical_workspaces(workspaces)
+    if roots.is_empty() {
+        fail Problem { reason: "Active room has no accessible attached workspaces" }
+    }
+    if cleaned.starts_with("/") {
+        let .Ok(resolved) = (try std.sys.Fs.resolve(cleaned)) else { fail Problem { reason: "File not found: $cleaned" } }
+        let allowed = for ws in roots {
+            if path_within_root(resolved, ws.root) { break true }
+        } else { false }
+        if !allowed { fail Problem { reason: "Path is outside the active room's attached workspaces" } }
+        let .Ok(meta) = (try std.sys.Fs.stat(resolved)) else { fail Problem { reason: "File not found: $cleaned" } }
+        if !(meta.kind is .File) { fail Problem { reason: "Path is not a regular file" } }
+        return move resolved
+    }
+    let rel = strip_dot_prefix(cleaned)
+    if rel.is_empty() || rel == "." { fail Problem { reason: "Path is not a regular file" } }
+
+    // Support "<workspace-folder>/path/to/file" prefix when matching an attached workspace.
+    if (try std.text.find(rel, "/")) is .Ok(slash) && slash > 0 && slash + 1 < rel.len() {
+        let head = rel[0..slash].clone()
+        let rest = rel[slash + 1..rel.len()].clone()
+        let prefixed_matches = Vec.new<str>()
+        for ws in roots {
+            if ws.name == head || (!ws.label.is_empty() && ws.label == head) {
+                let candidate = std.path.join(ws.root, rest)
+                if check_confined_file(candidate, ws.root)? is .Some(found) {
+                    if !prefixed_matches.contains(found) { prefixed_matches.push(move found) }
+                }
+            }
+        }
+        if prefixed_matches.len() == 1 { return prefixed_matches[0].clone() }
+        if prefixed_matches.len() > 1 {
+            fail Problem { reason: "Ambiguous path across attached workspaces: $cleaned" }
+        }
+    }
+
+    let matches = Vec.new<str>()
+    let match_names = Vec.new<str>()
+    for ws in roots {
+        let candidate = std.path.join(ws.root, rel)
+        if check_confined_file(candidate, ws.root)? is .Some(found) {
+            if !matches.contains(found) {
+                matches.push(move found)
+                match_names.push(ws.name.clone())
+            }
+        }
+    }
+    if matches.len() == 1 { return matches[0].clone() }
+    if matches.len() > 1 {
+        fail Problem { reason: "Ambiguous path across attached workspaces; prefix with folder name (e.g. ${match_names[0]}/$rel)" }
+    }
+    fail Problem { reason: "File not found in attached workspaces: $cleaned" }
+}
+
+priv fn desk_mode_label(d: Desk) -> str {
+    match d.mode {
+        .Read => "read",
+        .Write => "write",
+        .Channels => "channels",
+        .Filter => "filter",
+        .NewRoom => "new_room",
+        .Context => "agents",
+        .PickModel => "pick_model",
+        .SpawnAgent => "spawn_agent",
+        .Search => "search",
+        .Config => match d.cfg.tab {
+            .Extensions => "extensions",
+            .Room => "projects",
+            _ => "config",
+        },
+        .Usage => "usage",
+        .Notes => "notes",
+        .Board => match d.board.tab {
+            .Ledger => "ledger",
+            .Frictions => "frictions",
+            .Overview => "board",
+        },
+        .Slots => "slots",
+        .Ask => "ask",
+        .Promote => "promote",
+        .Repl => "repl",
+        .Book => "book",
+    }
+}
+
+priv fn active_theme_id(d: Desk) -> str {
+    if d.cfg.theme.entries.is_empty() { return "" }
+    let idx = if d.cfg.theme_cursor < d.cfg.theme.entries.len() { d.cfg.theme_cursor } else { d.cfg.theme.saved }
+    if idx < d.cfg.theme.entries.len() { d.cfg.theme.entries[idx].id.clone() } else { "" }
+}
+
+priv fn peek_state_snapshot(d: Desk, gui: Option<GuiUiSnapshot>) -> Option<UiPeekState> {
+    if !d.peek.open { return .None }
+    let popout = if gui is .Some(g) { g.popout_peek } else { false }
+    let path = if d.peek.target is .Some(t) { t.path.clone() } else { "" }
+    let line = if d.peek.loading {
+        if d.peek.target is .Some(t) && t.start_line > 0 { t.start_line } else { 1u64 }
+    } else {
+        d.peek.current_line()
+    }
+    let raw = if d.peek.loading && d.peek.pending_raw is .Some(r) { r } else { d.peek.raw }
+    .Some(UiPeekState {
+        open: true,
+        split: !popout && d.peek_split(d.cols),
+        floating: d.peek.floating,
+        focused: d.peek.focused,
+        path,
+        line,
+        diff_mode: d.peek.diff_mode,
+        raw,
+    })
+}
+
+priv fn build_state_receipt(d: Desk, room: Room, surface: UiSurface, gui: Option<GuiUiSnapshot>) -> UiStateReceipt {
+    let ext: Option<str> = if !(d.runner.phase is .Closed) && !d.runner.name.is_empty() {
+        .Some(d.runner.name.clone())
+    } else { .None }
+    let gui_state: Option<UiGuiState> = if surface is .Gui && gui is .Some(g) {
+        .Some(UiGuiState {
+            font_size: g.font_size,
+            density: g.density.clone(),
+            motion: g.motion.clone(),
+            terminal_open: g.terminal_open,
+            popout_peek: g.popout_peek,
+            popout_diff: g.popout_diff,
+            pinned_rooms: g.pinned_rooms.clone(),
+        })
+    } else { .None }
+    UiStateReceipt {
+        surface: match surface { .Tui => "tui", .Gui => "gui" },
+        room_id: room.id.clone(),
+        room_name: room.name.clone(),
+        mode: desk_mode_label(d),
+        cols: d.cols,
+        rows: d.rows,
+        theme: active_theme_id(d),
+        split_ratio: d.peek.split_ratio,
+        peek: peek_state_snapshot(d, gui),
+        extension: ext,
+        gui: gui_state,
+    }
+}
+
+priv fn find_open_channel(d: Desk, query: str) -> Option<u64> {
+    let cleaned = query.trim()
+    if cleaned.starts_with("#") { cleaned = cleaned[1..cleaned.len()].trim() }
+    if cleaned.is_empty() { return .None }
+    // Exact id match first.
+    for i in 0..d.nav.channels.len() {
+        let ch = d.nav.channels[i]
+        if ch.archived_at.is_some() || ch.closed { continue }
+        if ch.id == cleaned { return .Some(i) }
+    }
+    // Case-insensitive name/label or id match.
+    for i in 0..d.nav.channels.len() {
+        let ch = d.nav.channels[i]
+        if ch.archived_at.is_some() || ch.closed { continue }
+        if std.text.eq_ignore_ascii_case(ch.label(), cleaned) || std.text.eq_ignore_ascii_case(ch.id, cleaned) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_theme_index(cat: ThemeCatalog, query: str) -> Option<u64> {
+    let q = query.trim()
+    if q.is_empty() { return .None }
+    for i in 0..cat.entries.len() {
+        let e = cat.entries[i]
+        if std.text.eq_ignore_ascii_case(e.id, q) || std.text.eq_ignore_ascii_case(e.name, q) {
+            return .Some(i)
+        }
+    }
+    // Allow unambiguous preset suffix (e.g. "latte" -> "catppuccin-latte").
+    let suffix = "-${std.text.ascii_lower_str(q)}"
+    let found: Option<u64> = .None
+    for i in 0..cat.entries.len() {
+        if std.text.ascii_lower_str(cat.entries[i].id).ends_with(suffix) {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn find_external_extension(d: Desk, query: str) -> Option<u64> {
+    let q = query.trim()
+    for i in 0..d.extensions.external.len() {
+        if d.extensions.external[i] == q { return .Some(i) }
+    }
+    for i in 0..d.extensions.external.len() {
+        if std.text.eq_ignore_ascii_case(d.extensions.external[i], q) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_blocking_modal(d: Desk) -> bool {
+    d.voice.recording() || d.confirm_quit || d.approval.is_some() || d.reset.is_some()
+        || d.line.is_some() || d.colon.is_some() || d.compaction.inspector.is_some()
+        || (d.mode is .Slots && d.pool.panel is .Confirm { .. })
+        || (d.mode is .Book && d.book.repl.phase is .ConfirmReset)
+        || (d.mode is .Repl && d.repl.phase is .ConfirmReset)
+}
+
+pub fn Desk.handle_ui_call(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSnapshot>,
+                           caller_room: str, caller_handle: str, move action: UiAction) -> UiControlOutcome
+    needs { std.sys.Fs, std.sys.Env } {
+    // 1. Active-room scoping (CRITICAL): background peers in unfocused rooms
+    // must never read or mutate the active Kea UI.
+    let .Some(active_room) = d.room else {
+        return ui_err("Caller is not in the currently active room")
+    }
+    if caller_room.is_empty() || caller_room != active_room.id {
+        return ui_err("Caller is not in the currently active room")
+    }
+    let handle = if caller_handle.is_empty() { "agent" } else { caller_handle.clone() }
+
+    if action is .State {
+        let receipt = build_state_receipt(d, active_room, surface, gui)
+        return UiControlOutcome { reply: to_json_value(move receipt) }
+    }
+
+    // 2. Modal & voice safety: never interrupt active modals or voice recording.
+    if has_blocking_modal(d) {
+        return ui_err("Kea has an active modal or voice recording")
+    }
+
+    match move action {
+        .State => UiControlOutcome { reply: .Err(Problem { reason: "Unreachable" }) },
+        .Peek { path, close, mode, line, diff, raw, focus } => {
+            d.handle_ui_peek(surface, gui, active_room, handle, path, close, mode, line, diff, raw, focus)
+        },
+        .View { target, name, room, popout } => {
+            d.handle_ui_view(surface, gui, active_room, handle, target, name, room, popout)
+        },
+        .Configure { theme, split_ratio, font_size, density, motion } => {
+            d.handle_ui_configure(surface, gui, handle, theme, split_ratio, font_size, density, motion)
+        },
+    }
+}
+
+priv fn Desk.handle_ui_peek(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSnapshot>,
+                            active_room: Room, handle: str,
+                            path: Option<str>, close: bool, mode: Option<UiPeekMode>,
+                            line: Option<u64>, diff: Option<bool>, raw: Option<bool>,
+                            focus: Option<bool>) -> UiControlOutcome
+    needs { std.sys.Fs } {
+    let effects = Vec.new<GuiUiEffect>()
+    if close {
+        d.peek.close()
+        d.peek_notice = ""
+        if surface is .Gui { effects.push(.ClosePopoutPeek) }
+        d.status = "@$handle closed File Peek"
+        let receipt = UiPeekReceipt { open: false }
+        return UiControlOutcome { reply: to_json_value(move receipt), effects }
+    }
+
+    let intent = Intent.Stay
+    let requested_mode = mode ?? .Split
+    let note: Option<str> = .None
+
+    if path is .Some(raw_path) {
+        let resolved = match try resolve_workspace_file(active_room.workspaces, raw_path) {
+            .Ok(p) => move p,
+            .Err(problem) => return UiControlOutcome { reply: .Err(move problem) },
+        }
+        let start_line = line ?? 0u64
+        let label = std.path.file_name(resolved) ?? resolved.clone()
+        if start_line > 0 { label.push(":L$start_line") }
+        let target = FileTarget { path: resolved.clone(), start_line, end_line: 0, label: move label }
+
+        // Keep Write mode and draft intact; only leave non-chat panels so Peek is visible.
+        if !(d.mode is .Read | .Write) {
+            if d.mode is .Config && d.cfg.tab is .Theme { d.cfg.revert_preview() }
+            d.mode = .Read
+        }
+        if !(d.runner.phase is .Closed) { d.runner.close() }
+
+        d.peek_notice = ""
+        let _ = d.peek.open_target(target)
+        if diff is .Some(want_diff) { d.peek.diff_mode = want_diff }
+        if raw is .Some(want_raw) {
+            d.peek.pending_raw = .Some(want_raw)
+            d.peek.raw = want_raw
+        }
+        let want_focus = focus ?? false
+        let actual_mode = d.apply_peek_mode(surface, requested_mode, want_focus, mut effects, mut note)
+        let short_name = std.path.file_name(resolved) ?? resolved.clone()
+        d.status = "@$handle opened $short_name ($actual_mode)"
+        intent = .LoadPeek
+        let shown_line = if start_line > 0 { start_line } else { 1u64 }
+        let receipt = UiPeekReceipt {
+            open: true,
+            path: .Some(resolved),
+            requested_mode: .Some(ui_peek_mode_label(requested_mode)),
+            actual_mode: .Some(actual_mode.clone()),
+            split: .Some(actual_mode == "split"),
+            floating: .Some(d.peek.floating),
+            focused: .Some(d.peek.focused),
+            line: .Some(shown_line),
+            diff_mode: .Some(d.peek.diff_mode),
+            raw: .Some(d.peek.raw),
+            note,
+        }
+        return UiControlOutcome { reply: to_json_value(move receipt), intent, effects }
+    }
+
+    // Update an already-open File Peek without reopening.
+    if !d.peek.open {
+        return ui_err("File Peek is not open; provide path to open a file")
+    }
+    if line is .Some(l) { d.peek.jump_line(l) }
+    if diff is .Some(want_diff) {
+        if d.peek.loading {
+            d.peek.diff_mode = want_diff
+        } else if d.peek.diff_mode != want_diff {
+            let msg = d.peek.toggle_diff()
+            if !msg.is_empty() { note = .Some(move msg) }
+        }
+    }
+    if raw is .Some(want_raw) { d.peek.set_raw(want_raw) }
+    let actual_mode = if mode is .Some(m) {
+        let want_focus = focus ?? d.peek.focused
+        d.apply_peek_mode(surface, m, want_focus, mut effects, mut note)
+    } else if surface is .Gui && gui is .Some(g) && g.popout_peek {
+        "popout"
+    } else {
+        if focus is .Some(f) { d.peek.focused = f }
+        if d.peek_split(d.cols) {
+            "split"
+        } else {
+            if surface is .Tui { d.peek.focused = true }
+            "overlay"
+        }
+    }
+    d.status = "@$handle updated File Peek"
+    let cur_path = if d.peek.target is .Some(t) { t.path.clone() } else { "" }
+    let cur_line = if d.peek.loading {
+        if d.peek.target is .Some(t) && t.start_line > 0 { t.start_line } else { 1u64 }
+    } else {
+        d.peek.current_line()
+    }
+    let receipt = UiPeekReceipt {
+        open: true,
+        path: .Some(cur_path),
+        requested_mode: if mode is .Some(m) { .Some(ui_peek_mode_label(m)) } else { .None },
+        actual_mode: .Some(actual_mode.clone()),
+        split: .Some(actual_mode == "split"),
+        floating: .Some(d.peek.floating),
+        focused: .Some(d.peek.focused),
+        line: .Some(cur_line),
+        diff_mode: .Some(d.peek.diff_mode),
+        raw: .Some(d.peek.raw),
+        note,
+    }
+    UiControlOutcome { reply: to_json_value(move receipt), intent, effects }
+}
+
+priv fn Desk.apply_peek_mode(mut d: Desk, surface: UiSurface, requested: UiPeekMode, want_focus: bool,
+                             mut effects: Vec<GuiUiEffect>, mut note: Option<str>) -> str {
+    match requested {
+        .Overlay => {
+            d.peek.floating = true
+            d.peek.focused = if surface is .Tui { true } else { want_focus }
+            if surface is .Gui { effects.push(.DockPeek) }
+            "overlay"
+        },
+        .Split => {
+            d.peek.floating = false
+            if surface is .Gui { effects.push(.DockPeek) }
+            if d.cols < PEEK_SPLIT_MIN_COLS {
+                d.peek.focused = if surface is .Tui { true } else { want_focus }
+                note = .Some("Viewport width (${d.cols} cols) is below ${PEEK_SPLIT_MIN_COLS}-col split threshold; showing as overlay")
+                "overlay"
+            } else {
+                d.peek.focused = want_focus
+                "split"
+            }
+        },
+        .Popout => {
+            d.peek.floating = false
+            if surface is .Gui {
+                d.peek.focused = false
+                effects.push(.PopOutPeek)
+                "popout"
+            } else if d.cols < PEEK_SPLIT_MIN_COLS {
+                d.peek.focused = true
+                note = .Some("Pop-out File Peek is GUI-only and width (${d.cols} cols) is below ${PEEK_SPLIT_MIN_COLS} cols; showing as overlay")
+                "overlay"
+            } else {
+                d.peek.focused = want_focus
+                note = .Some("Pop-out File Peek is GUI-only; showing as split in TUI")
+                "split"
+            }
+        },
+    }
+}
+
+priv fn Desk.handle_ui_view(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSnapshot>,
+                            active_room: Room, handle: str,
+                            target: Option<str>, name: Option<str>, room: Option<str>,
+                            popout: bool) -> UiControlOutcome {
+    if target.is_some() && room.is_some() {
+        return ui_err("Pass either target or room, not both")
+    }
+    let effects = Vec.new<GuiUiEffect>()
+    if room is .Some(room_query) {
+        let .Some(idx) = find_open_channel(d, room_query) else {
+            return ui_err("Open room not found: $room_query")
+        }
+        let ch = d.nav.channels[idx]
+        let room_id = ch.id.clone()
+        let room_name = ch.label().to_owned()
+        if popout {
+            if surface is .Gui {
+                if gui is .Some(g) && !g.pinned_rooms.contains(room_id) && g.pinned_rooms.len() >= 2 {
+                    return ui_err("At most 2 popped-out rooms open")
+                }
+                effects.push(.PopOutRoom(room_id.clone()))
+                d.status = "@$handle popped out #$room_name"
+                let receipt = UiViewReceipt {
+                    room_id: .Some(room_id),
+                    room_name: .Some(room_name),
+                    popout: .Some(true),
+                }
+                return UiControlOutcome { reply: to_json_value(move receipt), effects }
+            }
+            if !(d.runner.phase is .Closed) { d.runner.close() }
+            if room_id == active_room.id {
+                let receipt = UiViewReceipt {
+                    room_id: .Some(room_id),
+                    room_name: .Some(room_name.clone()),
+                    switched: .Some(false),
+                    popout: .Some(false),
+                    note: .Some("Room pop-out is GUI-only; already in #$room_name"),
+                }
+                return UiControlOutcome { reply: to_json_value(move receipt) }
+            }
+            d.status = "@$handle switched to #$room_name"
+            let receipt = UiViewReceipt {
+                room_id: .Some(room_id),
+                room_name: .Some(room_name.clone()),
+                switched: .Some(true),
+                popout: .Some(false),
+                note: .Some("Room pop-out is GUI-only; switched to #$room_name in TUI"),
+            }
+            return UiControlOutcome { reply: to_json_value(move receipt), intent: .Open(idx) }
+        }
+        if room_id != active_room.id {
+            if !(d.runner.phase is .Closed) { d.runner.close() }
+            d.status = "@$handle switched to #$room_name"
+            let receipt = UiViewReceipt {
+                room_id: .Some(room_id),
+                room_name: .Some(room_name),
+                switched: .Some(true),
+            }
+            return UiControlOutcome { reply: to_json_value(move receipt), intent: .Open(idx) }
+        }
+        if target.is_none() {
+            let receipt = UiViewReceipt {
+                room_id: .Some(room_id),
+                room_name: .Some(room_name),
+                switched: .Some(false),
+                mode: .Some(desk_mode_label(d)),
+            }
+            return UiControlOutcome { reply: to_json_value(move receipt) }
+        }
+    }
+
+    let .Some(tgt) = target else { return ui_err("Provide target or room for ui/view") }
+
+    if tgt == "terminal" {
+        if surface is .Gui {
+            effects.push(.ShowTerminal)
+            d.status = "@$handle opened terminal"
+            let receipt = UiViewReceipt {
+                target: .Some("terminal"),
+                opened: .Some(true),
+                mode: .Some(desk_mode_label(d)),
+            }
+            return UiControlOutcome { reply: to_json_value(move receipt), effects }
+        }
+        let receipt = UiViewReceipt {
+            target: .Some("terminal"),
+            opened: .Some(false),
+            mode: .Some(desk_mode_label(d)),
+            note: .Some("terminal pane is GUI-only"),
+        }
+        return UiControlOutcome { reply: to_json_value(move receipt) }
+    }
+
+    if tgt == "extension" {
+        let .Some(ext_query) = name else { return ui_err("Extension target requires name") }
+        let .Some(idx) = find_external_extension(d, ext_query) else {
+            return ui_err("External extension not found: $ext_query")
+        }
+        let ext_name = d.extensions.external[idx].clone()
+        d.status = "@$handle opened extension $ext_name"
+        let receipt = UiViewReceipt {
+            target: .Some("extension"),
+            extension: .Some(ext_name),
+            mode: .Some(desk_mode_label(d)),
+        }
+        return UiControlOutcome { reply: to_json_value(move receipt), intent: .LoadExternalExt(idx) }
+    }
+
+    if !(d.runner.phase is .Closed) { d.runner.close() }
+    if d.mode is .Config && d.cfg.tab is .Theme { d.cfg.revert_preview() }
+
+    let intent = Intent.Stay
+    let title = ""
+    if tgt == "chat" {
+        d.mode = .Read
+        title = "chat"
+    } else if tgt == "board" {
+        if active_room.ephemeral { return ui_err("Board is unavailable in ephemeral rooms") }
+        intent = d.open_board(.Overview)
+        title = "Board"
+    } else if tgt == "ledger" {
+        if active_room.ephemeral { return ui_err("Ledger is unavailable in ephemeral rooms") }
+        intent = d.open_board(.Ledger)
+        title = "Ledger"
+    } else if tgt == "notes" {
+        intent = d.open_notes(false)
+        title = "Notes"
+    } else if tgt == "slots" {
+        intent = d.open_slots()
+        title = "Slots"
+    } else if tgt == "projects" {
+        d.projects.detail = .None
+        d.cfg.hook_panel = .None
+        d.cfg.tab = .Room
+        d.cfg.room_cursor = 2
+        if d.projects.visible_run(active_room.id, active_room.workspaces_rev) is .Some(run) {
+            for i in 0..active_room.workspaces.len() {
+                if active_room.workspaces[i].path == run.attachment { d.cfg.room_cursor = 2 + i; break }
+            }
+        }
+        d.cfg.edit = .None
+        d.cfg.skill_doc = .None
+        d.cfg.notice = ""
+        d.mode = .Config
+        intent = d.cfg.select_tab(.Room)
+        if intent == .Stay && d.daemon.is_none() { intent = .LoadStatus }
+        title = "Projects"
+    } else if tgt == "extensions" {
+        d.projects.detail = .None
+        d.cfg.hook_panel = .None
+        d.cfg.edit = .None
+        d.cfg.skill_doc = .None
+        d.cfg.notice = ""
+        d.mode = .Config
+        intent = d.cfg.select_tab(.Extensions)
+        if intent == .Stay && d.daemon.is_none() { intent = .LoadStatus }
+        title = "Extensions"
+    } else if tgt == "usage" {
+        if !d.extensions.enabled || !d.extensions.error.is_empty() {
+            return ui_err(USAGE_UNAVAILABLE)
+        }
+        d.mode = .Usage
+        intent = .UsageEvent(.Opened)
+        title = "Usage"
+    } else if tgt == "repl" {
+        d.mode = .Read
+        d.open_repl()
+        title = "REPL"
+    } else if tgt == "book" {
+        intent = d.open_book(0)
+        title = "Book"
+    } else if tgt == "channels" {
+        intent = d.browse_channels()
+        title = "Channels"
+    } else if tgt == "agents" {
+        d.ctx.dock = .Open
+        d.ctx.notice = ""
+        d.ctx.focus_live(d.live, active_room.id)
+        d.mode = .Context
+        title = "Agents"
+    } else {
+        return ui_err("Unknown ui/view target: $tgt")
+    }
+
+    d.status = if tgt == "chat" { "@$handle switched to chat" } else { "@$handle opened $title" }
+    let receipt = UiViewReceipt {
+        target: .Some(tgt.clone()),
+        mode: .Some(desk_mode_label(d)),
+        room_id: .Some(active_room.id.clone()),
+        room_name: .Some(active_room.name.clone()),
+    }
+    UiControlOutcome { reply: to_json_value(move receipt), intent, effects }
+}
+
+priv fn Desk.handle_ui_configure(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSnapshot>,
+                                 handle: str, theme: Option<str>, split_ratio: Option<f32>,
+                                 font_size: Option<f32>, density: Option<UiDensity>,
+                                 motion: Option<UiMotion>) -> UiControlOutcome
+    needs { std.sys.Fs, std.sys.Env } {
+    let applied = Vec.new<str>()
+    let skipped = Vec.new<str>()
+    let notes = Vec.new<str>()
+    let effects = Vec.new<GuiUiEffect>()
+    let switched_theme = ""
+
+    // Validate theme first so an unknown theme fails cleanly without partial mutations.
+    let theme_idx: Option<u64> = .None
+    if theme is .Some(raw_theme) {
+        let .Some(idx) = find_theme_index(d.cfg.theme, raw_theme) else {
+            return ui_err("Unknown theme: $raw_theme")
+        }
+        theme_idx = .Some(idx)
+    }
+
+    if theme_idx is .Some(idx) {
+        let entry = d.cfg.theme.entries[idx]
+        d.cfg.theme_cursor = idx
+        let colors = d.cfg.active_theme_colors()
+        d.peek.retheme(colors)
+        d.book.retheme(colors)
+        switched_theme = entry.id.clone()
+        if !(entry.source is .Inline) {
+            if surface is .Gui {
+                effects.push(.SaveTheme(entry.id.clone()))
+            } else {
+                try {
+                    save_theme_selection(entry.id)?
+                    d.cfg.theme.saved = idx
+                } catch {
+                    Problem { reason } => notes.push("Theme applied live; not persisted: $reason"),
+                }
+            }
+        }
+        applied.push("theme")
+    }
+
+    if split_ratio is .Some(ratio) {
+        let clamped = clamp_split_ratio(ratio)
+        d.peek.split_ratio = clamped
+        if surface is .Gui { effects.push(.SetSplitRatio(clamped)) }
+        applied.push("split_ratio")
+    }
+
+    let out_font: Option<f32> = if surface is .Gui && gui is .Some(g) { .Some(g.font_size) } else { .None }
+    let out_density: Option<str> = if surface is .Gui && gui is .Some(g) { .Some(g.density.clone()) } else { .None }
+    let out_motion: Option<str> = if surface is .Gui && gui is .Some(g) { .Some(g.motion.clone()) } else { .None }
+
+    if font_size is .Some(fs) {
+        let clamped = std.num.clamp(fs, 10.0f32, 24.0f32)
+        if surface is .Gui {
+            effects.push(.SetFontSize(clamped))
+            out_font = .Some(clamped)
+            applied.push("font_size")
+        } else {
+            skipped.push("font_size")
+        }
+    }
+
+    if density is .Some(dens) {
+        if surface is .Gui {
+            effects.push(.SetDensity(dens))
+            out_density = .Some(ui_density_label(dens))
+            applied.push("density")
+        } else {
+            skipped.push("density")
+        }
+    }
+
+    if motion is .Some(mot) {
+        if surface is .Gui {
+            effects.push(.SetMotion(mot))
+            out_motion = .Some(ui_motion_label(mot))
+            applied.push("motion")
+        } else {
+            skipped.push("motion")
+        }
+    }
+
+    if !applied.is_empty() {
+        if applied.len() == 1 && !switched_theme.is_empty() {
+            d.status = "@$handle switched theme to $switched_theme"
+        } else {
+            d.status = "@$handle updated ${std.text.join(applied, ", ")}"
+        }
+    }
+
+    let note: Option<str> = if notes.is_empty() { .None } else { .Some(std.text.join(notes, "; ")) }
+    let receipt = UiConfigureReceipt {
+        applied,
+        skipped,
+        theme: active_theme_id(d),
+        split_ratio: d.peek.split_ratio,
+        font_size: out_font,
+        density: out_density,
+        motion: out_motion,
+        note,
+    }
+    UiControlOutcome { reply: to_json_value(move receipt), effects }
+}

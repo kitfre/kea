@@ -1,0 +1,418 @@
+namespace kea
+
+priv fn ui_test_desk(ws_paths: Vec<str>) -> Desk {
+    let workspaces = Vec.new<ChannelWorkspace>()
+    for p in ws_paths { workspaces.push(ChannelWorkspace { path: p.clone() }) }
+    let room = Room {
+        id: "ch-7",
+        name: "orchard",
+        visibility: "public",
+        workspaces,
+        messages: [
+            Message { seq: 1, sender: "me", author: "me", body: "Hello", ms: 1 },
+        ],
+    }
+    let d = Desk.new(.Some(move room))
+    d.cols = 140
+    d.rows = 36
+    d.online = true
+    d.nav.update([
+        Channel { id: "ch-7", name: .Some("orchard"), visibility: "public" },
+        Channel { id: "ch-8", name: .Some("meadow"), visibility: "public" },
+        Channel { id: "ch-9", name: .Some("archived-room"), visibility: "public", archived_at: .Some(100) },
+        Channel { id: "ch-10", name: .Some("closed-room"), visibility: "public", closed: true },
+    ], "ch-7")
+    move d
+}
+
+test "ui control: project_attach advertises all 4 ui/* capabilities and routes ui/state through adapter" {
+    let .Some(frame) = project_attach("kea-test") else { assert false; return }
+    let req = std.json.Cursor.new(frame).field("request")?
+    let caps = req.field("capabilities")?
+    let found = Vec.new<str>()
+    loop {
+        let .Some(cap) = caps.next_elem()? else { break }
+        let name = cap.field("toolName")?.as_str()?
+        if name.starts_with("ui/") {
+            assert cap.field("paramsSchema")?.field("type")?.as_str()? == "object"
+            found.push(move name)
+        }
+    }
+    assert found.len() == 4
+    assert found.contains("ui/state") && found.contains("ui/peek")
+        && found.contains("ui/view") && found.contains("ui/configure")
+
+    // Verify ProjectAdapter.response dispatches ui/state to Outcome.UiCall and awaits ProjectAnswer.Ui.
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let sink = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move sink)
+    let answers = std.sync.Channel.unbounded<ProjectAnswer>()
+    defer std.sync.Channel.release(move answers)
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, Cant.Scripted(calls, replies) } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let adapter = ProjectAdapter { client, sink, answers }
+        assert replies.try_send(r#"{"type":"sessions","sessions":[{"id":"agent-1","channelId":"ch-7","driver":"pi","handle":"fern","status":"running"}]}"#) is .Ok(_)
+        assert replies.try_send(r#"{"type":"channel_messages","channel":{"id":"ch-7","name":"orchard","kind":"room","visibility":"public","memberIds":["agent-1"]},"messages":[]}"#) is .Ok(_)
+        let payload = std.json.Value.parse(r#"{"surface":"tui","room_id":"ch-7","room_name":"orchard","mode":"read","cols":140,"rows":36,"theme":"catppuccin-frappe","split_ratio":0.45}"#)?
+        assert answers.try_send(.Ui { call_id: "u-1", reply: .Ok(move payload) }) is .Ok(_)
+
+        let invoke = std.json.decode<cant_client.WsServerFrame>(r#"{"kind":"invoke_capability","call_id":"u-1","tool_name":"ui/state","caller_session_id":"agent-1","args":{}}"#)?
+        let response = adapter.response(move invoke, AdapterPolicies {}) { let _ = waker.wake() }?
+        let cur = std.json.Cursor.new(response)
+        assert cur.field("kind")?.as_str()? == "adapter_result" && cur.field("call_id")?.as_str()? == "u-1"
+        assert cur.field("ok")?.as_bool()?
+        assert cur.field("value")?.field("surface")?.as_str()? == "tui"
+        assert cur.field("value")?.field("room_id")?.as_str()? == "ch-7"
+        let .Ok(.UiCall { call_id, caller_room, caller_handle, action, .. }) = sink.try_recv() else { assert false; return }
+        assert call_id == "u-1" && caller_room == "ch-7" && caller_handle == "fern" && action is .State
+    }
+}
+
+test "ui control: active-room enforcement rejects unfocused callers and empty room on all 4 tools" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/workspace/demo")?
+        std.sys.write_text("/workspace/demo/README.md", "# Demo")?
+        let d = ui_test_desk(["/workspace/demo"])
+        let actions: Vec<UiAction> = [
+            .State,
+            .Peek { path: .Some("README.md") },
+            .View { target: .Some("board") },
+            .Configure { split_ratio: .Some(0.5) },
+        ]
+        for action in move actions {
+            let out = d.handle_ui_call(.Tui, .None, "ch-other", "moss", move action)
+            assert out.reply is .Err(Problem { reason }) && reason == "Caller is not in the currently active room"
+        }
+        assert !d.peek.open && d.mode is .Read && d.peek.split_ratio == PEEK_SPLIT_RATIO_DEFAULT
+
+        // Also reject when no room is active.
+        let empty = Desk.new(.None)
+        let out = empty.handle_ui_call(.Tui, .None, "ch-7", "fern", .State)
+        assert out.reply is .Err(Problem { reason }) && reason == "Caller is not in the currently active room"
+    }
+}
+
+test "ui control: path confinement enforces attached workspaces, prefix boundaries, and rejects traversal/symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("kea-ui-confine")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ws_a = tmp.join("alpha")?
+        let ws_b = tmp.join("beta")?
+        let sibling = tmp.join("alpha2")?
+        std.sys.Fs.make_dir_all("$ws_a/src")?
+        std.sys.Fs.make_dir_all(ws_b)?
+        std.sys.Fs.make_dir_all(sibling)?
+        std.sys.write_text("$ws_a/README.md", "# Alpha")?
+        std.sys.write_text("$ws_a/src/app.txt", "line 1\nline 2")?
+        std.sys.write_text("$ws_b/README.md", "# Beta")?
+        std.sys.write_text("$ws_b/only_beta.txt", "beta")?
+        std.sys.write_text("$sibling/secret.txt", "sibling secret")?
+        let outside = tmp.join("outside.txt")?
+        std.sys.write_text(outside, "top secret")?
+        std.sys.Fs.symlink(outside, "$ws_a/leak.txt")?
+
+        let single_ws: Vec<ChannelWorkspace> = [ChannelWorkspace { path: ws_a.clone() }]
+        let r1 = resolve_workspace_file(single_ws, "README.md")?
+        assert r1.ends_with("/alpha/README.md")
+        let r2 = resolve_workspace_file(single_ws, "src/app.txt")?
+        assert r2.ends_with("/alpha/src/app.txt")
+        let r3 = resolve_workspace_file(single_ws, "$ws_a/README.md")?
+        assert r3 == r1
+
+        // Reject traversal, symlink escape, sibling prefix, outside absolute path, directory, and empty workspaces.
+        assert (try resolve_workspace_file(single_ws, "../outside.txt")) is .Err(_)
+        assert (try resolve_workspace_file(single_ws, "src/../../outside.txt")) is .Err(_)
+        assert (try resolve_workspace_file(single_ws, "leak.txt")) is .Err(_)
+        assert (try resolve_workspace_file(single_ws, "$ws_a/leak.txt")) is .Err(_)
+        assert (try resolve_workspace_file(single_ws, "$sibling/secret.txt")) is .Err(_)
+        assert (try resolve_workspace_file(single_ws, outside)) is .Err(_)
+        assert (try resolve_workspace_file(single_ws, "src")) is .Err(_)
+        assert (try resolve_workspace_file([], "README.md")) is .Err(_)
+
+        // Multi-workspace disambiguation via folder prefix; ambiguous bare name fails.
+        let multi_ws: Vec<ChannelWorkspace> = [ChannelWorkspace { path: ws_a.clone() }, ChannelWorkspace { path: ws_b.clone() }]
+        assert (try resolve_workspace_file(multi_ws, "README.md")) is .Err(_)
+        assert resolve_workspace_file(multi_ws, "alpha/README.md")?.ends_with("/alpha/README.md")
+        assert resolve_workspace_file(multi_ws, "beta/README.md")?.ends_with("/beta/README.md")
+        assert resolve_workspace_file(multi_ws, "only_beta.txt")?.ends_with("/beta/only_beta.txt")
+    }
+}
+
+test "ui control: modal and voice safety blocks mutations while allowing read-only ui/state" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/workspace/demo")?
+        std.sys.write_text("/workspace/demo/README.md", "# Demo")?
+        let d = ui_test_desk(["/workspace/demo"])
+
+        // confirm_quit
+        d.confirm_quit = true
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { path: .Some("README.md") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.confirm_quit = false
+
+        // voice recording
+        d.voice.stage = .Listening
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("board") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.voice.stage = .Idle
+
+        // approval modal
+        d.approval = .Some(Approval { ticket: 1, target: ApprovalTarget { room: "ch-7", session: "s", handle: "fern", driver: "pi", cwd: "/workspace/demo" } })
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Configure { split_ratio: .Some(0.5) }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.approval = .None
+
+        // reset modal
+        d.reset = .Some(ResetPrompt { request: ResetRequest { room: "ch-7", target: .Room { keep_notes: true } }, room_name: "orchard" })
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("notes") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.reset = .None
+
+        // : command line
+        d.open_command_line()
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("notes") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.line = .None
+
+        // :colon overlay
+        d.colon = .Some(Colon { target: ColonTarget { room: "ch-7" }, state: .Queued(.Bounce) })
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { path: .Some("README.md") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.colon = .None
+
+        // compaction inspector
+        d.compaction.inspector = .Some(CheckpointInspector { room: "ch-7", staged: .None })
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Configure { split_ratio: .Some(0.5) }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.compaction.inspector = .None
+
+        // slots confirm modal
+        d.mode = .Slots
+        d.pool.panel = .Confirm { label: "Reset dirty slot", request: .List {} }
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("chat") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.pool.panel = .List
+
+        // book REPL reset confirm
+        d.mode = .Book
+        d.book.repl.phase = .ConfirmReset
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("chat") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.book.repl.phase = .Idle
+
+        // room REPL reset confirm
+        d.mode = .Repl
+        d.repl.phase = .ConfirmReset
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .State).reply is .Ok(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("chat") }).reply
+            is .Err(Problem { reason }) && reason == "Kea has an active modal or voice recording"
+        d.repl.phase = .Idle
+        d.mode = .Read
+    }
+}
+
+test "ui control: ui/peek split defaults preserve Write draft, honor line/diff/raw, degrade cleanly, and close" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/workspace/demo")?
+        std.sys.write_text("/workspace/demo/spec.md", "# Title\nline 2\nline 3\nline 4\nline 5")?
+        let d = ui_test_desk(["/workspace/demo"])
+        d.mode = .Write
+        d.draft.set_text("unfinished message")
+
+        let opened = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek {
+            path: .Some("spec.md"), line: .Some(3), diff: .Some(true), raw: .Some(true),
+        })
+        assert opened.intent == .LoadPeek
+        let .Ok(val) = move opened.reply else { assert false; return }
+        assert val.get("open")?.as_bool() == .Some(true)
+        assert val.get("actual_mode")?.as_str() == .Some("split")
+        assert val.get("focused")?.as_bool() == .Some(false)
+        assert val.get("line")?.as_u64() == .Some(3)
+        assert val.get("diff_mode")?.as_bool() == .Some(true)
+        assert val.get("raw")?.as_bool() == .Some(true)
+        assert d.mode is .Write && d.draft.text() == "unfinished message"
+        assert d.peek.open && !d.peek.floating && !d.peek.focused && d.peek.diff_mode && d.peek.raw
+        assert d.peek.target is .Some(t) && t.start_line == 3
+        assert d.status == "@fern opened spec.md (split)"
+
+        // Simulate LoadPeek finishing: raw override must stick after apply_loaded!
+        d.peek.apply_loaded(d.peek.ticket, FilePeekData {
+            is_markdown: true,
+            source: "# Title\nline 2\nline 3\nline 4\nline 5",
+            lines: ["# Title", "line 2", "line 3", "line 4", "line 5"],
+        })
+        assert d.peek.raw && d.peek.current_line() == 3
+
+        // Explicit TUI overlay forces focused=true to match peek_window rendering.
+        let ov = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { path: .Some("spec.md"), mode: .Some(.Overlay), focus: .Some(false) })
+        let .Ok(oval) = move ov.reply else { assert false; return }
+        assert oval.get("actual_mode")?.as_str() == .Some("overlay")
+        assert oval.get("focused")?.as_bool() == .Some(true) && d.peek.focused
+
+        // Narrow TUI (< 100 cols) degrades split and popout to overlay with focused=true and note.
+        d.cols = 90
+        let narrow = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { path: .Some("spec.md"), mode: .Some(.Split), focus: .Some(false) })
+        let .Ok(nval) = move narrow.reply else { assert false; return }
+        assert nval.get("actual_mode")?.as_str() == .Some("overlay")
+        assert nval.get("focused")?.as_bool() == .Some(true) && d.peek.focused
+        assert nval.get("note")?.as_str().is_some()
+
+        let narrow_pop = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { path: .Some("spec.md"), mode: .Some(.Popout), focus: .Some(false) })
+        let .Ok(npval) = move narrow_pop.reply else { assert false; return }
+        assert npval.get("actual_mode")?.as_str() == .Some("overlay")
+        assert npval.get("focused")?.as_bool() == .Some(true) && d.peek.focused
+
+        // Popout in TUI degrades cleanly to split when wide and preserves focus=false.
+        d.cols = 120
+        let pop = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { path: .Some("spec.md"), mode: .Some(.Popout) })
+        let .Ok(pval) = move pop.reply else { assert false; return }
+        assert pval.get("actual_mode")?.as_str() == .Some("split")
+        assert pval.get("focused")?.as_bool() == .Some(false) && !d.peek.focused
+        assert pval.get("note")?.as_str().is_some()
+
+        // Close cleanly.
+        let closed = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Peek { close: true })
+        let .Ok(cval) = move closed.reply else { assert false; return }
+        assert cval.get("open")?.as_bool() == .Some(false)
+        assert !d.peek.open && d.status == "@fern closed File Peek"
+    }
+}
+
+test "ui control: ui/view switches panels, launches extension, switches rooms, and preserves draft" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/workspace/demo")?
+        std.sys.write_text("/workspace/demo/README.md", "# Demo")?
+        let d = ui_test_desk(["/workspace/demo"])
+        d.extensions.external = ["counter", "planner"]
+        d.mode = .Write
+        d.draft.set_text("keep my draft")
+
+        let b = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("board") })
+        assert b.reply is .Ok(_) && b.intent == .LoadBoard && d.mode is .Board && d.board.tab is .Overview
+        assert d.draft.text() == "keep my draft" && d.status == "@fern opened Board"
+
+        let l = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("ledger") })
+        assert l.reply is .Ok(_) && l.intent == .LoadBoard && d.mode is .Board && d.board.tab is .Ledger
+
+        let n = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("notes") })
+        assert n.reply is .Ok(_) && n.intent == .Notes(.Load) && d.mode is .Notes
+
+        let sl = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("slots") })
+        assert sl.reply is .Ok(_) && sl.intent == .Pool && d.mode is .Slots
+
+        let pr = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("projects") })
+        assert pr.reply is .Ok(_) && d.mode is .Config && d.cfg.tab is .Room
+
+        let ex = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("extensions") })
+        assert ex.reply is .Ok(_) && d.mode is .Config && d.cfg.tab is .Extensions
+
+        let us = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("usage") })
+        assert us.reply is .Ok(_) && us.intent == .UsageEvent(.Opened) && d.mode is .Usage
+
+        let rp = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("repl") })
+        assert rp.reply is .Ok(_) && d.mode is .Repl
+
+        let bk = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("book") })
+        assert bk.reply is .Ok(_) && d.mode is .Book
+
+        let ch = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("channels") })
+        assert ch.reply is .Ok(_) && ch.intent == .Reload && d.mode is .Channels
+
+        let ag = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("agents") })
+        assert ag.reply is .Ok(_) && d.mode is .Context
+
+        let chat = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("chat") })
+        assert chat.reply is .Ok(_) && d.mode is .Read && d.draft.text() == "keep my draft"
+
+        // Extension open by name + unknown rejection.
+        let ext_ok = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("extension"), name: .Some("planner") })
+        assert ext_ok.reply is .Ok(_) && ext_ok.intent == .LoadExternalExt(1)
+        let ext_bad = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("extension"), name: .Some("missing") })
+        assert ext_bad.reply is .Err(_)
+
+        // Terminal in TUI returns clear note.
+        let term = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("terminal") })
+        let .Ok(tval) = move term.reply else { assert false; return }
+        assert tval.get("opened")?.as_bool() == .Some(false)
+        assert tval.get("note")?.as_str() == .Some("terminal pane is GUI-only")
+
+        // Room switch by #name (case-insensitive) + reject unknown/archived/closed rooms.
+        let sw = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("#Meadow") })
+        let .Ok(sval) = move sw.reply else { assert false; return }
+        assert sval.get("room_id")?.as_str() == .Some("ch-8") && sval.get("room_name")?.as_str() == .Some("meadow")
+        assert sw.intent is .Open(idx) && d.nav.channels[idx].id == "ch-8"
+
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("nonexistent") }).reply is .Err(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("archived-room") }).reply is .Err(_)
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { room: .Some("closed-room") }).reply is .Err(_)
+
+        // Combining room and target is rejected cleanly by both parser and handler.
+        let both_args = std.json.Value.parse(r#"{"room":"meadow","target":"board"}"#)?
+        assert (try parse_ui_action("ui/view", both_args)) is .Err(Problem { reason }) && reason == "Pass either target or room, not both"
+        let both_pop = std.json.Value.parse(r#"{"room":"meadow","popout":true,"target":"board"}"#)?
+        assert (try parse_ui_action("ui/view", both_pop)) is .Err(Problem { reason }) && reason == "Pass either target or room, not both"
+        assert d.handle_ui_call(.Tui, .None, "ch-7", "fern", .View { target: .Some("board"), room: .Some("meadow") }).reply
+            is .Err(Problem { reason }) && reason == "Pass either target or room, not both"
+    }
+}
+
+test "ui control: ui/configure applies & persists theme, clamps split_ratio, and reports GUI-only skipped fields in TUI" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
+        std.sys.Fs.make_dir_all("/config/kea")?
+        let d = ui_test_desk([])
+
+        // Unknown theme fails cleanly without mutating state.
+        let bad = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Configure { theme: .Some("does-not-exist"), split_ratio: .Some(0.6) })
+        assert bad.reply is .Err(_) && d.peek.split_ratio == PEEK_SPLIT_RATIO_DEFAULT
+
+        // Theme + split_ratio + GUI-only fields on TUI.
+        let res = d.handle_ui_call(.Tui, .None, "ch-7", "fern", .Configure {
+            theme: .Some("latte"),
+            split_ratio: .Some(0.95),
+            font_size: .Some(18.0),
+            density: .Some(.Airy),
+            motion: .Some(.Instant),
+        })
+        let .Ok(val) = move res.reply else { assert false; return }
+        assert val.get("theme")?.as_str() == .Some("catppuccin-latte")
+        assert d.cfg.theme.entries[d.cfg.theme_cursor].id == "catppuccin-latte"
+        assert d.cfg.theme.entries[d.cfg.theme.saved].id == "catppuccin-latte"
+        assert d.book.colors == d.cfg.active_theme_colors()
+        assert std.sys.Fs.read_text("/config/kea/config.json")?.contains("catppuccin-latte")
+        assert d.peek.split_ratio == PEEK_SPLIT_RATIO_MAX
+        // Preserved across close().
+        d.peek.close()
+        assert d.peek.split_ratio == PEEK_SPLIT_RATIO_MAX
+
+        let skipped = val.get("skipped") ?? .Null
+        let .List { items } = move skipped else { assert false; return }
+        assert items.len() == 3
+        assert items.get(0).as_str() == .Some("font_size")
+        assert items.get(1).as_str() == .Some("density")
+        assert items.get(2).as_str() == .Some("motion")
+    }
+}
+
+test "ui control: TUI split threshold is 100 cols and peek_left honors split_ratio with pane minimums" {
+    let d = ui_test_desk([])
+    d.peek.open = true
+    assert d.peek_split(100) && !d.peek_split(99)
+    assert peek_left(100, 0.45) == 55
+    assert peek_left(100, 0.70) == 40
+    assert peek_left(100, 0.25) == 69
+    assert peek_left(140, 0.30) == 98
+    assert peek_left(140, 0.45) == 77
+}

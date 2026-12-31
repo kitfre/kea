@@ -54,7 +54,7 @@ test "file peek: only clean clicks follow links; second click uses the repainted
         assert d.plan(.LoadPeek) is .Some(.LoadPeek { target, .. }) && target.start_line == 10 && target.end_line == 15
         let first = d.peek.ticket
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert d.stream.pick.pane.left == 0 && d.stream.pick.pane.cols == 78 && d.stream.width == 72
+        assert d.stream.pick.pane.left == 0 && d.stream.pick.pane.cols == 77 && d.stream.width == 71
         assert app.contains("a.blood:L10-15") && d.peek.focused
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
         let _ = d.key(tui.KeyEvent { code: 'i' })
@@ -92,7 +92,10 @@ test "file peek: picker, wheel, modal resize and room change preserve focus boun
         let _ = peek_pointer(mut d, terminal.MOUSE_PRESS, 1, 1)
         let _ = peek_pointer(mut d, terminal.MOUSE_SCROLL_DOWN, 100, 1)
         assert !d.peek.focused && d.peek.scroll == 3
-        for width in [100u16, 64u16] {
+        app.resize(100u16, 10)
+        let _ = app.draw { mut v => draw(mut v, mut d, "me") }
+        assert !d.peek.focused && d.peek_split(d.cols) && app.contains("two.blood:L4")
+        for width in [99u16, 64u16] {
             app.resize(width, 10)
             let _ = app.draw { mut v => draw(mut v, mut d, "me") }
             assert d.peek.focused && app.contains("two.blood:L4")

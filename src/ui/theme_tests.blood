@@ -123,11 +123,11 @@ test "theme change recolors retained chat code and split File Peek diff cells" {
             assert (app.rt.mode is .Light) == c.light
             assert app.row(3).contains("fn chat") && app.row(3).contains("+fn after")
             let chat = terminal.cell_style(app.rt.grid, 4, 3)
-            let added = terminal.cell_style(app.rt.grid, 85, 3)
+            let added = terminal.cell_style(app.rt.grid, 84, 3)
             assert chat.fg == term_color(c.lavender) && chat.bg == term_color(c.base)
             assert added.fg == term_color(c.lavender) && added.bg == term_color(c.mine_bg())
-            assert terminal.cell_style(app.rt.grid, 84, 3).fg == term_color(c.mint)
-            assert terminal.cell_style(app.rt.grid, 85, 2).bg == term_color(c.base.tint(c.rose, 26))
+            assert terminal.cell_style(app.rt.grid, 83, 3).fg == term_color(c.mint)
+            assert terminal.cell_style(app.rt.grid, 84, 2).bg == term_color(c.base.tint(c.rose, 26))
         }
     }
 }

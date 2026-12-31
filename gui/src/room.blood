@@ -163,6 +163,7 @@ fn RoomView.is_covered(s: RoomView) -> bool {
 fn RoomView.apply_prefs(mut s: RoomView, prefs: GuiPrefs) needs { FontMetrics } {
     let clean = prefs.clamped()
     s.prefs = clean
+    s.desk.peek.split_ratio = clean.peek_ratio
     s.font_size = clean.font_size
     s.cell = FontMetrics.cell(s.host, s.font_size)
     s.desk.invalidate_review()
@@ -172,6 +173,121 @@ fn RoomView.save_prefs(mut s: RoomView) needs { GuiPrefsStore } {
     if GuiPrefsStore.save(s.prefs) is .Err(reason) {
         s.desk.status = "GUI settings not saved · $reason"
     }
+}
+
+fn RoomView.ui_snapshot(s: RoomView) -> kea.GuiUiSnapshot {
+    let pinned = Vec.new<str>()
+    for pr in s.pinned_rooms { pinned.push(pr.channel_id.clone()) }
+    let density = match s.prefs.density {
+        .Compact => "compact",
+        .Comfortable => "comfortable",
+        .Airy => "airy",
+    }
+    let motion = match s.prefs.motion {
+        .Full => "full",
+        .Reduced => "reduced",
+        .Instant => "instant",
+    }
+    kea.GuiUiSnapshot {
+        font_size: s.font_size,
+        density,
+        motion,
+        terminal_open: s.term.visible(),
+        popout_peek: s.peek_popout_open(),
+        popout_diff: s.popout_diff.is_some(),
+        pinned_rooms: move pinned,
+    }
+}
+
+fn RoomView.handle_ui_call(mut s: RoomView, caller_room: str, caller_handle: str, move action: kea.UiAction)
+    -> (Result<std.json.Value, kea.Problem>, kea.Intent)
+    needs { std.sys.Fs, std.sys.Env, FontMetrics, ThemePersist, GuiPrefsStore, kea_term.TerminalHost } {
+    s.desk.peek.split_ratio = s.prefs.peek_ratio
+    let snap = s.ui_snapshot()
+    let res = s.desk.handle_ui_call(.Gui, .Some(move snap), caller_room, caller_handle, move action)
+    let reply = move res.reply
+    let saved_prefs = false
+    for effect in move res.effects {
+        match move effect {
+            .ClosePopoutPeek => { s.popout_peek = false },
+            .PopOutPeek => {
+                s.context_menu = .None
+                if s.desk.peek_visible() && s.desk.peek.picker.is_empty() {
+                    s.popout_peek = true
+                    s.desk.peek.focused = false
+                    s.desk.peek.floating = false
+                }
+            },
+            .DockPeek => { s.popout_peek = false },
+            .PopOutRoom(id) => {
+                s.context_menu = .None
+                s.open_pinned_room(id)
+            },
+            .ShowTerminal => {
+                let prev_status = s.desk.status.clone()
+                s.desk.status = ""
+                s.show_terminal()
+                if !s.term.visible() || s.term.handle <= 0 || !s.term.error.is_empty() {
+                    let reason = if !s.term.error.is_empty() {
+                        s.term.error.clone()
+                    } else if !s.desk.status.is_empty() {
+                        s.desk.status.clone()
+                    } else {
+                        "Could not open terminal"
+                    }
+                    reply = .Err(kea.Problem { reason })
+                } else if s.desk.status.is_empty() {
+                    s.desk.status = prev_status
+                }
+            },
+            .SaveTheme(id) => {
+                s.desk.invalidate_review()
+                match ThemePersist.save(id) {
+                    .Ok(_) => { s.desk.cfg.theme.saved = s.desk.cfg.theme_cursor },
+                    .Err(reason) => { s.desk.status = "Theme not saved · $reason" },
+                }
+            },
+            .SetSplitRatio(ratio) => {
+                let clamped = kea.clamp_split_ratio(ratio)
+                s.prefs.peek_ratio = clamped
+                s.desk.peek.split_ratio = clamped
+                s.desk.invalidate_review()
+                saved_prefs = true
+            },
+            .SetFontSize(fs) => {
+                let next = std.num.clamp(fs, FONT_MIN, FONT_MAX)
+                s.font_size = next
+                s.prefs.font_size = next
+                s.cell = FontMetrics.cell(s.host, s.font_size)
+                s.desk.invalidate_review()
+                saved_prefs = true
+            },
+            .SetDensity(d) => {
+                let next: Density = match d { .Compact => .Compact, .Comfortable => .Comfortable, .Airy => .Airy }
+                if s.prefs.density != next {
+                    s.prefs.density = next
+                    s.desk.invalidate_review()
+                    saved_prefs = true
+                }
+            },
+            .SetMotion(m) => {
+                let next: MotionMode = match m { .Full => .Full, .Reduced => .Reduced, .Instant => .Instant }
+                if s.prefs.motion != next {
+                    s.prefs.motion = next
+                    if next is .Instant {
+                        s.reset_main_scroll()
+                        for i in 0..s.pinned_rooms.len() { s.pinned_rooms[i].reset_scroll() }
+                    } else if next is .Reduced {
+                        s.scroll_vel = 0.0
+                        for i in 0..s.pinned_rooms.len() { s.pinned_rooms[i].scroll_vel = 0.0 }
+                    }
+                    saved_prefs = true
+                }
+            },
+        }
+    }
+    if saved_prefs { s.save_prefs() }
+    (move reply, res.intent)
 }
 
 fn RoomView.set_font_size(mut s: RoomView, size: f32) needs { FontMetrics, GuiPrefsStore } {
@@ -1311,6 +1427,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                                         - (if s.context { rw + SPLITTER_W } else { 0.0 }) - SPLITTER_W
                                 )
                                 s.prefs.peek_ratio = std.num.clamp(base - (dx / total), PEEK_RATIO_MIN, PEEK_RATIO_MAX)
+                                s.desk.peek.split_ratio = s.prefs.peek_ratio
                             }
                             .TermH => {
                                 let min_above = std.num.max(160.0f32, s.size.h * 0.25)
@@ -1337,7 +1454,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                             match w {
                                 .Left => { s.prefs.left_width = base }
                                 .Right => { s.prefs.right_width = base }
-                                .Peek => { s.prefs.peek_ratio = base }
+                                .Peek => { s.prefs.peek_ratio = base; s.desk.peek.split_ratio = base }
                                 .TermH => { s.prefs.term_h = base }
                                 .TermV => { s.prefs.term_w = base }
                             }
@@ -1388,6 +1505,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .ResetPaneWidths => {
                 s.prefs = s.prefs.reset_pane_widths()
+                s.desk.peek.split_ratio = s.prefs.peek_ratio
                 s.desk.invalidate_review()
                 s.save_prefs()
             }

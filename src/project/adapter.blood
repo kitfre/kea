@@ -88,6 +88,8 @@ fn project_attach(id: str) -> Option<str> {
     let capabilities = std.json.decode<Vec<cant_client.ExternalCapabilitySpec>>(PROJECT_CAPABILITIES) ?? return .None
     let board = std.json.decode<Vec<cant_client.ExternalCapabilitySpec>>(BOARD_CAPABILITIES) ?? return .None
     for tool in move board { capabilities.push(move tool) }
+    let ui = std.json.decode<Vec<cant_client.ExternalCapabilitySpec>>(UI_CAPABILITIES) ?? return .None
+    for tool in move ui { capabilities.push(move tool) }
     let request = cant_client.DaemonRequest.AttachAdapter {
         scope: .Global, rotation_policy_v1: true, guest_policy_v1: true,
         adapter_id: id.clone(), session_id: id.clone(), capabilities: move capabilities,
@@ -187,6 +189,23 @@ priv fn ProjectAdapter.query(a: ProjectAdapter, id: str, move query: ProjectQuer
     fail Problem { reason: "Kea did not confirm this request" }
 }
 
+priv fn ProjectAdapter.query_ui(a: ProjectAdapter, id: str, caller_room: str, caller_handle: str,
+                                move action: UiAction, wake: || -> ()) -> std.json.Value
+    needs { std.sys.Clock } fails { Problem } {
+    if a.answers.is_closed() { fail Problem { reason: "Kea closing" } }
+    let deadline = std.sys.Clock.now() + 1_000_000_000
+    a.emit(.UiCall { call_id: id.clone(), caller_room: caller_room.clone(), caller_handle: caller_handle.clone(), action: move action, deadline }, wake)
+    while a.next_answer(deadline) is .Some(answer) {
+        let .Ui { call_id, reply } = move answer else { continue }
+        if call_id != id { continue }
+        match move reply {
+            .Ok(value) => return move value,
+            .Err(problem) => fail problem,
+        }
+    }
+    fail Problem { reason: "Kea did not confirm this UI request" }
+}
+
 priv fn ProjectAdapter.rotation(a: ProjectAdapter, id: str, move request: RotationRequest, wake: || -> ()) -> Option<bool>
     needs { std.sys.Clock } {
     if a.answers.is_closed() { return .None }
@@ -245,6 +264,14 @@ priv fn ProjectAdapter.invoke(a: ProjectAdapter, id: str, tool: str, sid: Option
     if tool == "board/digest" || tool == "board/receipt" || tool == "board/friction" {
         let caller = a.client.project_caller(session)?
         return project_value(id, a.client.board_tool(caller, tool, args)?)
+    }
+    if tool == "ui/state" || tool == "ui/peek" || tool == "ui/view" || tool == "ui/configure" {
+        let caller = a.client.project_caller(session)?
+        let action = parse_ui_action(tool, args)?
+        let value = a.query_ui(id, caller.room, caller.handle, move action, wake)?
+        return std.json.encode(cant_client.WsClientFrame.AdapterResult {
+            call_id: id.clone(), ok: true, value: .Some(move value),
+        })
     }
     let arg = args.as_str() ?? fail Problem { reason: "Expected one string" }
     if tool == "project/result" {

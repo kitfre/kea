@@ -173,11 +173,23 @@ fn read_file_peek(target: FileTarget, pinned_rev: Option<str> = .None) -> FilePe
         spans: move spans, changes: move changes }
 }
 
+pub const PEEK_SPLIT_RATIO_MIN: f32 = 0.25
+pub const PEEK_SPLIT_RATIO_MAX: f32 = 0.70
+pub const PEEK_SPLIT_RATIO_DEFAULT: f32 = 0.45
+pub const PEEK_SPLIT_MIN_COLS: u16 = 100
+
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if !std.f32.is_finite(ratio) { PEEK_SPLIT_RATIO_DEFAULT }
+    else { std.num.clamp(ratio, PEEK_SPLIT_RATIO_MIN, PEEK_SPLIT_RATIO_MAX) }
+}
+
 struct FilePeek {
     colors: ThemeColors = ThemeColors.frappe(),
     open: bool = false,
     focused: bool = false,
     floating: bool = false,
+    split_ratio: f32 = PEEK_SPLIT_RATIO_DEFAULT,
+    pending_raw: Option<bool> = .None,
     pinned_revs: Map<str, str> = Map.new<str, str>(),
     picker: Vec<FileTarget> = [],
     picker_cursor: u64 = 0,
@@ -209,7 +221,7 @@ struct FilePeek {
 
 fn FilePeek.close(mut p: FilePeek) {
     let pins = std.mem.take(mut p.pinned_revs)
-    p = FilePeek { ticket: p.ticket, floating: p.floating, colors: p.colors, pinned_revs: move pins }
+    p = FilePeek { ticket: p.ticket, floating: p.floating, split_ratio: p.split_ratio, colors: p.colors, pinned_revs: move pins }
 }
 
 fn FilePeek.open_picker(mut p: FilePeek, move targets: Vec<FileTarget>) {
@@ -246,7 +258,9 @@ fn FilePeek.apply_loaded(mut p: FilePeek, ticket: u64, move data: FilePeekData) 
     p.hit = 0
     let start = if p.target is .Some(target) { target.start_line } else { 0u64 }
     // An explicit line reference is a source location, not a rendered block.
-    p.raw = p.is_markdown && start > 0
+    let raw_override = p.pending_raw
+    p.pending_raw = .None
+    p.raw = if raw_override is .Some(want) { want } else { p.is_markdown && start > 0 }
     p.source_line = std.num.max(1u64, std.num.min(start, p.lines.len()))
     p.scroll = p.source_line.saturating_sub(4)
     if p.width > 0 { p.reflow() }
@@ -367,6 +381,30 @@ fn FilePeek.toggle_raw(mut p: FilePeek) {
     if !p.is_markdown || p.diff_mode { return }
     p.raw = !p.raw
     if p.width > 0 { p.reflow() }
+}
+
+fn FilePeek.set_raw(mut p: FilePeek, want: bool) {
+    if p.loading {
+        p.pending_raw = .Some(want)
+        p.raw = want
+        return
+    }
+    if p.raw == want { return }
+    p.raw = want
+    if p.width > 0 && p.is_markdown && !p.diff_mode { p.reflow() }
+}
+
+fn FilePeek.jump_line(mut p: FilePeek, line: u64) {
+    let target_line = std.num.max(1u64, line)
+    if p.target is .Some(target) {
+        let label = std.path.file_name(target.path) ?? target.path.clone()
+        label.push(":L$target_line")
+        p.target = .Some(FileTarget { path: target.path.clone(), start_line: target_line, end_line: 0, label: move label })
+    }
+    if p.loading { return }
+    p.source_line = std.num.max(1u64, std.num.min(target_line, std.num.max(1u64, p.lines.len())))
+    if p.width > 0 { p.reflow() }
+    else { p.scroll = p.source_line.saturating_sub(4) }
 }
 
 fn FilePeek.toggle_diff(mut p: FilePeek) -> str {

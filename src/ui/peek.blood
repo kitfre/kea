@@ -7,10 +7,20 @@ fn Desk.peek_visible(d: Desk) -> bool {
 }
 
 fn Desk.peek_split(d: Desk, cols: u16) -> bool {
-    cols >= 120 && d.peek_visible() && d.peek.picker.is_empty() && !d.peek.floating
+    cols >= PEEK_SPLIT_MIN_COLS && d.peek_visible() && d.peek.picker.is_empty() && !d.peek.floating
 }
 
-fn peek_left(cols: u16) -> u16 { (cols.to_u64() * 56 / 100).to_u16() }
+fn peek_left(cols: u16, ratio: f32 = PEEK_SPLIT_RATIO_DEFAULT) -> u16 {
+    let clamped = clamp_split_ratio(ratio)
+    let raw = ((cols.to_f32() * (1.0f32 - clamped)) + 0.5f32).to_u64()
+    if cols >= PEEK_SPLIT_MIN_COLS {
+        let min_left = 40u64
+        let max_left = cols.to_u64().saturating_sub(31)
+        return std.num.clamp(raw, min_left, max_left).to_u16()
+    }
+    if cols <= 2 { return 0u16 }
+    std.num.clamp(raw, 1u64, cols.to_u64() - 2).to_u16()
+}
 
 fn Desk.open_peek(mut d: Desk, target: FileTarget) -> Intent {
     d.peek_notice = ""
@@ -65,7 +75,7 @@ fn Desk.peek_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     } else if press && key.mods == 0 && d.peek_split(d.cols) && (c == 'i' || c == 'v') {
         d.peek.focused = false
         return d.mode_key(key)
-    } else if press && d.cols >= 120 && (c == '|' || (shift && c == '\\')) {
+    } else if press && d.cols >= PEEK_SPLIT_MIN_COLS && (c == '|' || (shift && c == '\\')) {
         d.peek.floating = !d.peek.floating
     } else if press && (c == '<' || c == '>' || (shift && (c == ',' || c == '.'))) {
         d.peek_notice = d.peek.step_revision(c == '>' || c == '.')
@@ -93,7 +103,7 @@ fn Desk.peek_mouse(mut d: Desk, kind: u8, button: u8, col: u32) -> bool {
     if !d.peek_visible() { return false }
     let wheel = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
     let split = d.peek_split(d.cols)
-    let right = !split || col.to_u64() >= peek_left(d.cols).to_u64()
+    let right = !split || col.to_u64() >= peek_left(d.cols, d.peek.split_ratio).to_u64()
     if wheel && right {
         let down = kind == terminal.MOUSE_SCROLL_DOWN
         if !d.peek.picker.is_empty() { d.peek.step_picker(down) }
@@ -147,7 +157,7 @@ fn peek_window(mut v: tui.View<Intent>, mut d: Desk, screen: ui.tokens.Area) nee
 }
 
 fn draw_peek_split(mut v: tui.View<Intent>, mut d: Desk, session: str, screen: ui.tokens.Area) needs { ActiveTheme, std.sys.Clock } {
-    let left = peek_left(screen.w)
+    let left = peek_left(screen.w, d.peek.split_ratio)
     let right = screen.w - left - 1
     v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         conversation(mut v, mut d, session, ui.tokens.Area.new(0, 0, left, screen.h), false)
@@ -259,7 +269,7 @@ priv fn peek_footer(mut v: tui.View<Intent>, mut p: FilePeek, notice: str, w: u1
     }
     let hint = if !notice.is_empty() { notice.clone() }
         else if !p.focused { "Tab focus file" }
-        else { peek_hints(p, w.to_u64(), split, v.cols >= 120) }
+        else { peek_hints(p, w.to_u64(), split, v.cols >= PEEK_SPLIT_MIN_COLS) }
     v.text_untrusted(" $hint", tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel(),
         foreground: if notice.is_empty() { soft() } else { amber() } })
 }

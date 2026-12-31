@@ -42,7 +42,7 @@ test "usage refresh survives Cant disconnect, ages fallback and rejects late pro
     provide {
         PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
         HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.Random.Live,
-        std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
+        std.tasks.PoolTasks, std.sys.MemFs, std.sys.Env.Test, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, kea_host.Wasm,
     } {
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
@@ -92,7 +92,7 @@ test "agent project call dispatches once without input; expired calls and polls 
     defer std.sync.Channel.release(move outcomes)
     let answers = std.sync.Channel.unbounded<ProjectAnswer>()
     defer std.sync.Channel.release(move answers)
-    provide { std.sys.Clock.Test, std.sys.Random.Live, kea_host.Wasm } {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs, std.sys.Env.Test, kea_host.Wasm } {
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(80, 24, caps, tui.RunConfig {})
         let d = Desk.new(.None)
@@ -137,7 +137,7 @@ test "guest policy: Desk answers immediately, voting only with a ready counter a
     defer std.sync.Channel.release(move answers)
     let seeds = std.sync.Channel.unbounded<Vec<u8>>()
     defer std.sync.Channel.release(move seeds)
-    provide { std.sys.Clock.Test, PolicySeeds(seeds), std.sys.SystemFs, std.os.Libc, kea_host.Wasm } {
+    provide { std.sys.Clock.Test, PolicySeeds(seeds), std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, kea_host.Wasm } {
         let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
         let screen = Screen.new(80, 24, caps, tui.RunConfig {})
         let d = Desk.new()

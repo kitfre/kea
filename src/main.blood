@@ -782,7 +782,9 @@ fn Screen.pulse(mut screen: Screen, d: Desk) -> u64 needs { std.sys.Clock } {
 
 fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime,
                   cmd_ch: std.sync.Channel<Command>, out_ch: std.sync.Channel<Outcome>,
-                  answers: std.sync.Channel<ProjectAnswer>) needs { std.sys.Clock, std.sys.Random, kea_host.Wasm } {
+                  answers: std.sync.Channel<ProjectAnswer>) -> Vec<Intent>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, kea_host.Wasm } {
+    let ext_intents = Vec.new<Intent>()
     loop {
         match out_ch.try_recv() {
             .Ok(.ExtLocalRpc { ticket, reply }) => {
@@ -816,6 +818,22 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
                 let _ = answers.try_send(.Project { call_id, reply: move reply })
                 screen.rt.mark_dirty()
             },
+            .Ok(.UiCall { call_id, caller_room, caller_handle, action, deadline }) => {
+                if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
+                if d.cols == 0 && screen.rt.cols > 0 { d.cols = screen.rt.cols }
+                if d.rows == 0 && screen.rt.rows > 0 { d.rows = screen.rt.rows }
+                let res = d.handle_ui_call(.Tui, .None, caller_room, caller_handle, move action)
+                let intent = res.intent
+                if intent is .LoadExternalExt(_) {
+                    ext_intents.push(intent)
+                } else if intent != .Stay {
+                    let size = kea_ext.Viewport { columns: screen.rt.cols.to_u64(), rows: screen.rt.rows.to_u64() }
+                    let next = d.resolve_usage(mut runtime, intent, size)
+                    if d.plan(next) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
+                }
+                let _ = answers.try_send(.Ui { call_id, reply: move res.reply })
+                screen.rt.mark_dirty()
+            },
             .Ok(outcome) => {
                 // A successful background stat sweep has no visible state of
                 // its own. Don't repaint the whole chat on every idle poll.
@@ -832,6 +850,7 @@ fn drain_outcomes(mut screen: Screen, mut d: Desk, mut runtime: ExtensionRuntime
     if d.runner.phase is .Closed { runtime.set_external(.None) }
     d.check_approval()
     d.check_colon()
+    move ext_intents
 }
 
 // A phone keyboard can change the PTY size without a final SIGWINCH.
@@ -925,7 +944,10 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
     }
     let scratch: [u8; 4096] = [0; 4096]
     while host.is_tty() {
-        drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
+        for ext in drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers) {
+            d.resolve_external(mut runtime, loader, ext, screen.rt.cols, screen.rt.rows)
+            d.runner.flush_rpcs(cmd_ch)
+        }
         while loader.results.try_recv() is .Ok(result) {
             d.loaded_external(mut runtime, move result, screen.rt.cols, screen.rt.rows)
             d.runner.flush_rpcs(cmd_ch)
@@ -1046,7 +1068,10 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
         if edit && screen.edit_peek(mut host, mut d) {
             if d.plan(.LoadPeek) is .Some(cmd) { dispatch(cmd_ch, move cmd) }
         }
-        drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers)
+        for ext in drain_outcomes(mut screen, mut d, mut runtime, cmd_ch, out_ch, answers) {
+            d.resolve_external(mut runtime, loader, ext, screen.rt.cols, screen.rt.rows)
+            d.runner.flush_rpcs(cmd_ch)
+        }
         d.flush_seen()
         if ready & terminal.WAIT_EXTRA != 0 { return true }
     }

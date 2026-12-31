@@ -189,8 +189,9 @@ fn listen(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, client: kea.Cl
 
 priv fn drain_outcomes(mut s: RoomView, mut runtime: kea.ExtensionRuntime,
                        commands: std.sync.Channel<kea.Command>, replies: std.sync.Channel<kea.Outcome>,
-                       answers: std.sync.Channel<kea.ProjectAnswer>) -> bool
-    needs { std.sys.Clock, std.sys.Random, kea_host.Wasm } {
+                       answers: std.sync.Channel<kea.ProjectAnswer>, loader: kea.ExternalLoader) -> bool
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, kea_host.Wasm,
+            FontMetrics, ThemePersist, GuiPrefsStore, kea_term.TerminalHost } {
     let dirty = false
     loop {
         match replies.try_recv() {
@@ -223,6 +224,20 @@ priv fn drain_outcomes(mut s: RoomView, mut runtime: kea.ExtensionRuntime,
                     .Err(problem) => .Err(move problem),
                 }
                 let _ = answers.try_send(.Project { call_id, reply: move reply })
+                dirty = true
+            },
+            .Ok(.UiCall { call_id, caller_room, caller_handle, action, deadline }) => {
+                if std.sys.Clock.now() >= deadline || answers.is_closed() { continue }
+                let (reply, intent) = s.handle_ui_call(caller_room, caller_handle, move action)
+                if intent is .LoadExternalExt(_) {
+                    s.desk.resolve_external(mut runtime, loader, intent, s.desk.cols, s.desk.rows)
+                    s.desk.runner.flush_rpcs(commands)
+                } else if intent != .Stay {
+                    let size = kea_ext.Viewport { columns: s.desk.cols.to_u64(), rows: s.desk.rows.to_u64() }
+                    let next = s.desk.resolve_usage(mut runtime, intent, size)
+                    if s.desk.plan(next) is .Some(cmd) { kea.dispatch(commands, move cmd) }
+                }
+                let _ = answers.try_send(.Ui { call_id, reply: move reply })
                 dirty = true
             },
             .Ok(outcome) => {
@@ -260,7 +275,7 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
     let wake = rx.borrow().raw_fd()
     loop {
         s.now = std.sys.Clock.now()
-        if drain_outcomes(mut s, mut runtime, commands, replies, answers) { dirty = true }
+        if drain_outcomes(mut s, mut runtime, commands, replies, answers, loader) { dirty = true }
         while loader.results.try_recv() is .Ok(result) {
             s.desk.loaded_external(mut runtime, move result, s.desk.cols, s.desk.rows)
             s.desk.runner.flush_rpcs(commands)
