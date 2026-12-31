@@ -291,12 +291,27 @@ test "term: T leader chord, Esc cancel, non-destructive layout switching (h/v/f)
     assert s.term.handle == h1
     assert host.with { st => st.opens.len() == 1 && st.resizes.len() > resizes_before }
 
+    // Alt+t -> f toggles an open floating terminal hidden, and Alt+t -> f brings it back with the same handle.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    assert s.term.chord_open
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert !s.term.chord_open && s.term.open && s.term.hidden && !s.term.focused && s.term.handle == h1
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert !s.term.chord_open && s.term.open && !s.term.hidden && s.term.focused && s.term.layout is .Float && s.term.handle == h1
+
     // Alt+Esc unfocuses, then T -> x closes the live handle cleanly.
     term_step(mut w, mut s, .Key { key: .Escape, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
     term_step(mut w, mut s, .Key { key: .Char { ch: 'T' }, mods: ui.Mods { shift: true } }, host, clip, "", prefs_ch)
     term_step(mut w, mut s, .Key { key: .Char { ch: 'x' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
     assert !s.term.open && !s.term.focused && s.term.handle == 0
     assert host.with { st => st.closes == [h1] }
+
+    // Alt+t -> f when closed opens a fresh floating terminal.
+    term_step(mut w, mut s, .Key { key: .Char { ch: 't' }, mods: ui.Mods { opt: true } }, host, clip, "", prefs_ch)
+    term_step(mut w, mut s, .Key { key: .Char { ch: 'f' }, mods: ui.Mods {} }, host, clip, "", prefs_ch)
+    assert !s.term.chord_open && s.term.open && !s.term.hidden && s.term.focused && s.term.layout is .Float
+    assert host.with { st => st.opens.len() == 2 }
 }
 
 test "term: focused keyboard routing (Esc, Ctrl+C, Ctrl+V, arrows, F1, UTF-8), Alt+Esc & chat click unfocus" {

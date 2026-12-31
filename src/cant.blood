@@ -518,6 +518,7 @@ fn kea_agent_hint(room: Room, driver: str, compaction: bool = false) -> Option<s
     if !room.workspaces.is_empty() {
         hint.push("\nKea Projects: search for project.actions (read-only), project.check, project.test, project.build, project.format and project.result. Check, Test, Build and Format start immediately and can run repository code; Format rewrites files. Pass a unique attached folder name or name:action_id, not a path or flags. Poll project.result with the returned run_id; don't resubmit a running or unconfirmed action. If the tools are absent, follow repository guidance.")
     }
+    hint.push("\nKea UI: when the user asks or clearly invites UI changes, search live REPL help for ui.state, ui.peek, ui.view and ui.configure (active room only; keep ui.peek mode=split and focus=false defaults unless asked; never move panels or change themes unprompted).")
     if compaction {
         hint.push("\nKea Compaction: use available ctx tools to pin key constraints and checkpoint at natural breaks with a brief handoff. Don't reset the REPL.")
     }

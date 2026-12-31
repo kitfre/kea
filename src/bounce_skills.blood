@@ -33,5 +33,26 @@ For local automation, review `examples/hooks.janet` before copying it to
 `~/.config/kea/hooks.janet`. It replaces the defaults and can run project
 tests as you. In a trusted room press `f`, select the folder, then press `h`.
 Use `Space` to start watching and `r` to reload rules while watching.
+"#, r#"---
+name: kea-ui
+description: Inspect and drive the user's active Kea terminal or desktop UI using ui/state, ui/peek, ui/view, and ui/configure when the user asks or invites UI changes.
+---
+
+# Kea UI Control (`ui/*`)
+
+Kea exposes four local adapter tools to agents in the **currently active room**. Calls from sessions in unfocused rooms are rejected, and mutating calls are refused while Kea has an active modal or voice recording.
+
+## Etiquette
+
+- **Only drive the user's Kea UI when the user asks or clearly invites it** (for example: "open the spec beside chat", "switch to the board", "try the latte theme"). Do not move panels, open files, or change themes unprompted.
+- **Keep the user's keyboard focus intact:** `ui/peek` defaults to `mode: "split"` and `focus: false`. Keep those defaults unless the user explicitly asks to focus the file or pop it out.
+- Every mutating call posts a visible `@handle` status notice and never clears drafts, submits messages, approves prompts, or executes commands.
+
+## Tools
+
+- `ui/state` (`{}`): read-only snapshot (`surface`, `room_id`, `room_name`, `mode`, `cols`, `rows`, `theme`, `split_ratio`, `peek?`, `extension?`, `gui?`).
+- `ui/peek` (`path?`, `close?`, `mode?: "split"|"overlay"|"popout"`, `line?`, `diff?`, `raw?`, `focus?`): open, update, or close File Peek; paths and symlinks are strictly confined to the active room's attached workspaces.
+- `ui/view` (`target?`, `name?`, `room?`, `popout?`): navigate panels (`chat`, `board`, `notes`, `ledger`, `slots`, `projects`, `usage`, `repl`, `book`, `channels`, `agents`, `extensions`, `terminal`, `extension`) or switch/pop-out an open public room. Pass either `target` or `room`, not both.
+- `ui/configure` (`theme?`, `split_ratio?`, `font_size?`, `density?`, `motion?`): update appearance/layout live (`split_ratio` clamped to `0.25..=0.70`, persists in GUI `gui.json` and applies live in TUI; GUI-only fields are reported in `skipped` in TUI).
 "#]
 }
