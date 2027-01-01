@@ -19,8 +19,13 @@ priv fn mixed_repl_guest(epoch: str) -> Option<ReplGuest> {
 }
 
 fn mixed_guest(epoch: str) -> Option<str> {
-    let .Some(guest) = mixed_repl_guest(epoch) else { return .None }
-    .Some(guest.id())
+    if !epoch.starts_with("mixed:v1:") || !valid_repl_epoch(epoch) { return .None }
+    let parts = epoch.split(":")
+    if parts.len() != 5 || parts[3].is_empty() || parts[4].is_empty() { return .None }
+    match parts[2] {
+        "janet" => .Some("janet"), "psychoscript" => .Some("psychoscript"),
+        "monty" => .Some("monty"), "lua" => .Some("lua"), "native" => .Some("native"), _ => .None,
+    }
 }
 
 fn ReplTarget.valid_guest(target: ReplTarget) -> bool {

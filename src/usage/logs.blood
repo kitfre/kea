@@ -96,8 +96,27 @@ priv fn cant_log_line(row: std.json.Cursor, log: UsageLog, now: u64) -> Option<U
     if tokens == 0 && (cost ?? 0) == 0 { return .None }
     let language = cant_language(row.str_or("language", "") ?? "")
     let channel = cant_channel(row, !language.is_empty())
+    let raw_role = std.text.ascii_lower_str(log_model(row.str_or("role", "") ?? "", ""))
+    let role = if raw_role == "peer" || raw_role == "steward" { move raw_role } else { "" }
+    let session_id = log_model(row.str_or("session_id", "") ?? "", "")
+    let handle_turn = log_count(row, "handle_turn")
+    let rotated = !(row.str_or("rotated", "") ?? "").trim().is_empty()
+    let context_pct_x100 = 0u64
+    if (row.get_field("context_percent") ?? .None) is .Some(cp) {
+        let f = cp.as_f64() ?? std.num.parse_f64(cp.as_str() ?? "") ?? -1.0
+        if f.is_finite() && f >= 0.0 {
+            context_pct_x100 = (std.num.min(f, 100.0) * 100.0 + 0.5).to_u64()
+        }
+    }
+    let has_tool_metrics = (row.get_field("tool_calls") ?? .None).is_some()
+        || (row.get_field("tool_errors") ?? .None).is_some()
+    let tool_calls = log_count(row, "tool_calls")
+    let tool_errors = std.num.min(tool_calls, log_count(row, "tool_errors"))
+    let turn_ms = log_count(row, "turn_ms")
+    let tool_ms = log_count(row, "tool_ms")
     .Some(UsageSample {
-        at, harness, turns: 1, language, channel, session_only: log is .CantSession,
+        at, harness, turns: 1, language, channel, role, session_id, session_only: log is .CantSession,
+        handle_turn, rotated, context_pct_x100, tool_calls, tool_errors, has_tool_metrics, turn_ms, tool_ms,
         model: cant_llm_model(row.str_or("model", "") ?? "", fallback),
         tokens, cache_read: std.num.min(read, tokens), cost_micros: cost,
     })

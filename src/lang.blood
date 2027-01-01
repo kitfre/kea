@@ -2,7 +2,7 @@ namespace kea
 
 // Mixed policy and the daemon primary are separate commands on Cant's wire.
 priv fn backend_label(b: cant_client.Backend) -> str {
-    match b { .Janet => "Janet", .Psychoscript => "PsychoScript", .Monty => "Monty", .Lua => "Lua" }
+    match b { .Janet => "Janet", .Psychoscript => "PsychoScript", .Monty => "Monty", .Lua => "Lua", .Native => "Native" }
 }
 
 @derive(std.Json)
@@ -40,7 +40,7 @@ priv fn BackendSettings.valid(s: BackendSettings) -> bool {
     if s.channel_id.is_none() { return s.route.is_none() && s.channel_override.is_none() && s.pins.is_empty() }
     let .Some(epoch) = s.route else { return false }
     let .Some(guest) = mixed_guest(epoch) else { return false }
-    match s.effective() { .Janet => guest == "janet", .Psychoscript => guest == "psychoscript", .Monty => guest == "monty", .Lua => guest == "lua" }
+    match s.effective() { .Janet => guest == "janet", .Psychoscript => guest == "psychoscript", .Monty => guest == "monty", .Lua => guest == "lua", .Native => guest == "native" }
 }
 
 priv fn BackendSettings.matches(s: BackendSettings, target: ColonTarget) -> bool {
@@ -93,11 +93,13 @@ priv fn lang_pick(args: str, home: bool) -> LangPick fails { Problem } {
         "default psychoscript" => .Confirm(.Default { guest: .Psychoscript }),
         "default monty" => .Confirm(.Default { guest: .Monty }),
         "default lua" => .Confirm(.Default { guest: .Lua }),
+        "default native" => .Confirm(.Default { guest: .Native }),
         "channel" if !home => .Channel,
         "channel janet" if !home => .Confirm(.Channel { guest: .Some(.Janet) }),
         "channel psychoscript" if !home => .Confirm(.Channel { guest: .Some(.Psychoscript) }),
         "channel monty" if !home => .Confirm(.Channel { guest: .Some(.Monty) }),
         "channel lua" if !home => .Confirm(.Channel { guest: .Some(.Lua) }),
+        "channel native" if !home => .Confirm(.Channel { guest: .Some(.Native) }),
         "channel inherit" if !home => .Confirm(.Channel { guest: .None }),
         _ => fail Problem { reason: if home { "Use :lang default" } else { "Use :lang channel or :lang default" } },
     }
@@ -124,6 +126,7 @@ priv fn mixed_page(move settings: BackendSettings, pick: LangPick) -> ColonPage 
             if settings.available.contains(.Psychoscript) { page.choices.push(LangChoice { key: '2', label: "PsychoScript", args: "$scope psychoscript" }) }
             if settings.available.contains(.Monty) { page.choices.push(LangChoice { key: '3', label: "Monty", args: "$scope monty" }) }
             if settings.available.contains(.Lua) { page.choices.push(LangChoice { key: '4', label: "Lua", args: "$scope lua" }) }
+            if settings.available.contains(.Native) { page.choices.push(LangChoice { key: '5', label: "Native", args: "$scope native" }) }
             if pick is .Channel { page.choices.push(LangChoice { key: '0', label: "Inherit", args: "channel inherit" }) }
         },
         .Confirm(change) => {

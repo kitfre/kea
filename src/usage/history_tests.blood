@@ -238,6 +238,47 @@ test "usage history: Antigravity direct probe skips artifacts, rejects symlinks,
     }
 }
 
+test "usage efficacy: native + REPL languages split by peer vs steward with rotation, context, tools and cost per session" {
+    provide { std.sys.Clock.Test, std.sys.Env.Test, std.sys.SystemFs, std.os.Libc } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000_000 })
+        let tmp = std.r#test.TempDir.with_prefix("usage-efficacy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+        let dir = "$home/.local/share/cant/session-usage"
+        std.sys.Fs.make_dir_all(dir)?
+        let r1 = r#"{"timestamp":1000,"driver":"agy","role":"peer","session_id":"p1","language":"native","channel_name":"kea","handle_turn":4,"context_percent":20.0,"tool_calls":6,"tool_errors":1,"turn_ms":10000,"tool_ms":2000,"usage":{"total_tokens":400},"cost":{"total":0.40}}"#
+        let r2 = r#"{"timestamp":1000,"driver":"agy","role":"peer","session_id":"p1","language":"native","channel_name":"kea","handle_turn":8,"rotated":"usage","context_percent":80.0,"tool_calls":4,"tool_errors":0,"turn_ms":14000,"tool_ms":3000,"usage":{"total_tokens":600},"cost":{"total":0.60}}"#
+        let r3 = r#"{"timestamp":1000,"driver":"agy","role":"peer","session_id":"p2","language":"native","channel_name":"kea","handle_turn":12,"rotated":"compacted","context_percent":60.0,"tool_calls":10,"tool_errors":1,"turn_ms":12000,"tool_ms":2500,"usage":{"total_tokens":1000}}"#
+        let r4 = r#"{"timestamp":1000,"driver":"agy","role":"steward","session_id":"s1","language":"monty","channel_name":"kea","handle_turn":5,"context_percent":25.0,"tool_calls":2,"tool_errors":0,"turn_ms":8000,"tool_ms":1000,"usage":{"total_tokens":500}}"#
+        std.sys.write_text("$dir/2026-12.jsonl", "$r1\n$r2\n$r3\n$r4\n")?
+        let h = read_usage_history(home, cant_data_dir(home))
+        let chart = usage_chart(h, .Day, .Cost, .Language)
+        // Efficacy stays populated even in Cost mode when some turns are unpriced.
+        assert chart.efficacy.len() == 2
+        // Peer rows sort before steward rows.
+        let p = chart.efficacy[0]
+        assert p.language == "Native" && p.role == "peer" && p.sessions == 2 && p.turns == 3
+        assert efficacy_turns_per_rot(p) == "10.0"
+        assert efficacy_ctx_pct_per_turn(p) == "6.7%"
+        assert efficacy_tools_label(p) == "6.7 (10%err)"
+        assert efficacy_tok_per_session(p) == "1k"
+        assert efficacy_cost_per_session(p) == "$0.50"
+        assert efficacy_avg_turn(p) == "12.0s"
+        let s = chart.efficacy[1]
+        assert s.language == "Monty" && s.role == "steward" && s.sessions == 1 && s.turns == 1
+        assert efficacy_turns_per_rot(s) == "—" && efficacy_ctx_pct_per_turn(s) == "5.0%"
+        assert efficacy_cost_per_session(s) == "—" && efficacy_avg_turn(s) == "8.0s"
+
+        let d = Desk.new(.None)
+        d.mode = .Usage
+        d.usage.dashboard = kea_ext.Dashboard { grouping: .Language, split: false, panels: [.Rankings, .Summary] }
+        d.usage.chart = move chart
+        let app = tui.TestApp.new<Intent>(100, 20)
+        d.test_frame(mut app)
+        assert app.contains("Efficacy (peer vs steward)") && app.contains("Native · peer") && app.contains("10.0") && app.contains("6.7%")
+    }
+}
+
 test "usage history: absent tags, unbound sessions and unsafe names never become arbitrary labels" {
     let old = r#"{"timestamp":10,"usage":{"total_tokens":1}}"#
     let event = usage_log_line(old, .CantLlm, 10) ?? { assert false; return }

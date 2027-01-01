@@ -379,7 +379,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         for id in ["invalid", "unavailable", "abstain"] {
             server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"ID","role":"steward","driver":"pi","available":["psychoscript"]}"#.replace("ID", id))
         }
-        server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"choose","channel_id":"ch-7","role":"peer","driver":"pi","available":["janet","psychoscript","monty"]}"#)
+        server_text(mut wire, r#"{"kind":"guest_policy_v1","call_id":"choose","channel_id":"ch-7","role":"peer","driver":"pi","available":["janet","psychoscript","monty","lua","native"]}"#)
         server_text(mut wire, r#"{"kind":"invoke_capability","call_id":"poll","tool_name":"project/result","caller_session_id":"agent","args":"run"}"#)
         server_text(mut wire, r#"{"kind":"rotation_policy_v1","call_id":"rot","session_id":"agent","channel_id":"ch-7","driver":"pi","used_tokens":72000,"effective_window":100000,"threshold":80}"#)
         wire.push_bytes(b"\x88\x00")
@@ -391,7 +391,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         assert answers.try_send(.GuestPolicy { call_id: "invalid", guest: .Some("PsychoScript") }) is .Ok(_)
         assert answers.try_send(.GuestPolicy { call_id: "unavailable", guest: .Some("janet") }) is .Ok(_)
         assert answers.try_send(.GuestPolicy { call_id: "abstain", guest: .None }) is .Ok(_)
-        assert answers.try_send(.GuestPolicy { call_id: "choose", guest: .Some("janet") }) is .Ok(_)
+        assert answers.try_send(.GuestPolicy { call_id: "choose", guest: .Some("native") }) is .Ok(_)
         assert answers.try_send(.Project { call_id: "poll", reply: .Ok(ProjectReceipt { run_id: "run", status: "running", action: "blood.check" }) }) is .Ok(_)
         assert answers.try_send(.Rotation { call_id: "rot", rotate: .Some(false) }) is .Ok(_)
         let mount = ProjectMount.Offline
@@ -404,7 +404,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
         for id in ["invalid", "unavailable", "abstain", "choose"] {
             let .Ok(.GuestPolicy(req)) = sink.try_recv() else { assert false; return }
             assert req.call_id == id && req.peer == (id == "choose")
-            if req.peer { assert req.available == ["janet", "psychoscript", "monty"] }
+            if req.peer { assert req.available == ["janet", "psychoscript", "monty", "lua", "native"] }
             else { assert req.available == ["psychoscript"] }
         }
         let pending = std.bytes.Bytes.new()
@@ -422,7 +422,7 @@ test "Cant v2: adapter answers Ping, tools and both policies on one socket despi
             let value = reply.field("value")?
             if id == "poll" { assert value.field("run_id")?.as_str()? == "run" }
             else if id == "rot" { assert !value.field("rotate")?.as_bool()? }
-            else if id == "choose" { assert value.field("guest")?.as_str()? == "janet" }
+            else if id == "choose" { assert value.field("guest")?.as_str()? == "native" }
             else { assert value.field("guest")?.decode<Option<str>>()? is .None }
         }
     }

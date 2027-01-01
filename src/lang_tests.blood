@@ -164,6 +164,31 @@ test "lang: Lua backend choice, mixed route validation, and channel switch" {
         assert receipt.body.contains("Lua (override)") && mixed_guest("mixed:v1:lua:base:B") == .Some("lua")
         let .Ok(write) = calls.try_recv() else { assert false; return }
         assert same_wire(write.line, r#"{"type":"set_backend","channel_id":"ch-7","revision":"r1","change":{"kind":"channel","guest":"lua"}}"#)?
-        assert backend_id(.Lua) == "lua"
+        assert backend_id(.Lua) == "lua" && backend_id(.Native) == "native"
+
+        let native_room = r#"{"type":"backend_settings","settings":{"channel_id":"ch-7","revision":"r2","route":"mixed:v1:lua:base:B","available":["janet","psychoscript","monty","lua","native"],"default":"janet","channel_override":"lua","pins":[]}}"#
+        let target2 = ColonTarget { room: "ch-7", epoch: .Some("mixed:v1:lua:base:B") }
+        assert replies.try_send(native_room.clone()) is .Ok(_)
+        let menu2 = client.lang_page(target2, "channel")?
+        let has_native = false
+        for ch in menu2.choices {
+            if ch.key == '5' && ch.label == "Native" && ch.args == "channel native" { has_native = true }
+        }
+        assert has_native
+        assert calls.try_recv() is .Ok(_)
+
+        assert replies.try_send(native_room.clone()) is .Ok(_)
+        let confirm2 = client.lang_page(target2, "channel native")?
+        assert confirm2.body.contains("Set this channel to Native?")
+        let .Some(.Lang(change2)) = move confirm2.apply else { assert false; return }
+        assert calls.try_recv() is .Ok(_)
+
+        let saved2 = native_room.replace("r2", "r3").replace("lua:base:B", "native:base:C")
+            .replace(r#""channel_override":"lua""#, r#""channel_override":"native""#)
+        assert replies.try_send(move saved2) is .Ok(_)
+        let receipt2 = client.apply_lang(target2, move change2)?
+        assert receipt2.body.contains("Native (override)") && mixed_guest("mixed:v1:native:base:C") == .Some("native")
+        let .Ok(write2) = calls.try_recv() else { assert false; return }
+        assert same_wire(write2.line, r#"{"type":"set_backend","channel_id":"ch-7","revision":"r2","change":{"kind":"channel","guest":"native"}}"#)?
     }
 }

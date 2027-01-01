@@ -4,6 +4,7 @@ struct UsageChart {
     labels: Vec<str> = [],
     series: Vec<UsageSeries> = [],
     ranked: Vec<UsageRank> = [],
+    efficacy: Vec<LanguageEfficacy> = [],
     total: u64 = 0,
     summary: str = "",
     note: str = "",
@@ -16,6 +17,70 @@ struct UsageChart {
 
 struct UsageSeries { name: str, values: Vec<u64> }
 struct UsageRank { name: str, value: u64, turns: u64 = 0, tokens: u64 = 0 }
+
+struct LanguageEfficacy {
+    language: str,
+    role: str,
+    sessions: u64 = 0,
+    turns: u64 = 0,
+    tokens: u64 = 0,
+    cost_micros: u64 = 0,
+    priced_turns: u64 = 0,
+    rotations: u64 = 0,
+    rotation_turns_sum: u64 = 0,
+    ctx_pct_per_turn_x100_sum: u64 = 0,
+    ctx_pct_samples: u64 = 0,
+    tool_calls: u64 = 0,
+    tool_errors: u64 = 0,
+    tool_turns: u64 = 0,
+    turn_ms_sum: u64 = 0,
+    tool_ms_sum: u64 = 0,
+    timed_turns: u64 = 0,
+}
+
+priv fn fmt_tenths(tenths: u64) -> str {
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn efficacy_turns_per_rot(e: LanguageEfficacy) -> str {
+    if e.rotations == 0 { return "—" }
+    let t10 = (e.rotation_turns_sum.saturating_mul(10) + e.rotations / 2) / e.rotations
+    fmt_tenths(t10)
+}
+
+fn efficacy_ctx_pct_per_turn(e: LanguageEfficacy) -> str {
+    if e.ctx_pct_samples == 0 { return "—" }
+    // ctx_pct_per_turn_x100_sum is in 0.01% units; convert average to 0.1% units.
+    let avg_x100 = (e.ctx_pct_per_turn_x100_sum + e.ctx_pct_samples / 2) / e.ctx_pct_samples
+    let t10 = (avg_x100 + 5) / 10
+    "${fmt_tenths(t10)}%"
+}
+
+fn efficacy_tools_label(e: LanguageEfficacy) -> str {
+    if e.tool_turns == 0 { return "—" }
+    let per_turn_10 = (e.tool_calls.saturating_mul(10) + e.tool_turns / 2) / e.tool_turns
+    if e.tool_calls == 0 { return "0.0" }
+    let err_pct = (e.tool_errors.saturating_mul(100) + e.tool_calls / 2) / e.tool_calls
+    "${fmt_tenths(per_turn_10)} (${err_pct}%err)"
+}
+
+fn efficacy_avg_turn(e: LanguageEfficacy) -> str {
+    if e.timed_turns == 0 { return "—" }
+    let avg_ms = e.turn_ms_sum / e.timed_turns
+    if avg_ms < 1000 { return "${avg_ms}ms" }
+    let s10 = (avg_ms + 50) / 100
+    "${fmt_tenths(s10)}s"
+}
+
+fn efficacy_tok_per_session(e: LanguageEfficacy) -> str {
+    if e.sessions == 0 { return "—" }
+    token_label(e.tokens / e.sessions)
+}
+
+fn efficacy_cost_per_session(e: LanguageEfficacy) -> str {
+    if e.sessions == 0 || e.priced_turns == 0 { return "—" }
+    usage_value(e.cost_micros / e.sessions, .Cost)
+}
 
 fn usage_value(value: u64, metric: kea_ext.Metric) -> str {
     match metric {
@@ -115,6 +180,9 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
 
     let ranked = UsageRows { count: if grouping is .Harness { 0 } else { count } }
     let harnesses = UsageRows { count }
+    let eff_index = Map.new<str, u64>()
+    let eff_rows = Vec.new<LanguageEfficacy>()
+    let eff_sessions = Vec.new<Set<str>>()
     let tokens = 0u64
     let turns = 0u64
     let cache = 0u64
@@ -139,6 +207,40 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
         out.bucket_tokens[bucket] = out.bucket_tokens[bucket].saturating_add(e.tokens)
         out.bucket_turns[bucket] = out.bucket_turns[bucket].saturating_add(e.turns)
         out.bucket_cache[bucket] = out.bucket_cache[bucket].saturating_add(e.cache_read)
+        if grouping is .Language && e.session_only && !e.role.is_empty() {
+            let ekey = "${e.language}|${e.role}"
+            let ei = eff_index.lookup(ekey) ?? eff_rows.len()
+            if ei == eff_rows.len() {
+                eff_index.insert(move ekey, ei)
+                eff_rows.push(LanguageEfficacy { language: e.language.clone(), role: e.role.clone() })
+                eff_sessions.push(Set.new<str>())
+            }
+            if !e.session_id.is_empty() { let _ = eff_sessions[ei].insert(e.session_id.clone()) }
+            eff_rows[ei].turns = eff_rows[ei].turns.saturating_add(e.turns)
+            eff_rows[ei].tokens = eff_rows[ei].tokens.saturating_add(e.tokens)
+            if e.cost_micros is .Some(amount) {
+                eff_rows[ei].cost_micros = eff_rows[ei].cost_micros.saturating_add(amount)
+                eff_rows[ei].priced_turns = eff_rows[ei].priced_turns.saturating_add(e.turns)
+            }
+            if e.rotated && e.handle_turn > 0 {
+                eff_rows[ei].rotations = eff_rows[ei].rotations.saturating_add(1)
+                eff_rows[ei].rotation_turns_sum = eff_rows[ei].rotation_turns_sum.saturating_add(e.handle_turn)
+            }
+            if e.context_pct_x100 > 0 && e.handle_turn > 0 {
+                eff_rows[ei].ctx_pct_per_turn_x100_sum = eff_rows[ei].ctx_pct_per_turn_x100_sum.saturating_add(e.context_pct_x100 / e.handle_turn)
+                eff_rows[ei].ctx_pct_samples = eff_rows[ei].ctx_pct_samples.saturating_add(1)
+            }
+            if e.has_tool_metrics || e.tool_calls > 0 || e.tool_errors > 0 {
+                eff_rows[ei].tool_calls = eff_rows[ei].tool_calls.saturating_add(e.tool_calls)
+                eff_rows[ei].tool_errors = eff_rows[ei].tool_errors.saturating_add(e.tool_errors)
+                eff_rows[ei].tool_turns = eff_rows[ei].tool_turns.saturating_add(e.turns)
+            }
+            if e.turn_ms > 0 {
+                eff_rows[ei].turn_ms_sum = eff_rows[ei].turn_ms_sum.saturating_add(e.turn_ms)
+                eff_rows[ei].tool_ms_sum = eff_rows[ei].tool_ms_sum.saturating_add(e.tool_ms)
+                eff_rows[ei].timed_turns = eff_rows[ei].timed_turns.saturating_add(e.turns)
+            }
+        }
         if e.cost_micros is .Some(amount) {
             priced = true
             cost = cost.saturating_add(amount)
@@ -152,6 +254,17 @@ fn usage_chart(history: UsageHistory, window: kea_ext.Window, metric: kea_ext.Me
         ranked.add(name, bucket, value, e.turns, e.tokens)
         if grouping is .Harness { harnesses.add(e.harness, bucket, value, e.turns, e.tokens) }
     }
+    for ei in 0..eff_rows.len() {
+        eff_rows[ei].sessions = eff_sessions[ei].len()
+    }
+    eff_rows.sort_by { a, b =>
+        let ap = if a.role == "peer" { 0u64 } else { 1u64 }
+        let bp = if b.role == "peer" { 0u64 } else { 1u64 }
+        if ap != bp { return if ap < bp { .Less } else { .Greater } }
+        if a.turns != b.turns { return if a.turns > b.turns { .Less } else { .Greater } }
+        std.text.cmp(a.language, b.language)
+    }
+    out.efficacy = move eff_rows
     ranked.finish(mut out, true)
     if grouping is .Harness { harnesses.finish(mut out, false) }
     out.total = match metric { .Tokens => tokens, .Turns => turns, .Cost => cost }

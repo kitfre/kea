@@ -98,6 +98,49 @@ priv fn draw_rankings(mut v: tui.View<Intent>, chart: UsageChart, dash: kea_ext.
     }
 }
 
+priv fn draw_language_efficacy(mut v: tui.View<Intent>, chart: UsageChart, width: u64) needs { ActiveTheme } {
+    let wide = width >= 88
+    let medium = width >= 66
+    let name_w = if wide { width.saturating_sub(62) } else if medium { width.saturating_sub(42) } else { width.saturating_sub(24) }
+    v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+        v.text("Efficacy (peer vs steward)", tui.TextOptions { width: .Fixed(name_w.to_u16()), foreground: ink(), bold: true })
+        v.text("Sess", tui.TextOptions { width: .Fixed(5), align: .End, foreground: soft() })
+        v.text("T/rot", tui.TextOptions { width: .Fixed(7), align: .End, foreground: soft() })
+        v.text("Ctx%/t", tui.TextOptions { width: .Fixed(8), align: .End, foreground: soft() })
+        if medium { v.text("Tools/t", tui.TextOptions { width: .Fixed(13), align: .End, foreground: soft() }) }
+        if wide {
+            v.text("Tok/sess", tui.TextOptions { width: .Fixed(9), align: .End, foreground: soft() })
+            v.text("$/sess", tui.TextOptions { width: .Fixed(8), align: .End, foreground: soft() })
+            v.text("Turn", tui.TextOptions { width: .Fill, align: .End, foreground: soft() })
+        } else if medium {
+            v.text("Tok/sess", tui.TextOptions { width: .Fill, align: .End, foreground: soft() })
+        } else {
+            v.text("Tok", tui.TextOptions { width: .Fill, align: .End, foreground: soft() })
+        }
+    }
+    usage_gap(mut v)
+    for e in chart.efficacy {
+        let label = "${clean_one_line(e.language)} · ${e.role}"
+        let role_col = if e.role == "peer" { sky() } else { lavender() }
+        v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.text_untrusted(ui.tokens.fit(label, name_w.saturating_sub(1), .Middle), tui.TextOptions {
+                width: .Fixed(name_w.to_u16()), foreground: role_col, bold: e.role == "peer",
+            })
+            v.text("${e.sessions}", tui.TextOptions { width: .Fixed(5), align: .End, foreground: soft() })
+            v.text(efficacy_turns_per_rot(e), tui.TextOptions { width: .Fixed(7), align: .End, foreground: ink() })
+            v.text(efficacy_ctx_pct_per_turn(e), tui.TextOptions { width: .Fixed(8), align: .End, foreground: ink() })
+            if medium { v.text(efficacy_tools_label(e), tui.TextOptions { width: .Fixed(13), align: .End, foreground: soft() }) }
+            if wide {
+                v.text(efficacy_tok_per_session(e), tui.TextOptions { width: .Fixed(9), align: .End, foreground: mint() })
+                v.text(efficacy_cost_per_session(e), tui.TextOptions { width: .Fixed(8), align: .End, foreground: soft() })
+                v.text(efficacy_avg_turn(e), tui.TextOptions { width: .Fill, align: .End, foreground: soft() })
+            } else {
+                v.text(efficacy_tok_per_session(e), tui.TextOptions { width: .Fill, align: .End, foreground: mint() })
+            }
+        }
+    }
+}
+
 fn occupancy_color(pct: u64) -> ui.tokens.PackedColor needs { ActiveTheme } {
     if pct >= 85 { rose() } else if pct >= 60 { amber() } else { mint() }
 }
@@ -262,7 +305,13 @@ priv fn usage_panels(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Op
             .Rankings => draw_rankings(mut v, chart, dash, width, ranks),
             .Context => if dash.page is .Sessions { draw_sessions(mut v, d, width, mut focus) }
                         else { draw_top_context(mut v, d.live, width, sessions) },
-            .Summary => if !chart.summary.is_empty() { usage_wrap(mut v, "Totals   ${chart.summary}", width, mint()) },
+            .Summary => {
+                if dash.grouping is .Language && !chart.efficacy.is_empty() {
+                    draw_language_efficacy(mut v, chart, width)
+                    usage_text(mut v, "", soft())
+                }
+                if !chart.summary.is_empty() { usage_wrap(mut v, "Totals   ${chart.summary}", width, mint()) }
+            },
         }
     }
 }

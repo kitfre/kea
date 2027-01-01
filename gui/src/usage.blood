@@ -459,20 +459,33 @@ priv fn build_rank_tooltip(s: RoomView, idx: u64, c: kea.ThemeColors) -> Option<
     let avg_str = if item.turns > 0 && tok_total > 0 {
         "${kea.token_label(tok_total / item.turns)} tok/turn"
     } else { "—" }
+    let tip_rows: Vec<MetricTooltipRow> = [
+        MetricTooltipRow {
+            label: "Window share",
+            value: "${share_pct}%",
+            detail: "of ${kea.usage_value(chart.total, dash.metric)}",
+            tone: .Some(c.sky),
+        },
+        MetricTooltipRow { label: "Turns", value: turns_str },
+        MetricTooltipRow { label: "Avg tokens/turn", value: avg_str },
+    ]
+    if dash.grouping is .Language {
+        for e in chart.efficacy {
+            if e.language == item.name {
+                tip_rows.push(MetricTooltipRow {
+                    label: "${e.role} (${e.sessions} sess)",
+                    value: "${kea.efficacy_tok_per_session(e)}/sess · ${kea.efficacy_turns_per_rot(e)} t/rot",
+                    detail: "${kea.efficacy_ctx_pct_per_turn(e)}/t · ${kea.efficacy_tools_label(e)}",
+                    tone: .Some(if e.role == "peer" { c.sky } else { c.lavender }),
+                })
+            }
+        }
+    }
     .Some(TooltipCard {
         title: "$tag_kind: ${kea.clean_one_line(item.name)}",
         value: kea.usage_value(item.value, dash.metric),
         value_tone: .Some(c.mint),
-        rows: [
-            MetricTooltipRow {
-                label: "Window share",
-                value: "${share_pct}%",
-                detail: "of ${kea.usage_value(chart.total, dash.metric)}",
-                tone: .Some(c.sky),
-            },
-            MetricTooltipRow { label: "Turns", value: turns_str },
-            MetricTooltipRow { label: "Avg tokens/turn", value: avg_str },
-        ],
+        rows: move tip_rows,
     })
 }
 
@@ -633,7 +646,12 @@ priv fn usage_panel_rows(d: kea.Desk) -> (u64, u64) {
                 total += q.codex.windows.len() + q.claude.windows.len() + q.agy.windows.len() + 3
             }
             .Activity => total += 10,
-            .Rankings => total += 2 + std.num.max(1u64, ranks),
+            .Rankings => {
+                total += 2 + std.num.max(1u64, ranks)
+                if dash.grouping is .Language && !chart.efficacy.is_empty() {
+                    total += 3 + chart.efficacy.len()
+                }
+            },
             .Context => {
                 if dash.page is .Sessions {
                     total += 4
@@ -978,6 +996,42 @@ priv fn draw_rankings_gui(mut v: ui.View<Msg>, s: RoomView, chart: kea.UsageChar
     }
 }
 
+priv fn draw_language_efficacy_gui(mut v: ui.View<Msg>, chart: kea.UsageChart, wide: bool, c: kea.ThemeColors) needs { GuiScale } {
+    let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
+    let row_hover = v.style(ui.Style { hover_bg: .Some(rgb(c.highlight)), radius: 4.0 })
+    v.col("lang-efficacy", ui.Box { pad: ui.Insets.all(12.0), gap: 6.0, style: card_style }) { mut v =>
+        v.row("eff-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            label(mut v, "title", "Efficacy by language (peer vs steward)", c.ink, 15.0, FONT_BOLD, .Fill)
+            label(mut v, "sess", "Sess", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 40.0 })
+            label(mut v, "rot", "T/rot", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 52.0 })
+            label(mut v, "ctx", "Ctx%/t", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 58.0 })
+            label(mut v, "tools", "Tools/t", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 104.0 })
+            label(mut v, "tok", "Tok/sess", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 72.0 })
+            if wide {
+                label(mut v, "cost", "$/sess", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 64.0 })
+                label(mut v, "ms", "Avg turn", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 68.0 })
+            }
+        }
+        for i in 0..chart.efficacy.len() {
+            let e = chart.efficacy[i]
+            let role_col = if e.role == "peer" { c.sky } else { c.lavender }
+            v.row_ix(i, ui.Box { h: .Fixed { pt: line_h() }, pad: ui.Insets.xy(4.0, 0.0), align: .Center, gap: 10.0, style: row_hover }) { mut v =>
+                label(mut v, "lang", "${kea.clean_one_line(e.language)} · ${e.role}", role_col, 13.0,
+                    if e.role == "peer" { FONT_BOLD } else { FONT_REGULAR }, .Fill)
+                label(mut v, "sess", "${e.sessions}", c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 40.0 })
+                label(mut v, "rot", kea.efficacy_turns_per_rot(e), c.ink, 12.0, FONT_REGULAR, .Fixed { pt: 52.0 })
+                label(mut v, "ctx", kea.efficacy_ctx_pct_per_turn(e), c.ink, 12.0, FONT_REGULAR, .Fixed { pt: 58.0 })
+                label(mut v, "tools", kea.efficacy_tools_label(e), c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 104.0 })
+                label(mut v, "tok", kea.efficacy_tok_per_session(e), c.mint, 12.0, FONT_BOLD, .Fixed { pt: 72.0 })
+                if wide {
+                    label(mut v, "cost", kea.efficacy_cost_per_session(e), c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 64.0 })
+                    label(mut v, "ms", kea.efficacy_avg_turn(e), c.soft, 12.0, FONT_REGULAR, .Fixed { pt: 68.0 })
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_top_context_gui(mut v: ui.View<Msg>, s: RoomView, live: kea.Live, count: u64, c: kea.ThemeColors) needs { GuiScale } {
     let card_style = v.style(ui.Style { bg: .Some(rgb(c.panel)), border: .Some(rgb(c.highlight)), border_w: 1.0, radius: 8.0, clip_children: true })
     let row_hover = v.style(ui.Style { hover_bg: .Some(rgb(c.highlight)), radius: 4.0 })
@@ -1154,9 +1208,14 @@ fn draw_usage(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { std.
                         .Rankings => draw_rankings_gui(mut v, s, chart, d.usage, ranks, c),
                         .Context => if page is .Sessions { draw_sessions_gui(mut v, s, c) }
                                     else { draw_top_context_gui(mut v, s, d.live, sessions, c) },
-                        .Summary => if !chart.summary.is_empty() {
-                            v.row("summary", ui.Box { pad: ui.Insets.xy(12.0, 8.0), style: fill(mut v, c.panel) }) { mut v =>
-                                label(mut v, "totals", "Totals   ${chart.summary}", c.mint, 14.0, FONT_BOLD, .Fill)
+                        .Summary => {
+                            if dash.grouping is .Language && !chart.efficacy.is_empty() {
+                                draw_language_efficacy_gui(mut v, chart, wide, c)
+                            }
+                            if !chart.summary.is_empty() {
+                                v.row("summary", ui.Box { pad: ui.Insets.xy(12.0, 8.0), style: fill(mut v, c.panel) }) { mut v =>
+                                    label(mut v, "totals", "Totals   ${chart.summary}", c.mint, 14.0, FONT_BOLD, .Fill)
+                                }
                             }
                         },
                     }
