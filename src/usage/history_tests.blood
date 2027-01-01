@@ -207,6 +207,37 @@ test "usage history: only tagged Cant streams feed language and channel, never d
     }
 }
 
+test "usage history: Antigravity direct probe skips artifacts, rejects symlinks, and never starves recent sessions" {
+    provide { std.sys.Env.Test, std.sys.Clock.Live, std.sys.SystemFs, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("usage-agy-probe")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let home = temp.path()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let brain = "$home/.gemini/antigravity-cli/brain"
+        // Conversation with many sibling artifacts/steps/chunks + symlinked transcript must not starve or follow symlinks.
+        let noisy = "$brain/conv-noisy"
+        std.sys.Fs.make_dir_all("$noisy/.system_generated/logs/chunks")?
+        std.sys.Fs.make_dir_all("$noisy/artifacts")?
+        for i in 0..30 {
+            std.sys.write_text("$noisy/artifacts/note-$i.md", "artifact")?
+        }
+        let real_conv = "$brain/conv-real/.system_generated/logs"
+        std.sys.Fs.make_dir_all(real_conv)?
+        let row = "{\"created_at\":$now,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":100,\"cache_read_tokens\":900,\"output_tokens\":25}"
+        std.sys.write_text("$real_conv/transcript.jsonl", "$row
+")?
+        std.sys.write_text("$real_conv/transcript_full.jsonl", "$row
+")?
+        // Symlinked transcript inside another conversation must be rejected (O_NOFOLLOW).
+        std.sys.Fs.symlink("$real_conv/transcript.jsonl", "$noisy/.system_generated/logs/transcript.jsonl")?
+        let history = read_usage_history(home, cant_data_dir(home))
+        assert history.events.len() == 1
+        assert history.events[0].harness == "Antigravity"
+        assert history.events[0].model == "gemini-4-neon-high"
+        assert history.events[0].tokens == 1025 && history.events[0].cache_read == 900
+    }
+}
+
 test "usage history: absent tags, unbound sessions and unsafe names never become arbitrary labels" {
     let old = r#"{"timestamp":10,"usage":{"total_tokens":1}}"#
     let event = usage_log_line(old, .CantLlm, 10) ?? { assert false; return }

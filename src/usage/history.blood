@@ -42,10 +42,28 @@ priv struct LogScan {
     log: UsageLog,
     files: Vec<LogCandidate> = [],
     claude: Map<str, ClaudeCounts> = Map.new<str, ClaudeCounts>(),
-    remaining: u64 = 4_096,
-    bytes: u64 = 16_777_216, // 16 MiB
-    lines: u64 = 32_768,
-    samples: u64 = 4_096,
+    remaining: u64 = 16_384,
+    bytes: u64 = 67_108_864, // 64 MiB
+    lines: u64 = 131_072,
+    samples: u64 = 32_768,
+}
+
+priv fn LogScan.probe_antigravity(mut scan: LogScan, brain: std.os.DirFd, path: str, name: str) needs { std.os.Libc } {
+    let conv = brain.open_dir_at_nofollow(name) ?? return
+    defer std.os.DirFd.close_quiet(move conv)
+    let sys = conv.open_dir_at_nofollow(".system_generated") ?? return
+    defer std.os.DirFd.close_quiet(move sys)
+    let logs = sys.open_dir_at_nofollow("logs") ?? return
+    defer std.os.DirFd.close_quiet(move logs)
+    let st = logs.fstatat("transcript.jsonl", std.os.AT_SYMLINK_NOFOLLOW) ?? return
+    let meta = std.sys.stat_meta(st)
+    if meta.kind is .File && meta.len > 0 {
+        scan.files.push(LogCandidate {
+            parent: "$path/$name/.system_generated/logs",
+            name: "transcript.jsonl",
+            modified: meta.modified.ns,
+        })
+    }
 }
 
 priv fn LogScan.collect(mut scan: LogScan, dir: std.os.DirFd, path: str, depth: u64) needs { std.os.Libc } {
@@ -61,14 +79,15 @@ priv fn LogScan.collect(mut scan: LogScan, dir: std.os.DirFd, path: str, depth: 
         if meta.kind is .Dir {
             if scan.log is .CantLlm | .CantSession { continue }
             if std.text.contains(name, "--tmp-") { continue }
-            let descend = if scan.log is .Antigravity {
-                depth == 0 || (depth == 1 && name == ".system_generated") || (depth == 2 && name == "logs")
-            } else { depth < 6 }
-            if !descend { continue }
+            if scan.log is .Antigravity {
+                if depth == 0 { scan.probe_antigravity(dir, path, name) }
+                continue
+            }
+            if depth >= 6 { continue }
             if scan.log is .Codex { dates.push(move name) }
             else { scan.descend(dir, path, name, depth) }
         } else if meta.kind is .File && meta.len > 0 && std.text.ends_with(name, ".jsonl") {
-            if scan.log is .Antigravity && (depth == 2 || name == "transcript_full.jsonl") { continue }
+            if scan.log is .Antigravity { continue }
             scan.files.push(LogCandidate { parent: path.clone(), name: move name, modified: meta.modified.ns })
         }
     }
@@ -141,7 +160,7 @@ priv fn scan_usage_root(path: str, log: UsageLog, mut history: UsageHistory) nee
     files.sort_by { a, b =>
         if a.modified > b.modified { .Less } else if a.modified < b.modified { .Greater } else { .Equal }
     }
-    for i in 0..std.num.min(files.len(), 96) {
+    for i in 0..std.num.min(files.len(), 256) {
         if scan.bytes == 0 || scan.lines == 0 || (scan.samples == 0 && !(log is .Codex)) { break }
         scan.read_tail(files[i], mut history)
     }
