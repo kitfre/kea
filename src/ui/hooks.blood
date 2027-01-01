@@ -15,8 +15,8 @@ fn Desk.hook_folder(d: Desk) -> Option<str> {
     let .Some(room) = d.room else { return .None }
     if room.ephemeral || !(d.cfg.tab is .Room) || !(d.cfg.edit is .None) { return .None }
     let i = d.cfg.room_cursor
-    if i < 2 || i >= room.attach_row() { return .None }
-    .Some(room.workspaces[i - 2].path.clone())
+    if i < FIRST_PROJECT || i >= room.attach_row() { return .None }
+    .Some(room.workspaces[i - FIRST_PROJECT].path.clone())
 }
 
 fn Desk.open_hooks(mut d: Desk, path: str) -> Intent {

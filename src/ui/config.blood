@@ -10,6 +10,30 @@ priv fn config_tab_row(mut v: tui.View<Intent>, label: str, active: bool) needs 
     }
 }
 
+priv fn draw_backend(mut v: tui.View<Intent>, d: Desk, width: u64, mut focus: Option<u32>) needs { ActiveTheme } {
+    let selected = d.cfg.backend_selected()
+    let title = if d.cfg.tab is .Room { "Room REPL" } else { "Host default" }
+    let lead = if selected { "  › " } else { "    " }
+    let value = d.backend_label_text()
+    let hint = d.backend_hint()
+    let narrow = width < 17 + value.str_width()
+    let h = (if narrow { 2u64 } else { 1u64 }) + (if hint.is_empty() { 0u64 } else { 1u64 })
+    v.col(tui.Box { width: .Fill, height: .Fixed(h.to_u16()), background: if selected { highlight() } else { base() } }) { mut v =>
+        let color = if selected { mint() } else { soft() }
+        if narrow {
+            v.text("$lead$title", tui.TextOptions { height: .Fixed(1), foreground: color, bold: selected })
+            v.text_untrusted("  $value", tui.TextOptions { height: .Fixed(1), foreground: ink() })
+        } else {
+            v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
+                v.text("$lead$title", tui.TextOptions { width: .Fixed(17), foreground: color, bold: selected })
+                v.text_untrusted(value, tui.TextOptions { width: .Fill, foreground: ink(), bold: selected })
+            }
+        }
+        if !hint.is_empty() { v.text("    $hint", tui.TextOptions { height: .Fixed(1), foreground: soft() }) }
+    }
+    if selected { focus = v.last_node_index() }
+}
+
 priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64, mut focus: Option<u32>, mut review_end: Option<u32>) needs { ActiveTheme } {
     let .Some(room) = d.room else {
         v.text("  No room open.", tui.TextOptions { foreground: soft() })
@@ -47,6 +71,7 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, height: u
         }
     }
     if s1 || d.cfg.edit is .Topic { focus = v.last_node_index() }
+    draw_backend(mut v, d, width, mut focus)
     v.text("", tui.TextOptions { height: .Fixed(1) })
     let mount = match d.projects.mount { .Ready => "Ready", .Standby => "Standby", .Offline => "Offline" }
     v.text("  Projects (${room.workspaces.len()})  · REPL $mount", tui.TextOptions { height: .Fixed(1), foreground: soft(), bold: true })
@@ -54,7 +79,7 @@ priv fn draw_config_room(mut v: tui.View<Intent>, d: Desk, width: u64, height: u
         v.text("    No folders attached", tui.TextOptions { height: .Fixed(1), foreground: soft() })
     }
     for i in 0..room.workspaces.len() {
-        let sel = d.cfg.room_cursor == 2 + i && d.cfg.edit is .None
+        let sel = d.cfg.room_cursor == FIRST_PROJECT + i && d.cfg.edit is .None
         let lead = if sel { "  › " } else { "    " }
         let marker = if i == 0 { "◆ " } else { "  " }
         let tag = if i == 0 { " · Primary" } else { "" }
@@ -314,6 +339,7 @@ priv fn draw_config_agents(mut v: tui.View<Intent>, d: Desk, width: u64, height:
         }
         if selected { focus = v.last_node_index() }
     }
+    draw_backend(mut v, d, width, mut focus)
 }
 
 fn extension_text(mut v: tui.View<Intent>, width: u64, text: str, color: ui.tokens.PackedColor) {
@@ -424,6 +450,11 @@ fn config_footer(d: Desk, cols: u64) -> str {
     }
     if d.cfg.edit is .AddWorkspace {
         return if cols < 42 { "Tab complete  Enter attach  Esc" } else { "Tab complete   Enter attach   Esc cancel" }
+    }
+    if d.cfg.edit is .Backend(_) { return "←/→ choose   Enter apply   Esc cancel" }
+    if d.cfg.edit is .None && d.cfg.backend_selected() {
+        if !d.backend_editable() { return "j/k select   r reload   Esc back" }
+        return "←/→ or Enter choose   r reload   j/k select"
     }
     if d.cfg.edit is .Prompt { return "Ctrl+S save   Enter newline   Esc cancel" }
     if !(d.cfg.edit is .None) { return "Enter save   Esc cancel" }

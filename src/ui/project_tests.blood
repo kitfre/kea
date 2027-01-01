@@ -165,7 +165,7 @@ test "a running agent Check points f to the exact folder, with no manual action 
         assert app.contains("Check · Running…  f view") && !app.contains("check-1")
         let _ = d.key(tui.KeyEvent { code: 'f' })
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
-        assert d.cfg.room_cursor == 3 && app.contains("Check · Running…  Enter")
+        assert d.cfg.room_cursor == FIRST_PROJECT + 1 && app.contains("Check · Running…  Enter")
         let inspect = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
         let _ = d.plan(inspect)
         app.resize(36, 9)

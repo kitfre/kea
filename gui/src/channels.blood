@@ -116,6 +116,9 @@ fn channels(mut v: ui.View<Msg>, s: RoomView, full: bool, c: kea.ThemeColors) ne
             }
         }
         if d.browsing() || !nav.notice.is_empty() { footer_bar(mut v, nav.notice, kea.channel_help(d, true), c) }
+        if d.mode is .Channels && d.room.is_none() {
+            action_pill(mut v, "config", "Config", c.sky, c.base, .Settings(.Agents, 0))
+        }
         let theme = d.cfg.theme.entries[d.cfg.theme_cursor]
         v.row("theme", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             label(mut v, "palette", "◐  ${theme.name}", c.lavender, 13.0, FONT_BOLD, .Fill)

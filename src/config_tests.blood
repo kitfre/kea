@@ -4,7 +4,7 @@ priv fn backup_desk() -> Desk {
     let d = Desk.new(.Some(fixture(1)))
     d.online = true
     let _ = d.key(tui.KeyEvent { code: ',' })
-    assert d.key(tui.KeyEvent { code: '4' }) == .LoadBackup
+    assert d.key(tui.KeyEvent { code: '4' }) == .LoadConfig
     let _ = d.apply(.BackupLoaded(Backups { main: .None, small: .None }), 0)
     move d
 }
@@ -96,4 +96,151 @@ test "Backup models: narrow and wide Agents frames preview the next completion" 
     app.resize(32, 8)
     d.test_frame(mut app)
     assert app.rt.mode is .Light && app.contains("Tab · 2") && app.contains("fern-1") && app.contains("fern-2")
+}
+
+priv const CONFIG_HOME: str = r#"{"type":"backend_settings","settings":{
+    "channel_id":null,"revision":"r1","route":null,"available":["janet","native"],
+    "default":"janet","channel_override":null,"pins":[]}}"#
+
+test "Config REPL: Home reads the host policy, previews Native and saves against each confirmed revision" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    defer std.sync.Channel.release(move outcomes)
+    let capture = ProjectCapture.Error("No project expected")
+    let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
+    provide {
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script),
+        std.sys.Clock.Test, std.sys.MemFs, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you", config_path: "/workspace/demo/config.json" }
+        let d = Desk.new()
+        d.online = true
+        let open = d.key(tui.KeyEvent { code: ',' })
+        let .Some(load) = d.plan(open) else { assert false; return }
+        assert d.cfg.tab is .Agents && d.cfg.backend is .Loading
+        assert replies.try_send(CONFIG_HOME.clone()) is .Ok(_)
+        execute_command(client, move load, outcomes, wake.waker())
+        for _ in 0..2u64 {
+            let .Ok(outcome) = outcomes.try_recv() else { assert false; return }
+            let _ = d.apply(move outcome, 1)
+        }
+        let .Ok(read) = calls.try_recv() else { assert false; return }
+        assert same_wire(read.line, r#"{"type":"backend_settings","channel_id":null}"#)?
+        for _ in 0..5u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
+        assert d.cfg.agent_row is .Backend && d.backend_editable()
+        let app = tui.TestApp.new<Intent>(100, 22)
+        d.test_frame(mut app)
+        assert app.contains("Host default") && app.contains("REPL On · Janet") && app.contains("On by default")
+        let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+        let native = CONFIG_HOME.replace("r1", "r2").replace(r#""default":"janet""#, r#""default":"native""#)
+        for (wire, label, expected) in [
+            (native, "Native (No REPL)", r#"{"type":"set_backend","channel_id":null,"revision":"r1","change":{"kind":"default","guest":"native"}}"#),
+            (CONFIG_HOME.replace("r1", "r3"), "REPL On · Janet", r#"{"type":"set_backend","channel_id":null,"revision":"r2","change":{"kind":"default","guest":"janet"}}"#),
+        ] {
+            assert d.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) == .Stay && d.cfg.edit is .Backend(_)
+            d.test_frame(mut app)
+            assert app.contains(label) && app.contains("Enter apply")
+            let intent = d.key(enter)
+            let .Some(save) = d.plan(intent) else { assert false; return }
+            assert d.cfg.backend is .Saving && d.key(enter) == .Stay
+            assert replies.try_send(wire.clone()) is .Ok(_)
+            execute_command(client, move save, outcomes, wake.waker())
+            let .Ok(outcome) = outcomes.try_recv() else { assert false; return }
+            let _ = d.apply(move outcome, 2)
+            let .Ok(write) = calls.try_recv() else { assert false; return }
+            assert same_wire(write.line, expected)? && d.backend_label_text() == label
+        }
+        assert calls.try_recv() is .Err(.Empty)
+        let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+        assert d.mode is .Channels
+    }
+}
+
+test "Config REPL: a room can override to Native, inherit, and recover from a revision conflict" {
+    let room = fixture(1)
+    room.repl_epoch = .Some("mixed:v1:janet:base:A")
+    let policy = BackendSettings {
+        channel_id: .Some(room.id.clone()), revision: "r1", route: room.repl_epoch.clone(),
+        available: [.Janet, .Lua, .Native], fallback: .Janet, channel_override: .None,
+        pins: [cant_client.BackendPin { session_id: "bee", guest: .Some("lua") }],
+    }
+    let d = Desk.new(.Some(move room))
+    d.online = true
+    let open = d.key(tui.KeyEvent { code: ',' })
+    let .Some(.LoadConfig { backend: .Some(req), .. }) = d.plan(open) else { assert false; return }
+    assert req.channel_id == .Some("ch-7")
+    let _ = d.apply(.BackendLoaded { ticket: req.ticket, reply: .Ok(policy.clone()) }, 1)
+    for _ in 0..2u64 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
+    assert d.cfg.room_cursor == ROOM_REPL_ROW && d.hook_folder().is_none()
+    let app = tui.TestApp.new<Intent>(100, 20)
+    d.test_frame(mut app)
+    assert app.contains("Room REPL") && app.contains("Inherited · REPL On · Janet") && app.contains("1 pinned")
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    let left = tui.KeyEvent { code: terminal.KEY_LEFT }
+    let _ = d.key(left)
+    assert d.key(enter) == .SaveBackend
+    let .Some(.SaveBackend { ticket, reviewed, change: .Channel { guest: .Some(.Native) } }) = d.plan(.SaveBackend) else { assert false; return }
+    assert reviewed.revision == "r1" && reviewed.channel_id == .Some("ch-7")
+    policy.channel_override = .Some(.Native)
+    policy.revision = "r2"
+    policy.route = .Some("mixed:v1:native:base:B")
+    let snapshot = fixture(1)
+    snapshot.repl_epoch = policy.route.clone()
+    assert d.apply(.BackendLoaded { ticket, reply: .Ok(move policy) }, 2) is .Some(.ReadRoom { id: "ch-7", open: false })
+    assert !d.backend_editable()
+    let _ = d.apply(.RoomRefreshed { room: move snapshot, started_ns: 2 }, 3)
+    d.test_frame(mut app)
+    assert app.contains("Native (No REPL) (override)") && d.backend_editable()
+    let _ = d.key(enter)
+    assert d.backend_label_text().starts_with("Inherit (REPL On · Janet)")
+    assert d.key(enter) == .SaveBackend
+    let .Some(.SaveBackend { ticket: reset, reviewed: previous, change: .Channel { guest: .None } }) = d.plan(.SaveBackend) else { assert false; return }
+    assert previous.revision == "r2"
+    let _ = d.apply(.BackendLoaded { ticket: reset, reply: .Err(Problem { reason: "revision conflict" }) }, 3)
+    assert d.cfg.notice.contains("revision conflict") && !d.backend_editable()
+    let refresh = d.key(tui.KeyEvent { code: 'r' })
+    assert d.plan(refresh) is .Some(.LoadConfig { backend: .Some(next), .. }) && next.ticket > reset
+    let _ = d.apply(.BackendLoaded { ticket: req.ticket, reply: .Ok(move reviewed) }, 4)
+    assert d.cfg.backend is .Loading
+}
+
+test "Config REPL: single guest, failed reads and ephemeral rooms are read-only" {
+    let d = Desk.new()
+    d.online = true
+    let _ = d.key(tui.KeyEvent { code: ',' })
+    d.cfg.agent_row = .Backend
+    d.cfg.backend = .Ready(BackendSettings {
+        channel_id: .None, revision: "r0", route: .None, available: [.Lua], fallback: .Lua, channel_override: .None, pins: [],
+    })
+    let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
+    assert d.backend_label_text().contains("read-only") && d.key(enter) == .Stay && d.cfg.edit is .None
+    let refresh = d.key(tui.KeyEvent { code: 'r' })
+    let .Some(.LoadConfig { backend: .Some(req), .. }) = d.plan(refresh) else { assert false; return }
+    let _ = d.apply(.BackendLoaded { ticket: req.ticket, reply: .Err(Problem { reason: "Requires mixed Cant" }) }, 1)
+    assert d.backend_label_text().contains("Requires mixed Cant") && d.key(enter) == .Stay && d.cfg.edit is .None
+    d.cfg.backend = .Ready(BackendSettings {
+        channel_id: .None, revision: "r1", route: .None, available: [.Lua, .Monty], fallback: .Lua, channel_override: .None, pins: [],
+    })
+    assert d.backend_editable() && !d.backend_hint().contains("Native")
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_LEFT })
+    assert d.cfg.edit is .Backend(.Some(.Monty))
+    let _ = d.key(tui.KeyEvent { code: terminal.KEY_ESCAPE })
+    assert d.cfg.edit is .None && d.backend_label_text() == "REPL On · Lua"
+    let ephemeral = fixture(1)
+    ephemeral.ephemeral = true
+    ephemeral.repl_epoch = .Some("mixed:v1:native:base:A")
+    d.cfg.backend = .Ready(BackendSettings {
+        channel_id: .Some(ephemeral.id.clone()), revision: "r2", route: ephemeral.repl_epoch.clone(),
+        available: [.Lua, .Native], fallback: .Native, channel_override: .None, pins: [],
+    })
+    d.cfg.tab = .Room
+    d.room = .Some(move ephemeral)
+    assert !d.backend_editable() && d.backend_label_text().contains("temporary")
 }

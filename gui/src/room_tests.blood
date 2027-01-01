@@ -453,7 +453,8 @@ test "rail opens real topic and folder editors" {
     click(mut w, mut s, "+ Attach folder")
     assert s.desk.cfg.edit is .AddWorkspace
     key(mut w, mut s, .Tab)
-    assert s.commands.len() == 1 && s.desk.folders.pending
+    assert s.commands.len() == 3 && s.commands[0] is .LoadConfig { .. } && s.commands[1] is .LoadConfig { .. }
+    assert s.commands[2] is .CompleteFolder { .. } && s.desk.folders.pending
 }
 
 test "headless font registration and rich styles use the same four face slots" {
@@ -514,4 +515,60 @@ test "skills reader pages a worker result and prompt editor shares multiline pas
     key(mut w, mut s, .Enter)
     key(mut w, mut s, .Char { ch: 'v' }, ui.Mods { cmd: true })
     assert s.desk.cfg.editor.text() == "Choose a root\nfruit" && s.desk.draft.is_empty()
+}
+
+test "Config REPL GUI: room arrows preview Native and host arrows save the default, not the room" {
+    let s = demo()
+    let .Some(room) = std.mem.replace(mut s.desk.room, .None) else { assert false; return }
+    room.repl_epoch = .Some("mixed:v1:janet:base:A")
+    let policy = kea.BackendSettings {
+        channel_id: .Some(room.id.clone()), revision: "r1", route: room.repl_epoch.clone(),
+        available: [.Janet, .Native], fallback: .Janet, channel_override: .None, pins: [],
+    }
+    s.desk.room = .Some(move room)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    key(mut w, mut s, .Char { ch: ',' })
+    assert s.commands.len() == 1 && s.commands[0] is .LoadConfig { backend: .Some(req), .. } && req.channel_id == .Some("h")
+    let _ = s.desk.apply(.BackendLoaded { ticket: s.desk.cfg.backend_ticket, reply: .Ok(policy.clone()) }, 1)
+    w.invalidate()
+    paint(mut w, s, mut sh)
+    assert find(w, "Room REPL").is_some() && find(w, "Inherited · REPL On · Janet").is_some()
+    click(mut w, mut s, "←")
+    paint(mut w, s, mut sh)
+    assert s.desk.cfg.room_cursor == kea.ROOM_REPL_ROW && find(w, "Native (No REPL)").is_some()
+    click(mut w, mut s, "Apply")
+    assert s.commands.len() == 2 && s.commands[1] is .SaveBackend { change: .Channel { guest: .Some(.Native) }, .. }
+    policy.revision = "r2"
+    policy.channel_override = .Some(.Native)
+    policy.route = .Some("mixed:v1:native:base:B")
+    let snapshot = s.desk.room.clone()
+    let .Some(updated) = move snapshot else { assert false; return }
+    updated.repl_epoch = policy.route.clone()
+    let _ = s.desk.apply(.RoomRefreshed { room: move updated }, 2)
+    let _ = s.desk.apply(.BackendLoaded { ticket: s.desk.cfg.backend_ticket, reply: .Ok(policy.clone()) }, 3)
+    paint(mut w, s, mut sh)
+    click(mut w, mut s, "4  Agents")
+    assert s.commands.len() == 3 && s.commands[2] is .LoadConfig { backend: .Some(r), .. } && r.channel_id == .Some("h")
+    let _ = s.desk.apply(.BackendLoaded { ticket: s.desk.cfg.backend_ticket, reply: .Ok(move policy) }, 4)
+    w.invalidate()
+    paint(mut w, s, mut sh)
+    assert find(w, "Host default").is_some() && find(w, "REPL On · Janet").is_some()
+    click(mut w, mut s, "→")
+    paint(mut w, s, mut sh)
+    assert s.desk.cfg.agent_row is .Backend && find(w, "Native (No REPL)").is_some()
+    click(mut w, mut s, "Apply")
+    assert s.commands.len() == 4 && s.commands[3] is .SaveBackend { change: .Default { guest: .Native }, .. }
+}
+
+test "Config REPL GUI: Home Config loads Agents without a room" {
+    let s = RoomView { desk: kea.Desk.new() }
+    s.desk.online = true
+    let w = ui.Scene.open<Msg>(256, s.size.w, s.size.h)
+    let sh = ui.FakeShell {}
+    start(mut w, mut s, mut sh)
+    click(mut w, mut s, "Config")
+    assert s.desk.mode is .Config && s.desk.cfg.tab is .Agents
+    assert s.commands.len() == 1 && s.commands[0] is .LoadConfig { backend: .Some(req), .. } && req.channel_id.is_none()
 }

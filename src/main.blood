@@ -572,13 +572,8 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         },
         .LoadModels => d.plan_models(),
         .SetModel => d.plan_model_switch(),
-        .LoadStatus => .Some(.LoadStatus),
-        .LoadBackup => {
-            if d.cfg.backup is .Loading | .Saving { return .None }
-            d.cfg.backup = .Loading
-            d.cfg.notice = ""
-            .Some(.Backup(.Load))
-        },
+        .LoadConfig => d.plan_config(),
+        .SaveBackend => d.plan_backend(),
         .SaveBackup => {
             let .Backup(driver) = d.cfg.edit else { return .None }
             let .Ready(saved) = d.cfg.backup else { return .None }

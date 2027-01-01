@@ -30,8 +30,8 @@ enum Intent {
     Colon,
     LoadModels,
     SetModel,
-    LoadStatus,
-    LoadBackup,
+    LoadConfig,
+    SaveBackend,
     SaveBackup,
     ToggleUsage,
     ToggleCompaction,
@@ -338,6 +338,8 @@ fn Desk.reset_room_panels(mut d: Desk) {
     d.ctx.next_history = .None
     d.ctx.notice = ""
     d.cfg.invalidate_skills()
+    d.cfg.backend_ticket += 1
+    d.cfg.backend = .Unloaded
     d.cfg.hook_panel = .None
     d.cfg.models = BackupModels {}
     d.cfg.edit = .None
@@ -455,6 +457,10 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         if d.mode is .Config && d.cfg.tab is .Theme { d.cfg.revert_preview() }
         return d.open_ask()
     }
+    if d.mode is .Channels && d.room.is_none() && c == ',' && key.mods == 0 && key.kind == terminal.KEY_PRESS {
+        d.mode = .Config
+        return d.cfg.select_tab(.Agents)
+    }
     if d.browsing() { return d.channel_key(key) }
     if d.inspecting() { return d.context_key(key) }
     if d.mode is .Notes { return d.notes_key(key) }
@@ -558,10 +564,10 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         d.cfg.hook_panel = .None
         if c == 'f' {
             d.cfg.tab = .Room
-            d.cfg.room_cursor = 2
+            d.cfg.room_cursor = FIRST_PROJECT
             if d.room is .Some(room) && d.projects.visible_run(room.id, room.workspaces_rev) is .Some(run) {
                 for i in 0..room.workspaces.len() {
-                    if room.workspaces[i].path == run.attachment { d.cfg.room_cursor = 2 + i; break }
+                    if room.workspaces[i].path == run.attachment { d.cfg.room_cursor = FIRST_PROJECT + i; break }
                 }
             }
         }
@@ -572,7 +578,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         let tab = d.cfg.tab
         let intent = d.cfg.select_tab(tab)
         if intent != .Stay { return intent }
-        if d.daemon.is_none() { return .LoadStatus }
+        if d.daemon.is_none() { return .LoadConfig }
         return .Stay
     }
     if c == 'v' && key.kind == terminal.KEY_PRESS {
@@ -737,7 +743,7 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 }
             } else if d.mode is .Notes {
                 if d.notes.editing() && d.notes.work is .Idle && !d.nav.creating { let _ = d.notes.editor.paste(text) }
-            } else if d.mode is .Config && !(d.cfg.edit is .None) {
+            } else if d.mode is .Config && !(d.cfg.edit is .None | .Backend(_)) {
                 if d.cfg.editor.paste(text) && d.cfg.edit is .Backup(_) {
                     d.cfg.notice = ""
                     d.cfg.filter_backup()

@@ -1029,10 +1029,10 @@ priv fn Desk.handle_ui_view(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSn
         d.projects.detail = .None
         d.cfg.hook_panel = .None
         d.cfg.tab = .Room
-        d.cfg.room_cursor = 2
+        d.cfg.room_cursor = FIRST_PROJECT
         if d.projects.visible_run(active_room.id, active_room.workspaces_rev) is .Some(run) {
             for i in 0..active_room.workspaces.len() {
-                if active_room.workspaces[i].path == run.attachment { d.cfg.room_cursor = 2 + i; break }
+                if active_room.workspaces[i].path == run.attachment { d.cfg.room_cursor = FIRST_PROJECT + i; break }
             }
         }
         d.cfg.edit = .None
@@ -1040,7 +1040,6 @@ priv fn Desk.handle_ui_view(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSn
         d.cfg.notice = ""
         d.mode = .Config
         intent = d.cfg.select_tab(.Room)
-        if intent == .Stay && d.daemon.is_none() { intent = .LoadStatus }
         title = "Projects"
     } else if tgt == "extensions" {
         d.projects.detail = .None
@@ -1050,7 +1049,7 @@ priv fn Desk.handle_ui_view(mut d: Desk, surface: UiSurface, gui: Option<GuiUiSn
         d.cfg.notice = ""
         d.mode = .Config
         intent = d.cfg.select_tab(.Extensions)
-        if intent == .Stay && d.daemon.is_none() { intent = .LoadStatus }
+        if intent == .Stay && d.daemon.is_none() { intent = .LoadConfig }
         title = "Extensions"
     } else if tgt == "usage" {
         if !d.extensions.enabled || !d.extensions.error.is_empty() {

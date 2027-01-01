@@ -69,10 +69,10 @@ fn config_full_layout(mut s: RoomView) needs { GuiScale } {
         return
     }
     let total = match s.desk.cfg.tab {
-        .Room => if s.desk.room is .Some(r) { 8 + r.workspaces.len() * 3 } else { 2 },
+        .Room => if s.desk.room is .Some(r) { 10 + r.workspaces.len() * 3 } else { 2 },
         .Prompts => 10,
         .Skills => 4 + s.desk.cfg.skill_order().len(),
-        .Agents => 12,
+        .Agents => 14,
         .Extensions => 14 + s.desk.extensions.external.len(),
         .Theme => 2 + s.desk.cfg.theme.entries.len(),
     }
@@ -283,6 +283,28 @@ priv fn draw_project_gui(mut v: ui.View<Msg>, p: kea.Projects, detail: kea.Proje
     }
 }
 
+priv fn draw_backend_gui(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
+    let selected = d.cfg.backend_selected()
+    let editing = d.cfg.edit is .Backend(_)
+    let title = if d.cfg.tab is .Room { "Room REPL" } else { "Host default" }
+    list_row(mut v, "backend", selected, 34.0, c) { mut v =>
+        label(mut v, "lbl", title, if selected { c.mint } else { c.soft }, 13.0, FONT_BOLD)
+        label(mut v, "val", terminal.sanitize_visible(d.backend_label_text()), c.ink, 13.0, FONT_BOLD, .Fill)
+        if d.backend_editable() && (editing || d.cfg.edit is .None) {
+            action_pill(mut v, "prev", "←", c.sky, c.base, .BackendStep(false))
+            action_pill(mut v, "next", "→", c.sky, c.base, .BackendStep(true))
+            if editing {
+                action_pill(mut v, "apply", "Apply", c.mint, c.base, stroke(terminal.KEY_ENTER))
+                action_pill(mut v, "cancel", "Cancel", c.soft, c.base, stroke(terminal.KEY_ESCAPE))
+            }
+        } else if d.cfg.edit is .None && d.cfg.backend is .Failed(_) {
+            action_pill(mut v, "reload", "Reload", c.sky, c.base, stroke('r'))
+        }
+    }
+    let hint = d.backend_hint()
+    if !hint.is_empty() { label(mut v, "backend-hint", hint, c.soft, 12.0, FONT_REGULAR, .Fill) }
+}
+
 priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: kea.ThemeColors) needs { GuiScale } {
     let .Some(room) = d.room else {
         label(mut v, "no-room", "No room open.", c.soft, 14.0)
@@ -318,6 +340,7 @@ priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: ke
             v.on_click(.Settings(.Room, 1))
         }
 
+        draw_backend_gui(mut v, d, c)
         let mount = match d.projects.mount { .Ready => "Ready", .Standby => "Standby", .Offline => "Offline" }
         section_heading(mut v, "sec-proj", "PROJECTS (${room.workspaces.len()})", "REPL $mount", c)
         if room.workspaces.is_empty() {
@@ -325,7 +348,7 @@ priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: ke
         }
         for i in 0..room.workspaces.len() {
             let ws = room.workspaces[i]
-            let sel = d.cfg.room_cursor == 2 + i && d.cfg.edit is .None
+            let sel = d.cfg.room_cursor == kea.FIRST_PROJECT + i && d.cfg.edit is .None
             let receipt = d.projects.run_for(room.id, ws.path, room.workspaces_rev)
             let row_h = if receipt.is_some() || i == 0 { 54.0f32 } else { 42.0f32 }
             list_row(mut v, "ws$i", sel, row_h, c) { mut v =>
@@ -344,7 +367,7 @@ priv fn draw_config_room_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: ke
                     if i == 0 { label(mut v, "primary", "New agents start here", c.soft, 11.0) }
                 }
             }
-            v.on_click(.Settings(.Room, 2 + i))
+            v.on_click(.Settings(.Room, kea.FIRST_PROJECT + i))
         }
 
         let attach = d.cfg.room_cursor == room.attach_row() && d.cfg.edit is .None
@@ -558,6 +581,7 @@ priv fn draw_config_agents_gui(mut v: ui.View<Msg>, d: kea.Desk, width: u64, c: 
                 v.on_click(.AgentRowPick(row))
             }
         }
+        draw_backend_gui(mut v, d, c)
     }
 }
 

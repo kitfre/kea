@@ -92,7 +92,7 @@ enum Msg {
     Size(ui.Size), Theme, Zoom(f32), ZoomReset, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
     Key(tui.KeyEvent), Paste(str), Clipboard, Copy(CopyTarget), Ignore, Pulse, Tail, Compose, Mention(u64),
     Wheel(f32), WheelAt(f32, f32, bool), FocusPane(PaneFocus), CancelPick, Pick(u8, f32, f32, u32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
-    Settings(kea.ConfigTab, u64), Skill(u64), Prompt(u64),
+    Settings(kea.ConfigTab, u64), BackendStep(bool), Skill(u64), Prompt(u64),
     SlotRow(u64), SlotFormField(u64), OverlayRow(u64, bool),
     FrictionSelect(u64), FrictionField(u64), FrictionPick(u64), LedgerSelect(u64),
     NoteSelect(u64),
@@ -1164,6 +1164,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
             }
             .Settings(tab, i) => {
                 if s.desk.voice_setup_open() { return }
+                let room_item = i != 0 && tab is .Room && s.desk.mode is .Config && s.desk.cfg.tab is .Room
                 if s.desk.cfg.edit is .Backup(_) { s.desk.cfg.models = kea.BackupModels {} }
                 s.desk.cfg.edit = .None
                 s.desk.cfg.skill_doc = .None
@@ -1173,7 +1174,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.desk.cfg.project_shown = .None
                 s.desk.mode = .Config
                 let intent = s.desk.cfg.select_tab(tab)
-                s.plan(intent)
+                if !room_item { s.plan(intent) }
                 if tab is .Room {
                     s.desk.cfg.room_cursor = i
                     if i != 0 { s.key(tui.KeyEvent { code: terminal.KEY_ENTER }) }
@@ -1302,6 +1303,14 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                         s.desk.cfg.scroll.follow = true
                         s.desk.cfg.project_shown = .None
                     }
+                }
+            }
+            .BackendStep(right) => {
+                if s.desk.mode is .Config && s.desk.cfg.tab is .Room | .Agents && s.desk.cfg.edit is .None | .Backend(_)
+                    && s.desk.backend_editable() && s.desk.projects.detail.is_none() && s.desk.cfg.hook_panel.is_none() {
+                    if s.desk.cfg.tab is .Room { s.desk.cfg.room_cursor = kea.ROOM_REPL_ROW }
+                    else { s.desk.cfg.agent_row = .Backend }
+                    s.key(tui.KeyEvent { code: if right { terminal.KEY_RIGHT } else { terminal.KEY_LEFT } })
                 }
             }
             .AgentRowPick(row) => {
@@ -1693,10 +1702,13 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                             for i in 0..s.desk.nav.channels.len() {
                                 if s.desk.nav.channels[i].id == id { s.plan(.Open(i)); break }
                             }
+                            // Never present the previous room's overrides while opening another room.
+                            return
                         }
                         s.desk.mode = .Config
-                        s.desk.cfg.tab = .Room
                         s.desk.cfg.edit = .None
+                        let intent = s.desk.cfg.select_tab(.Room)
+                        s.plan(intent)
                     }
                     .CopyText { text, notice } => {
                         if !text.is_empty() && Clipboard.write(s.host, text) { s.set_copy_notice(notice) }

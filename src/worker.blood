@@ -152,7 +152,8 @@ enum Command {
     LoadOlder { room_id: str, before_seq: u64 },
     RunSearch { room_id: str, query: str },
     JumpHit { target_channel: str, current_channel: str, target_seq: u64 },
-    LoadStatus,
+    LoadConfig { extra: ConfigExtra, backend: Option<BackendRead> },
+    SaveBackend { ticket: u64, reviewed: BackendSettings, change: cant_client.BackendChange },
     Backup(BackupRequest),
     RefreshUsage(u64),
     Probe(u64, ProbeKind),
@@ -200,6 +201,7 @@ enum Outcome {
     StatusLoaded { status: DaemonStatus },
     UsageLoaded { revision: u64, update: UsageUpdate, started_ns: u64 = 0 },
     QuotaLoaded { revision: u64, kind: ProbeKind, quota: Quota },
+    BackendLoaded { ticket: u64, reply: Result<BackendSettings, Problem> },
     BackupLoaded(Backups),
     BackupFailed(str),
     StatusFailed { reason: str },
@@ -365,6 +367,11 @@ priv fn Client.load_room(client: Client, id: str, open: bool, started_ns: u64) -
             else { Outcome.RoomRefreshFailed { id: id.clone(), started_ns } }
         },
     }
+}
+
+priv fn Client.backup_outcome(client: Client, move request: BackupRequest) -> Outcome needs { std.sys.Fs } {
+    try { .BackupLoaded(run_backup(client.config_path, move request)?) }
+    catch { Problem { reason } => .BackupFailed(reason) }
 }
 
 // Execute one command on a background worker thread, posting Outcomes and waking the UI loop.
@@ -578,17 +585,23 @@ fn execute(client: Client, move cmd: Command, emit: |move Outcome| -> ())
                 })
             } catch { Problem { reason } => emit(.HitJumpFailed { reason }) }
         },
-        .Backup(request) => {
-            try {
-                let result = run_backup(client.config_path, move request)?
-                emit(.BackupLoaded(move result))
-            } catch { Problem { reason } => emit(.BackupFailed(reason)) }
+        .Backup(request) => emit(client.backup_outcome(move request)),
+        .LoadConfig { extra, backend } => {
+            if extra is .Backup { emit(client.backup_outcome(.Load)) }
+            if backend is .Some(request) {
+                let reply = try client.backend_settings(request.channel_id)
+                emit(.BackendLoaded { ticket: request.ticket, reply: move reply })
+            }
+            if extra is .Status {
+                try {
+                    let status = client.status()?
+                    emit(.StatusLoaded { status: move status })
+                } catch { Problem { reason } => emit(.StatusFailed { reason }) }
+            }
         },
-        .LoadStatus => {
-            try {
-                let status = client.status()?
-                emit(.StatusLoaded { status: move status })
-            } catch { Problem { reason } => emit(.StatusFailed { reason }) }
+        .SaveBackend { ticket, reviewed, change } => {
+            let reply = try client.set_backend(reviewed, change)
+            emit(.BackendLoaded { ticket, reply: move reply })
         },
         .Probe(revision, kind) => {
             let result = UsageSources.probe(kind)
@@ -807,6 +820,9 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
                     d.usage.project()
                 },
             }
+        },
+        .BackendLoaded { ticket, reply } => {
+            if d.finish_backend(ticket, move reply, now_ns) is .Some(refresh) { return .Some(move refresh) }
         },
         .BackupLoaded(saved) => {
             if d.cfg.backup is .Saving && d.mode is .Config && d.cfg.tab is .Agents {

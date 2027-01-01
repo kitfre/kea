@@ -1,7 +1,7 @@
 namespace kea
 
 // Mixed policy and the daemon primary are separate commands on Cant's wire.
-priv fn backend_label(b: cant_client.Backend) -> str {
+fn backend_label(b: cant_client.Backend) -> str {
     match b { .Janet => "Janet", .Psychoscript => "PsychoScript", .Monty => "Monty", .Lua => "Lua", .Native => "Native" }
 }
 
@@ -33,7 +33,7 @@ priv fn Client.lang_rpc(client: Client, move request: cant_client.DaemonRequest)
     move reply
 }
 
-priv fn BackendSettings.effective(s: BackendSettings) -> cant_client.Backend { s.channel_override ?? s.fallback }
+fn BackendSettings.effective(s: BackendSettings) -> cant_client.Backend { s.channel_override ?? s.fallback }
 
 priv fn BackendSettings.valid(s: BackendSettings) -> bool {
     if s.revision.trim().is_empty() || !s.available.contains(s.fallback) || !s.available.contains(s.effective()) { return false }
@@ -195,6 +195,26 @@ priv fn Client.primary_page(client: Client, target: ColonTarget, args: str) -> C
     }
 }
 
+fn Client.backend_settings(client: Client, channel_id: Option<str>) -> BackendSettings needs { Cant } fails { Problem } {
+    let reply = client.lang_rpc(.BackendSettings { channel_id: channel_id.clone() })?
+    let .BackendSettings { settings } = move reply else { fail Problem { reason: "Expected Cant backend settings" } }
+    if settings.channel_id != channel_id || !settings.valid() { fail Problem { reason: "Invalid backend settings" } }
+    move settings
+}
+
+fn Client.set_backend(client: Client, reviewed: BackendSettings, change: cant_client.BackendChange) -> BackendSettings needs { Cant } fails { Problem } {
+    if !reviewed.offers(change) { fail Problem { reason: "Requested guest unavailable" } }
+    // Cant atomically compares this opaque revision (including the route
+    // for room-scoped observations), even when setting the default.
+    let reply = client.lang_rpc(.SetBackend {
+        channel_id: reviewed.channel_id.clone(), revision: reviewed.revision.clone(), change: change.clone(),
+    })?
+    if reply is .BackendSettings { settings } && settings.confirms(reviewed, change) {
+        return move settings
+    }
+    fail Problem { reason: "Unexpected backend result · check :lang" }
+}
+
 fn Client.lang_page(client: Client, target: ColonTarget, args: str) -> ColonPage needs { Cant } fails { Problem } {
     let words = args.replace("\t", " ").split(" ")
     words.retain { word => !word.is_empty() }
@@ -210,8 +230,7 @@ fn Client.lang_page(client: Client, target: ColonTarget, args: str) -> ColonPage
         .Some(target.room.clone())
     }
     let pick = lang_pick(arg, home)?
-    let reply = client.lang_rpc(.BackendSettings { channel_id })?
-    let .BackendSettings { settings } = move reply else { fail Problem { reason: "Expected Cant backend settings" } }
+    let settings = client.backend_settings(channel_id)?
     if !settings.matches(target) { fail Problem { reason: "Room or backend settings changed · reopen :lang" } }
     mixed_page(move settings, pick)?
 }
@@ -219,16 +238,9 @@ fn Client.lang_page(client: Client, target: ColonTarget, args: str) -> ColonPage
 fn Client.apply_lang(client: Client, target: ColonTarget, move plan: LangChange) -> ColonPage needs { Cant } fails { Problem } {
     match move plan {
         .Mixed { reviewed, change } => {
-            if !reviewed.matches(target) || !reviewed.offers(change) { fail Problem { reason: "Stale language review" } }
-            // Cant atomically compares this opaque revision (including the route
-            // for room-scoped observations), even when setting the default.
-            let reply = client.lang_rpc(.SetBackend {
-                channel_id: reviewed.channel_id.clone(), revision: reviewed.revision.clone(), change: change.clone(),
-            })?
-            if reply is .BackendSettings { settings } && settings.confirms(reviewed, change) {
-                return ColonPage { title: "REPL language saved", body: settings.summary() }
-            }
-            fail Problem { reason: "Unexpected backend result · check :lang" }
+            if !reviewed.matches(target) { fail Problem { reason: "Stale language review" } }
+            let settings = client.set_backend(reviewed, change)?
+            ColonPage { title: "REPL language saved", body: settings.summary() }
         },
         .Switch { target: reviewed, primary } => {
             // run_colon already re-listed this exact room and epoch. Cant has

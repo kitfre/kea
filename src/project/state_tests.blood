@@ -30,7 +30,7 @@ test "agent Check starts once, only its owner can poll and local reruns stay pri
     d.projects.finished("two", .Ok(ProjectReport { status: "failed" }))
     assert d.projects.query("poll", .Result { caller: check_agent(), run_id: "one" }) is .Ok((r, .None)) && r.status == "running"
     let _ = d.key(tui.KeyEvent { code: 'f' })
-    assert d.cfg.room_cursor == 3
+    assert d.cfg.room_cursor == FIRST_PROJECT + 1
     assert d.plan(.Project(.Inspect)) is .Some(.InspectProject { .. })
     assert d.projects.detail is .Some(detail) && detail.path == "/repo/demo"
     assert d.plan(.Project(.Run)).is_none()
@@ -87,7 +87,7 @@ priv fn action_offer(dir: str) -> ProjectActions {
 test "local Build keeps the reviewed output, locks selection and automatically inspects for a new path" {
     let d = routing_desk()
     let _ = d.key(tui.KeyEvent { code: 'f' })
-    d.cfg.room_cursor = 3
+    d.cfg.room_cursor = FIRST_PROJECT + 1
     let _ = d.plan(.Project(.Inspect))
     let ticket = d.projects.ticket
     d.projects.inspected(ticket, .Ok(action_offer("/tmp/kea-build-1-1")))
@@ -117,7 +117,7 @@ test "agent Test replaces a fresh local selection, never falls back to Check or 
     let missing = ProjectQuery.Request { caller: check_agent(), offer: check_offer(), kind: .Test }
     assert d.projects.query("missing", move missing) is .Err(_)
     let _ = d.key(tui.KeyEvent { code: 'f' })
-    d.cfg.room_cursor = 3
+    d.cfg.room_cursor = FIRST_PROJECT + 1
     let _ = d.plan(.Project(.Inspect))
     let offer = action_offer("/tmp/kea-build-2-1")
     d.projects.inspected(d.projects.ticket, .Ok(offer.clone()))
@@ -156,7 +156,7 @@ test "automatic Check and Test keep the prior agent receipt but not its hook inp
 test "receipt eviction never uncovers the original Build plan or a late inspection" {
     let d = routing_desk()
     let _ = d.key(tui.KeyEvent { code: 'f' })
-    d.cfg.room_cursor = 3
+    d.cfg.room_cursor = FIRST_PROJECT + 1
     let _ = d.plan(.Project(.Inspect))
     let ticket = d.projects.ticket
     let offer = action_offer("/tmp/kea-build-4-1")

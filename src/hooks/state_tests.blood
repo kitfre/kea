@@ -274,7 +274,7 @@ test "hooks: local failed Check cannot start tests, mismatched rules and old gen
     let _ = d.toggle_hooks("/repo/demo", false)
     d.finish_hook(d.hooks.ticket, .Ok(watch_load()), 0)
     let _ = d.key(tui.KeyEvent { code: 'f' })
-    d.cfg.room_cursor = 3
+    d.cfg.room_cursor = FIRST_PROJECT + 1
     let _ = d.plan(.Project(.Inspect))
     d.projects.inspected(d.projects.ticket, .Ok(ProjectActions {
         project: "demo", cwd: "/repo/demo", evidence: [], actions: [blood_check()],

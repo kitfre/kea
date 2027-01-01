@@ -76,7 +76,7 @@ fn channel_help(d: Desk, narrow: bool) -> str {
     }
     if d.mode is .Filter { return "↑↓ select   Enter open   Esc clear" }
     if d.nav.on_quick() && !d.ask.failed_questions.is_empty() { return "Enter recover draft   j/k select" }
-    let leave = if d.room.is_none() { "q quit" } else { "Esc back" }
+    let leave = if d.room.is_none() { ", config  q quit" } else { "Esc back" }
     let sub = d.sub_hint()
     if narrow { "↑↓ ↵ / ←→ fold ${sub}n new m/M read $leave" }
     else { "j/k select   Enter open   / filter   ←→ fold   ${sub}n new   m/M read   r refresh   $leave" }

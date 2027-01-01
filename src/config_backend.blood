@@ -1,0 +1,136 @@
+namespace kea
+
+enum BackendState { Unloaded, Loading, Ready(BackendSettings), Saving, Failed(str) }
+struct BackendRead { ticket: u64, channel_id: Option<str> }
+
+@derive(Copy)
+enum ConfigExtra { Status, Backup, None }
+
+fn Desk.plan_config(mut d: Desk) -> Option<Command> {
+    let extra = ConfigExtra.Status
+    if d.cfg.tab is .Agents {
+        if d.cfg.backup is .Loading | .Saving { extra = .None }
+        else { d.cfg.backup = .Loading; extra = .Backup }
+    }
+    let backend: Option<BackendRead> = .None
+    if d.cfg.tab is .Agents | .Room && !(d.cfg.backend is .Saving) {
+        d.cfg.backend_ticket += 1
+        d.cfg.backend = .Loading
+        let channel_id: Option<str> = if d.room is .Some(room) { .Some(room.id.clone()) } else { .None }
+        backend = .Some(BackendRead { ticket: d.cfg.backend_ticket, channel_id })
+    }
+    if backend.is_none() && extra is .None { return .None }
+    d.cfg.notice = ""
+    .Some(.LoadConfig { extra, backend })
+}
+
+fn ConfigState.backend_selected(cfg: ConfigState) -> bool {
+    (cfg.tab is .Agents && cfg.agent_row is .Backend) || (cfg.tab is .Room && cfg.room_cursor == ROOM_REPL_ROW)
+}
+
+// Inherit is distinct from explicitly selecting today's default.
+priv fn BackendSettings.current(s: BackendSettings, room: bool) -> Option<cant_client.Backend> {
+    if room { s.channel_override } else { .Some(s.fallback) }
+}
+
+priv fn BackendSettings.step(s: BackendSettings, room: bool, current: Option<cant_client.Backend>, right: bool) -> Option<cant_client.Backend> {
+    let n = s.available.len() + (if room { 1u64 } else { 0u64 })
+    let i = for j in 0..s.available.len() { if current == .Some(s.available[j]) { break j } } else { s.available.len() }
+    let next = if right { (i + 1) % n } else { (i + n - 1) % n }
+    if next == s.available.len() { .None } else { .Some(s.available[next]) }
+}
+
+fn Desk.backend_editable(d: Desk) -> bool {
+    let .Ready(s) = d.cfg.backend else { return false }
+    if !d.online || s.available.len() < 2 { return false }
+    if d.room is .Some(room) {
+        return !room.ephemeral && s.channel_id == .Some(room.id.clone()) && s.route == room.repl_epoch
+    }
+    d.cfg.tab is .Agents && s.channel_id.is_none()
+}
+
+fn Desk.backend_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
+    if key.mods != 0 || key.kind != terminal.KEY_PRESS { return .Stay }
+    if key.code == 'r' { d.cfg.edit = .None; return .LoadConfig }
+    if !d.backend_editable() { return .Stay }
+    let .Ready(s) = d.cfg.backend else { return .Stay }
+    let c = key.code
+    if c == terminal.KEY_ENTER && d.cfg.edit is .Backend(_) { return .SaveBackend }
+    if c != terminal.KEY_LEFT && c != terminal.KEY_RIGHT && c != terminal.KEY_ENTER { return .Stay }
+    let room = d.cfg.tab is .Room
+    let current = if d.cfg.edit is .Backend(choice) { choice } else { s.current(room) }
+    d.cfg.edit = .Backend(s.step(room, current, c != terminal.KEY_LEFT))
+    d.cfg.notice = ""
+    .Stay
+}
+
+fn Desk.plan_backend(mut d: Desk) -> Option<Command> {
+    let .Backend(guest) = d.cfg.edit else { return .None }
+    if !d.cfg.backend_selected() || !d.backend_editable() { return .None }
+    let .Ready(s) = d.cfg.backend else { return .None }
+    let room = d.cfg.tab is .Room
+    d.cfg.edit = .None
+    if guest == s.current(room) { return .None }
+    let change: cant_client.BackendChange = if room { .Channel { guest } }
+        else { .Default { guest: guest ?? return .None } }
+    let .Ready(reviewed) = std.mem.replace(mut d.cfg.backend, .Saving) else { return .None }
+    d.cfg.backend_ticket += 1
+    .Some(.SaveBackend { ticket: d.cfg.backend_ticket, reviewed, change })
+}
+
+fn Desk.finish_backend(mut d: Desk, ticket: u64, move reply: Result<BackendSettings, Problem>, now_ns: u64) -> Option<Command> {
+    if ticket != d.cfg.backend_ticket { return .None }
+    let saving = d.cfg.backend is .Saving
+    if saving { d.cfg.invalidate_skills() }
+    match move reply {
+        .Err(problem) => {
+            let reason = make_preview(problem.reason, 90)
+            d.cfg.backend = .Failed(reason.clone())
+            if saving && d.mode is .Config && d.cfg.tab is .Agents | .Room { d.cfg.notice = "REPL change unconfirmed · $reason · r reload" }
+        },
+        .Ok(settings) => {
+            // Never pair a rotated route with stale mounts. Rebind only from a full room read.
+            let changed = d.room is .Some(r) && settings.channel_id == .Some(r.id.clone()) && settings.route != r.repl_epoch
+            d.cfg.backend = .Ready(move settings)
+            if changed {
+                if saving { d.invalidate_repl() }
+                return d.feed_command(Changes { history: true }, now_ns)
+            }
+        },
+    }
+    .None
+}
+
+priv fn repl_label(guest: cant_client.Backend) -> str {
+    if guest is .Native { "Native (No REPL)" } else { "REPL On · ${backend_label(guest)}" }
+}
+
+fn Desk.backend_label_text(d: Desk) -> str {
+    let room = d.cfg.tab is .Room
+    if d.room is .Some(r) && r.ephemeral { return "Unavailable for temporary chats" }
+    match d.cfg.backend {
+        .Unloaded | .Loading => "Loading…",
+        .Saving => "Saving…",
+        .Failed(reason) => "Read-only · $reason",
+        .Ready(s) => {
+            if !d.online { return "Offline · r reload" }
+            if d.room is .Some(r) && (s.channel_id != .Some(r.id.clone()) || s.route != r.repl_epoch) { return "Room changed · r reload" }
+            let label = if d.cfg.edit is .Backend(choice) {
+                if choice is .Some(guest) { repl_label(guest) } else { "Inherit (${repl_label(s.fallback)})" }
+            } else if !room { repl_label(s.fallback) }
+            else if s.channel_override.is_none() { "Inherited · ${repl_label(s.fallback)}" }
+            else { "${repl_label(s.effective())} (override)" }
+            if s.available.len() < 2 { label.push(" · read-only") }
+            if room && !s.pins.is_empty() { label.push(" · ${s.pins.len()} pinned") }
+            move label
+        },
+    }
+}
+
+fn Desk.backend_hint(d: Desk) -> str {
+    let .Ready(s) = d.cfg.backend else { return "" }
+    if !d.backend_editable() { return "" }
+    if d.cfg.tab is .Room { return "Room REPL and new agents · existing sessions stay pinned" }
+    if d.cfg.edit is .None && s.available.contains(.Native) && !(s.fallback is .Native) { "On by default · Native (No REPL) turns it off" }
+    else { "Applies to inheriting rooms and new agents" }
+}
