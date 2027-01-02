@@ -536,6 +536,12 @@ fn jump_to_live_pill(mut v: ui.View<Msg>, unread: u64, c: kea.ThemeColors, move 
     cursor_hint_key(mut v, "jump-live-pill", .Pointer)
 }
 
+fn disk_pill(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
+    let .Some(r) = d.pool.storage else { return }
+    let text = kea.disk_warning(r, d.stream.width < 72)
+    if !text.is_empty() { compact_pill(mut v, "disk-warning", text, kea.disk_color(r, c), c.base, .OpenSlot("")) }
+}
+
 fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeColors) needs { std.sys.Clock, GuiScale } {
     let d = s.desk
     let paused = d.stream.reading.is_some()
@@ -567,6 +573,7 @@ fn conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room, c: kea.ThemeCo
             })
             cursor_hint_key(mut v, "ws-pill", .Pointer)
         }
+        disk_pill(mut v, d, c)
         match move slot_pill {
             .Some(pill) => action_pill(mut v, "slot-pill", pill.text, pill.tone, c.base, move pill.msg),
             .None => {},

@@ -30,12 +30,12 @@ fn slot_base_ref(s: cant_client.SlotState) -> str {
 // Indices live for one projection only. Never construct a mutation from a
 // replacement row, or from a version that hasn't reached the screen yet.
 @derive(Copy)
-enum PoolRow { Repo(u64), Slot { repo: u64, slot: u64 }, Folder(u64), Warning(u64) }
+enum PoolRow { Repo(u64), Slot { repo: u64, slot: u64 }, Folder(u64), Warning(u64), Orphan(u64) }
 
 // Keep the entire painted lease, not just its version. Generated states
 // have no Eq; their canonical encoding includes every owner field.
 @derive(Eq)
-enum PoolSelection { Repo(str), Slot { id: str, version: u64, state: str }, Folder(str), Warning(str) }
+enum PoolSelection { Repo(str), Slot { id: str, version: u64, state: str }, Folder(str), Warning(str), Orphan(str) }
 
 enum SlotEditor { Enroll, Repo(str), Acquire(str), Edit { id: str, version: u64 }, Target { id: str, version: u64, session: Option<str> } }
 struct SlotField { label: str, original: str, input: tui.TextInputState }
@@ -59,15 +59,21 @@ fn repo_overlays(r: cant_client.RepoSummary) -> Vec<OverlayRow> {
     move rows
 }
 
+struct CleanTarget { id: str, version: u64 }
+struct Cleanup { remaining: Vec<CleanTarget>, freed: u64 = 0 }
+
 enum SlotPanel {
     List,
     Form(SlotForm),
     Overlays(OverlayEditor),
-    Confirm { label: str, request: cant_client.PoolRequest },
+    Confirm { label: str, request: cant_client.PoolRequest, remaining: Vec<CleanTarget> = [] },
     Diff { title: str, lines: Vec<str>, truncated: bool },
 }
 
 struct Slots {
+    storage: Option<cant_client.PoolStorageReport> = .None, storage_error: str = "",
+    storage_at: u64 = 0, storage_ticket: u64 = 0, storage_loading: bool = false, force_scan: bool = false,
+    cleanup: Option<Cleanup> = .None, saving_ttl: Option<Option<u64>> = .None,
     snapshot: cant_client.PoolSnapshot = cant_client.PoolSnapshot { epoch: "", rev: 0, repos: [] },
     all: bool = false, cursor: u64 = 0, painted: Option<PoolSelection> = .None,
     panel: SlotPanel = .List, scroll: u64 = 0, page: u64 = 1,
@@ -98,6 +104,9 @@ fn Desk.pool_rows(d: Desk) -> Vec<PoolRow> {
             if !enrolled && !unavailable { rows.push(.Folder(i)) }
         }
     }
+    if d.pool.storage is .Some(report) {
+        for i in 0..(report.orphans.len() + report.state_siblings.len()) { rows.push(.Orphan(i)) }
+    }
     move rows
 }
 
@@ -110,6 +119,7 @@ fn Desk.selection(d: Desk, row: PoolRow) -> PoolSelection {
             .Slot { id: s.id.clone(), version: s.version, state: std.json.encode(s.state) }
         },
         .Folder(i) => .Folder(if d.room is .Some(r) { r.workspaces[i].path.clone() } else { "" }),
+        .Orphan(i) => .Orphan(if d.pool.orphan(i) is .Some(o) { std.json.encode(o) } else { "" }),
         .Warning(i) => .Warning(snap.unavailable_repos[i].repo.clone()),
     }
 }
@@ -150,6 +160,12 @@ fn Slots.disconnect(mut p: Slots) {
     if p.pending_epoch.is_some() { p.notice = "Result unconfirmed · check before retrying" }
     p.pending_epoch = .None
     p.queued = .None
+    p.storage_loading = false
+    p.storage_at = 0
+    p.storage = .None
+    p.storage_error = ""
+    p.cleanup = .None
+    p.saving_ttl = .None
     p.ticket += 1
 }
 
@@ -170,6 +186,8 @@ fn Slots.plan(mut p: Slots) -> Option<Command> {
 fn Desk.finish_pool(mut d: Desk, ticket: u64, move result: Result<PoolOutcome, Problem>) -> Option<Command> {
     if ticket != d.pool.ticket { return .None }
     let .Some(epoch) = std.mem.replace(mut d.pool.pending_epoch, .None) else { return .None }
+    d.pool.saving_ttl = .None
+    if d.pool.cleanup.is_some() { return d.pool.finish_cleanup(epoch, move result) }
     // Esc or a newer observation can dismiss the peek before the RPC returns.
     let reviewing = d.pool.panel is .Diff { .. }
     if reviewing { d.pool.panel = .List }
@@ -181,6 +199,14 @@ fn Desk.finish_pool(mut d: Desk, ticket: u64, move result: Result<PoolOutcome, P
             // accept only replies from the now-current pool.
             if d.pool.snapshot.epoch == epoch || snapshot.epoch == d.pool.snapshot.epoch { d.observe_pool(move snapshot) }
         },
+        .Ok(.Policy(ttl)) => {
+            if std.mem.replace(mut d.pool.storage, .None) is .Some(report) {
+                report.idle_artifact_ttl_hours = ttl
+                d.pool.storage = .Some(move report)
+            }
+            d.pool.notice = "Auto-prune: ${ttl_label(ttl)}"
+        },
+        .Ok(.Freed(_)) => d.pool.notice = "Unexpected cleanup result",
         .Ok(.Changed) => {
             // A delta has no pool revision. Don't roll a newer feed event back.
             d.pool.notice = "Updated"
@@ -203,6 +229,7 @@ priv fn Slots.send(mut p: Slots, move request: cant_client.PoolRequest) -> Inten
 }
 
 fn Desk.open_slots(mut d: Desk) -> Intent {
+    d.pool.storage_at = 0
     d.mode = .Slots
     d.pool.panel = .List
     d.pool.all = false
@@ -357,8 +384,21 @@ priv fn Slots.form_key(mut p: Slots, key: tui.KeyEvent) -> Intent {
 }
 
 priv fn Slots.confirm_key(mut p: Slots, c: u32) -> Intent {
-    let .Confirm { label, request } = std.mem.replace(mut p.panel, .List) else { return .Stay }
-    if c == 'y' { return p.send(move request) }
+    let .Confirm { label, request, remaining } = std.mem.replace(mut p.panel, .List) else { return .Stay }
+    if c == 'y' {
+        if request is .CleanSlotArtifacts { slot_id, expected_version } {
+            if !p.can_clean(slot_id, expected_version) { p.notice = "Slot changed · review again"; return .Stay }
+            for target in remaining {
+                if !p.can_clean(target.id, target.version) { p.notice = "Slots changed · review again"; return .Stay }
+            }
+        }
+        if request is .CleanSlotArtifacts { .. } | .PruneOrphan { .. } {
+            p.cleanup = .Some(Cleanup { remaining })
+            p.storage_loading = false
+            p.storage_at = 0
+        }
+        return p.send(move request)
+    }
     if c == 'p' && request is .RemoveRepo { repo, prune_disk } {
         p.panel = .Confirm { label, request: .RemoveRepo { repo: repo.clone(), prune_disk: !prune_disk } }
     }
@@ -373,7 +413,10 @@ priv fn Slots.slot_action(mut p: Slots, c: u32, slot: cant_client.SlotSummary) -
     if c == 'r' { return p.send(.Refresh { slot_id }) }
     if c == 'd' || c == terminal.KEY_ENTER { return p.send(.Diff { slot_id, max_bytes: .Some(131_072) }) }
     if slot.busy { p.notice = "Slot busy · refresh when idle"; return .Stay }
-    if c == 'u' && slot.state is .Leased { owner: .External { .. }, .. } {
+    if c == 'c' && p.cleanable(slot) && p.slot_disk(slot) is .Some(item) {
+        let label = "Clean ${disk_bytes(item.artifact_bytes)} of build artifacts${artifact_dirs(item)} in ${slot_name(slot)}"
+        p.panel = .Confirm { label, request: .CleanSlotArtifacts { slot_id, expected_version } }
+    } else if c == 'u' && slot.state is .Leased { owner: .External { .. }, .. } {
         // Admin release has no wire fence. Confirm against the painted lease.
         p.panel = .Confirm { label: "All writers stopped? Release $slot_id", request: .Release { slot_id } }
     } else if c == 'E' && !(slot.state is .Idle) {
@@ -445,6 +488,7 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let current = rows.get_cloned(d.pool.cursor)
     if d.pool.panel is .Confirm { .. } {
         if !press { return .Stay }
+        if !d.online || d.pool.pending_epoch.is_some() { d.pool.disarm(); return .Stay }
         if current is .Some(row) && d.pool.painted == .Some(d.selection(row)) { return d.pool.confirm_key(c) }
         d.pool.disarm()
         return .Stay
@@ -456,7 +500,7 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         else if c == 'k' || c == terminal.KEY_UP { pos.saturating_sub(1) }
         else if c == terminal.KEY_PAGE_DOWN { pos + d.pool.page }
         else if c == terminal.KEY_PAGE_UP { pos.saturating_sub(d.pool.page) }
-        else if c == 'g' { 0u64 } else if c == 'G' { last } else { pos }
+        else if diff && c == 'g' { 0u64 } else if c == 'G' { last } else { pos }
     if diff { d.pool.scroll = std.num.min(next, last); return .Stay }
     if next != pos { d.pool.cursor = std.num.min(next, last); d.pool.painted = .None; d.pool.notice = ""; return .Stay }
     if !press { return .Stay }
@@ -468,6 +512,17 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     if d.pool.pending_epoch.is_some() { return .Stay }
     if !d.online { d.pool.notice = "Offline"; return .Stay }
+    if c == 'g' {
+        d.pool.force_scan = true
+        d.pool.storage_at = 0
+        return d.pool.send(.List {})
+    }
+    if c == 't' && d.pool.storage is .Some(report) {
+        let idle_artifact_ttl_hours = next_ttl(report.idle_artifact_ttl_hours)
+        d.pool.saving_ttl = .Some(idle_artifact_ttl_hours)
+        d.pool.storage_loading = false
+        return d.pool.send(.SetStoragePolicy { idle_artifact_ttl_hours })
+    }
     if c == '+' {
         let path = if d.pool.painted is .Some(.Folder(path)) { path.clone() } else { "" }
         d.pool.notice = ""
@@ -478,6 +533,12 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let .Some(row) = current else { return .Stay }
     if d.pool.painted != .Some(d.selection(row)) { d.pool.notice = "Review selection first"; return .Stay }
     d.pool.notice = ""
+    if row is .Orphan(i) && c == 'X' && d.pool.orphan(i) is .Some(o) {
+        let scope = if o.scope is .StateSibling { "stale state dir" } else { "orphaned workspace" }
+        let label = "Delete $scope ${terminal.sanitize_visible(o.dir_name)} · ${disk_bytes(o.total_bytes)}"
+        d.pool.panel = .Confirm { label, request: .PruneOrphan { scope: o.scope, dir_name: o.dir_name.clone(), confirm: true } }
+        return .Stay
+    }
     let idx = match row {
         .Slot { repo, .. } => repo,
         .Repo(i) => i,
@@ -491,7 +552,18 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         form.add("Base ref", "")
         d.pool.panel = .Form(move form)
     } else if row is .Slot { slot, .. } { return d.pool.slot_action(c, repo.slots[slot]) }
-    else if c == 'o' {
+    else if c == 'C' {
+        let remaining = Vec.new<CleanTarget>()
+        for s in repo.slots {
+            if d.pool.cleanable(s) { remaining.push(CleanTarget { id: s.id.clone(), version: s.version }) }
+        }
+        let count = remaining.len()
+        let .Ok(first) = try remaining.remove(0) else { d.pool.notice = "No idle caches to clean"; return .Stay }
+        let name = terminal.sanitize_visible(std.path.file_name(repo.repo) ?? repo.repo.clone())
+        let noun = if count == 1 { "slot" } else { "slots" }
+        let label = "Clean ${disk_bytes(d.pool.repo_disk(repo).cleanable)} across $count idle $noun in $name"
+        d.pool.panel = .Confirm { label, request: .CleanSlotArtifacts { slot_id: first.id, expected_version: first.version }, remaining }
+    } else if c == 'o' {
         let rows = repo_overlays(repo)
         d.pool.panel = .Overlays(OverlayEditor { repo: repo.repo.clone(), original: rows.clone(), rows })
     } else if c == 'e' { d.pool.repo_form(repo.repo, .Some(repo)) }

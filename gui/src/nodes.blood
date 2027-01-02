@@ -72,7 +72,8 @@ priv fn node_list(mut v: ui.View<Msg>, n: kea.NodesState, page: u64, c: kea.Them
                 v.row("head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     label(mut v, "glyph", kea.node_glyph(node.status), tone, 14.0)
                     label(mut v, "name", terminal.sanitize_visible(node.name), c.ink, 14.0, FONT_BOLD, .Fill)
-                    label(mut v, "sessions", "${node.active_sessions} sessions", c.soft, 12.0)
+                    if !node.provisioning_repos.is_empty() { badge(mut v, "hydrating", kea.node_hydrating(node), c.sky, c.base) }
+                    else { label(mut v, "sessions", "${node.active_sessions} sessions", c.soft, 12.0) }
                 }
                 label(mut v, "hw", kea.node_hardware(node), c.soft, 12.0)
                 label(mut v, "labels", kea.node_labels(node), c.lavender, 12.0)

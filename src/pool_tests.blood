@@ -114,6 +114,7 @@ test "Slots wire: scripted RPC responses and pooled session start never downgrad
             assert call.line == r#"{"type":"workspace_pool","request":{"op":"list","repo":null}}"#
             match reply {
                 .Snapshot { snapshot } => assert i == 0 && snapshot.rev == 7,
+                .Freed(_) | .Policy(_) => assert false,
                 .Changed => assert i == 1 || i == 2,
                 .Diff { slot_id, base_ref, truncated, .. } => assert i == 3 && slot_id == "a" && base_ref == "main" && truncated,
                 .Failed { code, .. } => assert i == 4 && code is .Unsupported,

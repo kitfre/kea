@@ -962,6 +962,9 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 if retry != 0 && (wake_at == 0 || retry < wake_at) { wake_at = retry }
             }
         }
+        let (storage_at, scan) = d.poll_storage(std.sys.Clock.now())
+        if move scan is .Some(cmd) { dispatch(cmd_ch, move cmd) }
+        if storage_at != 0 && (wake_at == 0 || storage_at < wake_at) { wake_at = storage_at }
         if d.nodes_open() {
             let (changed, tick, cmd) = d.nodes.tick(std.sys.Clock.now())
             if changed { screen.rt.mark_dirty() }

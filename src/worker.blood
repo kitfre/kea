@@ -134,6 +134,7 @@ enum Command {
     Notes { room: str, ticket: u64, task: NoteTask },
     LoadBoard { room: str, ticket: u64 },
     Friction { room: str, ticket: u64, task: FrictionTask },
+    Storage { ticket: u64, refresh: bool },
     Pool { ticket: u64, request: cant_client.PoolRequest },
     Approval { ticket: u64, task: ApprovalTask },
     Colon { ticket: u64, target: ColonTarget, task: ColonTask },
@@ -191,6 +192,7 @@ enum Outcome {
     Ask { ticket: u64, reply: AskReply },
     Notes { room: str, ticket: u64, reply: NoteReply },
     Board { room: str, ticket: u64, reply: BoardReply },
+    Storage { ticket: u64, reply: Result<cant_client.PoolStorageReport, Problem> },
     Pool { ticket: u64, reply: Result<PoolOutcome, Problem> },
     Approval { ticket: u64, reply: Result<ApprovalReply, Problem> },
     Colon { ticket: u64, reply: Result<ColonPage, Problem> },
@@ -440,6 +442,10 @@ fn execute(client: Client, move cmd: Command, emit: |move Outcome| -> ())
             let reply = try client.run_node(move job)
             emit(.Nodes { ticket, reply: move reply })
         }
+        .Storage { ticket, refresh } => {
+            let reply = try client.pool_storage(refresh)
+            emit(.Storage { ticket, reply: move reply })
+        },
         .Pool { ticket, request } => {
             let reply = try client.pool_rpc(move request)
             emit(.Pool { ticket, reply: move reply })
@@ -756,6 +762,7 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .Nodes { ticket, reply } => {
             if d.nodes.finish(ticket, move reply) { return d.pool.refresh() }
         },
+        .Storage { ticket, reply } => d.pool.finish_storage(ticket, move reply),
         .Pool { ticket, reply } => return d.finish_pool(ticket, move reply),
         .Board { room, ticket, reply } => return d.finish_board(room, ticket, move reply),
         .Approval { ticket, reply } => d.finish_approval(ticket, move reply),

@@ -1,0 +1,199 @@
+namespace kea
+
+const GIB: u64 = 1_073_741_824
+
+fn disk_bytes(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    let unit = 1024u64
+    let suffix = "K"
+    for next in ["M", "G", "T", "P", "E"] {
+        if bytes / unit < 1024 { break }
+        unit *= 1024
+        suffix = next.clone()
+    }
+    let tenths = bytes / unit * 10 + (bytes % unit * 10 + unit / 2) / unit
+    if tenths % 10 == 0 || tenths >= 1000 { return "${(tenths + 5) / 10}$suffix" }
+    "${tenths / 10}.${tenths % 10}$suffix"
+}
+
+@derive(Copy, Eq)
+enum DiskPressure { Normal, Warn, Critical }
+
+// Round the byte threshold up instead of multiplying volume sizes by 100.
+priv fn below_percent(free: u64, total: u64, pct: u64) -> bool {
+    free < total / 100 * pct + (total % 100 * pct + 99) / 100
+}
+
+fn disk_pressure(r: cant_client.PoolStorageReport) -> DiskPressure {
+    let free = r.volume_avail_bytes ?? return .Normal
+    let total = r.volume_total_bytes ?? 0
+    if free < 20 * GIB || below_percent(free, total, 8) { return .Critical }
+    if free < 50 * GIB || below_percent(free, total, 15) { return .Warn }
+    .Normal
+}
+
+fn disk_color(r: cant_client.PoolStorageReport, c: ThemeColors) -> ui.tokens.PackedColor {
+    match disk_pressure(r) { .Normal => c.soft, .Warn => c.amber, .Critical => c.rose }
+}
+
+fn disk_warning(r: cant_client.PoolStorageReport, compact: bool = false) -> str {
+    if disk_pressure(r) == .Normal { return "" }
+    let free = r.volume_avail_bytes ?? 0
+    if compact { return "⚠ ${disk_bytes(free)} free · w" }
+    let total = r.volume_total_bytes ?? 0
+    let used = if total > 0 { " ${(total.saturating_sub(free).to_f64() * 100.0 / total.to_f64() + 0.5).to_u64()}% ·" } else { "" }
+    "⚠ Disk$used ${disk_bytes(free)} free · w clean"
+}
+
+fn disk_summary(r: cant_client.PoolStorageReport) -> str {
+    let free = if r.volume_avail_bytes is .Some(bytes) { " · ${disk_bytes(bytes)} free" } else { "" }
+    "${disk_bytes(r.total_pool_bytes)} pool$free"
+}
+
+fn ttl_label(ttl: Option<u64>) -> str {
+    match ttl {
+        .None => "Off", .Some(24) => "1d", .Some(72) => "3d", .Some(168) => "7d", .Some(720) => "30d", .Some(h) => "${h}h",
+    }
+}
+
+fn next_ttl(ttl: Option<u64>) -> Option<u64> {
+    match ttl { .None => .Some(24), .Some(24) => .Some(72), .Some(72) => .Some(168), .Some(168) => .Some(720), _ => .None }
+}
+
+fn Slots.auto_prune(p: Slots) -> str {
+    let .Some(r) = p.storage else { return "" }
+    "Auto-prune: ${ttl_label(p.saving_ttl ?? r.idle_artifact_ttl_hours)}"
+}
+
+fn Slots.slot_disk(p: Slots, s: cant_client.SlotSummary) -> Option<view cant_client.SlotStorageSummary> {
+    if p.storage is .Some(r) {
+        for item in r.slots {
+            if item.slot_id == s.id && item.path == s.path { return .Some(item) }
+        }
+    }
+    .None
+}
+
+fn artifact_dirs(item: cant_client.SlotStorageSummary) -> str {
+    if item.artifact_dirs.is_empty() { return "" }
+    " (${terminal.sanitize_visible(std.text.join(item.artifact_dirs, ", "))})"
+}
+
+fn Slots.slot_usage(p: Slots, s: cant_client.SlotSummary) -> str {
+    let .Some(r) = p.storage else { return "" }
+    let .Some(item) = p.slot_disk(s) else { return "" }
+    let idle = if s.state is .Idle && item.idle_since_ms is .Some(since) {
+        " · idle ${quota_duration(r.computed_at_ms.saturating_sub(since) / 1000, true)}"
+    } else { "" }
+    "${disk_bytes(item.total_bytes)} total · ${disk_bytes(item.artifact_bytes)} build cache${artifact_dirs(item)}$idle"
+}
+
+fn Slots.cleanable(p: Slots, s: cant_client.SlotSummary) -> bool {
+    if s.busy || !(s.state is .Idle) { return false }
+    let .Some(item) = p.slot_disk(s) else { return false }
+    item.cleanable && item.state_kind == "idle" && item.version == s.version && item.artifact_bytes > 0
+}
+
+@derive(Copy)
+struct RepoDisk { total: u64 = 0, cleanable: u64 = 0 }
+
+fn Slots.repo_disk(p: Slots, repo: cant_client.RepoSummary) -> RepoDisk {
+    let disk = RepoDisk {}
+    for s in repo.slots {
+        if p.slot_disk(s) is .Some(item) {
+            disk.total += item.total_bytes
+            if p.cleanable(s) { disk.cleanable += item.artifact_bytes }
+        }
+    }
+    disk
+}
+
+fn Slots.orphan(p: Slots, i: u64) -> Option<view cant_client.OrphanDirSummary> {
+    let .Some(r) = p.storage else { return .None }
+    if i < r.orphans.len() { return .Some(r.orphans[i]) }
+    let j = i - r.orphans.len()
+    if j < r.state_siblings.len() { return .Some(r.state_siblings[j]) }
+    .None
+}
+
+fn orphan_scope(o: cant_client.OrphanDirSummary) -> str {
+    if o.scope is .StateSibling { "Stale state dirs" } else { "Orphaned on disk" }
+}
+
+// Reserve non-selectable section labels, even when the list scrolls.
+fn Slots.list_capacity(p: Slots, height: u64) -> u64 {
+    let page = height
+    if p.storage is .Some(r) {
+        if !r.orphans.is_empty() { page = page.saturating_sub(1) }
+        if !r.state_siblings.is_empty() { page = page.saturating_sub(1) }
+    }
+    std.num.max(1u64, page)
+}
+
+fn Slots.orphan_heading(p: Slots, row: PoolRow, first: bool) -> Option<str> {
+    let .Orphan(idx) = row else { return .None }
+    let .Some(o) = p.orphan(idx) else { return .None }
+    if first || idx == 0 || (p.orphan(idx - 1) is .Some(prev) && prev.scope != o.scope) { return .Some(orphan_scope(o)) }
+    .None
+}
+
+fn Slots.finish_storage(mut p: Slots, ticket: u64, move reply: Result<cant_client.PoolStorageReport, Problem>) {
+    if ticket != p.storage_ticket || !p.storage_loading { return }
+    p.storage_loading = false
+    match move reply {
+        .Err(e) => p.storage_error = "Storage unavailable · ${terminal.sanitize_visible(e.reason)}",
+        .Ok(report) => {
+            if p.panel is .Confirm { request: .CleanSlotArtifacts { .. } | .PruneOrphan { .. }, .. } {
+                p.disarm()
+            }
+            p.storage = .Some(move report)
+            p.storage_error = ""
+        },
+    }
+}
+
+fn Slots.storage_notice(p: Slots) -> str {
+    if p.cleanup.is_some() { return "Cleaning…" }
+    if p.saving_ttl.is_some() { return "Saving ${p.auto_prune()}…" }
+    if !p.notice.is_empty() {
+        if !p.storage_error.is_empty() { return "${p.notice} · ${p.storage_error}" }
+        return p.notice.clone()
+    }
+    if p.storage_loading { return "Checking disk usage…" }
+    p.storage_error.clone()
+}
+
+fn Slots.can_clean(p: Slots, id: str, version: u64) -> bool {
+    for repo in p.snapshot.repos {
+        for slot in repo.slots {
+            if slot.id == id { return slot.version == version && p.cleanable(slot) }
+        }
+    }
+    false
+}
+
+// Only advance the frozen list after an acknowledged clean. Never retry an
+// uncertain deletion, or substitute a new version from the feed.
+fn Slots.finish_cleanup(mut p: Slots, epoch: str, move result: Result<PoolOutcome, Problem>) -> Option<Command> {
+    let .Some(batch) = std.mem.replace(mut p.cleanup, .None) else { return .None }
+    let error = match move result {
+        .Ok(.Freed(bytes)) => {
+            batch.freed += bytes
+            if (try batch.remaining.remove(0)) is .Ok(next) {
+                if p.snapshot.epoch == epoch && p.can_clean(next.id, next.version) {
+                    p.cleanup = .Some(move batch)
+                    p.queued = .Some(.CleanSlotArtifacts { slot_id: next.id, expected_version: next.version })
+                    return p.plan()
+                }
+                " · slot changed, stopped"
+            } else { "" }
+        },
+        .Ok(.Failed { message, .. }) => " · $message",
+        .Err(e) => " · unconfirmed: ${e.reason}",
+        _ => " · unexpected reply",
+    }
+    p.notice = "Freed ${disk_bytes(batch.freed)}$error"
+    p.force_scan = true
+    p.storage_at = 0
+    .None
+}

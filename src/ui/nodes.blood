@@ -85,9 +85,12 @@ fn node_facts(d: Desk, node: cant_client.NodeSummary) -> Vec<str> {
     let age = d.nodes.now_ms.saturating_sub(node.last_seen_ms) / 1000
     let seen = if node.last_seen_ms == 0 { "never" } else if age < 60 { "${age}s ago" }
         else if age < 3600 { "${age / 60}m ago" } else { "${age / 3600}h ago" }
-    [node_hardware(node), "${node.active_sessions} sessions · $slots remote slots", "Last seen  $seen",
+    let facts: Vec<str> = [node_hub_repos(node)]
+    for status in node.provisioning_repos { facts.push(node_progress(status)) }
+    for fact in [node_hardware(node), "${node.active_sessions} sessions · $slots remote slots", "Last seen  $seen",
         "Drivers  ${terminal.sanitize_visible(std.text.join(node.drivers, ", "))}", "Backends  ${std.text.join(backends, ", ")}",
-        "Toolchains  ${terminal.sanitize_visible(std.text.join(node.toolchains, ", "))}", "Labels  ${node_labels(node)}"]
+        "Toolchains  ${terminal.sanitize_visible(std.text.join(node.toolchains, ", "))}", "Labels  ${node_labels(node)}"] { facts.push(fact.clone()) }
+    move facts
 }
 
 fn NodeRepos.checkbox(r: NodeRepos, i: u64) -> str {
@@ -115,7 +118,8 @@ priv fn draw_node_list(mut v: tui.View<Intent>, n: NodesState, height: u64) need
     for i in start..std.num.min(rows.len(), start + page) {
         let node = n.items[rows[i]]
         let tone = node_tone(node.status, ActiveTheme.colors())
-        node_line(mut v, "${node_glyph(node.status)} ${node.name} · ${node.active_sessions} sessions", tone, n.selected == i)
+        let activity = if node.provisioning_repos.is_empty() { "${node.active_sessions} sessions" } else { node_hydrating(node) }
+        node_line(mut v, "${node_glyph(node.status)} ${terminal.sanitize_visible(node.name)} · $activity", tone, n.selected == i)
         node_line(mut v, "  ${node_hardware(node)}", soft())
         node_line(mut v, "  ${node_labels(node)}", lavender())
     }
@@ -123,7 +127,7 @@ priv fn draw_node_list(mut v: tui.View<Intent>, n: NodesState, height: u64) need
 
 priv fn draw_node_detail(mut v: tui.View<Intent>, d: Desk) needs { ActiveTheme } {
     let .Some(node) = d.nodes.current() else { return }
-    node_line(mut v, "${node.name} · ${pool_label(node.status)}", ink(), true)
+    node_line(mut v, "${terminal.sanitize_visible(node.name)} · ${pool_label(node.status)}", ink(), true)
     if !(node.status is .Revoked) {
         node_line(mut v, "Hub trust policy", mint())
         node_line(mut v, "p  Private rooms: ${if node.allow_private_rooms { "On" } else { "Off" }}", ink())

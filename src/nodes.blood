@@ -1,5 +1,28 @@
 namespace kea
 
+// Provisioning changes arrive with the pool's node overlay, including the
+// final update that clears the list. No additional node poll is needed.
+fn node_hydrating(node: cant_client.NodeSummary) -> str {
+    let count = node.provisioning_repos.len()
+    if count == 0 { return "" }
+    "⟳ $count hydrating"
+}
+
+fn node_hub_repos(node: cant_client.NodeSummary) -> str {
+    if !node.accepts_hub_repos { return "Hub repos  Manual only" }
+    "Hub repos  Auto · ${disk_bytes(node.cache_used_bytes)} / ${node.cache_max_gib}G cached"
+}
+
+fn node_progress(status: cant_client.ProvisioningStatus) -> str {
+    let text = "⟳ ${status.repo_key.value} · ${status.phase}"
+    if status.bytes_done is .Some(done) {
+        text.push(" · ${disk_bytes(done)}")
+        if status.bytes_total is .Some(total) { text.push(" / ${disk_bytes(total)}") }
+    }
+    if status.detail is .Some(detail) && !detail.is_empty() { text.push(" · $detail") }
+    terminal.sanitize_visible(text)
+}
+
 struct NodePolicy {
     node_id: str,
     allow_private_rooms: Option<bool> = .None,

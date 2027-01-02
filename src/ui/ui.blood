@@ -73,7 +73,10 @@ priv fn project_hint(room: Room, hooks: Hooks, spare: u64) -> str {
     "f ◆ ${room.workspaces[0].project_name()}$more"
 }
 
-fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool) needs { ActiveTheme } {
+fn header(mut v: tui.View<Intent>, d: Desk, room: Room, width: u64, docked: bool) needs { ActiveTheme } {
+    let cols = width
+    let warning = if d.pool.storage is .Some(r) { disk_warning(r, cols < 72) } else { "" }
+    if !warning.is_empty() { cols = cols.saturating_sub(warning.str_width() + 2) }
     let paused = d.stream.reading.is_some()
     let count = d.nav.unread(room.id, room.unread)
     let tint = if !d.online { amber() } else if count > 0 { sky() } else if paused { amber() } else { mint() }
@@ -107,6 +110,9 @@ fn header(mut v: tui.View<Intent>, d: Desk, room: Room, cols: u64, docked: bool)
             if !docked && brand_space >= 6 { v.text("kea / ", tui.TextOptions { foreground: mint(), bold: true }) }
             v.text_untrusted("#$name$visibility", tui.TextOptions { width: .Fill, foreground: ink(), bold: true })
             if show_project { v.text_untrusted("$project   ", tui.TextOptions { foreground: sky() }) }
+        }
+        if !warning.is_empty() && d.pool.storage is .Some(r) {
+            v.text("$warning  ", tui.TextOptions { foreground: disk_color(r, ActiveTheme.colors()), bold: true })
         }
         v.text(label, tui.TextOptions { foreground: tint })
     }

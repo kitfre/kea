@@ -5,6 +5,8 @@ namespace kea
 enum PoolOutcome {
     Snapshot { snapshot: cant_client.PoolSnapshot },
     Changed,
+    Freed(u64),
+    Policy(Option<u64>),
     Diff { slot_id: str, base_ref: str, stat: str, diff: str, truncated: bool },
     Failed { code: cant_client.PoolError, message: str },
 }
@@ -23,6 +25,9 @@ fn Client.pool_rpc(client: Client, move request: cant_client.PoolRequest) -> Poo
     let response: cant_client.DaemonResponse = client.exchange_typed(.WorkspacePool { request }, SLOW_RPC_NS)?
     match move response {
         .WorkspacePool { reply } => match move reply {
+            .ArtifactsCleaned { bytes_freed, .. } | .OrphanPruned { bytes_freed, .. } => .Freed(bytes_freed),
+            .StoragePolicyUpdated { idle_artifact_ttl_hours } => .Policy(idle_artifact_ttl_hours),
+            .Storage { .. } => fail Problem { reason: "Unexpected storage report" },
             .Snapshot { snapshot } => .Snapshot { snapshot },
             .Granted { .. } | .Updated { .. } => .Changed,
             .Diff { slot_id, base_ref, stat, diff, truncated, .. } => .Diff { slot_id, base_ref, stat, diff, truncated },

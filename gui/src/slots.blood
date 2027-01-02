@@ -5,7 +5,8 @@ const SLOT_ROW_H: f32 = 34.0
 const SLOTS_FOOTER_H: f32 = 54.0
 
 priv fn slots_body_height(s: RoomView) -> f32 needs { GuiScale } {
-    std.num.max(line_h(), s.size.h - HEADER - SLOTS_FOOTER_H - 20.0)
+    let disk = if s.desk.pool.storage.is_some() && s.desk.pool.panel is .List | .Confirm { .. } { SLOT_ROW_H } else { 0.0f32 }
+    std.num.max(line_h(), s.size.h - HEADER - SLOTS_FOOTER_H - disk - 20.0)
 }
 
 fn slots_layout(mut s: RoomView) needs { GuiScale } {
@@ -38,7 +39,7 @@ fn slots_layout(mut s: RoomView) needs { GuiScale } {
     let detail = list && !rows.is_empty()
     let wide = detail && s.size.w >= SLOTS_WIDE
     let list_h = if detail && !wide && body >= 220.0 { body * 0.48 } else { body }
-    s.desk.pool.page = std.num.max(1u64, (list_h / (SLOT_ROW_H + 4.0)).to_u64())
+    s.desk.pool.page = s.desk.pool.list_capacity((list_h / (SLOT_ROW_H + 4.0)).to_u64())
 }
 
 priv fn draw_slot_counts(mut v: ui.View<Msg>, n: kea.SlotCounts, compact: bool, c: kea.ThemeColors) needs { GuiScale } {
@@ -98,6 +99,7 @@ priv fn draw_pool_row(mut v: ui.View<Msg>, idx: u64, d: kea.Desk, row: kea.PoolR
                 label(mut v, "meta", "${kea.pool_label(r.vcs)} · ${kea.clean_one_line(r.base_ref ?? "default")}", c.soft, 12.0)
                 if !used.is_empty() { label(mut v, "used", used, c.mint, 12.0) }
                 if !free.is_empty() { label(mut v, "free", free, c.soft, 12.0) }
+                if d.pool.storage.is_some() { label(mut v, "disk", kea.disk_bytes(d.pool.repo_disk(r).total), c.sky, 12.0) }
                 badge(mut v, "cap", cap, c.soft, c.base)
             }
             .Slot { repo, slot } => {
@@ -110,6 +112,7 @@ priv fn draw_pool_row(mut v: ui.View<Msg>, idx: u64, d: kea.Desk, row: kea.PoolR
                 label(mut v, "indent", "  ${b.glyph}", b.tone, 14.0, FONT_BOLD)
                 label(mut v, "name", name, tone, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR })
                 badge(mut v, "state", b.label, b.tone, c.base)
+                if d.pool.slot_disk(s) is .Some(item) { label(mut v, "disk", kea.disk_bytes(item.total_bytes), c.sky, 12.0) }
                 let remote = kea.slot_node(s)
                 if !remote.is_empty() { badge(mut v, "node", ui.tokens.fit(remote, 18, .Right), kea.node_tone(s.node_status ?? .Offline, c), c.base) }
                 if !who.is_empty() { label(mut v, "who", who, c.lavender, 12.0) }
@@ -121,6 +124,12 @@ priv fn draw_pool_row(mut v: ui.View<Msg>, idx: u64, d: kea.Desk, row: kea.PoolR
                     label(mut v, "icon", "◇", c.soft, 14.0)
                     label(mut v, "path", path, c.soft, 13.0, FONT_REGULAR, .Fill)
                     badge(mut v, "enroll", "+ to enroll", c.mint, c.base)
+                }
+            }
+            .Orphan(i) => {
+                if d.pool.orphan(i) is .Some(o) {
+                    label(mut v, "name", terminal.sanitize_visible(o.dir_name), c.amber, 13.0, FONT_BOLD, .Fill)
+                    badge(mut v, "disk", kea.disk_bytes(o.total_bytes), c.rose, c.base)
                 }
             }
             .Warning(i) => {
@@ -148,6 +157,9 @@ priv fn draw_pool_list(mut v: ui.View<Msg>, s: RoomView, rows: Vec<kea.PoolRow>,
     let top = page_start(d.pool.cursor, rows.len(), page)
     v.col("pool-rows", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
         for i in top..std.num.min(rows.len(), top + page) {
+            if d.pool.orphan_heading(rows[i], i == top) is .Some(title) {
+                label(mut v, "scope$i", title, c.amber, 13.0, FONT_BOLD)
+            }
             draw_pool_row(mut v, i, d, rows[i], i == d.pool.cursor, cols, c)
         }
     }
@@ -187,7 +199,7 @@ priv fn draw_action_bar(mut v: ui.View<Msg>, keys: Vec<str>, c: kea.ThemeColors)
                     let style = v.style(ui.Style { bg: .Some(rgb(c.base)), hover_bg: .Some(rgb(c.highlight)), radius: 7.0 })
                     v.row("act$j", ui.Box { w: .Hug, pad: ui.Insets.xy(8.0, 4.0), gap: 4.0, style }) { mut v =>
                         label(mut v, "key", k, tone, 12.0, FONT_BOLD)
-                        label(mut v, "lbl", item[1..item.len()], c.ink, 12.0)
+                        label(mut v, "lbl", item[2..item.len()], c.ink, 12.0)
                     }
                     let ch = std.text.decode_char(k, 0).c
                     v.on_click(stroke(ch))
@@ -214,6 +226,8 @@ priv fn draw_pool_detail(mut v: ui.View<Msg>, d: kea.Desk, row: kea.PoolRow, col
                 }
                 v.col("fields", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
                     detail_field(mut v, "slot", "Slot", "v${s.version} · ${s.id}", c.soft, cols, true, c)
+                    let disk = d.pool.slot_usage(s)
+                    if !disk.is_empty() { detail_field(mut v, "disk", "Disk", disk, c.sky, cols, true, c) }
                     if !(s.state is .Idle) { detail_field(mut v, "owner", "Owner", kea.slot_who(s), c.lavender, cols, false, c) }
                     let base_ref = kea.slot_base_ref(s.state)
                     if !base_ref.is_empty() { detail_field(mut v, "base", "Base", base_ref, c.ink, cols, false, c) }
@@ -231,15 +245,19 @@ priv fn draw_pool_detail(mut v: ui.View<Msg>, d: kea.Desk, row: kea.PoolRow, col
                     if !(s.state is .Idle) { detail_field(mut v, "task", "Task", kea.slot_task(s.state), c.ink, cols, true, c) }
                     detail_field(mut v, "path", "Path", s.path, c.soft, cols, false, c)
                 }
-                draw_action_bar(mut v, kea.slot_keys(s), c)
+                draw_action_bar(mut v, kea.slot_keys(d.pool, s), c)
             }
             .Repo(i) => {
                 let r = snap.repos[i]
                 let n = kea.SlotCounts {}
                 n.count(r)
+                let disk = d.pool.repo_disk(r)
                 let overlays = kea.repo_overlays(r)
                 label(mut v, "repo", kea.clean_one_line(r.repo), c.mint, 15.0, FONT_BOLD, .Fill)
                 v.col("fields", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                    if d.pool.storage.is_some() {
+                        detail_field(mut v, "disk", "Disk", "${kea.disk_bytes(disk.total)} total · ${kea.disk_bytes(disk.cleanable)} cleanable", c.sky, cols, true, c)
+                    }
                     detail_field(mut v, "base", "Base", "${kea.pool_label(r.vcs)} · ${r.base_ref ?? "default"}", c.ink, cols, false, c)
                     detail_field(mut v, "sccache", "sccache", kea.pool_label(r.sccache ?? .Auto), c.ink, cols, false, c)
                     if overlays.is_empty() { detail_field(mut v, "overlays", "Overlays", "None", c.soft, cols, false, c) }
@@ -255,7 +273,17 @@ priv fn draw_pool_detail(mut v: ui.View<Msg>, d: kea.Desk, row: kea.PoolRow, col
                         label(mut v, "limit", "/ ${r.limit}", c.soft, 12.0)
                     }
                 }
-                draw_action_bar(mut v, ["a standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], c)
+                draw_action_bar(mut v, kea.repo_keys(disk), c)
+            }
+            .Orphan(i) => {
+                if d.pool.orphan(i) is .Some(o) {
+                    v.col("fields", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                        detail_field(mut v, "scope", "Scope", kea.orphan_scope(o), c.amber, cols, false, c)
+                        detail_field(mut v, "path", "Path", terminal.sanitize_visible(o.path), c.ink, cols, true, c)
+                        detail_field(mut v, "disk", "Disk", kea.disk_bytes(o.total_bytes), c.rose, cols, false, c)
+                    }
+                    draw_action_bar(mut v, ["X Delete orphan"], c)
+                }
             }
             .Warning(i) => {
                 let r = snap.unavailable_repos[i]
@@ -400,7 +428,7 @@ priv fn draw_slot_diff(mut v: ui.View<Msg>, s: RoomView, title: str, lines: Vec<
 priv fn draw_slots_footer(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiScale } {
     let p = s.desk.pool
     let width = std.num.max(24.0f32, (s.size.w - 32.0) / s.cell).to_u64()
-    if p.panel is .Confirm { label: action_label, request } {
+    if p.panel is .Confirm { label: action_label, request, .. } {
         let prune = if request is .RemoveRepo { prune_disk, .. } { if prune_disk { " · PRUNE disk" } else { " · keep disk" } } else { "" }
         let action = if request is .Release { .. } { kea.make_preview(action_label, width.saturating_sub(4)) }
             else { ui.tokens.fit(kea.clean_one_line(action_label), width.saturating_sub(4 + prune.str_width()), .Middle) }
@@ -433,7 +461,7 @@ priv fn draw_slots_footer(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) 
         .List if p.painted is .Some(.Repo(_)) => "Tab Room/All  j/k move  o overlays  r refresh  + enroll  Esc back",
         _ => "Tab Room/All  j/k move  r refresh  + enroll  Esc back",
     }
-    let notice = kea.clean_one_line(p.notice)
+    let notice = kea.clean_one_line(p.storage_notice())
     footer_bar(mut v, notice, keys, c)
 }
 
@@ -446,6 +474,15 @@ fn draw_slots(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs { GuiS
     let body_h = slots_body_height(s)
     v.col("slots-page", ui.Box { h: .Fill, style: fill(mut v, c.base) }) { mut v =>
         draw_slots_header(mut v, s, rows, c)
+        if list && d.pool.storage is .Some(report) {
+            v.row("storage", ui.Box { h: .Fixed { pt: SLOT_ROW_H }, align: .Center, gap: 10.0, pad: ui.Insets.xy(16.0, 0.0), style: fill(mut v, c.panel) }) { mut v =>
+                badge(mut v, "summary", kea.disk_summary(report), kea.disk_color(report, c), c.base)
+                if d.pool.panel is .List {
+                    compact_pill(mut v, "ttl", d.pool.auto_prune(), c.mint, c.base, stroke('t'))
+                    compact_pill(mut v, "refresh", "Rescan", c.sky, c.base, stroke('g'))
+                }
+            }
+        }
         v.col("slots-body", ui.Box { h: .Fill }) { mut v =>
             match d.pool.panel {
                 .Form(f) => draw_slot_form(mut v, s, f, c),

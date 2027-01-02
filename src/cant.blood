@@ -907,6 +907,15 @@ priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, 
     }
 }
 
+fn Client.pool_storage(client: Client, refresh: bool) -> cant_client.PoolStorageReport needs { Cant } fails { Problem } {
+    let response: cant_client.DaemonResponse = client.exchange_typed(.WorkspacePool { request: .Storage { refresh } }, SLOW_RPC_NS)?
+    match move response {
+        .WorkspacePool { reply: .Storage { report } } => move report,
+        .WorkspacePool { reply: .Failed { message, .. } } | .Error { message } => fail Problem { reason: move message },
+        _ => fail Problem { reason: "Expected storage report" },
+    }
+}
+
 struct NodesSnapshot { nodes: Vec<cant_client.NodeSummary>, node_listen: Option<str> }
 struct NodeJoinToken { join_token: str, expires_at_ms: u64 }
 

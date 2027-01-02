@@ -1,0 +1,174 @@
+namespace kea
+
+priv fn disk_report() -> cant_client.PoolStorageReport {
+    cant_client.PoolStorageReport {
+        cached: false, computed_at_ms: 3_600_001, workspace_root: "/workspace",
+        total_pool_bytes: 8 * GIB, total_orphan_bytes: GIB, total_artifact_bytes: 2 * GIB,
+        total_state_sibling_bytes: 1024, volume_avail_bytes: .Some(34 * GIB), volume_total_bytes: .Some(425 * GIB),
+        orphans: [cant_client.OrphanDirSummary { scope: .Workspaces, dir_name: "demo-1234abcd", path: "/workspace/demo-1234abcd", total_bytes: GIB }],
+        state_siblings: [cant_client.OrphanDirSummary { scope: .StateSibling, dir_name: "demo-old", path: "/workspace/demo-old", total_bytes: 1024 }],
+    }
+}
+
+test "Storage: binary units, strict free byte and percentage thresholds, missing volume and custom TTL" {
+    assert disk_bytes(0) == "0B" && disk_bytes(138 * 1024 * 1024) == "138M" && disk_bytes(GIB * 484 / 10) == "48.4G"
+    let r = disk_report()
+    assert disk_pressure(r) == .Warn && disk_warning(r) == "⚠ Disk 92% · 34G free · w clean"
+    r.volume_total_bytes = .Some(0)
+    r.volume_avail_bytes = .Some(50 * GIB)
+    assert disk_pressure(r) == .Normal && disk_warning(r).is_empty()
+    r.volume_avail_bytes = .Some(50 * GIB - 1)
+    assert disk_pressure(r) == .Warn
+    r.volume_avail_bytes = .Some(20 * GIB)
+    assert disk_pressure(r) == .Warn
+    r.volume_avail_bytes = .Some(20 * GIB - 1)
+    assert disk_pressure(r) == .Critical
+    r.volume_total_bytes = .Some(1000 * GIB)
+    r.volume_avail_bytes = .Some(150 * GIB)
+    assert disk_pressure(r) == .Normal
+    r.volume_avail_bytes = .Some(150 * GIB - 1)
+    assert disk_pressure(r) == .Warn
+    r.volume_avail_bytes = .Some(80 * GIB)
+    assert disk_pressure(r) == .Warn
+    r.volume_avail_bytes = .Some(80 * GIB - 1)
+    assert disk_pressure(r) == .Critical
+    r.volume_avail_bytes = .None
+    assert disk_pressure(r) == .Normal
+    let ttl: Option<u64> = .None
+    for expected in ["1d", "3d", "7d", "30d", "Off"] { ttl = next_ttl(ttl); assert ttl_label(ttl) == expected }
+    assert ttl_label(.Some(12)) == "12h" && next_ttl(.Some(12)).is_none()
+}
+
+priv fn storage_desk() -> Desk fails { std.json.Bad } {
+    let d = slot_desk()?
+    let other = d.pool.snapshot.repos[0].slots[3].clone()
+    other.id = "e"
+    other.path = "/workspace/e"
+    other.version = 21
+    d.pool.snapshot.repos[0].slots.push(move other)
+    let report = disk_report()
+    // Simulate stale idle entries for the leased, ready and dirty slots too.
+    for s in d.pool.snapshot.repos[0].slots {
+        report.slots.push(cant_client.SlotStorageSummary {
+            slot_id: s.id.clone(), repo: "/workspace/demo", path: s.path.clone(), version: s.version,
+            state_kind: "idle", cleanable: true, total_bytes: GIB, artifact_bytes: GIB, artifact_dirs: ["target"], idle_since_ms: .Some(1),
+        })
+    }
+    d.pool.storage = .Some(move report)
+    move d
+}
+
+test "Storage: UI confirmation follows painted slot, orphan scope, report and version" {
+    let d = storage_desk()?
+    let app = tui.TestApp.new<Intent>(144, 25)
+    d.test_frame(mut app)
+    assert app.contains("34G free · w clean")
+    let _ = d.open_slots()
+    d.test_frame(mut app)
+    assert app.contains("8G pool · 34G free") && app.contains("Auto-prune: Off") && app.contains("2G cleanable")
+    assert app.contains("Orphaned on disk") && app.contains("Stale state dirs")
+    for i in 1..4u64 {
+        let _ = d.key(tui.KeyEvent { code: 'j' })
+        d.test_frame(mut app)
+        assert d.pool.cursor == i && d.key(tui.KeyEvent { code: 'c' }) == .Stay && d.pool.panel is .List
+    }
+    let _ = d.key(tui.KeyEvent { code: 'j' })
+    d.test_frame(mut app)
+    assert app.contains("build cache (target)") && app.contains("idle 1h")
+    let _ = d.key(tui.KeyEvent { code: 'c' })
+    assert d.pool.panel is .Confirm { label: "Clean 1G of build artifacts (target) in d", .. }
+    let snap = d.pool.snapshot.clone()
+    snap.repos[0].slots[3].version += 1
+    d.pool.observe(move snap)
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Stay && d.plan(.Pool).is_none()
+    let _ = d.key(tui.KeyEvent { code: 'G' })
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'X' })
+    assert d.pool.panel is .Confirm { request: .PruneOrphan { scope: .StateSibling, dir_name: "demo-old", confirm: true }, .. }
+    let _ = d.poll_storage(1)
+    d.pool.finish_storage(d.pool.storage_ticket, .Ok(disk_report()))
+    assert d.pool.panel is .List && d.key(tui.KeyEvent { code: 'y' }) == .Stay
+    assert d.key(tui.KeyEvent { code: 'g' }) == .Pool && d.plan(.Pool) is .Some(.Pool { request: .List {}, .. })
+    let (_, forced) = d.poll_storage(2)
+    assert forced is .Some(.Storage { refresh: true, .. })
+    d.pool.disconnect()
+    d.pool.finish_storage(d.pool.storage_ticket, .Ok(disk_report()))
+    assert d.pool.storage.is_none()
+}
+
+test "Storage: repo cleanup rechecks the next idle version after each acknowledgement" {
+    let d = storage_desk()?
+    let _ = d.open_slots()
+    let app = tui.TestApp.new<Intent>(120, 24)
+    d.test_frame(mut app)
+    let _ = d.key(tui.KeyEvent { code: 'C' })
+    assert d.key(tui.KeyEvent { code: 'y' }) == .Pool && d.plan(.Pool).is_some()
+    d.pool.snapshot.repos[0].slots[4].busy = true
+    assert d.finish_pool(d.pool.ticket, .Ok(.Freed(GIB))).is_none()
+    assert d.pool.notice.contains("Freed 1G") && d.pool.notice.contains("stopped") && d.pool.cleanup.is_none()
+}
+
+test "Storage worker: timed reads, saved policy, sequential repo cleanup and orphan deletion over scripted Cant" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let capture = ProjectCapture.Error("Unexpected project")
+    let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
+    provide {
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.MemFs,
+    } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = storage_desk()?
+        let _ = d.open_slots()
+        d.online = false
+        let (wake, offline) = d.poll_storage(1)
+        assert wake == 0 && offline.is_none()
+        d.online = true
+        let (_, initial) = d.poll_storage(1)
+        let .Some(read) = move initial else { assert false; return }
+        let report = std.json.encode(d.pool.storage)
+        d.pool.storage = .None
+        assert replies.try_send("{\"type\":\"workspace_pool\",\"reply\":{\"kind\":\"storage\",\"report\":$report}}") is .Ok(_)
+        execute(client, move read) { move out => let _ = d.apply(move out, 1) }
+        assert calls.try_recv() is .Ok(call) && call.line.contains(r#""op":"storage","refresh":false"#)
+        let (due, early) = d.poll_storage(60_000_000_000)
+        assert d.pool.storage.is_some() && early.is_none() && due == 60_000_000_001
+        let (_, timed) = d.poll_storage(due)
+        assert timed is .Some(.Storage { refresh: false, .. })
+        let stale = d.pool.storage_ticket
+        assert d.key(tui.KeyEvent { code: 't' }) == .Pool && d.pool.auto_prune() == "Auto-prune: 1d"
+        let .Some(policy) = d.plan(.Pool) else { assert false; return }
+        assert replies.try_send(r#"{"type":"workspace_pool","reply":{"kind":"storage_policy_updated","idleArtifactTtlHours":24}}"#) is .Ok(_)
+        execute(client, move policy) { move out => let _ = d.apply(move out, 2) }
+        d.pool.finish_storage(stale, .Ok(disk_report()))
+        assert calls.try_recv() is .Ok(call) && call.line.contains(r#""op":"set_storage_policy","idleArtifactTtlHours":24"#)
+        assert d.pool.notice == "Auto-prune: 1d" && d.pool.auto_prune() == d.pool.notice
+        let app = tui.TestApp.new<Intent>(120, 24)
+        d.test_frame(mut app)
+        let _ = d.key(tui.KeyEvent { code: 'c', mods: terminal.MOD_SHIFT })
+        assert d.pool.panel is .Confirm { label: "Clean 2G across 2 idle slots in demo", .. } && calls.try_recv() is .Err(.Empty)
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Pool
+        let command = d.plan(.Pool)
+        for id in ["d", "e"] {
+            let .Some(clean) = std.mem.replace(mut command, .None) else { assert false; return }
+            assert replies.try_send("{\"type\":\"workspace_pool\",\"reply\":{\"kind\":\"artifacts_cleaned\",\"slotId\":\"$id\",\"bytesFreed\":$GIB,\"pathsRemoved\":[\"target\"]}}") is .Ok(_)
+            execute(client, move clean) { move out => command = d.apply(move out, 3) }
+            assert calls.try_recv() is .Ok(call) && call.line.contains("clean_slot_artifacts") && call.line.contains("\"slotId\":\"$id\"")
+        }
+        let (_, refresh) = d.poll_storage(4)
+        assert command.is_none() && d.pool.notice == "Freed 2G" && refresh is .Some(.Storage { refresh: true, .. })
+        let _ = d.key(tui.KeyEvent { code: 'G' })
+        let _ = d.key(tui.KeyEvent { code: 'k' })
+        d.test_frame(mut app)
+        let _ = d.key(tui.KeyEvent { code: 'X' })
+        assert d.key(tui.KeyEvent { code: 'y' }) == .Pool
+        let .Some(prune) = d.plan(.Pool) else { assert false; return }
+        assert replies.try_send(r#"{"type":"workspace_pool","reply":{"kind":"orphan_pruned","scope":"workspaces","dirName":"demo-1234abcd","bytesFreed":1024}}"#) is .Ok(_)
+        execute(client, move prune) { move out => let _ = d.apply(move out, 5) }
+        assert calls.try_recv() is .Ok(call) && call.line.contains("prune_orphan") && call.line.contains(r#""confirm":true"#)
+        assert d.pool.notice == "Freed 1K"
+    }
+}

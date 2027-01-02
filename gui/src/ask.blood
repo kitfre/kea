@@ -158,6 +158,7 @@ priv fn ask_quick_conversation(mut v: ui.View<Msg>, s: RoomView, room: kea.Room,
                 let pill_msg: Msg = if s.context { stroke('A') } else { .Peer(lead.session.id.clone()) }
                 action_pill(mut v, "ask-agent", pill_lbl, pill_tone, c.base, move pill_msg)
             }
+            disk_pill(mut v, d, c)
             badge(mut v, "scope", scope, if room.visibility == "private" { c.soft } else { c.amber }, c.base)
             badge(mut v, "status", status, if d.online && !paused { c.mint } else { c.amber }, c.base)
             v.on_click(.Tail)

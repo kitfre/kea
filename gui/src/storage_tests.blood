@@ -1,0 +1,50 @@
+namespace kea_gui
+
+test "Storage GUI: warning opens Slots, policy and cleanup pills route through guarded pool commands" {
+    let s = polish_room()
+    s.desk.pool.observe(std.json.decode(M4_SLOT_FIXTURE)?)
+    s.desk.pool.storage = .Some(std.json.decode(r#"{
+        "cached":false,"computedAtMs":3600001,"workspaceRoot":"/workspace",
+        "totalPoolBytes":8589934592,"totalOrphanBytes":1024,"totalArtifactBytes":1073741824,"totalStateSiblingBytes":0,
+        "volumeAvailBytes":36507222016,"volumeTotalBytes":456340275200,
+        "slots":[{"slotId":"slot-d","repo":"/workspace/demo","path":"/workspace/demo/slot-4","version":20,
+            "stateKind":"idle","totalBytes":2147483648,"artifactBytes":1073741824,"artifactDirs":["target"],"cleanable":true}],
+        "orphans":[{"scope":"workspaces","dirName":"demo-1234abcd","path":"/workspace/demo-1234abcd","totalBytes":1024}]
+    }"#)?)
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    polish_start(mut w, mut s, mut sh)
+    polish_click_exact(mut w, mut s, "⚠ Disk 92% · 34G free · w clean")
+    assert s.desk.mode is .Slots
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "8G pool · 34G free") && polish_has(w, "Clean idle caches") && polish_has(w, "Orphaned on disk")
+    polish_click_exact(mut w, mut s, "Auto-prune: Off")
+    assert s.commands[s.commands.len() - 1] is .Pool { request: .SetStoragePolicy { idle_artifact_ttl_hours: .Some(24) }, .. }
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Auto-prune: 1d")
+    let _ = s.desk.finish_pool(s.desk.pool.ticket, .Ok(.Policy(.Some(24))))
+    polish_click_exact(mut w, mut s, "slot-4")
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Clean cache")
+    assert s.desk.pool.panel is .Confirm { .. } && s.desk.pool.pending_epoch.is_none()
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Clean 1G of build artifacts (target) in slot-4?")
+    polish_click_exact(mut w, mut s, "y confirm")
+    assert s.commands[s.commands.len() - 1] is .Pool { request: .CleanSlotArtifacts { slot_id: "slot-d", expected_version: 20 }, .. }
+    let _ = s.desk.finish_pool(s.desk.pool.ticket, .Ok(.Freed(kea.GIB)))
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Freed 1G")
+    polish_click_exact(mut w, mut s, "demo-1234abcd")
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Delete orphan")
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Delete orphaned workspace demo-1234abcd · 1K?")
+    polish_click_exact(mut w, mut s, "Esc cancel")
+    assert s.desk.pool.panel is .List && s.desk.pool.pending_epoch.is_none()
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Delete orphan")
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "y confirm")
+    assert s.commands[s.commands.len() - 1] is .Pool { request: .PruneOrphan { scope: .Workspaces, dir_name: "demo-1234abcd", confirm: true }, .. }
+}

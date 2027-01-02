@@ -432,6 +432,18 @@ fn Desk.key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     intent
 }
 
+// Workers wake both shells on completion. Do not arm an expired timer
+// while a scan or storage mutation is still in flight.
+fn Desk.poll_storage(mut d: Desk, now: u64) -> (u64, Option<Command>) {
+    if !d.online || d.pool.storage_loading || d.pool.cleanup.is_some() || d.pool.saving_ttl.is_some() { return (0, .None) }
+    if now < d.pool.storage_at { return (d.pool.storage_at, .None) }
+    d.pool.storage_at = now + 60_000_000_000
+    d.pool.storage_loading = true
+    d.pool.storage_ticket += 1
+    let refresh = std.mem.replace(mut d.pool.force_scan, false)
+    (0, .Some(.Storage { ticket: d.pool.storage_ticket, refresh }))
+}
+
 fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
     if d.status == NO_FILE_LINKS { d.status = "" }

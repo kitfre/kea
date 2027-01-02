@@ -2,7 +2,7 @@ namespace kea_gui
 
 priv fn nodes_reply(mut s: RoomView) fails { std.json.Bad } {
     let snapshot = kea.NodesSnapshot { node_listen: .Some("127.0.0.1:7443"), nodes: std.json.decode(r#"[
-        {"id":"node_0123456789abcdef","name":"mac-build","status":"online","os":"macos","arch":"arm64","cpuCores":8,"memoryGib":16,"lastSeenMs":1,"labels":["metal"],"allowedRepos":["demo"]},
+        {"id":"node_0123456789abcdef","name":"mac-build","status":"online","os":"macos","arch":"arm64","cpuCores":8,"memoryGib":16,"lastSeenMs":1,"labels":["metal"],"allowedRepos":["demo"],"acceptsHubRepos":true,"cacheMaxGib":32,"cacheUsedBytes":1073741824,"provisioningRepos":[{"repoKey":"demo","phase":"cloning","bytesDone":4096}]},
         {"id":"node_fedcba9876543210","name":"build-two","status":"offline","os":"linux","arch":"x86_64","cpuCores":4,"memoryGib":8,"lastSeenMs":2}
     ]"#)? }
     let _ = s.desk.apply(.Nodes { ticket: s.desk.nodes.ticket, reply: .Ok(.List(move snapshot, true)) }, 0)
@@ -61,9 +61,12 @@ test "Nodes GUI: remote slot badge and Nodes jump, selection and trust controls"
     nodes_reply(mut s)?
     polish_paint(mut w, s, mut sh)
     assert polish_has(w, "1 remote slots")
+    assert polish_has(w, "⟳ 1 hydrating") && polish_has(w, "⟳ demo · cloning · 4K")
+    assert polish_has(w, "Hub repos  Auto · 1G / 32G cached")
     polish_click_exact(mut w, mut s, "build-two")
     assert s.desk.nodes.selected == 1
     polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Hub repos  Manual only")
     polish_click_exact(mut w, mut s, "mac-build")
     assert s.desk.nodes.selected == 0
     polish_paint(mut w, s, mut sh)

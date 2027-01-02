@@ -1012,9 +1012,15 @@ u            Release an external lease (y confirms writers stopped)
 x            Discard ready or dirty work, then y
 R            Reset dirty slot, then y
 D            Prune idle slot, then y
+c / C        Clean build caches in one idle slot / all eligible slots in a repo, then y
+X            On an orphaned workspace or stale state directory, delete it after y
+t            Cycle automatic idle cache pruning: Off → 1d → 3d → 7d → 30d → Off
+g            Reload the pool and rescan disk usage
 r            Refresh slot (reload pool on leased slots and repos)
 Esc          Cancel, return from diff, or close Slots
 ```
+
+The disk warning opens Slots in the desktop app. In the terminal, press `w` from Read. Auto-prune changes the Hub-wide policy immediately; it does not remove slots or orphaned directories. Review the size and path before confirming a cleanup. `Esc` cancels the prompt.
 
 For an external lease, stop **all** writers before pressing `u` then `y`. This can make the checkout available to another writer. If the slot becomes ready to land, review the diff before using `l` or `L`.
 

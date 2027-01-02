@@ -158,3 +158,27 @@ test "Nodes worker: real list, policy change and token exchange over scripted Ca
         assert expired && next.is_none() && node_key(mut d, 'c') == .Stay
     }
 }
+
+test "Nodes: live overlay shows cache policy, hydration and completion" {
+    let d = slot_desk()?
+    let _ = d.open_nodes()
+    let node = std.json.decode<cant_client.NodeSummary>(NODE_FIXTURE)?
+    assert node_hub_repos(node) == "Hub repos  Manual only"
+    node.accepts_hub_repos = true
+    node.cache_max_gib = 32
+    node.cache_used_bytes = GIB * 12 / 10
+    node.provisioning_repos = [cant_client.ProvisioningStatus {
+        repo_key: cant_client.RepoKey { value: "demo" }, phase: "cloning", bytes_done: .Some(4096), bytes_total: .Some(8192),
+    }]
+    let snap = d.pool.snapshot.clone()
+    snap.nodes = [node.clone()]
+    d.observe_pool(snap.clone())
+    let app = tui.TestApp.new<Intent>(144, 30)
+    d.test_frame(mut app)
+    assert app.contains("Hub repos  Auto · 1.2G / 32G cached")
+    assert app.contains("⟳ 1 hydrating") && app.contains("⟳ demo · cloning · 4K / 8K")
+    snap.nodes[0].provisioning_repos = []
+    d.observe_pool(move snap)
+    d.test_frame(mut app)
+    assert !app.contains("hydrating") && !app.contains("cloning")
+}

@@ -76,14 +76,15 @@ fn slot_node(s: cant_client.SlotSummary) -> str {
     "${node_glyph(s.node_status ?? .Offline)} ${terminal.sanitize_visible(name)}"
 }
 
-priv fn slot_row(mut v: tui.View<Intent>, s: cant_client.SlotSummary, selected: bool, width: u64) needs { ActiveTheme } {
+priv fn slot_row(mut v: tui.View<Intent>, p: Slots, s: cant_client.SlotSummary, selected: bool, width: u64) needs { ActiveTheme } {
     let badge = slot_badge(s)
     let tone = if s.state is .Idle && !selected { soft() } else { ink() }
     let size = std.num.min(12u64, width / 6)
     let name = ui.tokens.fit(slot_name(s), size, .Middle)
     let pad = std.text.repeat(" ", size.saturating_sub(name.str_width()))
     let state_pad = std.text.repeat(" ", 9u64.saturating_sub(badge.label.str_width()))
-    let left = width.saturating_sub(11 + size + badge.label.str_width() + state_pad.len())
+    let disk = if p.slot_disk(s) is .Some(item) { "  ${disk_bytes(item.total_bytes)}" } else { "" }
+    let left = width.saturating_sub(disk.len() + 11 + size + badge.label.str_width() + state_pad.len())
     let remote = ui.tokens.fit(slot_node(s), std.num.min(18u64, left), .Right)
     if !remote.is_empty() { left = left.saturating_sub(remote.str_width() + 2) }
     let owner_width = std.num.min(left, std.num.min(14u64, width / 5))
@@ -93,18 +94,20 @@ priv fn slot_row(mut v: tui.View<Intent>, s: cant_client.SlotSummary, selected: 
     v.span("  ${badge.glyph} ", tinted(badge.tone))
     v.span("$name$pad", tui.Style { foreground: tone, bold: selected })
     v.span("  ${badge.label}$state_pad", tinted(badge.tone))
+    if !disk.is_empty() { v.span(disk, tinted(sky())) }
     if !remote.is_empty() { v.span("  $remote", tinted(node_tone(s.node_status ?? .Offline, ActiveTheme.colors()))) }
     v.span("  $who", tinted(lavender()))
     v.span("$gap  $task", tinted(tone))
 }
 
-priv fn repo_row(mut v: tui.View<Intent>, r: cant_client.RepoSummary, selected: bool, width: u64) needs { ActiveTheme } {
+priv fn repo_row(mut v: tui.View<Intent>, p: Slots, r: cant_client.RepoSummary, selected: bool, width: u64) needs { ActiveTheme } {
     let active = 0u64
     for s in r.slots { if !(s.state is .Idle) { active += 1 } }
     let pips = r.slots.len() <= 10 && width >= 44 && !r.slots.is_empty()
     let used = if pips { std.text.repeat("●", active) } else { "" }
     let free = if pips { std.text.repeat("○", r.slots.len() - active) } else { "" }
-    let cap = "$active/${r.limit}"
+    let disk = if p.storage.is_some() { "${disk_bytes(p.repo_disk(r).total)}  " } else { "" }
+    let cap = "$disk$active/${r.limit}"
     let room = width.saturating_sub(6 + cap.len() + used.str_width() + free.str_width())
     let meta = if room >= 24 { ui.tokens.fit("  ${pool_label(r.vcs)} · ${clean_one_line(r.base_ref ?? "default")}", room / 2, .Right) } else { "" }
     let path = ui.tokens.fit(clean_one_line(r.repo), room.saturating_sub(meta.str_width() + 1), .Middle)
@@ -121,13 +124,19 @@ priv fn pool_row(mut v: tui.View<Intent>, d: Desk, row: PoolRow, selected: bool,
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: if selected { highlight() } else { base() } }) { mut v =>
         v.span(if selected { "› " } else { "  " }, tinted(mint()))
         match row {
-            .Repo(i) => repo_row(mut v, snap.repos[i], selected, width),
-            .Slot { repo, slot } => slot_row(mut v, snap.repos[repo].slots[slot], selected, width),
+            .Repo(i) => repo_row(mut v, d.pool, snap.repos[i], selected, width),
+            .Slot { repo, slot } => slot_row(mut v, d.pool, snap.repos[repo].slots[slot], selected, width),
             .Folder(i) => {
                 if d.room is .Some(room) {
                     let path = ui.tokens.fit(clean_one_line(room.workspaces[i].path), width.saturating_sub(18), .Middle)
                     v.span("◇ $path", tinted(soft()))
                     v.span("  + to enroll", tinted(mint()))
+                }
+            },
+            .Orphan(i) => {
+                if d.pool.orphan(i) is .Some(o) {
+                    v.span("! ${disk_bytes(o.total_bytes)}  ", tinted(rose()))
+                    v.span(terminal.sanitize_visible(o.dir_name), tinted(amber()))
                 }
             },
             .Warning(i) => {
@@ -162,7 +171,8 @@ priv fn slot_actions(mut v: tui.View<Intent>, keys: Vec<str>, width: u64) needs 
     }
 }
 
-fn slot_keys(s: cant_client.SlotSummary) -> Vec<str> {
+fn slot_keys(p: Slots, s: cant_client.SlotSummary) -> Vec<str> {
+    if p.cleanable(s) { return ["c Clean cache", "d diff", "D prune"] }
     if s.busy { return ["d diff", "r refresh"] }
     match s.state {
         .Leased { owner: .External { .. }, .. } => ["d diff", "E edit", "u release"],
@@ -173,6 +183,12 @@ fn slot_keys(s: cant_client.SlotSummary) -> Vec<str> {
     }
 }
 
+fn repo_keys(disk: RepoDisk) -> Vec<str> {
+    let keys: Vec<str> = ["a standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"]
+    if disk.cleanable > 0 { keys.push("C Clean idle caches") }
+    move keys
+}
+
 priv fn pool_field(mut v: tui.View<Intent>, label: str, value: str, tone: ui.tokens.PackedColor, wrap: bool = false) needs { ActiveTheme } {
     v.row(tui.Box { width: .Fill }) { mut v =>
         v.text(label, tui.TextOptions { width: .Fixed(9), height: .Fixed(1), foreground: soft() })
@@ -180,7 +196,7 @@ priv fn pool_field(mut v: tui.View<Intent>, label: str, value: str, tone: ui.tok
     }
 }
 
-priv fn slot_detail(mut v: tui.View<Intent>, s: cant_client.SlotSummary, width: u64, height: u64) needs { ActiveTheme } {
+priv fn slot_detail(mut v: tui.View<Intent>, p: Slots, s: cant_client.SlotSummary, width: u64, height: u64) needs { ActiveTheme } {
     let badge = slot_badge(s, true)
     let remote = ui.tokens.fit(slot_node(s), width / 2, .Right)
     let name = ui.tokens.fit(slot_name(s), width.saturating_sub(badge.label.str_width() + remote.str_width() + 4), .Middle)
@@ -192,6 +208,8 @@ priv fn slot_detail(mut v: tui.View<Intent>, s: cant_client.SlotSummary, width: 
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if height >= 13 { v.spacer(.Fill, .Fixed(1)) }
         pool_field(mut v, "Slot", "v${s.version} · ${s.id}", soft(), height >= 9)
+        let disk = p.slot_usage(s)
+        if !disk.is_empty() { pool_field(mut v, "Disk", disk, sky(), true) }
         if height >= 8 && !(s.state is .Idle) { pool_field(mut v, "Owner", slot_who(s), lavender()) }
         let base_ref = slot_base_ref(s.state)
         if height >= 8 && !base_ref.is_empty() { pool_field(mut v, "Base", base_ref, ink()) }
@@ -207,18 +225,20 @@ priv fn slot_detail(mut v: tui.View<Intent>, s: cant_client.SlotSummary, width: 
         if !(s.state is .Idle) { pool_field(mut v, "Task", slot_task(s.state), ink(), true) }
         pool_field(mut v, "Path", s.path, soft())
     }
-    slot_actions(mut v, slot_keys(s), width)
+    slot_actions(mut v, slot_keys(p, s), width)
 }
 
 priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow, width: u64, height: u64) needs { ActiveTheme } {
     let snap = d.pool.snapshot
     match row {
-        .Slot { repo, slot } => slot_detail(mut v, snap.repos[repo].slots[slot], width, height),
+        .Slot { repo, slot } => slot_detail(mut v, d.pool, snap.repos[repo].slots[slot], width, height),
         .Repo(i) => {
             let r = snap.repos[i]
             let n = SlotCounts {}
             n.count(r)
             v.text(clean_one_line(r.repo), tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: mint(), bold: true, cut: .Middle })
+            let disk = d.pool.repo_disk(r)
+            if d.pool.storage.is_some() { pool_field(mut v, "Disk", "${disk_bytes(disk.total)} total · ${disk_bytes(disk.cleanable)} cleanable", sky()) }
             pool_field(mut v, "Base", "${pool_label(r.vcs)} · ${r.base_ref ?? "default"}", ink())
             pool_field(mut v, "sccache", pool_label(r.sccache ?? .Auto), ink())
             let overlays = repo_overlays(r)
@@ -232,7 +252,15 @@ priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow, width: u64, 
                 v.span(" / ${r.limit}", tinted(soft()))
             }
             if height >= 10 { v.spacer(.Fill, .Fixed(1)) }
-            slot_actions(mut v, ["a standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], width)
+            slot_actions(mut v, repo_keys(disk), width)
+        },
+        .Orphan(i) => {
+            if d.pool.orphan(i) is .Some(o) {
+                pool_field(mut v, "Scope", orphan_scope(o), amber())
+                pool_field(mut v, "Path", terminal.sanitize_visible(o.path), ink(), true)
+                pool_field(mut v, "Disk", disk_bytes(o.total_bytes), rose())
+                slot_actions(mut v, ["X Delete orphan"], width)
+            }
         },
         .Warning(i) => {
             let r = snap.unavailable_repos[i]
@@ -253,6 +281,9 @@ priv fn pool_list(mut v: tui.View<Intent>, d: Desk, rows: Vec<PoolRow>, width: u
     let top = std.num.min(d.pool.cursor.saturating_sub(height / 2), rows.len().saturating_sub(height))
     let spare = height.saturating_sub(rows.len())
     for i in top..std.num.min(rows.len(), top + height) {
+        if d.pool.orphan_heading(rows[i], i == top) is .Some(title) {
+            v.text("  $title", tui.TextOptions { height: .Fixed(1), foreground: amber(), bold: true })
+        }
         if spare > 0 && i > 0 && rows[i] is .Repo(_) {
             v.spacer(.Fill, .Fixed(1))
             spare -= 1
@@ -328,7 +359,7 @@ priv fn draw_overlays(mut v: tui.View<Intent>, mut e: OverlayEditor, width: u64,
 }
 
 priv fn slots_footer(mut v: tui.View<Intent>, p: Slots, width: u64) needs { ActiveTheme } {
-    if p.panel is .Confirm { label, request } {
+    if p.panel is .Confirm { label, request, .. } {
         let prune = if request is .RemoveRepo { prune_disk, .. } { if prune_disk { " · PRUNE disk" } else { " · keep disk" } } else { "" }
         // A long slot ID must not elide the writer attestation on release.
         let action = if request is .Release { .. } { make_preview(label, width.saturating_sub(3)) }
@@ -355,7 +386,7 @@ priv fn slots_footer(mut v: tui.View<Intent>, p: Slots, width: u64) needs { Acti
         let flag = if truncated { "Truncated · " } else { "" }
         v.text(" ${flag}Diff · ${clean_one_line(title)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: if truncated { amber() } else { sky() } })
     } else {
-        v.text(" ${clean_one_line(p.notice)}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: amber() })
+        v.text(" ${clean_one_line(p.storage_notice())}", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: amber() })
     }
     let keys = match p.panel {
         .Form(_) => "Tab next  Enter submit  Esc cancel",
@@ -383,14 +414,22 @@ fn draw_slots(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
         if d.pool.panel is .Confirm { .. } && d.pool.painted != selected { d.pool.disarm() }
         d.pool.painted = move selected
     }
-    let height = v.rows.to_u64().saturating_sub(3)
+    let storage = list && d.pool.storage.is_some()
+    let height = v.rows.to_u64().saturating_sub(if storage { 4u64 } else { 3u64 })
     let detail = list && !rows.is_empty()
     let wide = detail && width >= 96
     // Reserve a stable page even when the selected task wraps or a repo has no slots.
     let stacked = if detail && !wide && height >= 7 { height / 2 + 2 } else { 0u64 }
-    d.pool.page = std.num.max(1u64, height.saturating_sub(stacked))
+    d.pool.page = if list { d.pool.list_capacity(height.saturating_sub(stacked)) } else { std.num.max(1u64, height) }
     v.col(tui.Box { width: .Fill, height: .Fill, background: base(), clip: true }) { mut v =>
         slots_header(mut v, d, rows, width)
+        if storage && d.pool.storage is .Some(report) {
+            v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1), background: panel() }) { mut v =>
+                v.span(" ${disk_summary(report)}", tinted(disk_color(report, ActiveTheme.colors())))
+                v.span("   t ${d.pool.auto_prune()}", tinted(mint()))
+                if width >= 64 { v.span("   g rescan", tinted(soft())) }
+            }
+        }
         v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
             if d.pool.panel is .Form {
                 let .Form(f) = std.mem.replace(mut d.pool.panel, .List) else { return }

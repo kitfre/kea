@@ -303,6 +303,9 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
                 service_at = min_deadline(service_at, retry)
             }
         }
+        let (storage_at, scan) = s.desk.poll_storage(s.now)
+        if move scan is .Some(cmd) { kea.dispatch(commands, move cmd) }
+        service_at = min_deadline(service_at, storage_at)
         if s.desk.nodes_open() {
             let (changed, tick, cmd) = s.desk.nodes.tick(s.now)
             if changed { dirty = true }
