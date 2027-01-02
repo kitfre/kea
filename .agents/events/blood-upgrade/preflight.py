@@ -3,6 +3,12 @@ import re
 from cant import files, json, system
 
 SOAK_HOURS = 12.0
+COMPILER_TAG_RE = re.compile(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$")
+
+
+def parse_semver(version):
+    m = re.match(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$", version)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
 def check():
@@ -13,22 +19,31 @@ def check():
 
     gh = system.run([
         "gh", "release", "list", "-R", "anomalyco/blood",
-        "--limit", "5", "--json", "tagName,publishedAt,isDraft,isPrerelease",
+        "--limit", "100", "--json", "tagName,publishedAt,isDraft,isPrerelease",
     ])
     if not gh.ok:
         raise RuntimeError(f"gh release list failed (exit {gh.exit_code}): {gh.stderr.strip()}")
 
     releases = json.decode(gh.stdout)
-    stable = [
-        r for r in releases
-        if not r.get("isDraft", False) and not r.get("isPrerelease", False)
-    ]
+    stable = []
+    for r in releases:
+        if r.get("isDraft", False) or r.get("isPrerelease", False):
+            continue
+        m = COMPILER_TAG_RE.match(r.get("tagName", ""))
+        if not m:
+            continue
+        ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        stable.append((ver, r))
     if not stable:
-        return {"run": False, "reason": "no stable Blood releases found"}
+        return {"run": False, "reason": "no stable Blood compiler releases found"}
 
-    rel = stable[0]
+    stable.sort(key=lambda item: item[0], reverse=True)
+    latest_ver, rel = stable[0]
     tag = rel["tagName"]
-    latest = tag[1:] if tag.startswith("v") else tag
+    latest = tag[1:]
+    cur_ver = parse_semver(current)
+    if latest == current or (cur_ver is not None and latest_ver <= cur_ver):
+        return {"run": False, "reason": f"up to date: Blood {current}"}
     if latest == current:
         return {"run": False, "reason": f"up to date: Blood {current}"}
 

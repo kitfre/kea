@@ -8,7 +8,7 @@ skip_if_unchanged: false
 post_on: findings
 ---
 
-Upgrade this Blood workspace (`workspace.blood` and `extensions/workspace.blood`) to the target Blood release reported in the observed preflight `facts` (`facts.target`, falling back to the latest settled stable release from `gh release list -R anomalyco/blood --limit 5` if `facts` are absent):
+Upgrade this Blood workspace (`workspace.blood` and `extensions/workspace.blood`) to the target Blood release reported in the observed preflight `facts` (`facts.target`, falling back to the latest settled stable Blood compiler tag matching `^v[0-9]+\.[0-9]+\.[0-9]+$` from `gh release list -R anomalyco/blood --limit 100` — ignoring package/tool releases like `blood-tools-*` — if `facts` are absent):
 
 1. Install the target Blood toolchain with `blood toolchain install <version>` if not already present, without changing the host's `blood toolchain default`. Use `BLOOD_TOOLCHAIN=<version>` for all Blood commands in this slot.
 2. Read the release's `UPGRADE.md` (and `api-diff.txt` if present) under `~/.blood/toolchains/v<version>/share/migrations/`.
