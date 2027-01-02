@@ -86,7 +86,7 @@ priv fn polish_find_style(w: ui.Scene<Msg>, needle: str) -> Option<ui.Style> {
     .None
 }
 
-test "polish: Ctrl+/Ctrl-/Ctrl0 live zoom clamps 10..24pt, rescales cell and layout, updates Config Theme font display" {
+test "polish: Ctrl+/Ctrl-/Ctrl0 live zoom clamps 10..28pt, rescales cell and layout, updates Config Theme font display" {
     let s = polish_room()
     let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
     w.prefer(.Instant)
@@ -114,10 +114,10 @@ test "polish: Ctrl+/Ctrl-/Ctrl0 live zoom clamps 10..24pt, rescales cell and lay
     let .Some(st16) = polish_find_style(w, "Line 39") else { assert false; return }
     assert st16.font.size_pt == 16.0
 
-    // Clamp at 24.0pt upper bound
+    // Clamp at 28.0pt (200%) upper bound
     for _ in 0..15 { polish_input(mut w, mut s, .Key { key: .Char { ch: '=' }, mods: ctrl }) }
-    assert s.font_size == 24.0
-    assert s.cell == headless_cell(24.0)
+    assert s.font_size == 28.0
+    assert s.cell == headless_cell(28.0)
 
     // Zoom out and clamp at 10.0pt lower bound
     for _ in 0..25 { polish_input(mut w, mut s, .Key { key: .Char { ch: '-' }, mods: ctrl }) }

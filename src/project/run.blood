@@ -42,7 +42,7 @@ fn project_command(cwd: str, plan: ProjectPlan) -> std.sys.Command {
     cmd.cwd = cwd.clone()
     // Shutdown joins workers, so the budget also bounds the remaining wait on quit.
     cmd.timeout_ns = match plan.kind {
-        .Check if plan.provider is .Blood => 4_000_000_000,
+        .Check if plan.provider is .Blood => 30_000_000_000,
         .Check | .Format | .Test => 120_000_000_000,
         .Build => 180_000_000_000,
     }

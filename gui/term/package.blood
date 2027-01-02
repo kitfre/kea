@@ -11,8 +11,10 @@ Package {
             "kea_term_wait",
             "kea_term_close",
         ]
-        linux: Link { lib_dirs: ["lib"], libs: ["kea_term", "dl", "pthread", "m"] }
-        macos: Link { lib_dirs: ["lib"], libs: ["kea_term"] }
+        links: [
+            Link { target: "macos", libs: ["kea_term"], lib_dirs: ["lib"] }
+            Link { target: "linux", libs: ["kea_term", "dl", "pthread", "m"], lib_dirs: ["lib"] }
+        ]
     }
     deps: [
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
