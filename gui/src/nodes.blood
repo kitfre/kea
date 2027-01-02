@@ -20,9 +20,9 @@ priv fn node_checks(mut v: ui.View<Msg>, r: kea.NodeRepos, extra: u64, height: u
     }
 }
 
-priv fn node_draft(mut v: ui.View<Msg>, form: kea.NodeDraft, width: u64, height: u64, c: kea.ThemeColors) needs { GuiScale } {
+priv fn node_draft(mut v: ui.View<Msg>, form: kea.NodeDraft, width: u64, c: kea.ThemeColors) needs { GuiScale } {
     label(mut v, "title", "+ Add Node", c.mint, 16.0, FONT_BOLD)
-    let focus = form.repos.focus
+    let focus = form.focus
     v.row("name", ui.Box { gap: 12.0, align: .Center }) { mut v =>
         label(mut v, "key", "Name", c.soft, 13.0)
         text_box_view(mut v, "value", form.name, "Optional · defaults to hostname", TextBoxOpts { active: focus == 0, cols: width.saturating_sub(10) }, c)
@@ -31,10 +31,8 @@ priv fn node_draft(mut v: ui.View<Msg>, form: kea.NodeDraft, width: u64, height:
     v.row("options", ui.Box { gap: 10.0, align: .Center }) { mut v =>
         action_pill(mut v, "ttl", if form.ttl_secs == 900 { "TTL 15m" } else { "TTL 1h" }, c.ink,
             if focus == 1 { c.highlight } else { c.panel }, .NodeField(1))
-        action_pill(mut v, "private", if form.allow_private_rooms { "Private rooms: On" } else { "Private rooms: Off" }, c.ink,
-            if focus == 2 { c.highlight } else { c.panel }, .NodeField(2))
     }
-    node_checks(mut v, form.repos, 3, height.saturating_sub(15), c)
+    label(mut v, "policy-hint", "Worker self-describes capabilities · adjust trust policy after it joins", c.soft, 12.0)
     node_actions(mut v, "Generate", terminal.KEY_ENTER, c)
 }
 
@@ -111,7 +109,7 @@ fn draw_nodes(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.
             node_actions(mut v, "Save", terminal.KEY_ENTER, c)
         } else {
             match n.wizard {
-                .Draft(form) => node_draft(mut v, form, width, height, c),
+                .Draft(form) => node_draft(mut v, form, width, c),
                 .Pending(_) => label(mut v, "pending", "Generating join token…", c.soft, 14.0),
                 .Issued { expires_at_ms, .. } => {
                     label(mut v, "expiry", n.expiry(), c.amber, 15.0, FONT_BOLD)

@@ -40,7 +40,6 @@ fn NodesState.prompt(n: NodesState) -> str {
         .None => "",
         .Revoke(_) => "Revoke $name? This disconnects the node and stops its sessions.",
         .EnablePrivate(_) => "Allow $name to host private rooms?",
-        .DraftPrivate => "Allow the joining node to host private rooms?",
     }
 }
 
@@ -157,7 +156,7 @@ fn draw_nodes(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64) needs {
         .Draft(form) => {
             node_line(mut v, "+ Add Node", mint())
             let name = form.name.clone()
-            let focus = form.repos.focus
+            let focus = form.focus
             if focus == 0 {
                 v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
                     v.text(" Name  ", tui.TextOptions { foreground: mint() })
@@ -166,8 +165,7 @@ fn draw_nodes(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64) needs {
                 }
             } else { node_line(mut v, "Name  ${name.text()}", ink()) }
             node_line(mut v, "TTL  ${if form.ttl_secs == 900 { "15m" } else { "1h" }}", ink(), focus == 1)
-            node_line(mut v, "Private rooms: ${if form.allow_private_rooms { "On" } else { "Off" }}", ink(), focus == 2)
-            node_checks(mut v, form.repos, 3, height.saturating_sub(8))
+            node_line(mut v, "Worker self-describes capabilities · adjust trust policy after it joins", soft())
             node_line(mut v, "Enter  Generate", mint())
         },
         .Pending(_) => node_line(mut v, "Generating join token…", amber()),

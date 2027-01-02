@@ -22,14 +22,13 @@ fn Client.run_node(client: Client, move job: NodeJob) -> NodeReply needs { Cant 
     }
 }
 
-enum NodeConfirm { None, EnablePrivate(str), Revoke(str), DraftPrivate }
+enum NodeConfirm { None, EnablePrivate(str), Revoke(str) }
 struct NodeRepos { keys: Vec<cant_client.RepoKey> = [], allowed: Vec<cant_client.RepoKey> = [], focus: u64 = 0 }
 struct NodeRepoEdit { node_id: str, repos: NodeRepos }
 struct NodeDraft {
     name: tui.TextInputState = tui.TextInputState.single_line(),
     ttl_secs: u64 = 900,
-    repos: NodeRepos,
-    allow_private_rooms: bool = false,
+    focus: u64 = 0,
 }
 enum NodeWizard {
     None, Draft(NodeDraft), Pending(NodeDraft),
@@ -218,16 +217,12 @@ priv fn NodeRepos.include_pool(mut r: NodeRepos, pool: Slots) {
     }
 }
 
-// A pool read can finish after the form opens. Append new choices without
-// moving the focus or resetting any checkboxes the user has touched.
+// A pool read can finish after the repo editor opens. Append new choices
+// without moving the focus or resetting any checkboxes the user has touched.
 fn NodesState.include_pool(mut n: NodesState, pool: Slots) {
     if std.mem.replace(mut n.edit, .None) is .Some(edit) {
         edit.repos.include_pool(pool)
         n.edit = .Some(move edit)
-    }
-    n.wizard = match std.mem.replace(mut n.wizard, .None) {
-        .Draft(draft) => { draft.repos.include_pool(pool); .Draft(move draft) },
-        other => move other,
     }
 }
 
@@ -253,7 +248,7 @@ fn NodesState.paste(mut n: NodesState, text: str) {
     if !(n.confirm is .None) { return }
     n.wizard = match std.mem.replace(mut n.wizard, .None) {
         .Draft(draft) => {
-            if draft.repos.focus == 0 { let _ = draft.name.paste(text) }
+            if draft.focus == 0 { let _ = draft.name.paste(text) }
             .Draft(move draft)
         },
         other => move other,
@@ -274,14 +269,9 @@ fn NodesState.field(mut n: NodesState, index: u64) {
     }
     if !(n.wizard is .Draft(_)) { return }
     let .Draft(draft) = std.mem.replace(mut n.wizard, .None) else { return }
-    if index < 3 + draft.repos.keys.len() {
-        draft.repos.focus = index
+    if index < 2 {
+        draft.focus = index
         if index == 1 { draft.ttl_secs = if draft.ttl_secs == 900 { 3600 } else { 900 } }
-        if index == 2 {
-            if draft.allow_private_rooms { draft.allow_private_rooms = false }
-            else { n.confirm = .DraftPrivate }
-        }
-        if index >= 3 { draft.repos.toggle(index - 3) }
     }
     n.wizard = .Draft(move draft)
 }
@@ -301,12 +291,6 @@ fn NodesState.key(mut n: NodesState, pool: Slots, key: tui.KeyEvent) -> Intent {
         match move confirm {
             .EnablePrivate(id) => return n.policy(NodePolicy { node_id: move id, allow_private_rooms: .Some(true) }),
             .Revoke(id) => return n.policy(NodePolicy { node_id: move id, revoke: true }),
-            .DraftPrivate => {
-                if std.mem.replace(mut n.wizard, .None) is .Draft(draft) {
-                    draft.allow_private_rooms = true
-                    n.wizard = .Draft(move draft)
-                }
-            },
             .None => {},
         }
         return .Stay
@@ -327,18 +311,16 @@ fn NodesState.key(mut n: NodesState, pool: Slots, key: tui.KeyEvent) -> Intent {
             else if n.loading { n.error = "Waiting for node list" }
             else {
                 n.queued = .Some(.Create { name: if name.is_empty() { .None } else { .Some(move name) },
-                    ttl_secs: draft.ttl_secs, allowed_repos: draft.repos.allowed.clone(), allow_private_rooms: draft.allow_private_rooms })
+                    ttl_secs: draft.ttl_secs, allowed_repos: [], allow_private_rooms: false })
                 n.wizard = .Pending(move draft)
                 return .SubmitNode
             }
-        } else if !draft.repos.navigate(key, 3) {
-            if draft.repos.focus == 0 { let _ = draft.name.handle_key(key) }
-            else if press && c == ' ' {
-                let i = draft.repos.focus
-                n.wizard = .Draft(move draft)
-                n.field(i)
-                return .Stay
-            }
+        } else if c == terminal.KEY_TAB || c == terminal.KEY_UP || c == terminal.KEY_DOWN {
+            draft.focus = 1 - draft.focus
+        } else if draft.focus == 0 {
+            let _ = draft.name.handle_key(key)
+        } else if press && c == ' ' {
+            draft.ttl_secs = if draft.ttl_secs == 900 { 3600 } else { 900 }
         }
         n.wizard = .Draft(move draft)
         return .Stay
@@ -366,7 +348,7 @@ fn NodesState.key(mut n: NodesState, pool: Slots, key: tui.KeyEvent) -> Intent {
     if c == 'g' { return .LoadNodes }
     if c == 'a' {
         n.error = ""
-        n.wizard = .Draft(NodeDraft { repos: node_repos(pool, []) })
+        n.wizard = .Draft(NodeDraft {})
         return .Stay
     }
     if n.loading { return .Stay }
