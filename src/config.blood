@@ -626,16 +626,16 @@ fn Desk.resolve_default(mut d: Desk) needs { std.sys.Env, std.sys.Fs } {
         match move change {
             .Steward(raw) => {
                 let handle = steward_handle(raw) ?? fail Problem { reason: "Use 1–32 letters/digits, - or _; start with alnum" }
-                save_config_setting("defaultSteward", "handle", handle)?
+                save_config_setting("defaultSteward", .Some("handle"), handle)?
                 d.ask.profile.handle = move handle
             },
             .Name(name) => {
                 if !valid_quick_name(name) { fail Problem { reason: "Use 1–24 visible characters" } }
-                save_config_setting("quickAsk", "name", name)?
+                save_config_setting("quickAsk", .Some("name"), name)?
                 d.nav.quick.name = move name
             },
             .Color(color) => {
-                save_config_setting("quickAsk", "color", color.label())?
+                save_config_setting("quickAsk", .Some("color"), color.label())?
                 d.nav.quick.color = color
             },
         }

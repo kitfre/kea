@@ -227,7 +227,7 @@ fn ThemeCatalog.load() -> ThemeCatalog needs { std.sys.Env, std.sys.Fs } {
 
 // Splice only the value, preserving even whitespace, escapes and numeric
 // literals in unrelated settings. Cursor offsets point just past each value.
-priv fn patch_setting(text: str, key: str, child: str, setting: str) -> str fails { std.json.Bad, Problem } {
+priv fn patch_setting(text: str, key: str, child: Option<str>, setting: str) -> str fails { std.json.Bad, Problem } {
     let cursor = std.json.Cursor.new(text)
     let found = false
     let any = false
@@ -246,19 +246,20 @@ priv fn patch_setting(text: str, key: str, child: str, setting: str) -> str fail
     let close = cursor.offset() - 1
     let tail = std.json.Cursor.new(text[close + 1..text.len()])
     if tail.next_doc()?.is_some() { fail Problem { reason: "Invalid config.json" } }
-    let value = if child.is_empty() { std.json.encode(setting) }
-        else if found { patch_setting(text[start..end].clone(), child, "", setting)? }
-        else { patch_setting("{}", child, "", setting)? }
+    let value = if child is .Some(name) {
+        let object = if found { text[start..end].clone() } else { "{}" }
+        patch_setting(object, name, .None, setting)?
+    } else { std.json.encode(setting) }
     if found { return "${text[0..start]}$value${text[end..text.len()]}" }
     let comma = if any { "," } else { "" }
     "${text[0..close]}$comma\n  ${std.json.encode(key)}: $value\n${text[close..text.len()]}"
 }
 
 fn save_theme_selection(id: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
-    save_config_setting("theme", "", id)?
+    save_config_setting("theme", .None, id)?
 }
 
-fn save_config_setting(key: str, child: str, value: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+fn save_config_setting(key: str, child: Option<str>, value: str) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
     if key == "theme" && !safe_theme_id(value) { fail Problem { reason: "Invalid theme ID" } }
     let dir = config_dir()?
     let path = "$dir/config.json"

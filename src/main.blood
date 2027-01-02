@@ -366,6 +366,7 @@ fn Desk.discard_baseline(mut d: Desk, now_ns: u64) {
 // The cursor acknowledges events, not the HTTP reads they made necessary.
 // Keep each obligation until a matching success. Retry only these reads, up
 // to three times per connection, and resume unfinished work at the next sync.
+@derive(Copy)
 struct FeedRead {
     pending: bool = false, since_ns: u64 = 0, retry_ns: u64 = 0, retries: u64 = 0,
 }

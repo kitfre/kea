@@ -21,7 +21,7 @@ Your terminal / GUI            Cant daemon                Agent sessions
 
 ## Install
 
-On Linux, you need Blood 0.0.28, Rust (Cargo + `rustup`), and a running [Cant](https://github.com/kitfre/cant) v2 daemon:
+On Linux, you need Blood 0.0.30 (Clang 18+ on arm64), Rust (Cargo + `rustup`), and a running [Cant](https://github.com/kitfre/cant) v2 daemon:
 
 ```sh
 rustup target add wasm32-unknown-unknown

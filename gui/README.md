@@ -6,7 +6,7 @@ An optional GPU-accelerated native GUI sharing Kea's full workbench core, Cant c
 
 - **Clang 19+** and a **Vulkan driver**
 - Development packages for **Wayland**, **XCB**, **xkbcommon**, **FreeType**, **HarfBuzz**, and **Fontconfig**
-- **[wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases)** installed in `/usr/local/include/webgpu` and `/usr/local/lib` **at build time** (see the [Blood `pkg/ui` README](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/ui/README.md))
+- **[wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases)** installed in `/usr/local/include/webgpu` and `/usr/local/lib` **at build time** (see the [Blood `pkg/ui` README](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/ui/README.md))
 - Rust toolchain (Cargo) for the embedded PTY terminal helper (`gui/term/`)
 
 Headless tests and the `kea` terminal binary do not require a GPU or `wgpu-native`.
