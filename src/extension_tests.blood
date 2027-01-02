@@ -111,7 +111,7 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
     provide { ActiveTheme.Default, std.sys.Clock.Fixed } {
         let d = Desk.new(.Some(fixture(1)))
         let _ = d.key(tui.KeyEvent { code: ',' })
-        assert d.key(tui.KeyEvent { code: '5' }) == .Stay && d.cfg.tab is .Extensions
+        assert d.key(tui.KeyEvent { code: '6' }) == .Stay && d.cfg.tab is .Extensions
         assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .Stay && d.cfg.tab is .Theme
         assert d.key(tui.KeyEvent { code: terminal.KEY_TAB }) == .LoadConfig && d.cfg.tab is .Room
         assert d.key(tui.KeyEvent { code: 'h' }) == .Stay && d.cfg.tab is .Theme
@@ -131,7 +131,7 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
         let screen = Screen.new(26, 9, caps, tui.RunConfig {})
         let _ = screen.rt.render(0) { mut v => draw_config(mut v, mut d) }
         let compact = screen.rt.out.to_str()?
-        assert compact.contains("[5 Extensions]") && compact.contains("Disabled") && compact.contains("r reload")
+        assert compact.contains("[6 Extensions]") && compact.contains("Disabled") && compact.contains("r reload")
         assert compact.contains("Usage") && compact.contains("Voice") && compact.contains("Compaction")
         assert d.key(tui.KeyEvent { code: 'j' }) == .Lifecycle(.Check) && d.cfg.extension is .Voice
         d.voice.checked = true
@@ -155,7 +155,7 @@ test "extension browser shows permissions, routes keys and scrolls at narrow wid
 test "Compaction shows room controls and permissions at 47x18 without Voice actions" {
     let d = Desk.new(.Some(fixture(1)))
     let _ = d.key(tui.KeyEvent { code: ',' })
-    let _ = d.key(tui.KeyEvent { code: '5' })
+    let _ = d.key(tui.KeyEvent { code: '6' })
     assert d.key(tui.KeyEvent { code: 'j' }) == .Lifecycle(.Check) && d.cfg.extension is .Voice
     d.voice = VoiceState { stage: .Working, job: .Some(.Check) }
     assert d.key(tui.KeyEvent { code: 'j' }) == .Stay && d.cfg.extension is .Compaction
@@ -179,7 +179,7 @@ test "Compaction shows room controls and permissions at 47x18 without Voice acti
 test "Voice needs a visible review and a fresh y; setup and cancellation stay modal" {
     let d = Desk.new(.Some(fixture(1)))
     let _ = d.key(tui.KeyEvent { code: ',' })
-    let _ = d.key(tui.KeyEvent { code: '5' })
+    let _ = d.key(tui.KeyEvent { code: '6' })
     assert d.key(tui.KeyEvent { code: 'v' }) == .Lifecycle(.Check)
     d.voice = VoiceState { checked: true, recorder: true, detail: "Local server missing" }
     let app = tui.TestApp.new<Intent>(100, 22)

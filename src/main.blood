@@ -322,6 +322,7 @@ priv fn run_loop(mut screen: Screen, mut host: terminal.Host, wake: terminal.Wak
 fn Desk.feed_lost(mut d: Desk) {
     d.peek.close()
     d.pool.disconnect()
+    d.nodes.confirm = .None
     d.online = false
     d.check_models(true)
     d.compaction = Compaction {}
@@ -475,6 +476,12 @@ fn Desk.plan(mut d: Desk, intent: Intent) -> Option<Command> {
         .LoadBoard => d.plan_board(),
         .Friction(action) => d.plan_friction(action),
         .Pool => d.pool.plan(),
+        .LoadNodes => d.nodes.start(.List { refresh_pool: true }),
+        .SubmitNode => {
+            let .Some(job) = std.mem.replace(mut d.nodes.queued, .None) else { return .None }
+            d.nodes.start(move job)
+        },
+        .CopyNode => .None,
         .Open(index) => {
             if index >= d.nav.channels.len() { return .None }
             let id = d.nav.channels[index].id.clone()
@@ -955,6 +962,12 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 if retry != 0 && (wake_at == 0 || retry < wake_at) { wake_at = retry }
             }
         }
+        if d.nodes_open() {
+            let (changed, tick, cmd) = d.nodes.tick(std.sys.Clock.now())
+            if changed { screen.rt.mark_dirty() }
+            if tick != 0 && (wake_at == 0 || tick < wake_at) { wake_at = tick }
+            if move cmd is .Some(work) { dispatch(cmd_ch, move work) }
+        }
         if d.hooks.active {
             if d.tick_hooks(std.sys.Clock.now()) is .Some(cmd) {
                 if cmd is .RunProject { .. } { screen.rt.mark_dirty() }
@@ -1040,6 +1053,13 @@ fn Screen.pump(mut screen: Screen, mut host: terminal.Host, wake: terminal.WakeC
                 d.runner.flush_rpcs(cmd_ch)
             }
             if input is .EditPeek { break true }
+            if input is .CopyNode {
+                if d.nodes.copy_command(node_wall_ms()) is .Some(text) {
+                    if !host.write(terminal.clip_seq_for(text, screen.rt.caps.mux)) { return false }
+                    d.nodes.notice = "Sent to clipboard"
+                }
+                continue
+            }
             if input is .CopySelection {
                 let text = d.stream.pick.text()
                 d.stream.deselect()

@@ -959,7 +959,7 @@ n / N        Notes / handoff queue
 ;            Room REPL (Tab completes)
 f            Projects (h on a folder for Hooks)
 w / :slots   Workspace slots
-,            Config (4 Agents, 5 Extensions, 6 Theme)
+,            Config (4 Agents, 5 Nodes, 6 Extensions, 7 Theme)
 :ext <name>  Run a local component (n next, r reset, Esc close)
 u            Usage when enabled
 v            Dictate with Voice enabled
@@ -989,6 +989,12 @@ Esc          Return to chat
 
 In Activity, `k` and `j` step through calls. `Enter` folds or reopens a call. `G` follows the latest call. `Esc` returns to cards.
 
+## Nodes
+
+Open `:nodes` from Home or Read. Press `a` to add a node. Enter an optional name, then use `Tab` and `Space` to change the lifetime or permissions. No checked repos means **all pooled repos are allowed**. Press `Enter` to generate a single-use command, then `c` to copy it. Run it on the new node, not in chat. Keep the command private. Leave the wizard open to see it join.
+
+Use `j` / `k` to inspect a node. `p` changes private room access, `r` edits allowed repos, and `R` revokes the node. Confirm with `y` or cancel with `Esc`. Use `g` to refresh and `v` to include revoked nodes.
+
 ## Workspace slots
 
 Press `w` or `:slots` in Read, or `w` in Overview. Room shows attached folders, including ones you can enroll. `Tab` switches to all pooled repositories. Use `j` / `k` to select a repository or slot.
@@ -996,7 +1002,8 @@ Press `w` or `:slots` in Read, or `w` in Overview. Room shows attached folders, 
 ```text
 + / e        Enroll a folder / edit repo settings
 X            Remove repo (p toggles pruning disk, y confirms)
-n            Acquire a standalone slot for 24 hours
+n            Open Config → Nodes (also :nodes)
+a            Acquire a standalone slot for 24 hours
 N            Start an agent in a slot for this repo
 E            Edit task (base ref only when ready to land)
 Enter / d    Review diff and stat (j/k or PgUp/Dn scroll)

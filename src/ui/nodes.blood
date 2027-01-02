@@ -1,0 +1,203 @@
+namespace kea
+
+const NODE_NEXT: str = "cant node repo add <repo> <url> --slots 2 && cant node run"
+
+fn node_glyph(status: cant_client.NodeHealth) -> str {
+    match status { .Online => "●", .Degraded => "◐", .Offline => "○", .Revoked => "⊘" }
+}
+
+fn node_tone(status: cant_client.NodeHealth, c: ThemeColors) -> ui.tokens.PackedColor {
+    match status { .Online => c.mint, .Degraded => c.amber, .Offline => c.soft, .Revoked => c.rose }
+}
+
+fn NodesState.listener(n: NodesState) -> str {
+    if n.node_listen is .Some(address) { return "PQ-TLS ${terminal.sanitize_visible(address)}" }
+    if n.loading { return "Checking Hub listener…" }
+    "Hub listener off — set http.nodeListen in ~/.config/cant/config.json"
+}
+
+fn NodesState.count(n: NodesState) -> str {
+    let online = 0u64
+    for node in n.items { if node.status is .Online { online += 1 } }
+    "$online/${n.rows().len()} online"
+}
+
+fn NodesState.help(n: NodesState) -> str {
+    if !(n.confirm is .None) { return "y Confirm   n / Esc Cancel" }
+    if n.edit.is_some() { return "↑↓ select   Space toggle   Enter save   Esc cancel" }
+    match n.wizard {
+        .Draft(_) => "Tab / ↑↓ field   Space toggle   Enter generate   Esc cancel",
+        .Pending(_) => "Generating…",
+        .Issued { expires_at_ms, .. } => if n.now_ms < expires_at_ms { "c Copy command   Esc close" } else { "Esc close" },
+        .Enrolled { .. } => "Enter done",
+        .None => "j/k select   p private rooms   r repos   R revoke   Esc back",
+    }
+}
+
+fn NodesState.prompt(n: NodesState) -> str {
+    let name = if n.current() is .Some(node) { terminal.sanitize_visible(node.name) } else { "" }
+    match n.confirm {
+        .None => "",
+        .Revoke(_) => "Revoke $name? This disconnects the node and stops its sessions.",
+        .EnablePrivate(_) => "Allow $name to host private rooms?",
+        .DraftPrivate => "Allow the joining node to host private rooms?",
+    }
+}
+
+fn NodesState.preview(n: NodesState) -> str {
+    let .Issued { requested_name, .. } = n.wizard else { return "" }
+    let suffix = if requested_name.is_empty() { "" } else { " --name $requested_name" }
+    "cant node join \"••••••••\"$suffix"
+}
+
+fn NodesState.enrolled(n: NodesState) -> str {
+    let .Enrolled { node_id, node_name } = n.wizard else { return "" }
+    let name = terminal.sanitize_visible(node_name)
+    for node in n.items {
+        if node.id.value == node_id && node.status is .Online { return "✓ $name enrolled & online!" }
+    }
+    "✓ $name enrolled · start the worker to go online"
+}
+
+fn node_restriction(allowed: Vec<cant_client.RepoKey>) -> str {
+    if allowed.is_empty() { return "All pooled repos (unrestricted)" }
+    let keys = Vec.new<str>()
+    for key in allowed { keys.push(terminal.sanitize_visible(key.value)) }
+    "Only: ${std.text.join(keys, ", ")}"
+}
+
+fn node_labels(node: cant_client.NodeSummary) -> str {
+    if node.labels.is_empty() { return "" }
+    terminal.sanitize_visible("[${std.text.join(node.labels, "] [")}]")
+}
+
+fn node_hardware(node: cant_client.NodeSummary) -> str {
+    let gpu = if node.gpu is .Some(g) { " · $g" } else { "" }
+    terminal.sanitize_visible("${node.os}/${node.arch} · ${node.cpu_cores}c · ${node.memory_gib}G$gpu")
+}
+
+fn node_facts(d: Desk, node: cant_client.NodeSummary) -> Vec<str> {
+    let slots = 0u64
+    for repo in d.pool.snapshot.repos {
+        for slot in repo.slots { if slot.node_id is .Some(id) && id == node.id { slots += 1 } }
+    }
+    let backends = Vec.new<str>()
+    for backend in node.backends { backends.push(pool_label(backend)) }
+    let age = d.nodes.now_ms.saturating_sub(node.last_seen_ms) / 1000
+    let seen = if node.last_seen_ms == 0 { "never" } else if age < 60 { "${age}s ago" }
+        else if age < 3600 { "${age / 60}m ago" } else { "${age / 3600}h ago" }
+    [node_hardware(node), "${node.active_sessions} sessions · $slots remote slots", "Last seen  $seen",
+        "Drivers  ${terminal.sanitize_visible(std.text.join(node.drivers, ", "))}", "Backends  ${std.text.join(backends, ", ")}",
+        "Toolchains  ${terminal.sanitize_visible(std.text.join(node.toolchains, ", "))}", "Labels  ${node_labels(node)}"]
+}
+
+fn NodeRepos.checkbox(r: NodeRepos, i: u64) -> str {
+    let box = if r.allowed.contains(r.keys[i]) { "[x]" } else { "[ ]" }
+    "$box ${terminal.sanitize_visible(r.keys[i].value)}"
+}
+
+priv fn node_line(mut v: tui.View<Intent>, text: str, tone: ui.tokens.PackedColor, active: bool = false) needs { ActiveTheme } {
+    v.text_untrusted(" $text", tui.TextOptions { width: .Fill, height: .Fixed(1), foreground: tone,
+        background: if active { highlight() } else { base() }, bold: active })
+}
+
+priv fn node_checks(mut v: tui.View<Intent>, r: NodeRepos, extra: u64, height: u64) needs { ActiveTheme } {
+    node_line(mut v, "Allowed repos · ${node_restriction(r.allowed)}", amber())
+    let top = (r.focus.saturating_sub(extra) + 1).saturating_sub(height)
+    for i in top..std.num.min(top + height, r.keys.len()) {
+        node_line(mut v, r.checkbox(i), ink(), r.focus == i + extra)
+    }
+}
+
+priv fn draw_node_list(mut v: tui.View<Intent>, n: NodesState, height: u64) needs { ActiveTheme } {
+    let rows = n.rows()
+    let page = std.num.max(1u64, height / 3)
+    let start = (n.selected + 1).saturating_sub(page)
+    for i in start..std.num.min(rows.len(), start + page) {
+        let node = n.items[rows[i]]
+        let tone = node_tone(node.status, ActiveTheme.colors())
+        node_line(mut v, "${node_glyph(node.status)} ${node.name} · ${node.active_sessions} sessions", tone, n.selected == i)
+        node_line(mut v, "  ${node_hardware(node)}", soft())
+        node_line(mut v, "  ${node_labels(node)}", lavender())
+    }
+}
+
+priv fn draw_node_detail(mut v: tui.View<Intent>, d: Desk) needs { ActiveTheme } {
+    let .Some(node) = d.nodes.current() else { return }
+    node_line(mut v, "${node.name} · ${pool_label(node.status)}", ink(), true)
+    if !(node.status is .Revoked) {
+        node_line(mut v, "Hub trust policy", mint())
+        node_line(mut v, "p  Private rooms: ${if node.allow_private_rooms { "On" } else { "Off" }}", ink())
+        node_line(mut v, "r  Allowed repos", ink())
+        node_line(mut v, "   ${node_restriction(node.allowed_repos)}", amber())
+        node_line(mut v, "R  Revoke node", rose())
+    }
+    for fact in node_facts(d, node) { node_line(mut v, fact, soft()) }
+}
+
+fn draw_nodes(mut v: tui.View<Intent>, d: Desk, width: u64, height: u64) needs { ActiveTheme } {
+    let n = d.nodes
+    node_line(mut v, n.listener(), if n.node_listen.is_some() { mint() } else { amber() })
+    if !n.error.is_empty() { node_line(mut v, n.error, rose()) }
+    else if !n.notice.is_empty() { node_line(mut v, n.notice, mint()) }
+    else if n.saving { node_line(mut v, "Saving…", soft()) }
+    else if n.loading && !n.modal() { node_line(mut v, "Refreshing…", soft()) }
+    if !(n.confirm is .None) {
+        if n.confirm is .Revoke(id) | .EnablePrivate(id) { node_line(mut v, id, soft()) }
+        node_line(mut v, n.prompt(), amber())
+        node_line(mut v, "y Confirm   n Cancel", rose())
+        return
+    }
+    if n.edit is .Some(edit) {
+        node_line(mut v, "Edit repos · ${edit.node_id}", mint())
+        node_checks(mut v, edit.repos, 0, height.saturating_sub(4))
+        return
+    }
+    match n.wizard {
+        .Draft(form) => {
+            node_line(mut v, "+ Add Node", mint())
+            let name = form.name.clone()
+            let focus = form.repos.focus
+            if focus == 0 {
+                v.row(tui.Box { width: .Fill, height: .Fixed(1), background: highlight() }) { mut v =>
+                    v.text(" Name  ", tui.TextOptions { foreground: mint() })
+                    name.sync_scroll(std.num.max(1u64, width.saturating_sub(8)).to_u16(), 1)
+                    tui.text_input(mut v, "node-name", mut name, "optional", tui.TextInputOptions { height: .Fixed(1), foreground: ink() })
+                }
+            } else { node_line(mut v, "Name  ${name.text()}", ink()) }
+            node_line(mut v, "TTL  ${if form.ttl_secs == 900 { "15m" } else { "1h" }}", ink(), focus == 1)
+            node_line(mut v, "Private rooms: ${if form.allow_private_rooms { "On" } else { "Off" }}", ink(), focus == 2)
+            node_checks(mut v, form.repos, 3, height.saturating_sub(8))
+            node_line(mut v, "Enter  Generate", mint())
+        },
+        .Pending(_) => node_line(mut v, "Generating join token…", amber()),
+        .Issued { expires_at_ms, .. } => {
+            node_line(mut v, n.expiry(), amber())
+            if n.now_ms < expires_at_ms {
+                node_line(mut v, "Run on the new node · keep the token private", ink())
+                node_line(mut v, n.preview(), soft())
+                node_line(mut v, "c  Copy command · waiting for enrollment…", mint())
+            }
+        },
+        .Enrolled { .. } => {
+            node_line(mut v, n.enrolled(), mint())
+            node_line(mut v, NODE_NEXT, ink())
+        },
+        .None => {
+            let mark = if n.show_revoked { "x" } else { " " }
+            node_line(mut v, n.count(), soft())
+            node_line(mut v, "a + Add Node   g Refresh   v [$mark] Revoked", mint())
+            if n.rows().is_empty() { node_line(mut v, "No nodes yet · a to enroll", soft()); return }
+            let body = height.saturating_sub(4)
+            if width >= 73 {
+                v.row(tui.Box { width: .Fill, height: .Fixed(std.num.max(13u64, body).to_u16()) }) { mut v =>
+                    v.col(tui.Box { width: .Fixed((width * 43 / 100).to_u16()), height: .Fill, clip: true }) { mut v => draw_node_list(mut v, n, body) }
+                    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v => draw_node_detail(mut v, d) }
+                }
+            } else {
+                draw_node_list(mut v, n, std.num.max(3u64, body.saturating_sub(13)))
+                draw_node_detail(mut v, d)
+            }
+        },
+    }
+}

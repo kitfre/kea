@@ -1,0 +1,383 @@
+namespace kea
+
+struct NodePolicy {
+    node_id: str,
+    allow_private_rooms: Option<bool> = .None,
+    allowed_repos: Option<Vec<cant_client.RepoKey>> = .None,
+    revoke: bool = false,
+}
+enum NodeJob {
+    List { refresh_pool: bool },
+    Create { name: Option<str>, ttl_secs: u64, allowed_repos: Vec<cant_client.RepoKey>, allow_private_rooms: bool },
+    Policy(NodePolicy),
+}
+enum NodeReply { List(NodesSnapshot, bool), Saved(NodesSnapshot), Token(NodeJoinToken) }
+
+fn Client.run_node(client: Client, move job: NodeJob) -> NodeReply needs { Cant } fails { Problem } {
+    match move job {
+        .List { refresh_pool } => .List(client.list_nodes()?, refresh_pool),
+        .Create { name, ttl_secs, allowed_repos, allow_private_rooms } =>
+            .Token(client.create_node_token(move name, ttl_secs, move allowed_repos, allow_private_rooms)?),
+        .Policy(p) => .Saved(client.update_node_policy(move p.node_id, p.allow_private_rooms, move p.allowed_repos, p.revoke)?),
+    }
+}
+
+enum NodeConfirm { None, EnablePrivate(str), Revoke(str), DraftPrivate }
+struct NodeRepos { keys: Vec<cant_client.RepoKey> = [], allowed: Vec<cant_client.RepoKey> = [], focus: u64 = 0 }
+struct NodeRepoEdit { node_id: str, repos: NodeRepos }
+struct NodeDraft {
+    name: tui.TextInputState = tui.TextInputState.single_line(),
+    ttl_secs: u64 = 900,
+    repos: NodeRepos,
+    allow_private_rooms: bool = false,
+}
+enum NodeWizard {
+    None, Draft(NodeDraft), Pending(NodeDraft),
+    Issued { join_token: str, expires_at_ms: u64, command: str, requested_name: str, baseline_ids: Vec<str> },
+    Enrolled { node_id: str, node_name: str },
+}
+struct NodesState {
+    loading: bool = false, saving: bool = false, error: str = "", notice: str = "",
+    node_listen: Option<str> = .None, items: Vec<cant_client.NodeSummary> = [],
+    selected: u64 = 0, show_revoked: bool = false,
+    confirm: NodeConfirm = .None, edit: Option<NodeRepoEdit> = .None, wizard: NodeWizard = .None,
+    ticket: u64 = 0, queued: Option<NodeJob> = .None,
+    now_ms: u64 = 0, poll_at: u64 = 0,
+}
+
+fn NodesState.rows(n: NodesState) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    for i in 0..n.items.len() {
+        if n.show_revoked || !(n.items[i].status is .Revoked) { rows.push(i) }
+    }
+    move rows
+}
+
+fn NodesState.current(n: NodesState) -> Option<view cant_client.NodeSummary> {
+    if n.rows().get_cloned(n.selected) is .Some(i) { return .Some(n.items[i]) }
+    .None
+}
+
+fn NodesState.modal(n: NodesState) -> bool {
+    !(n.confirm is .None) || n.edit.is_some() || !(n.wizard is .None)
+}
+
+fn NodesState.dismiss(mut n: NodesState) {
+    n.confirm = .None
+    n.edit = .None
+    n.wizard = .None
+    n.error = ""
+    n.notice = ""
+}
+
+// Keep the selection anchored by ID across refreshes. A policy prompt must
+// never silently transfer to a replacement row at the same index.
+fn NodesState.observe(mut n: NodesState, move items: Vec<cant_client.NodeSummary>) {
+    let id = if n.current() is .Some(old) { old.id.value.clone() } else { "" }
+    n.items = move items
+    let rows = n.rows()
+    n.selected = std.num.min(n.selected, rows.len().saturating_sub(1))
+    for i in 0..rows.len() {
+        let node = n.items[rows[i]]
+        if node.id.value == id { n.selected = i }
+        if n.wizard is .Issued { baseline_ids, requested_name, expires_at_ms, .. } && n.now_ms < expires_at_ms
+            && !(node.status is .Revoked) && !baseline_ids.contains(node.id.value)
+            && (requested_name.is_empty() || node.name == requested_name) {
+            n.wizard = .Enrolled { node_id: node.id.value.clone(), node_name: node.name.clone() }
+            n.selected = i
+            n.notice = ""
+            break
+        }
+    }
+    if n.edit.is_some() || n.confirm is .EnablePrivate(_) | .Revoke(_) {
+        if !(n.current() is .Some(node) && node.id.value == id && !(node.status is .Revoked)) {
+            n.dismiss()
+            n.error = "Node no longer available"
+        }
+    }
+}
+
+fn NodesState.start(mut n: NodesState, move job: NodeJob) -> Option<Command> {
+    if n.loading || n.saving { return .None }
+    n.ticket += 1
+    n.loading = job is .List { .. }
+    n.saving = !n.loading
+    n.error = ""
+    .Some(.Nodes { ticket: n.ticket, job })
+}
+
+fn Desk.nodes_open(d: Desk) -> bool { d.mode is .Config && d.cfg.tab is .Nodes }
+
+fn Desk.open_nodes(mut d: Desk) -> Intent {
+    d.mode = .Config
+    d.cfg.select_tab(.Nodes)
+}
+
+fn node_wall_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+// Wake for countdown repaint only while a token is usable. Wall time ages
+// credentials; the monotonic clock still owns the network poll interval.
+fn NodesState.tick(mut n: NodesState, now_ns: u64) -> (bool, u64, Option<Command>) needs { std.sys.Clock } {
+    let before = n.now_ms
+    n.now_ms = node_wall_ms()
+    if n.wizard is .Issued { expires_at_ms, .. } && before < expires_at_ms {
+        let changed = n.now_ms / 1000 != before / 1000 || n.now_ms >= expires_at_ms
+        return (changed, now_ns + 500_000_000, n.poll(now_ns))
+    }
+    (false, 0, .None)
+}
+
+fn NodesState.poll(mut n: NodesState, now_ns: u64) -> Option<Command> {
+    if n.wizard is .Issued { expires_at_ms, .. } && n.now_ms < expires_at_ms && now_ns >= n.poll_at && !n.loading {
+        n.poll_at = now_ns + 2_000_000_000
+        return n.start(.List { refresh_pool: false })
+    }
+    .None
+}
+
+// The clipboard payload is a shell command. Accept only the portable name
+// alphabet and Cant's base64url token alphabet, even from a malformed reply.
+priv fn node_word(s: str, token: bool) -> bool {
+    if s.is_empty() || s.starts_with("-") { return false }
+    for c in s.chars() {
+        if c >= 128 || !(std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' || c == '.' || (token && c == ':')) { return false }
+    }
+    true
+}
+
+fn NodesState.finish(mut n: NodesState, ticket: u64, move result: Result<NodeReply, Problem>) -> bool {
+    if ticket != n.ticket || !(n.loading || n.saving) { return false }
+    n.loading = false
+    n.saving = false
+    match move result {
+        .Err(e) => {
+            n.error = terminal.sanitize_visible(e.reason)
+            if n.wizard is .Pending(_) {
+                if std.mem.replace(mut n.wizard, .None) is .Pending(draft) { n.wizard = .Draft(move draft) }
+            }
+        },
+        .Ok(.List(snapshot, refresh_pool)) => {
+            n.node_listen = move snapshot.node_listen
+            n.observe(move snapshot.nodes)
+            return refresh_pool
+        },
+        .Ok(.Saved(snapshot)) => {
+            n.dismiss()
+            n.node_listen = move snapshot.node_listen
+            // Unlike ListNodes, NodePolicyUpdate returns only the changed
+            // node. Don't drop its siblings when a policy is saved.
+            for node in move snapshot.nodes {
+                let pos: Option<u64> = for i in 0..n.items.len() { if n.items[i].id == node.id { break .Some(i) } } else { .None }
+                if pos is .Some(i) { n.items[i] = move node } else { n.items.push(move node) }
+            }
+            n.selected = std.num.min(n.selected, n.rows().len().saturating_sub(1))
+            n.notice = "Policy updated"
+        },
+        .Ok(.Token(token)) => {
+            let .Pending(draft) = n.wizard else { return false }
+            if !node_word(token.join_token, true) {
+                n.dismiss()
+                n.error = "Invalid token returned by Hub"
+                return false
+            }
+            let requested_name = draft.name.text().trim()
+            let command = "cant node join \"${token.join_token}\""
+            if !requested_name.is_empty() { command.push(" --name $requested_name") }
+            let baseline_ids = Vec.new<str>()
+            for node in n.items { baseline_ids.push(node.id.value.clone()) }
+            n.wizard = .Issued { join_token: move token.join_token, expires_at_ms: token.expires_at_ms, command, requested_name, baseline_ids }
+            n.poll_at = 0
+        },
+    }
+    false
+}
+
+fn NodesState.copy_command(n: NodesState, now_ms: u64) -> Option<str> {
+    if n.wizard is .Issued { command, expires_at_ms, .. } && now_ms < expires_at_ms { return .Some(command.clone()) }
+    .None
+}
+
+fn NodesState.expiry(n: NodesState) -> str {
+    let .Issued { expires_at_ms, .. } = n.wizard else { return "" }
+    if n.now_ms >= expires_at_ms { return "Expired" }
+    let seconds = (expires_at_ms - n.now_ms - 1) / 1000 + 1
+    "Expires in ${seconds / 60}m ${seconds % 60}s · single-use"
+}
+priv fn node_repos(pool: Slots, allowed: Vec<cant_client.RepoKey>) -> NodeRepos {
+    let repos = NodeRepos { allowed: allowed.clone() }
+    repos.include_pool(pool)
+    for key in allowed { if !repos.keys.contains(key) { repos.keys.push(key.clone()) } }
+    move repos
+}
+
+priv fn NodeRepos.include_pool(mut r: NodeRepos, pool: Slots) {
+    for repo in pool.snapshot.repos {
+        if repo.repo_key is .Some(key) && !r.keys.contains(key) { r.keys.push(key.clone()) }
+    }
+}
+
+// A pool read can finish after the form opens. Append new choices without
+// moving the focus or resetting any checkboxes the user has touched.
+fn NodesState.include_pool(mut n: NodesState, pool: Slots) {
+    if std.mem.replace(mut n.edit, .None) is .Some(edit) {
+        edit.repos.include_pool(pool)
+        n.edit = .Some(move edit)
+    }
+    n.wizard = match std.mem.replace(mut n.wizard, .None) {
+        .Draft(draft) => { draft.repos.include_pool(pool); .Draft(move draft) },
+        other => move other,
+    }
+}
+
+priv fn NodeRepos.toggle(mut r: NodeRepos, i: u64) {
+    if i >= r.keys.len() { return }
+    let key = r.keys[i]
+    if r.allowed.contains(key) { r.allowed.retain { other => other != key } }
+    else { r.allowed.push(key.clone()) }
+}
+
+priv fn NodeRepos.navigate(mut r: NodeRepos, key: tui.KeyEvent, extra: u64) -> bool {
+    let count = r.keys.len() + extra
+    let c = key.code
+    if c == terminal.KEY_TAB || c == terminal.KEY_UP || c == terminal.KEY_DOWN {
+        let back = c == terminal.KEY_UP || key.mods == terminal.MOD_SHIFT
+        if count > 0 { r.focus = (r.focus + if back { count - 1 } else { 1 }) % count }
+        return true
+    }
+    false
+}
+
+fn NodesState.paste(mut n: NodesState, text: str) {
+    if !(n.confirm is .None) { return }
+    n.wizard = match std.mem.replace(mut n.wizard, .None) {
+        .Draft(draft) => {
+            if draft.repos.focus == 0 { let _ = draft.name.paste(text) }
+            .Draft(move draft)
+        },
+        other => move other,
+    }
+}
+
+// Mouse and keyboard share the same field order and transitions.
+fn NodesState.field(mut n: NodesState, index: u64) {
+    if !(n.confirm is .None) || n.saving { return }
+    if n.edit.is_some() {
+        let .Some(edit) = std.mem.replace(mut n.edit, .None) else { return }
+        if index < edit.repos.keys.len() {
+            edit.repos.focus = index
+            edit.repos.toggle(index)
+        }
+        n.edit = .Some(move edit)
+        return
+    }
+    if !(n.wizard is .Draft(_)) { return }
+    let .Draft(draft) = std.mem.replace(mut n.wizard, .None) else { return }
+    if index < 3 + draft.repos.keys.len() {
+        draft.repos.focus = index
+        if index == 1 { draft.ttl_secs = if draft.ttl_secs == 900 { 3600 } else { 900 } }
+        if index == 2 {
+            if draft.allow_private_rooms { draft.allow_private_rooms = false }
+            else { n.confirm = .DraftPrivate }
+        }
+        if index >= 3 { draft.repos.toggle(index - 3) }
+    }
+    n.wizard = .Draft(move draft)
+}
+
+priv fn NodesState.policy(mut n: NodesState, move change: NodePolicy) -> Intent {
+    n.queued = .Some(.Policy(move change))
+    .SubmitNode
+}
+
+fn NodesState.key(mut n: NodesState, pool: Slots, key: tui.KeyEvent) -> Intent {
+    let c = key.code
+    let press = key.kind == terminal.KEY_PRESS
+    if !(n.confirm is .None) {
+        if !press || (c != 'y' && c != 'n' && c != terminal.KEY_ESCAPE) { return .Stay }
+        let confirm = std.mem.replace(mut n.confirm, .None)
+        if c != 'y' || key.mods != 0 { return .Stay }
+        match move confirm {
+            .EnablePrivate(id) => return n.policy(NodePolicy { node_id: move id, allow_private_rooms: .Some(true) }),
+            .Revoke(id) => return n.policy(NodePolicy { node_id: move id, revoke: true }),
+            .DraftPrivate => {
+                if std.mem.replace(mut n.wizard, .None) is .Draft(draft) {
+                    draft.allow_private_rooms = true
+                    n.wizard = .Draft(move draft)
+                }
+            },
+            .None => {},
+        }
+        return .Stay
+    }
+    if c == terminal.KEY_ESCAPE { n.dismiss(); return .Stay }
+    if n.saving { return .Stay }
+    if n.wizard is .Issued { .. } | .Enrolled { .. } {
+        if press && c == 'c' && n.wizard is .Issued { expires_at_ms, .. } && n.now_ms < expires_at_ms { return .CopyNode }
+        if press && c == terminal.KEY_ENTER && n.wizard is .Enrolled { .. } { n.dismiss() }
+        return .Stay
+    }
+    if n.wizard is .Draft(_) {
+        let .Draft(draft) = std.mem.replace(mut n.wizard, .None) else { return .Stay }
+        n.error = ""
+        if press && c == terminal.KEY_ENTER {
+            let name = draft.name.text().trim()
+            if !name.is_empty() && !node_word(name, false) { n.error = "Use letters, digits, . _ - and no leading dash" }
+            else if n.loading { n.error = "Waiting for node list" }
+            else {
+                n.queued = .Some(.Create { name: if name.is_empty() { .None } else { .Some(move name) },
+                    ttl_secs: draft.ttl_secs, allowed_repos: draft.repos.allowed.clone(), allow_private_rooms: draft.allow_private_rooms })
+                n.wizard = .Pending(move draft)
+                return .SubmitNode
+            }
+        } else if !draft.repos.navigate(key, 3) {
+            if draft.repos.focus == 0 { let _ = draft.name.handle_key(key) }
+            else if press && c == ' ' {
+                let i = draft.repos.focus
+                n.wizard = .Draft(move draft)
+                n.field(i)
+                return .Stay
+            }
+        }
+        n.wizard = .Draft(move draft)
+        return .Stay
+    }
+    if std.mem.replace(mut n.edit, .None) is .Some(edit) {
+        if press && c == terminal.KEY_ENTER {
+            return n.policy(NodePolicy { node_id: move edit.node_id, allowed_repos: .Some(move edit.repos.allowed) })
+        }
+        if !edit.repos.navigate(key, 0) && press && c == ' ' { edit.repos.toggle(edit.repos.focus) }
+        n.edit = .Some(move edit)
+        return .Stay
+    }
+    let rows = n.rows()
+    if c == 'j' || c == terminal.KEY_DOWN { n.selected = std.num.min(n.selected + 1, rows.len().saturating_sub(1)) }
+    if c == 'k' || c == terminal.KEY_UP { n.selected = n.selected.saturating_sub(1) }
+    if !press { return .Stay }
+    n.notice = ""
+    if c == 'v' {
+        let current = rows.get_cloned(n.selected)
+        n.show_revoked = !n.show_revoked
+        let visible = n.rows()
+        n.selected = for i in 0..visible.len() { if current == .Some(visible[i]) { break i } } else { 0u64 }
+        return .Stay
+    }
+    if c == 'g' { return .LoadNodes }
+    if c == 'a' {
+        n.error = ""
+        n.wizard = .Draft(NodeDraft { repos: node_repos(pool, []) })
+        return .Stay
+    }
+    if n.loading { return .Stay }
+    let .Some(node) = n.current() else { return .Stay }
+    if node.status is .Revoked { return .Stay }
+    let id = node.id.value.clone()
+    if c == 'R' || (key.mods == terminal.MOD_SHIFT && c == 'r') { n.confirm = .Revoke(move id) }
+    else if c == 'r' { n.edit = .Some(NodeRepoEdit { node_id: move id, repos: node_repos(pool, node.allowed_repos) }) }
+    else if c == 'p' {
+        if node.allow_private_rooms { return n.policy(NodePolicy { node_id: move id, allow_private_rooms: .Some(false) }) }
+        n.confirm = .EnablePrivate(move id)
+    }
+    .Stay
+}

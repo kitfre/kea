@@ -1,0 +1,155 @@
+namespace kea_gui
+
+priv fn node_actions(mut v: ui.View<Msg>, label_text: str, code: u32, c: kea.ThemeColors) needs { GuiScale } {
+    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        action_pill(mut v, "submit", label_text, if code == 'y' { c.amber } else { c.mint }, c.highlight, stroke(code))
+        action_pill(mut v, "cancel", "Cancel", c.soft, c.panel, stroke(terminal.KEY_ESCAPE))
+    }
+}
+
+priv fn node_checks(mut v: ui.View<Msg>, r: kea.NodeRepos, extra: u64, height: u64, c: kea.ThemeColors) needs { GuiScale } {
+    label(mut v, "repos", "Allowed repos", c.mint, 14.0, FONT_BOLD)
+    label(mut v, "restriction", kea.node_restriction(r.allowed), c.amber, 13.0)
+    let page = std.num.max(1u64, height * 2 / 3)
+    let top = (r.focus.saturating_sub(extra) + 1).saturating_sub(page)
+    for i in top..std.num.min(top + page, r.keys.len()) {
+        list_row(mut v, "repo$i", r.focus == i + extra, line_h() + 6.0, c) { mut v =>
+            label(mut v, "choice", r.checkbox(i), if r.allowed.contains(r.keys[i]) { c.mint } else { c.ink }, 13.0)
+        }
+        v.on_click(.NodeField(i + extra))
+    }
+}
+
+priv fn node_draft(mut v: ui.View<Msg>, form: kea.NodeDraft, width: u64, height: u64, c: kea.ThemeColors) needs { GuiScale } {
+    label(mut v, "title", "+ Add Node", c.mint, 16.0, FONT_BOLD)
+    let focus = form.repos.focus
+    v.row("name", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        label(mut v, "key", "Name", c.soft, 13.0)
+        text_box_view(mut v, "value", form.name, "Optional · defaults to hostname", TextBoxOpts { active: focus == 0, cols: width.saturating_sub(10) }, c)
+    }
+    v.on_click(.NodeField(0))
+    v.row("options", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        action_pill(mut v, "ttl", if form.ttl_secs == 900 { "TTL 15m" } else { "TTL 1h" }, c.ink,
+            if focus == 1 { c.highlight } else { c.panel }, .NodeField(1))
+        action_pill(mut v, "private", if form.allow_private_rooms { "Private rooms: On" } else { "Private rooms: Off" }, c.ink,
+            if focus == 2 { c.highlight } else { c.panel }, .NodeField(2))
+    }
+    node_checks(mut v, form.repos, 3, height.saturating_sub(15), c)
+    node_actions(mut v, "Generate", terminal.KEY_ENTER, c)
+}
+
+priv fn node_detail(mut v: ui.View<Msg>, d: kea.Desk, c: kea.ThemeColors) needs { GuiScale } {
+    let .Some(node) = d.nodes.current() else { return }
+    let style = v.style(ui.Style { bg: .Some(rgb(c.panel)), radius: 10.0, clip_children: true })
+    v.col("detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0), gap: 6.0, style }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, "name", terminal.sanitize_visible(node.name), c.ink, 16.0, FONT_BOLD, .Fill)
+            badge(mut v, "health", kea.pool_label(node.status), kea.node_tone(node.status, c), c.base)
+        }
+        if !(node.status is .Revoked) {
+            label(mut v, "policy", "Hub trust policy", c.mint, 14.0, FONT_BOLD)
+            v.row("privacy", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, "value", if node.allow_private_rooms { "Private rooms: On" } else { "Private rooms: Off" }, c.ink, 13.0, FONT_REGULAR, .Fill)
+                compact_pill(mut v, "p", "Toggle Private", c.sky, c.base, stroke('p'))
+            }
+            label(mut v, "allowed", kea.node_restriction(node.allowed_repos), c.amber, 13.0)
+            v.row("policy-actions", ui.Box { gap: 8.0 }) { mut v =>
+                compact_pill(mut v, "r", "Edit Repos", c.sky, c.base, stroke('r'))
+                compact_pill(mut v, "revoke", "Revoke", c.rose, c.base, stroke('R'))
+            }
+        }
+        let facts = kea.node_facts(d, node)
+        for i in 0..facts.len() { label(mut v, "fact$i", facts[i], c.soft, 13.0) }
+    }
+}
+
+priv fn node_list(mut v: ui.View<Msg>, n: kea.NodesState, page: u64, c: kea.ThemeColors) needs { GuiScale } {
+    let rows = n.rows()
+    let start = (n.selected + 1).saturating_sub(page)
+    for i in start..std.num.min(start + page, rows.len()) {
+        let node = n.items[rows[i]]
+        let tone = kea.node_tone(node.status, c)
+        list_row(mut v, "node$i", n.selected == i, line_h() * 3.0 + 14.0, c) { mut v =>
+            v.col("card", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.row("head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    label(mut v, "glyph", kea.node_glyph(node.status), tone, 14.0)
+                    label(mut v, "name", terminal.sanitize_visible(node.name), c.ink, 14.0, FONT_BOLD, .Fill)
+                    label(mut v, "sessions", "${node.active_sessions} sessions", c.soft, 12.0)
+                }
+                label(mut v, "hw", kea.node_hardware(node), c.soft, 12.0)
+                label(mut v, "labels", kea.node_labels(node), c.lavender, 12.0)
+            }
+        }
+        v.on_click(.NodeRow(node.id.value.clone()))
+    }
+    if rows.len() > page {
+        v.row("nav", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            compact_pill(mut v, "prev", "↑", c.sky, c.panel, stroke(terminal.KEY_UP))
+            label(mut v, "position", "${n.selected + 1} / ${rows.len()}", c.soft, 12.0)
+            compact_pill(mut v, "next", "↓", c.sky, c.panel, stroke(terminal.KEY_DOWN))
+        }
+    }
+}
+
+fn draw_nodes(mut v: ui.View<Msg>, d: kea.Desk, width: u64, height: u64, c: kea.ThemeColors) needs { GuiScale } {
+    let n = d.nodes
+    v.col("nodes", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        v.row("hub", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            badge(mut v, "listener", n.listener(), if n.node_listen.is_some() { c.mint } else { c.amber }, c.panel)
+            label(mut v, "count", n.count(), c.soft, 13.0)
+        }
+        if !n.error.is_empty() { label(mut v, "error", n.error, c.rose, 13.0) }
+        else if !n.notice.is_empty() { label(mut v, "notice", n.notice, c.mint, 13.0) }
+        else if n.saving { label(mut v, "saving", "Saving…", c.soft, 13.0) }
+        if !(n.confirm is .None) {
+            if n.confirm is .Revoke(id) | .EnablePrivate(id) { label(mut v, "target", terminal.sanitize_visible(id), c.soft, 13.0) }
+            label(mut v, "prompt", n.prompt(), c.amber, 15.0, FONT_BOLD)
+            node_actions(mut v, "Confirm", 'y', c)
+        } else if n.edit is .Some(edit) {
+            label(mut v, "title", "Edit Repos · ${terminal.sanitize_visible(edit.node_id)}", c.ink, 15.0, FONT_BOLD)
+            node_checks(mut v, edit.repos, 0, height.saturating_sub(10), c)
+            node_actions(mut v, "Save", terminal.KEY_ENTER, c)
+        } else {
+            match n.wizard {
+                .Draft(form) => node_draft(mut v, form, width, height, c),
+                .Pending(_) => label(mut v, "pending", "Generating join token…", c.soft, 14.0),
+                .Issued { expires_at_ms, .. } => {
+                    label(mut v, "expiry", n.expiry(), c.amber, 15.0, FONT_BOLD)
+                    if n.now_ms < expires_at_ms {
+                        label(mut v, "hint", "Run on the new node · keep the token private", c.ink, 14.0)
+                        label(mut v, "preview", n.preview(), c.soft, 14.0)
+                        label(mut v, "watch", "Waiting for enrollment…", c.sky, 13.0)
+                    }
+                    v.row("commands", ui.Box { gap: 8.0 }) { mut v =>
+                        if n.now_ms < expires_at_ms { action_pill(mut v, "copy", "Copy", c.mint, c.highlight, stroke('c')) }
+                        action_pill(mut v, "close", "Close", c.soft, c.panel, stroke(terminal.KEY_ESCAPE))
+                    }
+                },
+                .Enrolled { .. } => {
+                    label(mut v, "success", n.enrolled(), c.mint, 16.0, FONT_BOLD)
+                    label(mut v, "next", kea.NODE_NEXT, c.ink, 14.0)
+                    action_pill(mut v, "done", "Done", c.mint, c.panel, stroke(terminal.KEY_ENTER))
+                },
+                .None => {
+                    v.row("toolbar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        action_pill(mut v, "add", "+ Add Node", c.mint, c.highlight, stroke('a'))
+                        action_pill(mut v, "refresh", if n.loading { "Refreshing…" } else { "Refresh" }, c.sky, c.panel, stroke('g'))
+                        action_pill(mut v, "revoked", if n.show_revoked { "Hide revoked" } else { "Show revoked" }, c.soft, c.panel, stroke('v'))
+                    }
+                    if n.rows().is_empty() { label(mut v, "empty", "No nodes yet · add a node to get started", c.soft, 14.0) }
+                    else if width >= 75 {
+                        v.row("split", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                            v.col("list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                                node_list(mut v, n, std.num.max(1u64, height.saturating_sub(8) / 4), c)
+                            }
+                            node_detail(mut v, d, c)
+                        }
+                    } else {
+                        node_list(mut v, n, 1, c)
+                        node_detail(mut v, d, c)
+                    }
+                },
+            }
+        }
+    }
+}

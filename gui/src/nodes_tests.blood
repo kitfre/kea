@@ -1,0 +1,92 @@
+namespace kea_gui
+
+priv fn nodes_reply(mut s: RoomView) fails { std.json.Bad } {
+    let snapshot = kea.NodesSnapshot { node_listen: .Some("127.0.0.1:7443"), nodes: std.json.decode(r#"[
+        {"id":"node_0123456789abcdef","name":"mac-build","status":"online","os":"macos","arch":"arm64","cpuCores":8,"memoryGib":16,"lastSeenMs":1,"labels":["metal"],"allowedRepos":["demo"]},
+        {"id":"node_fedcba9876543210","name":"build-two","status":"offline","os":"linux","arch":"x86_64","cpuCores":4,"memoryGib":8,"lastSeenMs":2}
+    ]"#)? }
+    let _ = s.desk.apply(.Nodes { ticket: s.desk.nodes.ticket, reply: .Ok(.List(move snapshot, true)) }, 0)
+    s.layout()
+}
+
+test "Nodes GUI: enroll via Config and copy the command without painting the secret" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let clip = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move clip)
+    s.desk.mode = .Config
+    s.layout()
+    polish_start(mut w, mut s, mut sh)
+    polish_click_exact(mut w, mut s, "5  Nodes")
+    assert s.desk.nodes_open() && s.desk.nodes.loading
+    nodes_reply(mut s)?
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "PQ-TLS 127.0.0.1:7443") && polish_has(w, "[metal]")
+    polish_click_exact(mut w, mut s, "+ Add Node")
+    assert s.desk.nodes.wizard is .Draft(_)
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Generate")
+    assert s.desk.nodes.wizard is .Pending(_)
+    let reply = kea.NodeJoinToken { join_token: "example-only", expires_at_ms: 900000 }
+    let _ = s.desk.apply(.Nodes { ticket: s.desk.nodes.ticket, reply: .Ok(.Token(move reply)) }, 1)
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "single-use") && !polish_has(w, "example-only")
+    polish_click_clip(mut w, mut s, clip, "Copy")
+    assert clip.try_recv() is .Ok("cant node join \"example-only\"")
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Close")
+    s.desk.mode = .Context
+    s.desk.live.agents[0].session.node_name = .Some("mac-build")
+    s.layout()
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "@mac-build")
+}
+
+test "Nodes GUI: remote slot badge and Nodes jump, selection and trust controls" {
+    let s = polish_room()
+    let w = ui.Scene.open<Msg>(512, s.size.w, s.size.h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let snap = M4_SLOT_FIXTURE.replace(r#""id":"slot-a""#, r#""id":"slot-a","nodeId":"node_0123456789abcdef","nodeName":"mac-build","nodeStatus":"online""#)
+    s.desk.observe_pool(std.json.decode(snap)?)
+    let _ = s.desk.open_slots()
+    s.desk.pool.cursor = 1
+    s.layout()
+    polish_start(mut w, mut s, mut sh)
+    assert polish_has(w, "● mac-build")
+    polish_click_exact(mut w, mut s, "Nodes")
+    assert s.desk.nodes_open() && s.desk.nodes.loading
+    nodes_reply(mut s)?
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "1 remote slots")
+    polish_click_exact(mut w, mut s, "build-two")
+    assert s.desk.nodes.selected == 1
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "mac-build")
+    assert s.desk.nodes.selected == 0
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Edit Repos")
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "[x] demo")
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "All pooled repos (unrestricted)")
+    polish_click_exact(mut w, mut s, "Cancel")
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Toggle Private")
+    assert s.desk.nodes.confirm is .EnablePrivate(_) && !s.desk.nodes.saving
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Confirm")
+    assert s.desk.nodes.saving && s.commands[s.commands.len() - 1] is .Nodes { job: .Policy(p), .. } && p.allow_private_rooms == .Some(true)
+    let saved = kea.NodesSnapshot { nodes: [s.desk.nodes.items[0].clone()], node_listen: .None }
+    saved.nodes[0].allow_private_rooms = true
+    let _ = s.desk.apply(.Nodes { ticket: s.desk.nodes.ticket, reply: .Ok(.Saved(move saved)) }, 2)
+    polish_paint(mut w, s, mut sh)
+    assert polish_has(w, "Private rooms: On") && polish_has(w, "build-two")
+    polish_click_exact(mut w, mut s, "Revoke")
+    assert s.desk.nodes.confirm is .Revoke(_) && !s.desk.nodes.saving
+    polish_paint(mut w, s, mut sh)
+    polish_click_exact(mut w, mut s, "Confirm")
+    assert s.desk.nodes.saving && s.commands[s.commands.len() - 1] is .Nodes { job: .Policy(p), .. } && p.revoke
+}

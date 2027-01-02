@@ -183,6 +183,8 @@ struct CheckpointStats {
 
 @derive(std.Json)
 struct Session {
+    @std.Json(rename: "nodeId") node_id: Option<str> = .None,
+    @std.Json(rename: "nodeName") node_name: Option<str> = .None,
     id: str,
     status: str,
     driver: str = "",
@@ -686,7 +688,7 @@ priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, 
     if event == "workspace_pool_updated" {
         // An incompatible optional pool must not tear down the chat feed.
         let update = try json.decode<cant_client.DaemonEvent>()
-        if move update is .Ok(.WorkspacePoolUpdated { snapshot }) { d.pool.observe(move snapshot) }
+        if move update is .Ok(.WorkspacePoolUpdated { snapshot }) { d.observe_pool(move snapshot) }
         else { d.pool.disarm(); d.pool.notice = "Unsupported workspace snapshot" }
         changes.rail = true
         return
@@ -903,4 +905,39 @@ priv fn Changes.event(mut changes: Changes, json: std.json.Cursor, mut d: Desk, 
             if d.live.agents[i].session.channel is .Some(ch) && ch == active { changes.live = true }
         }
     }
+}
+
+struct NodesSnapshot { nodes: Vec<cant_client.NodeSummary>, node_listen: Option<str> }
+struct NodeJoinToken { join_token: str, expires_at_ms: u64 }
+
+priv fn Client.nodes_rpc(client: Client, move request: cant_client.DaemonRequest) -> NodesSnapshot needs { Cant } fails { Problem } {
+    let reply: cant_client.DaemonResponse = client.exchange_typed(move request, FAST_RPC_NS)?
+    match move reply {
+        .Nodes { nodes, node_listen } => NodesSnapshot { nodes, node_listen },
+        .Error { message } => fail Problem { reason: move message },
+        _ => fail Problem { reason: "Expected node list" },
+    }
+}
+
+fn Client.list_nodes(client: Client) -> NodesSnapshot needs { Cant } fails { Problem } {
+    client.nodes_rpc(.ListNodes)?
+}
+
+fn Client.create_node_token(client: Client, move name: Option<str>, ttl_secs: u64,
+    move allowed_repos: Vec<cant_client.RepoKey>, allow_private_rooms: bool) -> NodeJoinToken needs { Cant } fails { Problem } {
+    let reply: cant_client.DaemonResponse = client.exchange_typed(.NodeCreateToken {
+        name, ttl_secs: .Some(ttl_secs), allowed_repos, allow_private_rooms,
+    }, SLOW_RPC_NS)?
+    match move reply {
+        .NodeToken { join_token, expires_at_ms } => NodeJoinToken { join_token, expires_at_ms },
+        .Error { message } => fail Problem { reason: move message },
+        _ => fail Problem { reason: "Expected node token" },
+    }
+}
+
+fn Client.update_node_policy(client: Client, move node_id: str, allow_private_rooms: Option<bool>,
+    move allowed_repos: Option<Vec<cant_client.RepoKey>>, revoke: bool) -> NodesSnapshot needs { Cant } fails { Problem } {
+    client.nodes_rpc(.NodePolicyUpdate {
+        node_id: cant_client.NodeId { value: move node_id }, allow_private_rooms, allowed_repos, revoke,
+    })?
 }

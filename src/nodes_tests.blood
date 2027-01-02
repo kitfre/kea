@@ -1,0 +1,160 @@
+namespace kea
+
+priv const NODE_FIXTURE: str = r#"{"id":"node_0123456789abcdef","name":"mac-build","status":"online","os":"macos","arch":"arm64","cpuCores":8,"memoryGib":16,"lastSeenMs":4000,"labels":["metal"],"backends":["lua"],"allowedRepos":["legacy"]}"#
+
+priv fn node_key(mut d: Desk, code: u32) -> Intent { d.key(tui.KeyEvent { code }) }
+
+test "Nodes: Home, room, tab cycle and Slots all open Hub management" {
+    for home in [true, false] {
+        let d = if home { Desk.new() } else { Desk.new(.Some(fixture(1))) }
+        let _ = node_key(mut d, ':')
+        d.command_paste(":nodes")
+        assert node_key(mut d, terminal.KEY_ENTER) == .LoadNodes && d.nodes_open()
+        assert node_key(mut d, terminal.KEY_TAB) == .Stay && d.cfg.tab is .Extensions
+        assert d.key(tui.KeyEvent { code: terminal.KEY_TAB, mods: terminal.MOD_SHIFT }) == .LoadNodes
+        assert node_key(mut d, '7') == .Stay && d.cfg.tab is .Theme
+        assert node_key(mut d, '5') == .LoadNodes
+    }
+    let d = slot_desk()?
+    let _ = d.open_slots()
+    let snap = SLOT_FIXTURE.replace(r#""id":"a""#, r#""id":"a","nodeId":"node_0123456789abcdef","nodeName":"mac-build","nodeStatus":"online","nodeLabels":["metal"]"#)
+    d.observe_pool(std.json.decode(snap.replace("edits", "fenced"))?)
+    let app = tui.TestApp.new<Intent>(140, 24)
+    let _ = node_key(mut d, 'j')
+    d.test_frame(mut app)
+    assert app.contains("● mac-build")
+    assert pool_label(cant_client.DirtyReason.Fenced) == "fenced"
+    assert node_key(mut d, 'n') == .LoadNodes && d.nodes_open()
+    let session = std.json.decode<Session>(r#"{"id":"s1","status":"idle","nodeId":"node_0123456789abcdef","nodeName":"mac-build"}"#)?
+    assert session.node_name == .Some("mac-build") && session.node_id == .Some("node_0123456789abcdef")
+    session.channel = .Some("ch-7")
+    session.handle = .Some("fern")
+    d.live.seed([move session], 1)
+    let _ = node_key(mut d, terminal.KEY_ESCAPE)
+    let _ = node_key(mut d, 'a')
+    d.test_frame(mut app)
+    assert app.contains("@mac-build")
+}
+
+test "Nodes: snapshots preserve listener, policy targets and empty allowlist means unrestricted" {
+    let d = slot_desk()?
+    let _ = d.open_nodes()
+    d.nodes.node_listen = .Some("127.0.0.1:7443")
+    let snap = d.pool.snapshot.clone()
+    let node = std.json.decode<cant_client.NodeSummary>(NODE_FIXTURE)?
+    let old = node.clone()
+    old.id.value = "old"
+    old.status = .Revoked
+    snap.nodes = [move old, node.clone()]
+    snap.repos[0].repo_key = .Some(cant_client.RepoKey { value: "demo" })
+    d.observe_pool(move snap)
+    let app = tui.TestApp.new<Intent>(140, 24)
+    d.test_frame(mut app)
+    assert app.contains("PQ-TLS 127.0.0.1:7443") && app.contains("1/1 online") && app.contains("[metal]")
+    let _ = node_key(mut d, 'v')
+    assert d.nodes.rows().len() == 2
+    let _ = node_key(mut d, 'v')
+    let _ = node_key(mut d, 'p')
+    assert d.nodes.confirm is .EnablePrivate("node_0123456789abcdef")
+    let _ = node_key(mut d, 'n')
+    let _ = node_key(mut d, 'R')
+    assert d.nodes.confirm is .Revoke(_)
+    d.nodes.observe([])
+    assert node_key(mut d, 'y') == .Stay && d.nodes.confirm is .None
+    d.nodes.observe([move node])
+    let _ = node_key(mut d, 'r')
+    assert d.nodes.edit is .Some(e) && e.repos.keys.len() == 2
+    let _ = node_key(mut d, terminal.KEY_DOWN)
+    let _ = node_key(mut d, ' ')
+    d.test_frame(mut app)
+    assert app.contains("All pooled repos (unrestricted)")
+    assert node_key(mut d, terminal.KEY_ENTER) == .SubmitNode
+    assert d.plan(.SubmitNode) is .Some(.Nodes { job: .Policy(p), .. }) && p.allowed_repos is .Some(keys) && keys.is_empty()
+}
+
+test "Nodes: safe command, two-second polling, expiry and named enrollment" {
+    let d = slot_desk()?
+    let _ = d.open_nodes()
+    let _ = node_key(mut d, 'a')
+    d.nodes.paste("bad$(name)")
+    assert node_key(mut d, terminal.KEY_ENTER) == .Stay && !d.nodes.error.is_empty()
+    let _ = node_key(mut d, terminal.KEY_ESCAPE)
+    let _ = node_key(mut d, 'a')
+    d.nodes.paste("mac-build")
+    let app = tui.TestApp.new<Intent>(80, 24)
+    d.test_frame(mut app)
+    assert app.contains("mac-build") && app.contains("Generate")
+    let _ = node_key(mut d, terminal.KEY_TAB)
+    let _ = node_key(mut d, ' ')
+    assert node_key(mut d, terminal.KEY_ENTER) == .SubmitNode
+    assert d.plan(.SubmitNode) is .Some(.Nodes { job: .Create { ttl_secs: 3600, allow_private_rooms: false, .. }, .. })
+    let _ = d.nodes.finish(d.nodes.ticket, .Ok(.Token(NodeJoinToken { join_token: "example-only", expires_at_ms: 900000 })))
+    d.test_frame(mut app)
+    assert app.contains("Expires in 15m 0s · single-use") && !app.contains("example-only")
+    assert node_key(mut d, 'c') == .CopyNode
+    assert d.nodes.copy_command(1) == .Some("cant node join \"example-only\" --name mac-build")
+    assert d.nodes.poll(1) is .Some(.Nodes { job: .List { refresh_pool: false }, .. })
+    let _ = d.nodes.finish(d.nodes.ticket, .Ok(.List(NodesSnapshot { nodes: [], node_listen: .None }, false)))
+    assert d.nodes.poll(2_000_000_000).is_none()
+    assert d.nodes.poll(2_000_000_001).is_some()
+    let node = std.json.decode<cant_client.NodeSummary>(NODE_FIXTURE)?
+    d.nodes.observe([move node])
+    assert d.nodes.enrolled() == "✓ mac-build enrolled & online!" && d.nodes.copy_command(3).is_none()
+    d.nodes.wizard = .Issued { join_token: "expired", command: "example", requested_name: "", baseline_ids: [], expires_at_ms: 7 }
+    d.nodes.now_ms = 7
+    assert d.nodes.expiry() == "Expired" && d.nodes.copy_command(7).is_none() && d.nodes.poll(9_000_000_000).is_none()
+}
+
+test "Nodes worker: real list, policy change and token exchange over scripted Cant" {
+    let calls = std.sync.Channel.unbounded<CantCall>()
+    defer std.sync.Channel.release(move calls)
+    let replies = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(move replies)
+    let capture = ProjectCapture.Error("Unexpected project")
+    let script = UsageScript {}
+    let parent: Option<PeekParent> = .None
+    provide {
+        PeekVcs.Scripted(parent), Cant.Scripted(calls, replies), ProjectRunner.Scripted(capture),
+        HookRunner.Unexpected, LocalRpc.Unexpected, UsageSources.Scripted(script), std.sys.Clock.Test, std.sys.MemFs,
+    } {
+        let client = Client { socket: "fixture", handle: "you", session: "kea-you" }
+        let d = Desk.new(.Some(fixture(1)))
+        let list = d.open_nodes()
+        let .Some(cmd) = d.plan(list) else { assert false; return }
+        let nodes = "{\"type\":\"nodes\",\"node_listen\":\"127.0.0.1:7443\",\"nodes\":[$NODE_FIXTURE]}"
+        assert replies.try_send(nodes.clone()) is .Ok(_)
+        execute(client, move cmd) { move out => assert d.apply(move out, std.sys.Clock.now()) is .Some(.Pool { request: .List {}, .. }) }
+        assert calls.try_recv() is .Ok(call) && call.line.contains("list_nodes")
+        assert d.nodes.items.len() == 1 && !d.nodes.loading
+        assert node_key(mut d, 'p') == .Stay && node_key(mut d, 'y') == .SubmitNode
+        let .Some(save) = d.plan(.SubmitNode) else { assert false; return }
+        assert replies.try_send(nodes.clone()) is .Ok(_)
+        execute(client, move save) { move out => let _ = d.apply(move out, std.sys.Clock.now()) }
+        assert calls.try_recv() is .Ok(policy) && policy.line.contains("node_policy_update") && policy.line.contains("\"allow_private_rooms\":true")
+        // Some([]) is an explicit change to unrestricted, not an omitted patch.
+        let _ = node_key(mut d, 'r')
+        let _ = node_key(mut d, ' ')
+        assert node_key(mut d, terminal.KEY_ENTER) == .SubmitNode
+        let .Some(clear) = d.plan(.SubmitNode) else { assert false; return }
+        assert replies.try_send(move nodes) is .Ok(_)
+        execute(client, move clear) { move out => let _ = d.apply(move out, std.sys.Clock.now()) }
+        assert calls.try_recv() is .Ok(update) && update.line.contains("\"allowed_repos\":[]")
+        let _ = node_key(mut d, 'a')
+        assert node_key(mut d, terminal.KEY_ENTER) == .SubmitNode
+        let .Some(create) = d.plan(.SubmitNode) else { assert false; return }
+        assert replies.try_send(r#"{"type":"node_token","join_token":"example-only","expires_at_ms":50000}"#) is .Ok(_)
+        execute(client, move create) { move out => let _ = d.apply(move out, std.sys.Clock.now()) }
+        assert calls.try_recv() is .Ok(token) && token.line.contains("node_create_token") && token.line.contains("\"ttl_secs\":900")
+        assert d.nodes.wizard is .Issued { baseline_ids, .. } && baseline_ids.len() == 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        let (changed, wake, poll) = d.nodes.tick(std.sys.Clock.now())
+        assert changed && wake > std.sys.Clock.now() && d.nodes.expiry() == "Expires in 0m 49s · single-use"
+        let .Some(refresh) = poll else { assert false; return }
+        assert replies.try_send("{\"type\":\"nodes\",\"nodes\":[$NODE_FIXTURE]}") is .Ok(_)
+        execute(client, move refresh) { move out => assert d.apply(move out, std.sys.Clock.now()).is_none() }
+        assert d.nodes.wizard is .Issued { .. }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 49_000_000_000 })
+        let (expired, _, next) = d.nodes.tick(std.sys.Clock.now())
+        assert expired && next.is_none() && node_key(mut d, 'c') == .Stay
+    }
+}

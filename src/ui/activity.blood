@@ -111,6 +111,11 @@ priv fn activity_footer(mut v: tui.View<Intent>, a: AgentState, width: u64, edge
     }
 }
 
+fn Session.node_tag(s: Session, width: u64) -> str {
+    let name = s.node_name ?? s.node_id ?? return ""
+    ui.tokens.fit("@${terminal.sanitize_visible(name)}", std.num.min(width, 20u64), .Right)
+}
+
 // A four-row unit in both the room strip and the agent list. Only summaries
 // cross this boundary; the inspector owns code and output.
 fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: bool, more: u64 = 0, now_ms: u64 = 0, slot: str = "") needs { ActiveTheme } {
@@ -124,6 +129,12 @@ fn activity_pane(mut v: tui.View<Intent>, a: AgentState, width: u64, selected: b
     let reserved = if busy { 9u64 } else { 9 + tag.str_width() }
     let badge = activity_more(more, width.saturating_sub(reserved))
     if !slot.is_empty() && width >= reserved + slot.str_width() + 4 { badge = " $slot" }
+    let room = width.saturating_sub(reserved + 4)
+    let remote = a.session.node_tag(room.saturating_sub(1))
+    if !remote.is_empty() {
+        if badge.str_width() + remote.str_width() + 1 > room { badge = "" }
+        badge.push(" $remote")
+    }
     if !badge.is_empty() { badge.push(" ") }
     let space = width.saturating_sub(lead.str_width() + face.icon.str_width() + badge.str_width() + 4)
     if space < tag.str_width() + 3 { tag = "" }

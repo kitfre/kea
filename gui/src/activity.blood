@@ -227,7 +227,9 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
         v.col("box", ui.Box { h: .Fill, pad: ui.Insets.xy(10.0, 5.0), gap: 2.0, style }) { mut v =>
         let time_text = "${face.elapsed}${face.age}"
         let more_w = if more > 0 { 5u64 } else { 0u64 }
-        let head_budget = inner_cols.saturating_sub(time_text.str_width() + more_w + 4)
+        let remote = peer.node_tag(inner_cols / 2)
+        let host_w = if remote.is_empty() { 0u64 } else { remote.str_width() + 2 }
+        let head_budget = inner_cols.saturating_sub(time_text.str_width() + more_w + host_w + 4)
         let handle_max = std.num.max(6u64, head_budget * 2 / 3)
         let handle_fit = kea.make_preview("@$handle", handle_max)
         let state_raw = if compact { face.label.clone() } else { peer.status.clone() }
@@ -238,6 +240,7 @@ priv fn agent_card(mut v: ui.View<Msg>, s: RoomView, a: kea.AgentState, selected
             else if peer.status == "idle" { gpu_dot(mut v, "icon", 12.0, face.color, false) }
             else { label(mut v, "icon", face.icon, face.color) }
             label(mut v, "handle", handle_fit, tint, 13.5, FONT_BOLD)
+            if !remote.is_empty() { badge(mut v, "node", remote, c.soft, c.base) }
             if !state_fit.is_empty() {
                 label(mut v, "state", state_fit, if busy { c.soft } else { face.color }, 12.0, FONT_REGULAR, .Fill)
             } else { v.spacer("fill", .Fill, .Fixed { pt: 1.0 }) }

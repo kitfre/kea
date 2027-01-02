@@ -460,6 +460,7 @@ fn config_footer(d: Desk, cols: u64) -> str {
     if !(d.cfg.edit is .None) { return "Enter save   Esc cancel" }
     if d.cfg.skill_doc.is_some() { return "j/k scroll   Esc back to skills" }
     match d.cfg.tab {
+        .Nodes => d.nodes.help(),
         .Theme => if cols < 50 { "j/k  Enter save  r reload  c new" }
             else { "j/k preview   Enter save   r reload   c create" },
         .Extensions => if d.cfg.scroll.selection_hidden { "Enter return  PgUp/PgDn" }
@@ -475,15 +476,15 @@ fn config_footer(d: Desk, cols: u64) -> str {
             else { "Enter inspect   h Hooks   + Attach   d Detach   j/k select   Tab section" }
         } else if cols < 54 { "Enter inspect  + Attach  d Detach" }
             else { "Enter inspect   + Attach folder   d Detach   j/k select   v visibility   t topic   Tab section" },
-        .Prompts => "1–6 or Tab section   j/k select   Enter edit   c clear   Esc back",
-        .Skills => "1–6 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
+        .Prompts => "1–7 or Tab section   j/k select   Enter edit   c clear   Esc back",
+        .Skills => "1–7 or Tab section   j/k select   Space toggle   Enter inspect   s scope   r refresh   Esc back",
     }
 }
 
 priv fn compact_tab(mut v: tui.View<Intent>, key: str, name: str, active: bool, cols: u64) needs { ActiveTheme } {
     let label = if cols < 24 { if active { "[$key]" } else { " $key " } }
         else if active { "[$key $name]" } else if cols < 29 { "$key " }
-        else if cols < 62 { " $key " } else { " $key $name " }
+        else if cols < 70 { " $key " } else { " $key $name " }
     v.text(label, tui.TextOptions { foreground: if active { mint() } else { soft() }, bold: active })
 }
 
@@ -529,6 +530,7 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
             .Room => draw_config_room(mut v, d, w, height, mut focus, mut review_end),
             .Prompts => draw_config_prompts(mut v, d, w, height, mut focus),
             .Skills => draw_config_skills(mut v, d, w, mut focus),
+            .Nodes => draw_nodes(mut v, d, w, height),
             .Theme => draw_config_theme(mut v, d.cfg, w, height),
             .Extensions => draw_config_extensions(mut v, d, w, height, mut focus),
             .Agents => draw_config_agents(mut v, d, w, height, mut focus),
@@ -555,7 +557,10 @@ priv fn config_body(mut v: tui.View<Intent>, mut d: Desk, width: u64, height: u6
 fn draw_config(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
     let cols = v.cols.to_u64()
     let rows = v.rows.to_u64()
-    let room_label = if d.cfg.tab is .Extensions | .Theme { "local" } else if d.cfg.tab is .Agents { "all rooms" } else if d.room is .Some(r) { "#${r.name}" } else { "global" }
+    let room_label = if d.cfg.tab is .Extensions | .Theme { "local" }
+        else if d.cfg.tab is .Nodes { "Hub" }
+        else if d.cfg.tab is .Agents { "all rooms" }
+        else if d.room is .Some(r) { "#${r.name}" } else { "global" }
     v.col(tui.Box { width: .Fill, height: .Fill, background: base() }) { mut v =>
         v.row(tui.Box { width: .Fill, height: .Fixed(1), padding: tui.Insets.x(1), background: panel() }) { mut v =>
             v.text(if cols < 32 { "config " } else { "kea / config " }, tui.TextOptions { foreground: mint(), bold: true })
@@ -572,8 +577,9 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
                     config_tab_row(mut v, "2  Prompts", d.cfg.tab is .Prompts)
                     config_tab_row(mut v, "3  Skills", d.cfg.tab is .Skills)
                     config_tab_row(mut v, "4  Agents", d.cfg.tab is .Agents)
-                    config_tab_row(mut v, "5  Extensions", d.cfg.tab is .Extensions)
-                    config_tab_row(mut v, "6  Theme", d.cfg.tab is .Theme)
+                    config_tab_row(mut v, "5  Nodes", d.cfg.tab is .Nodes)
+                    config_tab_row(mut v, "6  Extensions", d.cfg.tab is .Extensions)
+                    config_tab_row(mut v, "7  Theme", d.cfg.tab is .Theme)
                 }
                 config_body(mut v, mut d, body_w, rows.saturating_sub(2))
             }
@@ -583,8 +589,9 @@ fn draw_config(mut v: tui.View<Intent>, mut d: Desk) needs { ActiveTheme } {
                 compact_tab(mut v, "2", "Prompts", d.cfg.tab is .Prompts, cols)
                 compact_tab(mut v, "3", "Skills", d.cfg.tab is .Skills, cols)
                 compact_tab(mut v, "4", "Agents", d.cfg.tab is .Agents, cols)
-                compact_tab(mut v, "5", "Extensions", d.cfg.tab is .Extensions, cols)
-                compact_tab(mut v, "6", "Theme", d.cfg.tab is .Theme, cols)
+                compact_tab(mut v, "5", "Nodes", d.cfg.tab is .Nodes, cols)
+                compact_tab(mut v, "6", "Extensions", d.cfg.tab is .Extensions, cols)
+                compact_tab(mut v, "7", "Theme", d.cfg.tab is .Theme, cols)
             }
             config_body(mut v, mut d, cols, rows.saturating_sub(3))
         }

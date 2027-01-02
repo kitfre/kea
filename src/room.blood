@@ -49,6 +49,7 @@ enum Intent {
     LoadBoard,
     Friction(FrictionAction),
     Pool,
+    LoadNodes, SubmitNode, CopyNode,
     SubmitAsk,
     Eval,
     ResetRepl,
@@ -92,6 +93,7 @@ struct Desk {
     voice_notes: Vec<VoiceNote> = [],
     board: Board = Board {},
     pool: Slots = Slots {},
+    nodes: NodesState = NodesState {},
     book: Book = Book {},
     ask: Ask,
     repl: RoomRepl,
@@ -582,7 +584,7 @@ fn Desk.mode_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         return .Stay
     }
     if c == 'v' && key.kind == terminal.KEY_PRESS {
-        if !d.extensions.voice { d.status = "Voice off · , 5 v for setup"; return .Stay }
+        if !d.extensions.voice { d.status = "Voice off · , 6 v for setup"; return .Stay }
         if !d.sending && d.room.is_some() { return .Lifecycle(.Start) }
         return .Stay
     }
@@ -743,6 +745,8 @@ fn Desk.input(mut d: Desk, event: terminal.Event, rx: [u8]) -> Intent {
                 }
             } else if d.mode is .Notes {
                 if d.notes.editing() && d.notes.work is .Idle && !d.nav.creating { let _ = d.notes.editor.paste(text) }
+            } else if d.nodes_open() {
+                d.nodes.paste(text)
             } else if d.mode is .Config && !(d.cfg.edit is .None | .Backend(_)) {
                 if d.cfg.editor.paste(text) && d.cfg.edit is .Backup(_) {
                     d.cfg.notice = ""

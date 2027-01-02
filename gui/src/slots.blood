@@ -71,6 +71,7 @@ priv fn draw_slots_header(mut v: ui.View<Msg>, s: RoomView, rows: Vec<kea.PoolRo
             label(mut v, "text", if all { "[All]" } else { "All" }, if all { c.ink } else { c.soft }, 13.0, if all { FONT_BOLD } else { FONT_REGULAR })
         }
         if !all { v.on_click(stroke(terminal.KEY_TAB)) }
+        if d.pool.panel is .List { compact_pill(mut v, "nodes", "Nodes", c.sky, c.base, stroke('n')) }
         label(mut v, "fill", "", c.soft, 12.0, FONT_REGULAR, .Fill)
         v.row("counts", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
             draw_slot_counts(mut v, n, compact, c)
@@ -109,6 +110,8 @@ priv fn draw_pool_row(mut v: ui.View<Msg>, idx: u64, d: kea.Desk, row: kea.PoolR
                 label(mut v, "indent", "  ${b.glyph}", b.tone, 14.0, FONT_BOLD)
                 label(mut v, "name", name, tone, 13.0, if selected { FONT_BOLD } else { FONT_REGULAR })
                 badge(mut v, "state", b.label, b.tone, c.base)
+                let remote = kea.slot_node(s)
+                if !remote.is_empty() { badge(mut v, "node", ui.tokens.fit(remote, 18, .Right), kea.node_tone(s.node_status ?? .Offline, c), c.base) }
                 if !who.is_empty() { label(mut v, "who", who, c.lavender, 12.0) }
                 if !task.is_empty() { label(mut v, "task", task, tone, 12.0, FONT_REGULAR, .Fill) }
             }
@@ -205,6 +208,8 @@ priv fn draw_pool_detail(mut v: ui.View<Msg>, d: kea.Desk, row: kea.PoolRow, col
                 let b = provide { kea.ActiveTheme.With(c) } { kea.slot_badge(s, true) }
                 v.row("slot-head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     label(mut v, "name", kea.slot_name(s), c.ink, 15.0, FONT_BOLD, .Fill)
+                    let remote = kea.slot_node(s)
+                    if !remote.is_empty() { badge(mut v, "node", ui.tokens.fit(remote, 18, .Right), kea.node_tone(s.node_status ?? .Offline, c), c.base) }
                     badge(mut v, "badge", b.label, b.tone, c.base)
                 }
                 v.col("fields", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
@@ -250,7 +255,7 @@ priv fn draw_pool_detail(mut v: ui.View<Msg>, d: kea.Desk, row: kea.PoolRow, col
                         label(mut v, "limit", "/ ${r.limit}", c.soft, 12.0)
                     }
                 }
-                draw_action_bar(mut v, ["n standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], c)
+                draw_action_bar(mut v, ["a standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], c)
             }
             .Warning(i) => {
                 let r = snap.unavailable_repos[i]

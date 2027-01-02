@@ -1,7 +1,7 @@
 namespace kea
 
 @derive(Copy, Eq)
-enum ConfigTab { Room, Prompts, Skills, Agents, Extensions, Theme }
+enum ConfigTab { Room, Prompts, Skills, Agents, Nodes, Extensions, Theme }
 
 @derive(Copy, Eq)
 enum ThemeAction { Save, Reload, Create }
@@ -237,6 +237,7 @@ fn ConfigState.select_tab(mut cfg: ConfigState, tab: ConfigTab) -> Intent {
     cfg.tab = tab
     cfg.scroll = ConfigScroll {}
     cfg.notice = ""
+    if tab is .Nodes { return .LoadNodes }
     if tab is .Room | .Agents { return .LoadConfig }
     if tab is .Skills && !cfg.skills_loaded { return .LoadSkills }
     .Stay
@@ -314,6 +315,7 @@ priv fn Desk.extension_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
 
 fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let c = key.code
+    if d.nodes_open() && d.nodes.modal() { return d.nodes.key(d.pool, key) }
     if !(d.cfg.edit is .None) {
         d.cfg.scroll.follow = true
         if d.cfg.edit is .AddWorkspace && d.folder_key(key) is .Some(intent) { return intent }
@@ -392,14 +394,17 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     let tab = d.cfg.tab
     if tab is .Room && reset_shortcut(key) { return d.prompt_reset(.Room { keep_notes: true }) }
     let shifted_plus = tab is .Room && key.mods == terminal.MOD_SHIFT && (c == '+' || c == '=')
-    if key.mods != 0 && !shifted_plus { return .Stay }
+    let back_tab = key.mods == terminal.MOD_SHIFT && c == terminal.KEY_TAB
+    if tab is .Nodes && key.mods == terminal.MOD_SHIFT && (c == 'R' || c == 'r') { return d.nodes.key(d.pool, key) }
+    if key.mods != 0 && !shifted_plus && !back_tab { return .Stay }
     if c == 'q' { return .Quit }
     if c == '1' { return d.cfg.select_tab(.Room) }
     if c == '2' { return d.cfg.select_tab(.Prompts) }
     if c == '3' { return d.cfg.select_tab(.Skills) }
     if c == '4' { return d.cfg.select_tab(.Agents) }
-    if c == '5' { return d.cfg.select_tab(.Extensions) }
-    if c == '6' { return d.cfg.select_tab(.Theme) }
+    if c == '5' { return d.cfg.select_tab(.Nodes) }
+    if c == '6' { return d.cfg.select_tab(.Extensions) }
+    if c == '7' { return d.cfg.select_tab(.Theme) }
     if d.cfg.backend_selected() && d.backend_editable() && (c == terminal.KEY_LEFT || c == terminal.KEY_RIGHT || c == terminal.KEY_ENTER) {
         d.cfg.scroll.follow = true
         if d.cfg.scroll.selection_hidden { return .Stay }
@@ -412,16 +417,22 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
         }
         return .Stay
     }
-    if c == terminal.KEY_TAB || c == 'l' || c == terminal.KEY_RIGHT {
-        return d.cfg.select_tab(match tab { .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Extensions, .Extensions => .Theme, .Theme => .Room })
+    if (c == terminal.KEY_TAB && !back_tab) || c == 'l' || c == terminal.KEY_RIGHT {
+        return d.cfg.select_tab(match tab {
+            .Room => .Prompts, .Prompts => .Skills, .Skills => .Agents, .Agents => .Nodes,
+            .Nodes => .Extensions, .Extensions => .Theme, .Theme => .Room,
+        })
     }
     if c == 'h' && d.hook_folder() is .Some(path) {
         d.cfg.scroll.follow = true
         if key.kind != terminal.KEY_PRESS || d.cfg.scroll.selection_hidden { return .Stay }
         return d.open_hooks(path)
     }
-    if c == 'h' || c == terminal.KEY_LEFT {
-        return d.cfg.select_tab(match tab { .Room => .Theme, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills, .Extensions => .Agents, .Theme => .Extensions })
+    if back_tab || c == 'h' || c == terminal.KEY_LEFT {
+        return d.cfg.select_tab(match tab {
+            .Room => .Theme, .Prompts => .Room, .Skills => .Prompts, .Agents => .Skills,
+            .Nodes => .Agents, .Extensions => .Nodes, .Theme => .Extensions,
+        })
     }
 
     d.cfg.scroll.follow = true
@@ -482,6 +493,7 @@ fn Desk.config_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
             if c == 'c' || c == 'd' { return .ClearPrompt }
         },
         .Theme => d.cfg.theme_key(key),
+        .Nodes => return d.nodes.key(d.pool, key),
         .Extensions => return d.extension_key(key),
         .Agents => {
             if c == 'r' { return .LoadConfig }

@@ -33,6 +33,7 @@ priv fn slots_header(mut v: tui.View<Intent>, d: Desk, rows: Vec<PoolRow>, width
             v.span(if all { "Room " } else { "[Room] " }, tui.Style { foreground: if all { soft() } else { ink() }, bold: !all })
             v.span(if all { "[All]" } else { "All" }, tui.Style { foreground: if all { ink() } else { soft() }, bold: all })
         }
+        if spare >= 38 { v.text("n Nodes   ", tui.TextOptions { foreground: sky() }) }
         if spare >= 8 {
             v.rich(tui.TextOptions { height: .Fixed(1) }) { mut v => slot_counts(mut v, n, spare < 28) }
         }
@@ -69,6 +70,12 @@ fn slot_badge(s: cant_client.SlotSummary, detail: bool = false) -> SlotBadge nee
     move badge
 }
 
+fn slot_node(s: cant_client.SlotSummary) -> str {
+    let name = if s.node_name is .Some(label) { label.clone() }
+        else if s.node_id is .Some(id) { id.value.clone() } else { return "" }
+    "${node_glyph(s.node_status ?? .Offline)} ${terminal.sanitize_visible(name)}"
+}
+
 priv fn slot_row(mut v: tui.View<Intent>, s: cant_client.SlotSummary, selected: bool, width: u64) needs { ActiveTheme } {
     let badge = slot_badge(s)
     let tone = if s.state is .Idle && !selected { soft() } else { ink() }
@@ -77,6 +84,8 @@ priv fn slot_row(mut v: tui.View<Intent>, s: cant_client.SlotSummary, selected: 
     let pad = std.text.repeat(" ", size.saturating_sub(name.str_width()))
     let state_pad = std.text.repeat(" ", 9u64.saturating_sub(badge.label.str_width()))
     let left = width.saturating_sub(11 + size + badge.label.str_width() + state_pad.len())
+    let remote = ui.tokens.fit(slot_node(s), std.num.min(18u64, left), .Right)
+    if !remote.is_empty() { left = left.saturating_sub(remote.str_width() + 2) }
     let owner_width = std.num.min(left, std.num.min(14u64, width / 5))
     let who = ui.tokens.fit(slot_who(s), owner_width, .Middle)
     let gap = std.text.repeat(" ", owner_width.saturating_sub(who.str_width()))
@@ -84,6 +93,7 @@ priv fn slot_row(mut v: tui.View<Intent>, s: cant_client.SlotSummary, selected: 
     v.span("  ${badge.glyph} ", tinted(badge.tone))
     v.span("$name$pad", tui.Style { foreground: tone, bold: selected })
     v.span("  ${badge.label}$state_pad", tinted(badge.tone))
+    if !remote.is_empty() { v.span("  $remote", tinted(node_tone(s.node_status ?? .Offline, ActiveTheme.colors()))) }
     v.span("  $who", tinted(lavender()))
     v.span("$gap  $task", tinted(tone))
 }
@@ -172,9 +182,11 @@ priv fn pool_field(mut v: tui.View<Intent>, label: str, value: str, tone: ui.tok
 
 priv fn slot_detail(mut v: tui.View<Intent>, s: cant_client.SlotSummary, width: u64, height: u64) needs { ActiveTheme } {
     let badge = slot_badge(s, true)
-    let name = ui.tokens.fit(slot_name(s), width.saturating_sub(badge.label.str_width() + 2), .Middle)
+    let remote = ui.tokens.fit(slot_node(s), width / 2, .Right)
+    let name = ui.tokens.fit(slot_name(s), width.saturating_sub(badge.label.str_width() + remote.str_width() + 4), .Middle)
     v.rich(tui.TextOptions { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.span(name, tui.Style { foreground: ink(), bold: true })
+        if !remote.is_empty() { v.span("  $remote", tinted(node_tone(s.node_status ?? .Offline, ActiveTheme.colors()))) }
         v.span("  ${badge.label}", tui.Style { foreground: badge.tone, bold: true })
     }
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
@@ -220,7 +232,7 @@ priv fn pool_detail(mut v: tui.View<Intent>, d: Desk, row: PoolRow, width: u64, 
                 v.span(" / ${r.limit}", tinted(soft()))
             }
             if height >= 10 { v.spacer(.Fill, .Fixed(1)) }
-            slot_actions(mut v, ["n standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], width)
+            slot_actions(mut v, ["a standalone slot", "N spawn agent in slot", "e edit repo", "o overlays", "X remove repo", "+ enroll"], width)
         },
         .Warning(i) => {
             let r = snap.unavailable_repos[i]

@@ -309,7 +309,11 @@ fn RoomView.key(mut s: RoomView, key: tui.KeyEvent) needs { Clipboard, GuiPrefsS
         s.reset_main_scroll()
     }
     let intent = s.desk.key(key)
-    if intent is .CopySelection {
+    if intent is .CopyNode {
+        if s.desk.nodes.copy_command(s.desk.nodes.now_ms) is .Some(text) {
+            s.desk.nodes.notice = if Clipboard.write(s.host, text) { "Copied" } else { "Clipboard unavailable" }
+        }
+    } else if intent is .CopySelection {
         let text = s.desk.stream.pick.text()
         if !text.is_empty() && Clipboard.write(s.host, text) {
             s.desk.stream.deselect()

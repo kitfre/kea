@@ -121,6 +121,8 @@ priv fn tool_history(mut v: tui.View<Intent>, mut ctx: Context, a: AgentState, r
     let badge = if !online { "offline" } else if ctx.reader.following { "● live" }
         else if ctx.cursor > 0 { "↓ ${ctx.cursor} newer" } else { "paused" }
     let channel = if width >= 48 { "  /  #${room.name}" } else { "" }
+    let remote = a.session.node_tag(width / 3)
+    if !remote.is_empty() { channel = " · $remote$channel" }
     let title = make_preview("ACTIVITY · @${agent_handle(a.session)}$channel", width.saturating_sub(3 + badge.str_width()))
     v.row(tui.Box { width: .Fill, height: .Fixed(1) }) { mut v =>
         v.text_untrusted(" $title", tui.TextOptions { width: .Fill, foreground: mint(), bold: true })

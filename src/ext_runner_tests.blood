@@ -5,7 +5,7 @@ fn extension_fixture_root() -> str needs { std.sys.Fs } fails { std.sys.IoError 
     if std.sys.Fs.exists("workspace.blood")? { "." } else { ".." }
 }
 
-test "Config 5 discovers only safe regular stems, sorted, and reload keeps the selected name" {
+test "Config 6 discovers only safe regular stems, sorted, and reload keeps the selected name" {
     provide { std.sys.Env.Test, std.sys.SystemFs, kea_host.Wasm } {
         let tmp = std.r#test.TempDir.with_prefix("kea-external")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -23,7 +23,7 @@ test "Config 5 discovers only safe regular stems, sorted, and reload keeps the s
         d.reload_usage(mut runtime)
         assert d.extensions.external == ["A_3", "x", "x-1"]
         let _ = d.key(tui.KeyEvent { code: ',' })
-        let _ = d.key(tui.KeyEvent { code: '5' })
+        let _ = d.key(tui.KeyEvent { code: '6' })
         d.voice.checked = true
         for _ in 0..4 { let _ = d.key(tui.KeyEvent { code: 'j' }) }
         let app = tui.TestApp.new<Intent>(60, 18)

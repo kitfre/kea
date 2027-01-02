@@ -73,6 +73,7 @@ fn config_full_layout(mut s: RoomView) needs { GuiScale } {
         .Prompts => 10,
         .Skills => 4 + s.desk.cfg.skill_order().len(),
         .Agents => 14,
+        .Nodes => 0,
         .Extensions => 14 + s.desk.extensions.external.len(),
         .Theme => 2 + s.desk.cfg.theme.entries.len(),
     }
@@ -926,6 +927,7 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
     let (width, height) = config_content_dims(s)
     let wide = s.size.w >= 760.0
     let room_label = if cfg.tab is .Extensions | .Theme { "local" }
+        else if cfg.tab is .Nodes { "Hub" }
         else if cfg.tab is .Agents { "all rooms" }
         else if d.room is .Some(r) { "#${r.name}" }
         else { "global" }
@@ -940,8 +942,9 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                     config_tab_item(mut v, "t-prompts", "2  Prompts", .Prompts, cfg.tab is .Prompts, true, c)
                     config_tab_item(mut v, "t-skills", "3  Skills", .Skills, cfg.tab is .Skills, true, c)
                     config_tab_item(mut v, "t-agents", "4  Agents", .Agents, cfg.tab is .Agents, true, c)
-                    config_tab_item(mut v, "t-ext", "5  Extensions", .Extensions, cfg.tab is .Extensions, true, c)
-                    config_tab_item(mut v, "t-theme", "6  Theme", .Theme, cfg.tab is .Theme, true, c)
+                    config_tab_item(mut v, "t-nodes", "5  Nodes", .Nodes, cfg.tab is .Nodes, true, c)
+                    config_tab_item(mut v, "t-ext", "6  Extensions", .Extensions, cfg.tab is .Extensions, true, c)
+                    config_tab_item(mut v, "t-theme", "7  Theme", .Theme, cfg.tab is .Theme, true, c)
                 }
                 v.rect("rail-rule", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, c.highlight) })
                 v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), style: fill(mut v, c.base) }) { mut v =>
@@ -950,6 +953,7 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                         .Prompts => draw_config_prompts_gui(mut v, d, width, height, c),
                         .Skills => draw_config_skills_gui(mut v, d, width, height, c),
                         .Agents => draw_config_agents_gui(mut v, d, width, c),
+                        .Nodes => draw_nodes(mut v, d, width, height, c),
                         .Extensions => draw_config_extensions_gui(mut v, d, c),
                         .Theme => draw_config_theme_gui(mut v, s, height, true, c),
                     }
@@ -961,8 +965,9 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                 config_tab_item(mut v, "t-prompts", "2 Prompts", .Prompts, cfg.tab is .Prompts, false, c)
                 config_tab_item(mut v, "t-skills", "3 Skills", .Skills, cfg.tab is .Skills, false, c)
                 config_tab_item(mut v, "t-agents", "4 Agents", .Agents, cfg.tab is .Agents, false, c)
-                config_tab_item(mut v, "t-ext", "5 Extensions", .Extensions, cfg.tab is .Extensions, false, c)
-                config_tab_item(mut v, "t-theme", "6 Theme", .Theme, cfg.tab is .Theme, false, c)
+                config_tab_item(mut v, "t-nodes", "5 Nodes", .Nodes, cfg.tab is .Nodes, false, c)
+                config_tab_item(mut v, "t-ext", "6 Extensions", .Extensions, cfg.tab is .Extensions, false, c)
+                config_tab_item(mut v, "t-theme", "7 Theme", .Theme, cfg.tab is .Theme, false, c)
             }
             v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), style: fill(mut v, c.base) }) { mut v =>
                 match cfg.tab {
@@ -970,6 +975,7 @@ fn draw_config_full(mut v: ui.View<Msg>, s: RoomView, c: kea.ThemeColors) needs 
                     .Prompts => draw_config_prompts_gui(mut v, d, width, height, c),
                     .Skills => draw_config_skills_gui(mut v, d, width, height, c),
                     .Agents => draw_config_agents_gui(mut v, d, width, c),
+                    .Nodes => draw_nodes(mut v, d, width, height, c),
                     .Extensions => draw_config_extensions_gui(mut v, d, c),
                     .Theme => draw_config_theme_gui(mut v, s, height, false, c),
                 }

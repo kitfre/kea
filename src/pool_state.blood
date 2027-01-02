@@ -167,29 +167,29 @@ fn Slots.plan(mut p: Slots) -> Option<Command> {
     .Some(.Pool { ticket: p.ticket, request })
 }
 
-fn Slots.finish(mut p: Slots, ticket: u64, move result: Result<PoolOutcome, Problem>) -> Option<Command> {
-    if ticket != p.ticket { return .None }
-    let .Some(epoch) = std.mem.replace(mut p.pending_epoch, .None) else { return .None }
+fn Desk.finish_pool(mut d: Desk, ticket: u64, move result: Result<PoolOutcome, Problem>) -> Option<Command> {
+    if ticket != d.pool.ticket { return .None }
+    let .Some(epoch) = std.mem.replace(mut d.pool.pending_epoch, .None) else { return .None }
     // Esc or a newer observation can dismiss the peek before the RPC returns.
-    let reviewing = p.panel is .Diff { .. }
-    if reviewing { p.panel = .List }
+    let reviewing = d.pool.panel is .Diff { .. }
+    if reviewing { d.pool.panel = .List }
     match move result {
-        .Err(error) => p.notice = "Pool unavailable · ${error.reason}",
-        .Ok(.Failed { code, message }) => p.notice = "${pool_label(code)} · $message",
+        .Err(error) => d.pool.notice = "Pool unavailable · ${error.reason}",
+        .Ok(.Failed { code, message }) => d.pool.notice = "${pool_label(code)} · $message",
         .Ok(.Snapshot { snapshot }) => {
             // Epochs are opaque. If the feed crossed one after dispatch,
             // accept only replies from the now-current pool.
-            if p.snapshot.epoch == epoch || snapshot.epoch == p.snapshot.epoch { p.observe(move snapshot) }
+            if d.pool.snapshot.epoch == epoch || snapshot.epoch == d.pool.snapshot.epoch { d.observe_pool(move snapshot) }
         },
         .Ok(.Changed) => {
             // A delta has no pool revision. Don't roll a newer feed event back.
-            p.notice = "Updated"
-            return p.refresh()
+            d.pool.notice = "Updated"
+            return d.pool.refresh()
         },
         .Ok(.Diff { slot_id, base_ref, stat, diff, truncated, .. }) => {
-            if !reviewing || !(p.painted is .Some(.Slot { id, .. }) && id == slot_id) { return .None }
-            p.panel = .Diff { title: "$slot_id · $base_ref", lines: "$stat\n$diff".split("\n"), truncated }
-            p.scroll = 0
+            if !reviewing || !(d.pool.painted is .Some(.Slot { id, .. }) && id == slot_id) { return .None }
+            d.pool.panel = .Diff { title: "$slot_id · $base_ref", lines: "$stat\n$diff".split("\n"), truncated }
+            d.pool.scroll = 0
         },
     }
     .None
@@ -440,6 +440,7 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     if d.pool.panel is .Form(_) { return d.pool.form_key(key) }
     if key.mods == terminal.MOD_SHIFT && c >= 'a' && c <= 'z' { c -= 32 }
     else if key.mods != 0 && key.mods != terminal.MOD_SHIFT { return .Stay }
+    if press && c == 'n' && d.pool.panel is .List { return d.open_nodes() }
     let rows = d.pool_rows()
     let current = rows.get_cloned(d.pool.cursor)
     if d.pool.panel is .Confirm { .. } {
@@ -484,7 +485,7 @@ fn Desk.slots_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
     }
     let repo = d.pool.snapshot.repos[idx]
     if c == 'N' { d.open_spawn(.Some(repo.repo.clone())); return .Stay }
-    if c == 'n' {
+    if c == 'a' {
         let form = SlotForm { editor: .Acquire(repo.repo.clone()) }
         form.add("Task", "")
         form.add("Base ref", "")
@@ -510,4 +511,12 @@ fn Slots.badge(p: Slots, session: str) -> str {
         }
     }
     ""
+}
+
+fn Desk.observe_pool(mut d: Desk, move snapshot: cant_client.PoolSnapshot) {
+    if snapshot.epoch == d.pool.snapshot.epoch && snapshot.rev < d.pool.snapshot.rev { return }
+    // A local-only pool has no overlay even when ListNodes returned stored records.
+    if !snapshot.nodes.is_empty() { d.nodes.observe(snapshot.nodes.clone()) }
+    d.pool.observe(move snapshot)
+    d.nodes.include_pool(d.pool)
 }

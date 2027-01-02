@@ -3,7 +3,7 @@ namespace kea
 test "theme picker previews Latte wide and narrow; Escape and section changes revert" {
     let d = Desk.new(.Some(fixture(1)))
     let _ = d.key(tui.KeyEvent { code: ',' })
-    assert d.key(tui.KeyEvent { code: '6' }) == .Stay && d.cfg.tab is .Theme
+    assert d.key(tui.KeyEvent { code: '7' }) == .Stay && d.cfg.tab is .Theme
     let _ = d.key(tui.KeyEvent { code: 'j' })
     let _ = d.key(tui.KeyEvent { code: terminal.KEY_DOWN })
     let latte = d.cfg.theme.entries[d.cfg.theme_cursor]
@@ -28,7 +28,7 @@ test "theme picker previews Latte wide and narrow; Escape and section changes re
     let _ = d.key(tui.KeyEvent { code: 'j' })
     assert d.key(tui.KeyEvent { code: 'h' }) == .Stay && d.cfg.tab is .Extensions
     assert d.key(tui.KeyEvent { code: 'l' }) == .Stay && d.cfg.tab is .Theme && d.cfg.theme_cursor == 0
-    assert d.key(tui.KeyEvent { code: '5' }) == .Stay && d.cfg.tab is .Extensions
+    assert d.key(tui.KeyEvent { code: '6' }) == .Stay && d.cfg.tab is .Extensions
 }
 
 test "theme picker creates, reloads, saves, and reports malformed custom themes" {
@@ -36,7 +36,7 @@ test "theme picker creates, reloads, saves, and reports malformed custom themes"
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/config")
         let d = Desk.new(.Some(fixture(1)))
         let _ = d.key(tui.KeyEvent { code: ',' })
-        let _ = d.key(tui.KeyEvent { code: '6' })
+        let _ = d.key(tui.KeyEvent { code: '7' })
         let _ = d.key(tui.KeyEvent { code: 'j' })
         let _ = d.key(tui.KeyEvent { code: 'c', kind: terminal.KEY_REPEAT })
         assert d.cfg.theme_action.is_none()
@@ -74,7 +74,7 @@ test "theme picker refuses stale custom files without replacing an inline palett
             let d = Desk.new(.Some(fixture(1)))
             d.cfg.load_theme()
             let _ = d.key(tui.KeyEvent { code: ',' })
-            let _ = d.key(tui.KeyEvent { code: '6' })
+            let _ = d.key(tui.KeyEvent { code: '7' })
             let _ = d.key(tui.KeyEvent { code: 'k' })
             assert d.cfg.theme.entries[d.cfg.theme_cursor].id == "cloud"
             if deleted { std.sys.Fs.remove(file)? } else { std.sys.write_text(file, "{")? }
@@ -110,7 +110,7 @@ test "theme change recolors retained chat code and split File Peek diff cells" {
             if idx == 2 {
                 let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
                 let _ = d.key(tui.KeyEvent { code: ',' })
-                let _ = d.key(tui.KeyEvent { code: '6' })
+                let _ = d.key(tui.KeyEvent { code: '7' })
                 let _ = d.key(tui.KeyEvent { code: 'j' })
                 let _ = d.key(tui.KeyEvent { code: 'j' })
                 let _ = d.key(tui.KeyEvent { code: terminal.KEY_ENTER })
@@ -144,7 +144,7 @@ test "theme preview and Escape refresh cached Markdown even behind Config" {
         let _ = app.draw { mut v => draw(mut v, mut d, "me") }
         let _ = d.key(tui.KeyEvent { code: terminal.KEY_TAB })
         let _ = d.key(tui.KeyEvent { code: ',' })
-        let _ = d.key(tui.KeyEvent { code: '6' })
+        let _ = d.key(tui.KeyEvent { code: '7' })
         for idx in [1u64, 0u64] {
             let _ = d.key(tui.KeyEvent { code: if idx == 1 { 'j' } else { terminal.KEY_ESCAPE } })
             let _ = app.draw { mut v => draw(mut v, mut d, "me") }

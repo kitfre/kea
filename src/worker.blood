@@ -120,6 +120,7 @@ layer LocalRpc.Live: LocalRpc needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std
 
 // Pure data commands dispatched from the UI loop to background PoolTasks workers.
 enum Command {
+    Nodes { ticket: u64, job: NodeJob },
     ExtLocalRpc { ticket: u64, socket: str, call: kea_ext.LocalRpcCall },
     LoadPeek { ticket: u64, target: FileTarget, pinned_rev: Option<str> },
     Repl { ticket: u64, target: ReplTarget, request: cant_client.ReplRequest },
@@ -171,6 +172,7 @@ enum UsageUpdate { Claude(Quota), Sessions(Vec<Session>), Status(DaemonStatus), 
 
 // Results posted back over std.sync.Channel<Outcome> and reconciled on the single-owned UI loop.
 enum Outcome {
+    Nodes { ticket: u64, reply: Result<NodeReply, Problem> },
     ExtLocalRpc { ticket: u64, reply: kea_ext.LocalRpcReply },
     PeekLoaded { ticket: u64, data: FilePeekData },
     Evaluated { ticket: u64, reply: ReplReply },
@@ -434,6 +436,10 @@ fn execute(client: Client, move cmd: Command, emit: |move Outcome| -> ())
             let reply = try { client.run_notes(room, move task)? } catch { Problem { reason } => .Failed(reason) }
             emit(.Notes { room, ticket, reply: move reply })
         },
+        .Nodes { ticket, job } => {
+            let reply = try client.run_node(move job)
+            emit(.Nodes { ticket, reply: move reply })
+        }
         .Pool { ticket, request } => {
             let reply = try client.pool_rpc(move request)
             emit(.Pool { ticket, reply: move reply })
@@ -747,7 +753,10 @@ fn Desk.apply(mut d: Desk, move outcome: Outcome, now_ns: u64) -> Option<Command
         .FoldersCompleted { ticket, matches } => d.finish_folders(ticket, move matches),
         .Ask { ticket, reply } => return d.finish_ask(ticket, move reply, now_ns),
         .Notes { room, ticket, reply } => return d.finish_notes(room, ticket, move reply),
-        .Pool { ticket, reply } => return d.pool.finish(ticket, move reply),
+        .Nodes { ticket, reply } => {
+            if d.nodes.finish(ticket, move reply) { return d.pool.refresh() }
+        },
+        .Pool { ticket, reply } => return d.finish_pool(ticket, move reply),
         .Board { room, ticket, reply } => return d.finish_board(room, ticket, move reply),
         .Approval { ticket, reply } => d.finish_approval(ticket, move reply),
         .Colon { ticket, reply } => return d.finish_colon(ticket, move reply),

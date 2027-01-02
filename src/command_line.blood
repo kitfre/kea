@@ -3,7 +3,7 @@ namespace kea
 // The same closed list drives completion and dispatch. A prefix is never an
 // executable command. Only a chapter argument may be a unique prefix.
 @derive(Copy)
-enum LineAction { Help, Book(u64), Shortcut(u32), Bounce, Refresh, Lang, Checkpoint, Extensions, RunExternal(u64) }
+enum LineAction { Help, Nodes, Book(u64), Shortcut(u32), Bounce, Refresh, Lang, Checkpoint, Extensions, RunExternal(u64) }
 struct LineChoice { name: str, hint: str, action: LineAction }
 struct CommandLine {
     editor: tui.TextInputState,
@@ -68,6 +68,7 @@ fn Desk.command_choices(d: Desk, query: str) -> Vec<LineChoice> {
         }
         items.push(LineChoice { name: "usage", hint: "u  Usage", action: .Shortcut('u') })
     }
+    items.push(LineChoice { name: "nodes", hint: "Manage Hub nodes", action: .Nodes })
     items.push(LineChoice { name: "book", hint: "Read the Kea book", action: .Book(0) })
     if query.starts_with("book") {
         let chapters = book_chapters()
@@ -125,6 +126,7 @@ fn Desk.command_key(mut d: Desk, key: tui.KeyEvent) -> Intent {
                 match items[i].action {
                     .Help => { line.editor.clear(); line.edited(); line.notice = "Commands · type to filter" },
                     .Shortcut(code) => return d.mode_key(tui.KeyEvent { code }),
+                    .Nodes => return d.open_nodes(),
                     .Book(index) => return d.open_book(index),
                     .Checkpoint => return d.open_checkpoint(),
                     .Extensions => {

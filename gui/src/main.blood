@@ -303,6 +303,12 @@ fn pump(mut runner: ui.app.Runner<WinId, Msg>, mut s: RoomView, mut runtime: kea
                 service_at = min_deadline(service_at, retry)
             }
         }
+        if s.desk.nodes_open() {
+            let (changed, tick, cmd) = s.desk.nodes.tick(s.now)
+            if changed { dirty = true }
+            if tick != 0 { service_at = min_deadline(service_at, tick) }
+            if move cmd is .Some(work) { kea.dispatch(commands, move work) }
+        }
         if s.desk.hooks.active {
             if s.desk.tick_hooks(s.now) is .Some(cmd) {
                 if cmd is .RunProject { .. } { dirty = true }

@@ -267,7 +267,7 @@ test "Slots: dismissed peek stays closed and an acquire refresh cannot roll back
     let diff = PoolOutcome.Diff { slot_id: "a", base_ref: "main", stat: "parser", diff: "+after", truncated: false }
     let _ = d.apply(.Pool { ticket, reply: .Ok(move diff) }, 1)
     assert d.mode is .Slots && d.pool.panel is .List
-    let _ = d.key(tui.KeyEvent { code: 'n' })
+    let _ = d.key(tui.KeyEvent { code: 'a' })
     let enter = tui.KeyEvent { code: terminal.KEY_ENTER }
     assert d.key(enter) == .Stay && d.pool.notice.contains("task")
     let _ = d.key(tui.KeyEvent { code: 't' })

@@ -92,6 +92,7 @@ enum Msg {
     Size(ui.Size), Theme, Zoom(f32), ZoomReset, Open(str), Fold(str), Quick, NewField(u64), Folder(u64),
     Key(tui.KeyEvent), Paste(str), Clipboard, Copy(CopyTarget), Ignore, Pulse, Tail, Compose, Mention(u64),
     Wheel(f32), WheelAt(f32, f32, bool), FocusPane(PaneFocus), CancelPick, Pick(u8, f32, f32, u32), Hit(u64), Peer(str), Model(u64), Review(ModelReview), SpawnField(u64),
+    NodeRow(str), NodeField(u64),
     Settings(kea.ConfigTab, u64), BackendStep(bool), Skill(u64), Prompt(u64),
     SlotRow(u64), SlotFormField(u64), OverlayRow(u64, bool),
     FrictionSelect(u64), FrictionField(u64), FrictionPick(u64), LedgerSelect(u64),
@@ -890,6 +891,7 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.size = size
             }
             .Key(ev) => {
+                if s.desk.nodes_open() && ev.code == 'c' { s.desk.nodes.now_ms = kea.node_wall_ms() }
                 if s.context_menu.is_none() && !s.is_covered()
                     && s.desk.mode is .Usage && s.usage_pinned_series.is_some()
                     && ev.code == terminal.KEY_ESCAPE && ev.kind == terminal.KEY_PRESS {
@@ -1162,7 +1164,17 @@ fn on(mut s: RoomView, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Clipboard,
                 s.desk.ctx.spawn_field = i
                 if i < 2 { s.key(tui.KeyEvent { code: terminal.KEY_RIGHT }) }
             }
+            .NodeRow(id) => {
+                if s.desk.nodes_open() && !s.desk.nodes.modal() {
+                    let rows = s.desk.nodes.rows()
+                    for i in 0..rows.len() {
+                        if s.desk.nodes.items[rows[i]].id.value == id { s.desk.nodes.selected = i; break }
+                    }
+                }
+            }
+            .NodeField(i) => if s.desk.nodes_open() { s.desk.nodes.field(i) }
             .Settings(tab, i) => {
+                if s.desk.nodes_open() { s.desk.nodes.dismiss() }
                 if s.desk.voice_setup_open() { return }
                 let room_item = i != 0 && tab is .Room && s.desk.mode is .Config && s.desk.cfg.tab is .Room
                 if s.desk.cfg.edit is .Backup(_) { s.desk.cfg.models = kea.BackupModels {} }

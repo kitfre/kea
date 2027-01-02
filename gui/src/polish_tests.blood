@@ -7,7 +7,7 @@ layer ThemePersist.Capture(saved: std.sync.Channel<str>, fail_msg: str): ThemePe
     }
 }
 
-priv fn polish_room() -> RoomView {
+fn polish_room() -> RoomView {
     let msgs = Vec.new<kea.Message>()
     for i in 1..40u64 {
         msgs.push(kea.Message {
@@ -48,12 +48,12 @@ priv fn polish_on(mut state: RoomView, move msg: Msg, move cmds: ui.Cmds<Msg>) -
     move cmds
 }
 
-priv fn polish_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
+fn polish_paint(mut w: ui.Scene<Msg>, s: RoomView, mut sh: ui.FakeShell) {
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, polish_draw)
 }
 
-priv fn polish_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
+fn polish_start(mut w: ui.Scene<Msg>, mut s: RoomView, mut sh: ui.FakeShell) {
     polish_paint(mut w, s, mut sh)
     polish_input(mut w, mut s, .Focus { id: ui.key("kea") })
 }
@@ -62,7 +62,7 @@ priv fn polish_input(mut w: ui.Scene<Msg>, mut s: RoomView, ev: ui.Input) {
     w.input_with(mut s, ev, polish_draw, polish_on)
 }
 
-priv fn polish_has(w: ui.Scene<Msg>, needle: str) -> bool {
+fn polish_has(w: ui.Scene<Msg>, needle: str) -> bool {
     let decl = w.slab.v.decl
     for i in 0..decl.id.len() {
         let start = decl.text_at[i].to_u64()
@@ -427,7 +427,7 @@ priv fn polish_input_clip(mut w: ui.Scene<Msg>, mut s: RoomView, clip_ch: std.sy
     }
 }
 
-priv fn polish_click_clip(mut w: ui.Scene<Msg>, mut s: RoomView, clip_ch: std.sync.Channel<str>, text: str) {
+fn polish_click_clip(mut w: ui.Scene<Msg>, mut s: RoomView, clip_ch: std.sync.Channel<str>, text: str) {
     let .Some(i) = find(w, text) else { assert false; return }
     let rect = w.slab.shown.presented[i]
     let x = rect.x + rect.w * 0.5
@@ -447,7 +447,7 @@ priv fn polish_find_contains(w: ui.Scene<Msg>, needle: str) -> Option<u64> {
     .None
 }
 
-priv fn polish_click_exact(mut w: ui.Scene<Msg>, mut s: RoomView, text: str) {
+fn polish_click_exact(mut w: ui.Scene<Msg>, mut s: RoomView, text: str) {
     let .Some(i) = find(w, text) else { assert false; return }
     let rect = w.slab.shown.presented[i]
     let x = rect.x + rect.w * 0.5
@@ -561,7 +561,7 @@ test "polish2: Config tabs/themes/extensions, File Picker, Book chapters, Board,
     s.layout()
     polish_start(mut w, mut s, mut sh)
 
-    polish_click_exact(mut w, mut s, "6  Theme")
+    polish_click_exact(mut w, mut s, "7  Theme")
     assert s.desk.cfg.tab is .Theme
     assert s.desk.cfg.theme.entries.len() >= 2
     let target_idx = if s.desk.cfg.theme_cursor == 0 { 1u64 } else { 0u64 }
@@ -584,8 +584,8 @@ test "polish2: Config tabs/themes/extensions, File Picker, Book chapters, Board,
     polish_click_exact(mut w, mut s, target_name)
     assert s.desk.cfg.theme_action == .Some(.Save)
 
-    // Click '5  Extensions' tab and click 'Voice' row
-    polish_click_exact(mut w, mut s, "5  Extensions")
+    // Click '6  Extensions' tab and click 'Voice' row
+    polish_click_exact(mut w, mut s, "6  Extensions")
     assert s.desk.cfg.tab is .Extensions
     polish_paint(mut w, s, mut sh)
     polish_click_exact(mut w, mut s, "Voice")

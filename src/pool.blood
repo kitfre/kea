@@ -26,6 +26,7 @@ fn Client.pool_rpc(client: Client, move request: cant_client.PoolRequest) -> Poo
             .Snapshot { snapshot } => .Snapshot { snapshot },
             .Granted { .. } | .Updated { .. } => .Changed,
             .Diff { slot_id, base_ref, stat, diff, truncated, .. } => .Diff { slot_id, base_ref, stat, diff, truncated },
+            .FileContent { .. } => fail Problem { reason: "Unexpected slot file response" },
             .Failed { code, message } => .Failed { code, message },
         },
         .Error { message } => fail Problem { reason: move message },
